@@ -2730,6 +2730,7 @@ class _Gen:
 
     def nd_write(self, kind, address, value, node):
         """Store ``value`` at ``address`` as numpy converts it to the array's dtype."""
+        self.program.arrays_written = True
         value_kind, value_codes = self.present(*value)
         if value_kind == BOTTOM:
             return
@@ -4106,6 +4107,13 @@ class Region:
         if not program.guards_hold():
             return False, None
         loader, passed = loaded
+        # Array stores bypass the private heap. Keep their original bytes until
+        # the attempt succeeds, including when an overlapping view is an input.
+        try:
+            array_states = [(value, value.copy(order="K")) for value, _ in getattr(loader, "arrays", ())
+                            if value.flags.writeable] if getattr(program, "arrays_written", False) else ()
+        except MemoryError:
+            return False, None
         while True:
             if loader.top + 64 > self.slots:
                 self.slots = max(self.slots * 2, 1 << (loader.top + 64).bit_length())
@@ -4128,10 +4136,15 @@ class Region:
                 result = program.run(F, I, top, st, *passed)
             except Exception as exc:
                 # The generated code did not compile: never try this program again.
+                for array_value, state in array_states:
+                    array_value[...] = state
                 program.broken, self.problem = True, f"{type(exc).__name__}: {str(exc)[:600]}"
                 return False, None
+            if st[0]:
+                for array_value, state in array_states:
+                    array_value[...] = state
             if st[0] == 2 and self.slots < MAX_SLOTS:
-                # The heap filled up. Nothing outside it has changed: run again with more.
+                # The heap filled up. Array stores were undone: retry with more.
                 self.slots *= 2
                 if loader.native:
                     # The arguments were copied into the old arrays: copy them again.
