@@ -251,7 +251,9 @@ class _Function:
         # A coroutine function (async def) is allowed: awaited at once inside the
         # region, a call of one that never suspends is just a call.
         self.coroutine = bool(code.co_flags & 0x80)
-        if fn.__closure__ or code.co_kwonlyargcount or code.co_flags & 0x22C:
+        # The class a method that calls super() is defined in (its __class__ cell).
+        self.defining = _defining_class(fn)
+        if (fn.__closure__ and self.defining is None) or code.co_kwonlyargcount or code.co_flags & 0x22C:
             raise Unsupported(f"'{fn.__qualname__}' has a closure, keyword-only arguments, *args or is a generator")
         try:
             tree = ast.parse(textwrap.dedent(inspect.getsource(fn)))
@@ -796,6 +798,50 @@ def _rename_comprehensions(node, fn):
     return names
 
 
+def _defining_class(fn):
+    """The class whose body defines ``fn``, if its only free variable is the
+    ``__class__`` cell that zero-argument super() reads; else None."""
+    if fn.__code__.co_freevars != ("__class__",) or not fn.__closure__:
+        return None
+    try:
+        found = fn.__closure__[0].cell_contents
+    except ValueError:
+        return None
+    return found if isinstance(found, type) else None
+
+
+def _super_call(node):
+    """The method name if ``node`` is a call ``super().name(...)``, else None."""
+    func = node.func if isinstance(node, ast.Call) else None
+    if not (isinstance(func, ast.Attribute) and isinstance(func.value, ast.Call)):
+        return None
+    inner = func.value
+    if not (isinstance(inner.func, ast.Name) and inner.func.id == "super" and not inner.args and not inner.keywords):
+        return None
+    return func.attr
+
+
+def _super_init(statement, init, cls):
+    """For ``super().__init__(...)`` in ``init`` (an __init__ of a class in
+    ``cls``'s MRO, with single inheritance from there on): the class whose __init__
+    it runs, ``object`` when that is object's, or None for anything else."""
+    if not isinstance(statement, ast.Expr) or _super_call(statement.value) != "__init__":
+        return None
+    defining = _defining_class(init)
+    if defining is None or defining not in cls.__mro__ or init.__globals__.get("super", builtins.super) is not super:
+        return None
+    rest = cls.__mro__[cls.__mro__.index(defining) + 1:]
+    if rest != defining.__mro__[1:]:
+        return None
+    for klass in rest:
+        if "__init__" in vars(klass):
+            found = vars(klass)["__init__"]
+            if klass is object:
+                return object
+            return klass if isinstance(found, FunctionType) else None
+    return None
+
+
 def _base_init(statement, me, init, cls):
     """The base class if ``statement`` is ``Base.__init__(me, ...)`` for a base of
     ``cls`` with a plain __init__, else None."""
@@ -814,6 +860,20 @@ def _base_init(statement, me, init, cls):
     return base
 
 
+def _plain_store(statement, unset):
+    """True for an assignment made only of names, attributes, subscripts and
+    constants that reads none of the attributes in ``unset``: it runs no code."""
+    if not isinstance(statement, ast.Assign):
+        return False
+    for item in ast.walk(statement):
+        if not isinstance(item, (ast.Assign, ast.Name, ast.Attribute, ast.Subscript, ast.Constant, ast.Load,
+                                 ast.Store)):
+            return False
+        if isinstance(item, ast.Attribute) and isinstance(item.ctx, ast.Load) and item.attr in unset:
+            return False
+    return True
+
+
 def _init_assigned(cls, init):
     """The attributes ``__init__`` sets, after checking it sets every one of them
     before the new object is used for anything else, so no attribute of an object
@@ -825,10 +885,23 @@ def _init_assigned(cls, init):
     node = ast.parse(textwrap.dedent(inspect.getsource(init))).body[0]
     me = node.args.args[0].arg
     assigned = set()
+    # Once the new object is stored somewhere, only plain stores may follow until its
+    # last attribute is set: no code runs that could read an unset one.
+    escaped = False
     for statement in node.body:
-        if assigned == names and not _base_init(statement, me, init, cls):
+        sup = _super_init(statement, init, cls)
+        if assigned == names and not _base_init(statement, me, init, cls) and sup is None:
             break
+        if escaped and not _plain_store(statement, names - assigned):
+            raise Unsupported(f"'{cls.__name__}.__init__' uses the new object before setting all its attributes")
         mentions = [item for item in ast.walk(statement) if isinstance(item, ast.Name) and item.id == me]
+        if sup is not None and not mentions:
+            # ``super().__init__(...)``: what the next __init__ sets, it sets here.
+            if sup is not object:
+                inherited = _init_assigned(sup, vars(sup)["__init__"])
+                names |= inherited
+                assigned |= inherited
+            continue
         if not mentions:
             continue
         base = _base_init(statement, me, init, cls)
@@ -852,7 +925,9 @@ def _init_assigned(cls, init):
                 if item in own or item.attr in assigned:
                     allowed += 1
         if allowed != len(mentions):
-            raise Unsupported(f"'{cls.__name__}.__init__' uses the new object before setting all its attributes")
+            if not _plain_store(statement, names - assigned):
+                raise Unsupported(f"'{cls.__name__}.__init__' uses the new object before setting all its attributes")
+            escaped = True
         assigned.update(target.attr for target in own)
     if assigned != names:
         raise Unsupported(f"'{cls.__name__}.__init__' does not always set every attribute")
@@ -1909,6 +1984,10 @@ class _Gen:
                 self.program.guard("attr", owner, func.attr, found)
                 callee = self.program.function(_unwrap(found), owner)
                 return self.call(callee, self.call_args(node.args), node)
+            if _super_call(node) is not None and self.info.defining is not None and (
+                    "super" not in self.info.locals and "super" not in self.namespace
+                    and self.builtins.get("super") is super):
+                return self.super_call(func.attr, node)
             base = self.expr(func.value)
             if isinstance(base[0], ListT):
                 return self.list_method(base, func.attr, node)
@@ -1988,18 +2067,44 @@ class _Gen:
                 out.append(self.expr(arg))
         return out
 
-    def method_call(self, kind, receiver, name, args, node):
+    def super_call(self, name, node):
+        """``super().name(...)`` in a method: ``name`` looked up on the first
+        argument's class after the class the method is defined in."""
+        info, defining = self.info, self.info.defining
+        me = info.params[0] if info.params else None
+        if me is None or any(isinstance(item, ast.Name) and item.id == me and not isinstance(item.ctx, ast.Load)
+                             for item in ast.walk(info.node)):
+            self.unsupported("super() where the first argument is not a plain parameter", node)
+        self.program.guard("builtin", self.namespace, "super", self.builtins, super)
+        kind, codes = self.expr(ast.copy_location(ast.Name(id=me, ctx=ast.Load()), node))
+        if kind == BOTTOM:
+            raise _Pending
+        if not isinstance(kind, ObjT) or kind.nullable or any(defining not in cls.__mro__ for cls in kind.classes):
+            self.unsupported(f"super() on {_describe(kind)}", node)
+        if name == "__init__" and not node.args and all(
+                not any("__init__" in vars(klass) for klass in cls.__mro__[cls.__mro__.index(defining) + 1:-1])
+                for cls in kind.classes):
+            # object.__init__ with no arguments does nothing.
+            return NONE, ["-1"]
+        receiver = self.temp(codes[0])
+        return self.method_call(kind, receiver, name, self.call_args(node.args), node, after=defining)
+
+    def method_call(self, kind, receiver, name, args, node, after=None):
         """Call method ``name`` on an object of ``kind``. When its classes resolve the
-        name to different functions, branch on the object's tag."""
+        name to different functions, branch on the object's tag. With ``after``, the
+        lookup starts past that class in each class's MRO, as super() does."""
         groups, missing = {}, []
         for cls in sorted(kind.classes, key=self.program.tag):
-            found = next((vars(klass)[name] for klass in cls.__mro__[:-1] if name in vars(klass)), None)
+            mro = cls.__mro__[:-1]
+            if after is not None:
+                mro = mro[cls.__mro__.index(after) + 1:]
+            found = next((vars(klass)[name] for klass in mro if name in vars(klass)), None)
             if found is None:
                 missing.append(cls)
                 continue
             if not isinstance(found, FunctionType):
                 self.unsupported(f"'{cls.__name__}.{name}' is not a plain method", node)
-            for klass in cls.__mro__[:-1]:
+            for klass in mro:
                 # What each class defines itself decides which function runs.
                 self.program.guard("own", klass, name, vars(klass).get(name))
             groups.setdefault(_unwrap(found), []).append(cls)
