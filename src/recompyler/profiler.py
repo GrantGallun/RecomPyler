@@ -12,7 +12,7 @@ from time import perf_counter
 import weakref
 
 from .lift import Unsupported, _record_fields, _record_problem, lift, same
-from .monitor import CallMonitor
+from .monitor import CallMonitor, Yielded
 
 MAX_ELEMENTS = 4096
 # A function counts as verified only if at least this share of captured calls ran compiled.
@@ -257,7 +257,10 @@ def test_region(function, inputs, calls, extra=(), cumulative_s=None):
         reset()
         given = fresh_copy(arguments)
         try:
-            result = (_driven(function) if function.__code__.co_flags & 0x80 else function)(*given)
+            if function.__code__.co_flags & _GENERATORS:
+                result = Yielded(_collected(function)(*given), True, False)
+            else:
+                result = (_driven(function) if function.__code__.co_flags & 0x80 else function)(*given)
         except Exception:
             return None
         finally:
@@ -300,7 +303,7 @@ def _test_region(region, function, inputs, calls, extra, cumulative_s, start, re
                 fallback += 1
                 continue
             compiled += 1
-            if not same(got, expected):
+            if not _same_result(got, expected):
                 return {"status": "rejected", "engine": "region", "reason": "result differs from a captured call"}
             if not same(given, after):
                 return {"status": "rejected", "engine": "region",
@@ -315,7 +318,7 @@ def _test_region(region, function, inputs, calls, extra, cumulative_s, start, re
             ok, got = region.attempt(tuple(given))
             if reset is not None:
                 reset()
-            if ok and (not same(got, expected) or not same(given, after)):
+            if ok and (not _same_result(got, expected) or not same(given, after)):
                 return {"status": "rejected", "engine": "region",
                         "reason": "a call with rarer argument types gave a different result"}
         if not compiled:
@@ -331,7 +334,14 @@ def _test_region(region, function, inputs, calls, extra, cumulative_s, start, re
         # in for the module's to time that.
         built = {program.digest: program.run for program in region.programs.values()
                  if program is not None and not program.broken and hasattr(program, "digest")}
-        if function.__code__.co_flags & 0x80:
+        if function.__code__.co_flags & _GENERATORS:
+            # A generator function's call only makes a generator: time running it to
+            # its end, in a loop that lets the compiled version run.
+            drained = _drained_async if function.__code__.co_flags & 0x200 else _drained
+            python_s = warm_time(drained(function), inputs, fresh=mutates)
+            compiled_s = warm_time(drained(_region_values(region)), inputs, fresh=mutates)
+            warm_start = warm_start_time(function, inputs, lambda fn: drained(_region_values(lift_region(fn, built))))
+        elif function.__code__.co_flags & 0x80:
             # A coroutine function's call only makes a coroutine: time running it.
             python_s = warm_time(_driven(function), inputs, fresh=mutates)
             compiled_s = warm_time(_driven(region), inputs, fresh=mutates)
@@ -351,6 +361,67 @@ def _test_region(region, function, inputs, calls, extra, cumulative_s, start, re
             "python_us_per_call": python_s * 1e6, "compiled_cpu_us_per_call": compiled_s * 1e6,
             "speedup": python_s / compiled_s, "changes_arguments": mutates, "disk_cached": cached,
             "batch_backends": {}, "backend_note": "not batched: compiled as one region"}
+
+
+_GENERATORS = 0x20 | 0x200
+
+
+def _same_result(got, expected):
+    """same(), where a generator's captured result is the values it yielded: compiled,
+    it gives them all in a list. A call closed early or cut short when captured is
+    compared on the values it gave."""
+    if type(expected) is not Yielded:
+        return same(got, expected)
+    if type(got) is not list or len(got) < len(expected.values) or (expected.finished and (
+            len(got) != len(expected.values) or expected.value is not None)):
+        return False
+    return same(got[:len(expected.values)], expected.values)
+
+
+def _collected(function):
+    """``function``, a generator or async generator function, as a plain function
+    that returns the list of what it yields."""
+    if function.__code__.co_flags & 0x200:
+        async def collect(*args):
+            return [value async for value in function(*args)]
+
+        return _driven(collect)
+    return lambda *args: list(function(*args))
+
+
+def _region_values(region):
+    """A generator function that runs ``region``'s compiled version, as ``recompyler
+    run`` does for a loop that does nothing with the values: all at once."""
+    from .heap import _replay
+
+    if region.original.__code__.co_flags & 0x200:
+        def values(*args):
+            found = region.values(args)
+            return region.original(*args) if found is None else _replay(found)
+    else:
+        def values(*args):
+            found = region.values(args)
+            return region.original(*args) if found is None else iter(found)
+    return values
+
+
+def _drained(function):
+    """``function``, a generator function, as a plain function that runs the
+    generator to its end in a loop that only stores each value."""
+    def run(*args):
+        for _ in function(*args):
+            pass
+
+    return run
+
+
+def _drained_async(function):
+    """_drained for an async generator function, run without an event loop."""
+    async def run(*args):
+        async for _ in function(*args):
+            pass
+
+    return _driven(run)
 
 
 def _driven(function):
@@ -517,6 +588,13 @@ def profile_script(script, script_args, limit, sample_limit, try_compile, includ
         samplers.append(sampler)
         if sampler is not None:
             row["signatures"] = len(sampler.signatures)
+            if sampler.generator:
+                # How the sampled calls were consumed: to the end, closed early (a
+                # break, any(), next() then dropped) or cut short when sampling.
+                ended = sampler.finished + sampler.closed + sampler.truncated
+                row["generator"] = {"sampled_calls": ended, "finished": sampler.finished,
+                                    "closed_early": sampler.closed, "cut_short": sampler.truncated,
+                                    "yields_per_sampled_call": sampler.yields / ended if ended else 0.0}
         if not try_compile:
             candidate = {"status": "skipped", "reason": "profiling only"}
         elif not can_compile:
