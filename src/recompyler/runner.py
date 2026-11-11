@@ -12,6 +12,24 @@ import types
 USE = "__recompyler_use__"
 
 
+class _AotOnlyExports(dict):
+    """An AOT-budgeted region may use matching exports, but may not start JIT.
+
+    Stay truthy even when the module could not load: Region and Program use an
+    ``exports or {}`` default. A missing digest is an ordinary unsupported
+    specialization, which Region caches and sends back to Python before execution.
+    """
+    def __bool__(self):
+        return True
+
+    def get(self, digest, default=None):
+        export = super().get(digest)
+        if export is None:
+            from .lift import Unsupported
+            raise Unsupported("the plan budgets AOT startup, but no matching region export is available")
+        return export
+
+
 def recommended(plan, force=False):
     """(function name, line) pairs the profile marked as worth compiling.
 
@@ -92,6 +110,11 @@ def run_script(script, script_args, plan, force=False):
     region_section = json.loads(Path(plan).read_text(encoding="utf-8")).get("plan", {}).get("aot_regions")
     region_exports = {(item["function"], item["line"]): item["exports"]
                       for item in region_section["functions"]} if region_section else {}
+    covered = {key for key in picks if (region_exports.get(key) if key in regions
+                                       else built.get(key, {}).get("exports"))}
+    # run_plan budgets AOT startup when every recommendation has an export.
+    # --force explicitly permits the former JIT behavior on deployment misses.
+    aot_only = not force and bool(picks) and picks <= covered
     extension = {}
     with tokenize.open(script) as handle:
         source = handle.read()
@@ -112,7 +135,8 @@ def run_script(script, script_args, plan, force=False):
     used = []
     def use(fn):
         key = fn.__name__, fn.__code__.co_firstlineno
-        state = {"lifted": None, "failed": False, "aot_loaded": False, "region": key in regions}
+        state = {"lifted": None, "failed": False, "aot_loaded": False, "region": key in regions,
+                 "python_calls": 0}
         if key not in picks:
             # Only batch sites use this function compiled; single calls stay in Python
             # and pay nothing, so the function itself is kept, just registered.
@@ -133,6 +157,9 @@ def run_script(script, script_args, plan, force=False):
                         return
                     except Exception:
                         pass
+                if aot_only:
+                    state["failed"] = True
+                    return
             if state["region"]:
                 from .heap import lift_region
 
@@ -145,8 +172,8 @@ def run_script(script, script_args, plan, force=False):
                     if extension["regions"] is not None:
                         built_ahead = {digest: getattr(extension["regions"], name)
                                        for digest, name in exports.items()}
-                state["lifted"] = lift_region(fn, built_ahead)
                 state["aot_loaded"] = bool(built_ahead)
+                state["lifted"] = lift_region(fn, _AotOnlyExports(built_ahead) if aot_only else built_ahead)
                 return
             from .lift import lift
 
@@ -166,6 +193,7 @@ def run_script(script, script_args, plan, force=False):
                 except Exception:
                     state["failed"] = True
             if state["lifted"] is None:
+                state["python_calls"] += 1
                 return fn(*args, **kwargs)
             return state["lifted"](*args, **kwargs)
 
@@ -193,7 +221,8 @@ def run_script(script, script_args, plan, force=False):
     for name, state in used:
         lifted = state["lifted"]
         report.append({"function": name, "compiled_calls": lifted.compiled_calls if lifted else 0,
-                       "fallback_calls": lifted.fallback_calls if lifted else 0, "lifted": lifted is not None,
+                       "fallback_calls": (lifted.fallback_calls if lifted else 0) + state["python_calls"],
+                       "lifted": lifted is not None,
                        "ahead_of_time": _executed_ahead_of_time(state),
                        "aot_loaded": state["aot_loaded"], "region": state["region"]})
     missing = sorted(picks - marker.found)
