@@ -23,10 +23,12 @@ _SCOPES = (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef, ast.Lambda,
 class Flow:
     """What ``analyse`` found: the reads that may find their local unbound (``unbound``,
     the ids of Name nodes, and of the target of ``x += ...``), the locals they read
-    (``names``), and whether control can run off the end of the body."""
+    (``names``), those reads in source order (``nodes``), and whether control can run
+    off the end of the body."""
 
-    def __init__(self, unbound, names, falls_through):
+    def __init__(self, unbound, names, falls_through, nodes=()):
         self.unbound, self.names, self.falls_through = unbound, names, falls_through
+        self.nodes = list(nodes)
 
 
 def _bound_names(target, out):
@@ -106,7 +108,7 @@ class _Walker:
         # id(Name) -> whether the latest visit found it maybe unbound. A loop body is
         # visited until its entry state settles; the last visit is the one that counts.
         self.reads = {}
-        self.read_names = {}
+        self.read_names, self.read_nodes = {}, {}
         # Per enclosing loop: the states at its breaks and at its continues.
         self.loops = []
 
@@ -116,6 +118,7 @@ class _Walker:
         if name in self.locals:
             self.reads[id(node)] = name not in bound
             self.read_names[id(node)] = name
+            self.read_nodes[id(node)] = node
 
     def expr(self, node, bound):
         if node is None:
@@ -408,4 +411,5 @@ def analyse(node, params=None, local_names=None):
     end = walker.block(node.body, frozenset(params))
     unbound = {key for key, maybe in walker.reads.items() if maybe}
     names = {walker.read_names[key] for key in unbound}
-    return Flow(unbound, names, end is not None)
+    nodes = sorted((walker.read_nodes[key] for key in unbound), key=lambda item: (item.lineno, item.col_offset))
+    return Flow(unbound, names, end is not None, nodes)

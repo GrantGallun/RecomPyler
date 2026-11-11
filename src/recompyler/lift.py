@@ -888,9 +888,6 @@ def _check_flow(node, params, local_names):
                     read(test, inner)
             read(expr.elt, inner)
             return
-        if isinstance(expr, ast.Name) and isinstance(expr.ctx, ast.Load):
-            if expr.id in local_names and expr.id not in defined:
-                raise Unsupported(f"'{expr.id}' may be read before assignment at line {expr.lineno}")
         for child in ast.iter_child_nodes(expr):
             read(child, defined)
 
@@ -968,7 +965,11 @@ def _check_flow(node, params, local_names):
         raise Unsupported(f"'{node.name}' can finish without a return")
     if gives_value and any(map(_returns_none, returns)):
         raise Unsupported(f"'{node.name}' returns a value on some paths and None on others")
-    block(node.body, set(params))
+    from .flow import analyse, function_locals
+
+    unbound = analyse(node, params, set(local_names) & function_locals(node)).nodes
+    if unbound:
+        raise Unsupported(f"'{unbound[0].id}' may be read before assignment at line {unbound[0].lineno}")
 
 
 def _full_slice(node):
