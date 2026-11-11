@@ -71,7 +71,7 @@ def snapshot(value, budget=None):
     """
     budget = [MAX_ELEMENTS, {}] if budget is None else budget
     kind = type(value)
-    if kind in (bool, int, float, type(None)):
+    if kind in (bool, int, float, type(None), str):
         budget[0] -= 1
         if budget[0] < 0:
             raise ValueError("too large to capture")
@@ -91,6 +91,21 @@ def snapshot(value, budget=None):
         return copied
     if kind is tuple:
         return tuple(snapshot(item, budget) for item in value)
+    if kind is dict:
+        copied = budget[1][id(value)] = {}
+        for key, item in value.items():
+            copied[snapshot(key, budget)] = snapshot(item, budget)
+        return copied
+    if kind is set:
+        # A copy of a set of plain values keeps its order; new objects would not.
+        if not all(_plain_value(item) for item in value):
+            raise ValueError("a set of objects")
+        budget[0] -= len(value)
+        if budget[0] < 0:
+            raise ValueError("too large to capture")
+        copied = budget[1][id(value)] = value.copy()
+        return copied
+
     fields = _object_fields(value)
     if fields is not None:
         # A plain object: a new instance with copies of its attributes.
@@ -105,6 +120,35 @@ def snapshot(value, budget=None):
             raise ValueError("cannot copy this object") from None
         return copied
     raise ValueError("unsupported value")
+
+
+def _plain_value(value):
+    """True for a number, str, None, or a tuple of these: values that hash the same in
+    a copy."""
+    if type(value) is tuple:
+        return all(map(_plain_value, value))
+    return type(value) in (bool, int, float, str, type(None))
+
+
+def _state(value):
+    """A copy of what a global a region reads holds, or None for a value that cannot
+    change (a str or a tuple)."""
+    if type(value) in (str, tuple):
+        return None
+    return copy.deepcopy(value if type(value) in (list, dict, set) else vars(value))
+
+
+def _restore(value, state):
+    if state is None:
+        return
+    if type(value) is list:
+        value[:] = state
+    elif type(value) in (dict, set):
+        value.clear()
+        value.update(state)
+    else:
+        vars(value).clear()
+        vars(value).update(state)
 
 
 def _holds_object(value):
@@ -239,17 +283,14 @@ def test_region(function, inputs, calls, extra=(), cumulative_s=None):
         for namespace, name, _ in getattr(program, "global_objects", ()):
             value = namespace.get(name)
             try:
-                saved.append((value, copy.deepcopy(value if type(value) is list else vars(value))))
+                state = _state(value)
             except Exception:
                 return {"status": "skipped", "reason": f"as a region: the global '{name}' cannot be copied"}
+            if state is not None:
+                saved.append((value, state))
     def reset():
         for value, state in saved:
-            fresh = copy.deepcopy(state)
-            if type(value) is list:
-                value[:] = fresh
-            else:
-                vars(value).clear()
-                vars(value).update(fresh)
+            _restore(value, copy.deepcopy(state))
 
     def reference(arguments):
         """(result, arguments afterwards) from Python on the state as it is now, or
@@ -269,11 +310,8 @@ def test_region(function, inputs, calls, extra=(), cumulative_s=None):
                             reference if saved else None, reset)
     finally:
         for value, state in saved:
-            if type(value) is list:
-                value[:] = state
-            else:
-                vars(value).clear()
-                vars(value).update(state)
+            _restore(value, state)
+
 
 
 def _test_region(region, function, inputs, calls, extra, cumulative_s, start, reference=None, reset=None):
