@@ -28,6 +28,7 @@ an int, so its type on the way out is right.
 import array
 import ast
 import builtins
+import copy
 import functools
 import hashlib
 import importlib.util
@@ -416,30 +417,41 @@ class _Function:
         # A coroutine function (async def) is allowed: awaited at once inside the
         # region, a call of one that never suspends is just a call.
         self.coroutine = bool(code.co_flags & 0x80)
-        if code.co_flags & 0x228:
-            raise Unsupported(f"'{fn.__qualname__}' is a generator or takes **kwargs")
+        # A generator (or async generator) is compiled into the loops that consume it
+        # (_inline_generator), or as a function that collects what it yields (sink).
+        self.generator, self.sink = bool(code.co_flags & _GENERATOR_FLAGS), False
+        if code.co_flags & 0x08:
+            raise Unsupported(f"'{fn.__qualname__}' takes **kwargs")
         try:
             tree = ast.parse(textwrap.dedent(inspect.getsource(fn)))
         except (OSError, TypeError, SyntaxError) as exc:
             raise Unsupported(f"no source for '{fn.__qualname__}'") from exc
         node = tree.body[0]
-        expected = ast.AsyncFunctionDef if self.coroutine else ast.FunctionDef
+        expected = ast.AsyncFunctionDef if self.coroutine or code.co_flags & 0x200 else ast.FunctionDef
         if not isinstance(node, expected) or node.decorator_list or node.name != fn.__name__:
             raise Unsupported(f"'{fn.__qualname__}' is decorated or not a plain def")
         self.node = node
         self.params = _signature_names(fn)
-        self.locals = _local_names(node) | set(self.params) | _rename_comprehensions(node, fn)
+        own = _rename_comprehensions(node, fn) | _rename_generator_exps(node, fn)
+        if self.generator:
+            own |= _check_generator(node, fn)
+        # Generator expressions are scoped as list comprehensions are.
+        flow = _flow_view(node)
+        self.locals = _local_names(flow) | set(self.params) | own
         for item in ast.walk(node):
             if isinstance(item, (ast.Global, ast.Nonlocal, ast.Lambda, ast.FunctionDef, ast.ClassDef,
                                  ast.AsyncFunctionDef)) and item is not node:
                 raise Unsupported(f"'{fn.__qualname__}' declares globals or defines functions inside itself")
-            if isinstance(item, (ast.AsyncFor, ast.AsyncWith, ast.Yield, ast.YieldFrom)):
-                raise Unsupported(f"'{fn.__qualname__}' uses async for, async with or yield")
+            if isinstance(item, ast.AsyncWith) or (isinstance(item, (ast.Yield, ast.YieldFrom)) and not self.generator):
+                raise Unsupported(f"'{fn.__qualname__}' uses async with, or yield outside a generator")
         # Locals that may be read unbound are held with a flag that they are bound
         # (u_name), checked at those reads only: Python raises there, so the call
         # goes back to Python. A function may return None on some paths.
         flow = _flow.analyse(node, self.params, self.locals)
         self.unbound, self.flagged = flow.unbound, flow.names
+        for read in flow.nodes:
+            if id(read) in flow.unbound:
+                read._rc_unbound = True
         self.falls_through = not _terminates(node.body) and flow.falls_through
         self.vars, self.ret = {}, BOTTOM
         # The codes every return gives, when they are all the same constant.
@@ -447,6 +459,15 @@ class _Function:
         self.name = f"f{len(program.functions)}_{fn.__name__}"
         self.recursive = False
         self.source = ""
+
+    def make_sink(self):
+        """Compile this generator as a function that appends what it yields to a list
+        passed as its last argument."""
+        if not self.generator:
+            raise Unsupported(f"'{self.fn.__qualname__}' is not a generator")
+        self.sink = True
+        self.params = self.params + [_OUT]
+        self.locals = self.locals | {_OUT}
 
 
 class _Program:
@@ -469,7 +490,7 @@ class _Program:
         self.global_objects, self.global_index = [], {}
         self.guards, self.calls = {}, {}
         self.broken = False
-        self.entry = self.function(entry)
+        self.entry = self.function(entry, sink=bool(entry.__code__.co_flags & _GENERATOR_FLAGS))
 
     def guard(self, *parts):
         """Something the compiled code assumes, checked before every call."""
@@ -793,12 +814,16 @@ class _Program:
                 return self.function(_unwrap(found), cls)
         raise Unsupported(f"'{cls.__name__}' has no method '{name}'")
 
-    def function(self, fn, owner=None, key=None):
+    def function(self, fn, owner=None, key=None, sink=False):
         """The copy of ``fn`` compiled for argument types ``key`` (None: the shared
-        copy). It is generated only once a call uses it."""
-        info = self.functions.get((fn, key))
+        copy). It is generated only once a call uses it. ``sink``: a generator's
+        collecting form (_Function.make_sink)."""
+        slot = (fn, key, "sink") if sink else (fn, key)
+        info = self.functions.get(slot)
         if info is None:
-            info = self.functions[fn, key] = _Function(self, fn, owner)
+            info = self.functions[slot] = _Function(self, fn, owner)
+            if sink:
+                info.make_sink()
             self.guard("code", fn, fn.__code__)
         return info
 
@@ -820,13 +845,13 @@ class _Program:
             else:
                 parts.append("*")
         key = tuple(parts)
-        seen = self.specialized.setdefault(info.fn, [])
+        seen = self.specialized.setdefault((info.fn, info.sink) if info.sink else info.fn, [])
         if key not in seen:
             if len(seen) >= MAX_SPECIALIZATIONS:
                 key = None
             else:
                 seen.append(key)
-        return self.function(info.fn, info.owner, key)
+        return self.function(info.fn, info.owner, key, info.sink)
 
     # Compiling
 
@@ -1086,6 +1111,222 @@ def _super_call(node):
     if not (isinstance(inner.func, ast.Name) and inner.func.id == "super" and not inner.args and not inner.keywords):
         return None
     return func.attr
+
+_GENERATOR_FLAGS = 0x20 | 0x200
+# The list a generator's collecting form appends what it yields to.
+_OUT = "_rc_out"
+
+
+def _rename_generator_exps(node, fn):
+    """Give each generator expression's variables names of their own (``_e<n>_``), as
+    its own scope does. Returns those names. A generator expression compiles only
+    where it is consumed at once (a loop over it, sum(), any(), ...)."""
+    names = set()
+    found = [item for item in ast.walk(node) if isinstance(item, ast.GeneratorExp)]
+    for number, expression in enumerate(found):
+        if any(generator.is_async for generator in expression.generators):
+            raise Unsupported(f"an async generator expression in '{fn.__qualname__}'")
+        own = set()
+        for generator in expression.generators:
+            own.update(_target_names(generator.target))
+        prefix = f"_e{number}_"
+        # The first iterable is evaluated outside the expression's scope.
+        inside = [expression.elt] + [part for index, generator in enumerate(expression.generators)
+                                     for part in ([generator.target] + generator.ifs
+                                                  + ([generator.iter] if index else []))]
+        for part in inside:
+            for item in ast.walk(part):
+                if isinstance(item, ast.Name) and item.id in own:
+                    item.id = prefix + item.id
+        names |= {prefix + name for name in own}
+    return names
+
+
+class _AsListComp(ast.NodeTransformer):
+    def visit_GeneratorExp(self, node):
+        self.generic_visit(node)
+        return ast.copy_location(ast.ListComp(elt=node.elt, generators=node.generators), node)
+
+    def visit_AsyncFor(self, node):
+        self.generic_visit(node)
+        return ast.copy_location(ast.For(target=node.target, iter=node.iter, body=node.body, orelse=node.orelse), node)
+
+
+def _flow_view(node):
+    """A copy of ``node`` with generator expressions as list comprehensions, which
+    have the same scope, for the checks that know list comprehensions."""
+    return _AsListComp().visit(copy.deepcopy(node))
+
+
+def _check_generator(node, fn):
+    """Check a generator's yields and rewrite ``yield from x`` as ``for _rcy<n> in x:
+    yield _rcy<n>``. Returns the names that adds. Only ``yield`` statements are
+    allowed (no values sent in), and ``return`` without a value."""
+    statements = {id(item.value) for item in ast.walk(node) if isinstance(item, ast.Expr)}
+    for item in ast.walk(node):
+        if isinstance(item, (ast.Yield, ast.YieldFrom)) and id(item) not in statements:
+            raise Unsupported(f"'{fn.__qualname__}' uses the value of a yield at line {item.lineno}")
+        if isinstance(item, ast.Return) and item.value is not None and not (
+                isinstance(item.value, ast.Constant) and item.value.value is None):
+            raise Unsupported(f"generator '{fn.__qualname__}' returns a value at line {item.lineno}")
+    names = []
+
+    class Expand(ast.NodeTransformer):
+        def visit_Expr(self, statement):
+            if not isinstance(statement.value, ast.YieldFrom):
+                return statement
+            name = f"_rcy{len(names)}"
+            names.append(name)
+            loop = ast.For(target=ast.Name(id=name, ctx=ast.Store()), iter=statement.value.value, orelse=[],
+                           body=[ast.Expr(value=ast.Yield(value=ast.Name(id=name, ctx=ast.Load())))])
+            return _locate(loop, statement)
+
+    Expand().visit(node)
+    return set(names)
+
+
+def _locate(tree, node):
+    """Give the parts of ``tree`` without a position the position of ``node``."""
+    for item in ast.walk(tree):
+        if "lineno" in item._attributes and not hasattr(item, "lineno"):
+            ast.copy_location(item, node)
+    return tree
+
+
+def _loop_exits(statements):
+    """True if ``statements`` hold a break or continue of the loop they are the body of."""
+    for statement in statements:
+        if isinstance(statement, (ast.Break, ast.Continue)):
+            return True
+        if isinstance(statement, ast.If) and (_loop_exits(statement.body) or _loop_exits(statement.orelse)):
+            return True
+        if isinstance(statement, ast.Try) and any(_loop_exits(part) for part in (
+                statement.body, statement.orelse, statement.finalbody, *[h.body for h in statement.handlers])):
+            return True
+    return False
+
+
+def _exits_to(statements, stop):
+    """A copy of a loop body run once inside ``while True: ... break``: its own break
+    sets ``stop`` and leaves, its own continue just leaves."""
+    out = []
+    for statement in statements:
+        if isinstance(statement, ast.Break):
+            out += [_locate(ast.Assign(targets=[ast.Name(id=stop, ctx=ast.Store())], value=ast.Constant(True)),
+                            statement), ast.copy_location(ast.Break(), statement)]
+        elif isinstance(statement, ast.Continue):
+            out.append(ast.copy_location(ast.Break(), statement))
+        elif isinstance(statement, ast.If):
+            copied = copy.copy(statement)
+            copied.body, copied.orelse = _exits_to(statement.body, stop), _exits_to(statement.orelse, stop)
+            out.append(copied)
+        elif isinstance(statement, ast.Try):
+            copied = copy.copy(statement)
+            copied.body, copied.finalbody = _exits_to(statement.body, stop), _exits_to(statement.finalbody, stop)
+            out.append(copied)
+        else:
+            out.append(statement)
+    return out
+
+
+def _yields_or_returns(statements):
+    return any(isinstance(item, (ast.Yield, ast.Return)) for statement in statements for item in ast.walk(statement))
+
+
+class _InlineYields:
+    """A generator's body rewritten for one consuming loop: each ``yield v`` binds the
+    loop's target and runs its body there; a ``return``, or a ``break`` in the loop's
+    body, sets ``stop`` and leaves every loop of the generator."""
+
+    def __init__(self, stop, target, body):
+        self.stop, self.target, self.body = stop, target, body
+        self.exits = _loop_exits(body)
+
+    def leave(self, node):
+        return [_locate(ast.Assign(targets=[ast.Name(id=self.stop, ctx=ast.Store())], value=ast.Constant(True)),
+                        node), ast.copy_location(ast.Break(), node)]
+
+    def check(self, node):
+        return _locate(ast.If(test=ast.Name(id=self.stop, ctx=ast.Load()), body=[ast.Break()], orelse=[]), node)
+
+    def statements(self, statements):
+        out = []
+        for statement in statements:
+            out += self.statement(statement)
+        return out
+
+    def statement(self, node):
+        if isinstance(node, ast.Expr) and isinstance(node.value, ast.Yield):
+            value = node.value.value or ast.Constant(None)
+            bind = _locate(ast.Assign(targets=[copy.deepcopy(self.target)], value=value), node)
+            body = copy.deepcopy(self.body)
+            if not self.exits:
+                return [bind] + body
+            once = ast.While(test=ast.Constant(True), body=_exits_to(body, self.stop) + [ast.Break()], orelse=[])
+            return [bind, _locate(once, node), self.check(node)]
+        if isinstance(node, ast.Return):
+            return self.leave(node)
+        if isinstance(node, (ast.For, ast.AsyncFor, ast.While)):
+            if node.orelse:
+                raise Unsupported(f"a loop with else in a generator at line {node.lineno}")
+            copied = copy.copy(node)
+            copied.body = self.statements(node.body) or [ast.copy_location(ast.Pass(), node)]
+            return [copied] + ([self.check(node)] if _yields_or_returns(node.body) else [])
+        if isinstance(node, ast.If):
+            copied = copy.copy(node)
+            copied.body = self.statements(node.body) or [ast.copy_location(ast.Pass(), node)]
+            copied.orelse = self.statements(node.orelse)
+            return [copied]
+        if _yields_or_returns([node]):
+            # A yield or return inside try ... finally: closing the generator early
+            # would have to run the finally block.
+            raise Unsupported(f"a yield or return inside {type(node).__name__} in a generator at line {node.lineno}")
+        return [node]
+
+
+def _inline_generator(consumer, callee, args, receiver, site):
+    """Statements that run generator ``callee`` with argument expressions ``args``
+    for the loop ``site`` of ``consumer``: the generator's body with its variables
+    renamed, each yield running the loop's body. ``receiver``: the first argument is
+    an object a method or ``__iter__`` was looked up on, so it cannot be None."""
+    consumer.inlines = getattr(consumer, "inlines", 0) + 1
+    prefix = f"_g{consumer.inlines}_"
+    stop = prefix + "stop"
+    fn, params = callee.fn, callee.params
+    if fn.__closure__:
+        raise Unsupported(f"inlining generator '{fn.__qualname__}' with a closure")
+    try:
+        bound = inspect.signature(fn).bind(*args)
+    except TypeError as exc:
+        raise Unsupported(f"a call of '{fn.__qualname__}' with invalid arguments") from exc
+    bound.apply_defaults()
+    values = []
+    for name in params:
+        value = bound.arguments[name]
+        if isinstance(value, tuple):
+            value = ast.Tuple(elts=[part if isinstance(part, ast.AST) else ast.Constant(part)
+                                   for part in value], ctx=ast.Load())
+        values.append(value if isinstance(value, ast.AST) else ast.Constant(value))
+    statements = [ast.Assign(targets=[ast.Name(id=prefix + name, ctx=ast.Store())], value=value)
+                  for name, value in zip(params, values)]
+    if receiver:
+        statements.append(ast.Assert(test=ast.Compare(left=ast.Name(id=prefix + params[0], ctx=ast.Load()),
+                                                      ops=[ast.IsNot()], comparators=[ast.Constant(None)]), msg=None))
+    body = copy.deepcopy(callee.node.body)
+    for statement in body:
+        for item in ast.walk(statement):
+            if isinstance(item, ast.Name) and item.id in callee.locals:
+                item.id = prefix + item.id
+            if isinstance(item, ast.ListComp) and hasattr(item, "recompyler_list"):
+                item.recompyler_list = prefix + item.recompyler_list
+    inner = _InlineYields(stop, site.target, site.body).statements(body)
+    statements += [ast.Assign(targets=[ast.Name(id=stop, ctx=ast.Store())], value=ast.Constant(False)),
+                   ast.While(test=ast.Constant(True), body=inner + [ast.Break()], orelse=[])]
+    consumer.locals = consumer.locals | {prefix + name for name in callee.locals} | {stop}
+    reset_flags = {prefix + name for name in callee.flagged}
+    consumer.flagged = consumer.flagged | reset_flags
+    statements[0]._rc_reset_flags = reset_flags
+    return [_locate(statement, site) for statement in statements]
 
 
 def _base_init(statement, me, init, cls):
@@ -3165,6 +3406,10 @@ class _Gen(_ContainerGen):
         self.math_used = set()
         # Per enclosing loop, the flag a break sets when the loop has an else block.
         self.loop_flags = []
+
+        # Generators whose bodies are being compiled here, innermost last: a loop over
+        # one of them again is recursion, and cannot be inlined.
+        self.inlining = [info.fn] if info.sink else []
         self.me = info.params[0] if info.owner is not None and info.fn.__name__ == "__init__" and info.params else None
 
     # Output
@@ -3255,7 +3500,7 @@ class _Gen(_ContainerGen):
 
     def bound_check(self, node, name):
         """A read that may find ``name`` unbound: Python raises UnboundLocalError."""
-        if id(node) in self.info.unbound:
+        if id(node) in self.info.unbound or getattr(node, "_rc_unbound", False):
             self.fail(f"not u_{name}")
 
     # Numbers
@@ -4133,9 +4378,14 @@ class _Gen(_ContainerGen):
             # An argument not typed in this pass would get a copy of its own typed
             # from nothing: call once it is known.
             raise _Pending
-        args = self.bind_call(callee, args, keywords, node)
+        if callee.sink:
+            args = self.bind_call(callee, args[:-1], keywords, node) + [args[-1]]
+        else:
+            args = self.bind_call(callee, args, keywords, node)
         callee = self.program.specialize(callee, args)
         fn = callee.fn
+        if callee.generator and not callee.sink:
+            self.unsupported(f"generator '{fn.__qualname__}' used other than by a loop or sum(), any(), ...", node)
         if callee.coroutine != (node is getattr(self, "awaited", None)):
             self.unsupported(f"'{fn.__qualname__}' called without await, or an await of a plain function", node)
         passed = []
@@ -4216,6 +4466,10 @@ class _Gen(_ContainerGen):
     def builtin(self, name, node):
         if name == "isinstance" and len(node.args) == 2:
             return self.isinstance_test(node)
+        if name in _REDUCERS and not node.keywords and len(node.args) in ((1, 2) if name == "sum" else (1,)):
+            reduced = self.reduce(name, node)
+            if reduced is not None:
+                return reduced
         raw = [self.expr(arg) for arg in node.args]
         if name == "len" and len(raw) == 1 and isinstance(raw[0][0], NdT):
             return INT, [self.nd_length(*raw[0], node)]
@@ -4884,6 +5138,16 @@ class _Gen(_ContainerGen):
     def do_Expr(self, node):
         if isinstance(node.value, ast.Constant) and isinstance(node.value.value, str):
             return
+        if isinstance(node.value, ast.Yield):
+            # Left only in a generator's collecting form: inlined generators have
+            # their yields rewritten (_InlineYields).
+            if not self.info.sink:
+                self.unsupported("a yield", node)
+            value = node.value.value or ast.Constant(None)
+            append = ast.Call(func=ast.Attribute(value=ast.Name(id=_OUT, ctx=ast.Load()), attr="append",
+                                                 ctx=ast.Load()), args=[value], keywords=[])
+            self.expr(_locate(append, node))
+            return
         if not isinstance(node.value, ast.Call):
             self.unsupported("an expression statement", node)
         self.expr(node.value)
@@ -4975,7 +5239,19 @@ class _Gen(_ContainerGen):
 
         self.loop_else(node, loop)
 
+    def do_AsyncFor(self, node):
+        if node.orelse or not isinstance(node.target, (ast.Name, ast.Tuple)):
+            self.unsupported("async for ... else, or a loop target that is not names", node)
+        self.loop_depth += 1
+        try:
+            if not self.generator_loop(node, True):
+                self.unsupported("async for over something other than an async generator", node)
+        finally:
+            self.loop_depth -= 1
+
     def for_loop(self, node):
+        if self.generator_loop(node):
+            return
         iterable = node.iter
         name = node.target.id if isinstance(node.target, ast.Name) else None
         if isinstance(iterable, ast.Name) and iterable.id not in self.info.locals and (
@@ -5032,6 +5308,224 @@ class _Gen(_ContainerGen):
         self.bind(node.target, (elem, item), node)
         self.body(node.body)
         self.depth -= 1
+
+    # Generators
+
+    def peek_or_none(self, node):
+        """peek(), or None for an expression that is not a value of its own here (a
+        module, a global range)."""
+        try:
+            return self.peek(node)
+        except Unsupported:
+            return None
+
+    def resolve_method(self, kind, name):
+        """(function, class) that method ``name`` is for every class an object of
+        ``kind`` may be, or None."""
+        if not isinstance(kind, ObjT):
+            return None
+        found = set()
+        for cls in kind.classes:
+            for klass in cls.__mro__[:-1]:
+                self.program.guard("own", klass, name, vars(klass).get(name))
+            found.add(next((vars(klass)[name] for klass in cls.__mro__[:-1] if name in vars(klass)), None))
+        if len(found) != 1 or not isinstance(next(iter(found)), FunctionType):
+            return None
+        return _unwrap(found.pop()), min(kind.classes, key=self.program.tag)
+
+    def generator_source(self, iterable, is_async=False):
+        """(function, owner, argument expressions, whether the first is a receiver)
+        if looping over ``iterable`` runs a generator function of the region (an
+        async one for ``async for``), else None."""
+        flag = 0x200 if is_async else 0x20
+
+        def wanted(fn):
+            return isinstance(fn, FunctionType) and bool(_unwrap(fn).__code__.co_flags & flag)
+
+        if isinstance(iterable, ast.Call):
+            if iterable.keywords or any(isinstance(arg, ast.Starred) for arg in iterable.args):
+                return None
+            func = iterable.func
+            if isinstance(func, ast.Name):
+                if func.id in self.info.locals or func.id not in self.namespace:
+                    return None
+                target = self.namespace[func.id]
+                if not wanted(target):
+                    return None
+                self.program.guard("item", self.namespace, func.id, target)
+                return _unwrap(target), None, list(iterable.args), False
+            if not isinstance(func, ast.Attribute) or self.is_math(func.value):
+                return None
+            owner = self.class_named(func.value)
+            if owner is not None:
+                found = next((vars(klass)[func.attr] for klass in owner.__mro__[:-1] if func.attr in vars(klass)), None)
+                if not wanted(found):
+                    return None
+                self.program.guard("attr", owner, func.attr, found)
+                return _unwrap(found), owner, list(iterable.args), False
+            found = self.resolve_method(self.peek_or_none(func.value), func.attr)
+            if found is None or not wanted(found[0]):
+                return None
+            return found[0], found[1], [func.value] + list(iterable.args), True
+        if isinstance(iterable, (ast.Name, ast.Attribute, ast.Subscript)):
+            # An object whose __iter__ (or __aiter__) is a generator function.
+            found = self.resolve_method(self.peek_or_none(iterable), "__aiter__" if is_async else "__iter__")
+            if found is not None and wanted(found[0]):
+                return found[0], found[1], [iterable], True
+        return None
+
+    def generator_loop(self, node, is_async=False):
+        """A loop over a generator expression or a generator of the region: the
+        generator's body inlined around the loop's (_inline_generator). A loop over a
+        generator that is already being inlined here, which is recursion, calls the
+        generator's collecting form instead. True if handled."""
+        if isinstance(node.iter, ast.GeneratorExp) and not is_async:
+            self.body(self.genexpr_loop(node))
+            return True
+        source = self.generator_source(node.iter, is_async)
+        if source is None:
+            return False
+        fn, owner, args, receiver = source
+        if fn in self.inlining:
+            self.delegate(node, fn, owner, args, receiver)
+            return True
+        cache = node.__dict__.setdefault("_rc_inlined", {})
+        statements = cache.get(fn)
+        if statements is None:
+            callee = self.program.function(fn, owner)
+            if fn.__defaults__:
+                self.program.guard("attr", fn, "__defaults__", fn.__defaults__)
+            if fn.__kwdefaults__:
+                self.program.guard("attr", fn, "__kwdefaults__", fn.__kwdefaults__)
+                for name, value in fn.__kwdefaults__.items():
+                    self.program.guard("item", fn.__kwdefaults__, name, value)
+            statements = cache[fn] = _inline_generator(self.info, callee, args, receiver, node)
+        for name in getattr(statements[0], "_rc_reset_flags", ()):
+            self.emit(f"u_{name} = False")
+        self.inlining.append(fn)
+        try:
+            self.body(statements)
+        finally:
+            self.inlining.pop()
+        return True
+
+    def delegate(self, node, fn, owner, args, receiver):
+        """``for x in g(...): yield x`` in a generator's collecting form, where ``g`` is
+        recursive: g's collecting form appends to the same list."""
+        body = node.body
+        if not (self.info.sink and isinstance(node.target, ast.Name) and len(body) == 1
+                and isinstance(body[0], ast.Expr) and isinstance(body[0].value, ast.Yield)
+                and isinstance(body[0].value.value, ast.Name) and body[0].value.value.id == node.target.id):
+            self.unsupported("a loop over a recursive generator that does more than yield its values", node)
+        name = node.target.id
+        # The loop variable is left unset: it may be read only by such loops.
+        delegated = {id(item.body[0].value.value) for item in ast.walk(self.info.node)
+                     if isinstance(item, (ast.For, ast.AsyncFor)) and isinstance(item.target, ast.Name)
+                     and item.target.id == name and len(item.body) == 1 and isinstance(item.body[0], ast.Expr)
+                     and isinstance(item.body[0].value, ast.Yield) and isinstance(item.body[0].value.value, ast.Name)
+                     and item.body[0].value.value.id == name}
+        if any(isinstance(item, ast.Name) and item.id == name and isinstance(item.ctx, ast.Load)
+               and id(item) not in delegated for item in ast.walk(self.info.node)):
+            self.unsupported(f"'{name}' used outside the loop over a recursive generator", node)
+        values = self.call_args(args)
+        if receiver and values:
+            kind, codes = values[0]
+            if isinstance(kind, ObjT) and kind.nullable:
+                # Looping over None raises TypeError.
+                self.fail(f"{codes[0]} < 0")
+                values[0] = ObjT(kind.cls, False, kind.classes), codes
+            elif kind == NONE:
+                self.fail("True")
+                return
+        callee = self.program.function(fn, owner, sink=True)
+        self.call(callee, values + [self.expr(ast.copy_location(ast.Name(id=_OUT, ctx=ast.Load()), node))], node)
+
+    def genexpr_loop(self, node):
+        """``for t in (elt for x in xs if c ...): body`` as nested loops."""
+        cached = node.__dict__.get("_rc_genexpr")
+        if cached is not None:
+            return cached
+        expression = node.iter
+        stop = None
+        body = list(node.body)
+        if len(expression.generators) > 1 and _loop_exits(body):
+            # The body's break leaves every loop of the expression.
+            self.info.inlines = getattr(self.info, "inlines", 0) + 1
+            stop = f"_x{self.info.inlines}_stop"
+            self.info.locals = self.info.locals | {stop}
+            body = [ast.While(test=ast.Constant(True), body=_exits_to(body, stop) + [ast.Break()], orelse=[]),
+                    ast.If(test=ast.Name(id=stop, ctx=ast.Load()), body=[ast.Break()], orelse=[])]
+        inner = [ast.Assign(targets=[node.target], value=expression.elt)] + body
+        for index in range(len(expression.generators) - 1, -1, -1):
+            generator = expression.generators[index]
+            for test in reversed(generator.ifs):
+                inner = [ast.If(test=test, body=inner, orelse=[])]
+            loop = ast.For(target=generator.target, iter=generator.iter, body=inner, orelse=[])
+            inner = [loop]
+            if stop is not None and index:
+                inner.append(ast.If(test=ast.Name(id=stop, ctx=ast.Load()), body=[ast.Break()], orelse=[]))
+        if stop is not None:
+            inner.insert(0, ast.Assign(targets=[ast.Name(id=stop, ctx=ast.Store())], value=ast.Constant(False)))
+        statements = node._rc_genexpr = [_locate(statement, node) for statement in inner]
+        return statements
+
+    def reduce(self, name, node):
+        """sum(), any(), all(), min(), max() or list() of a generator expression, a
+        generator of the region or a list, as a loop. None if it is none of those."""
+        arg = node.args[0]
+        if not (isinstance(arg, ast.GeneratorExp) or self.generator_source(arg) is not None
+                or isinstance(self.peek_or_none(arg), ListT)):
+            return None
+        cached = node.__dict__.get("_rc_reduce")
+        if cached is None:
+            self.info.inlines = getattr(self.info, "inlines", 0) + 1
+            prefix = f"_r{self.info.inlines}_"
+            result, item, first = prefix + "result", prefix + "item", prefix + "first"
+            self.info.locals = self.info.locals | {result, item, first}
+
+            def load(variable):
+                return ast.Name(id=variable, ctx=ast.Load())
+
+            def store(variable, value):
+                return ast.Assign(targets=[ast.Name(id=variable, ctx=ast.Store())], value=value)
+
+            if name == "sum":
+                before = [store(result, node.args[1] if len(node.args) > 1 else ast.Constant(0))]
+                body = [store(result, ast.BinOp(left=load(result), op=ast.Add(), right=load(item)))]
+            elif name in ("any", "all"):
+                before = [store(result, ast.Constant(name == "all"))]
+                test = load(item) if name == "any" else ast.UnaryOp(op=ast.Not(), operand=load(item))
+                body = [ast.If(test=test, body=[store(result, ast.Constant(name == "any")), ast.Break()], orelse=[])]
+            elif name == "list":
+                before = [store(result, ast.List(elts=[], ctx=ast.Load()))]
+                body = [ast.Expr(value=ast.Call(func=ast.Attribute(value=load(result), attr="append", ctx=ast.Load()),
+                                                args=[load(item)], keywords=[]))]
+            else:
+                # Python keeps the first of equal items: a later one replaces it only
+                # if it is strictly smaller (min) or larger (max).
+                better = ast.Compare(left=load(item), ops=[ast.Lt() if name == "min" else ast.Gt()],
+                                     comparators=[load(result)])
+                before = [store(first, ast.Constant(True))]
+                body = [ast.If(test=load(first), body=[store(result, load(item)), store(first, ast.Constant(False))],
+                               orelse=[ast.If(test=better, body=[store(result, load(item))], orelse=[])])]
+            loop = ast.For(target=ast.Name(id=item, ctx=ast.Store()), iter=arg, body=body, orelse=[])
+            after = [] if name not in ("min", "max") else [
+                # An empty iterable raises ValueError.
+                ast.Assert(test=ast.UnaryOp(op=ast.Not(), operand=load(first)), msg=None)]
+            cached = node._rc_reduce = ([_locate(statement, node) for statement in before + [loop] + after], result)
+        statements, result = cached
+        if name in ("min", "max"):
+            # The result is set in the loop; give it a value of its type before.
+            kind = self.info.vars.get(result, BOTTOM)
+            if kind != BOTTOM:
+                for code, value in zip(self.var_codes(result, kind), _dummy(kind)):
+                    self.emit(f"{code} = {value}")
+        self.body(statements)
+        kind = self.info.vars.get(result, BOTTOM)
+        if name == "sum" and kind not in (INT, BOOL, BOTTOM):
+            # Python adds floats with compensated (Neumaier) summation.
+            self.unsupported(f"sum() of {_describe(kind)}", node)
+        return self.expr(ast.copy_location(ast.Name(id=result, ctx=ast.Load()), node))
 
     def do_Assign(self, node):
         value = self.expr(node.value)
@@ -5199,6 +5693,7 @@ class _Gen(_ContainerGen):
 
 
 _C_CODES = {FLOAT: 0, MIXED: 1, INT: 2, BOOL: 3, NONE: 4}
+_REDUCERS = ("sum", "any", "all", "min", "max", "list")
 
 
 class _Pending(Exception):
@@ -6026,6 +6521,12 @@ class Region:
                 return False, None
             if len(args) < entry_params:
                 args = args + defaults[len(defaults) - (entry_params - len(args)):]
+        generator = self.original.__code__.co_flags & _GENERATOR_FLAGS
+        if generator:
+            # A generator compiles as a function that appends what it yields to a
+            # list, its last argument; the values come back in that list.
+            collected = []
+            args = args + (collected,)
         program, loaded = self.latest, None
         if program is not None and program.broken:
             program = None
@@ -6110,11 +6611,16 @@ class Region:
         if getattr(loader, "rngs", None):
             from ._rng import store
 
-            for generator, handle in loader.rngs:
-                store(generator, I, handle)
-        return True, value
+            for rng, handle in loader.rngs:
+                store(rng, I, handle)
+        return True, (collected if generator else value)
 
     def __call__(self, *args, **kwargs):
+        if self.original.__code__.co_flags & _GENERATOR_FLAGS:
+            # Its values are worked out at once only where nothing runs between them
+            # (Region.values); a generator handed to Python is Python's own.
+            self.fallback_calls += 1
+            return self.original(*args, **kwargs)
         if self.original.__code__.co_flags & 0x80:
             # Calling a coroutine function makes a coroutine; the work runs when it is
             # first resumed, so the compiled call waits until then too.
@@ -6128,6 +6634,21 @@ class Region:
             return value
         self.fallback_calls += 1
         return self.original(*args, **kwargs)
+
+    def values(self, args):
+        """What a call of this generator function with ``args`` yields, as a list from
+        compiled code, or None if it fell back. Compiled code copies objects into its
+        heap, so this is only right where no Python code runs between the values the
+        generator yields: a loop over it whose body does nothing (see runner.py)."""
+        try:
+            ok, values = self.attempt(tuple(args))
+        except RecursionError:
+            ok = False
+        if ok:
+            self.compiled_calls += 1
+            return values
+        self.fallback_calls += 1
+        return None
 
     async def _resumed(self, args, kwargs):
         try:
@@ -6155,6 +6676,10 @@ def _bind_entry(fn, args, kwargs):
     if code.co_flags & _VARARGS:
         out.append(tuple(values[code.co_varnames[len(out)]]))
     return tuple(out)
+
+async def _replay(values):
+    for value in values:
+        yield value
 
 
 def lift_region(fn, ahead_of_time=None):
