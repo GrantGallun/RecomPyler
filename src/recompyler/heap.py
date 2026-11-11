@@ -974,6 +974,10 @@ def _base_init(statement, me, init, cls):
     return base
 
 
+# (class, __init__) -> whether it stores the new object somewhere before the end.
+_ESCAPES = {}
+
+
 def _super_init(statement, init, cls):
     """The __init__ that ``statement`` calls if it is ``super().__init__(...)`` in
     ``init`` on an object of ``cls``, else None."""
@@ -1009,11 +1013,15 @@ def _init_assigned(cls, init):
     names = set(names)
     node = ast.parse(textwrap.dedent(inspect.getsource(init))).body[0]
     me = node.args.args[0].arg
-    assigned = set()
+    assigned, escaped = set(), False
     for statement in node.body:
         found = _super_init(statement, init, cls)
         if assigned == names and not _base_init(statement, me, init, cls) and found is None:
             break
+        calls = any(isinstance(item, ast.Call) for item in ast.walk(statement))
+        if escaped and (calls or not isinstance(statement, (ast.Assign, ast.AugAssign, ast.AnnAssign, ast.Pass))):
+            # Once stored somewhere, the new object may be seen by any code that runs.
+            raise Unsupported(f"'{cls.__name__}.__init__' uses the new object before setting all its attributes")
         mentions = [item for item in ast.walk(statement) if isinstance(item, ast.Name) and item.id == me]
         if found is not None:
             # ``super().__init__(...)``: what the next __init__ sets, it sets here.
@@ -1023,6 +1031,7 @@ def _init_assigned(cls, init):
                 inherited = _init_assigned(cls, found)
                 names |= inherited
                 assigned |= inherited
+                escaped = escaped or _ESCAPES.get((cls, found), False)
             continue
         if not mentions:
             continue
@@ -1034,6 +1043,7 @@ def _init_assigned(cls, init):
             inherited = _init_assigned(base, base.__init__)
             names |= inherited
             assigned |= inherited
+            escaped = escaped or _ESCAPES.get((base, base.__init__), False)
             continue
         # Every use of the new object must read an attribute already set, or be the
         # target of a plain assignment that sets one.
@@ -1047,10 +1057,17 @@ def _init_assigned(cls, init):
                 if item in own or item.attr in assigned:
                     allowed += 1
         if allowed != len(mentions):
-            raise Unsupported(f"'{cls.__name__}.__init__' uses the new object before setting all its attributes")
+            # The object stored as a plain value (``table[i] = self``), by a statement
+            # that runs no code: allowed if no code runs until its attributes are set.
+            if (isinstance(statement, ast.Assign) and isinstance(statement.value, ast.Name)
+                    and statement.value.id == me and allowed == len(mentions) - 1 and not calls):
+                escaped = True
+            else:
+                raise Unsupported(f"'{cls.__name__}.__init__' uses the new object before setting all its attributes")
         assigned.update(target.attr for target in own)
     if assigned != names:
         raise Unsupported(f"'{cls.__name__}.__init__' does not always set every attribute")
+    _ESCAPES[cls, init] = escaped
     return names
 
 
@@ -2504,6 +2521,9 @@ class _ContainerGen:
             cell = ck.kcell if isinstance(ck, DictT) else ck.cell
             if _find(cell).elem == BOTTOM and ik != BOTTOM:
                 # Nothing was ever put in: an empty dict or set.
+                # Python still hashes the key. Unsupported hashing must fall back
+                # even here, to preserve exceptions and user-defined __hash__.
+                self.key_tag(ik, node)
                 found = "False"
             else:
                 found = f"({self.dict_find(ck, handle, item, node)} >= 0)"
@@ -2513,10 +2533,12 @@ class _ContainerGen:
             self.unsupported(f"'in' on {_describe(ck)}", node)
         return f"(not {found})" if negate else found
 
-    def list_contains(self, ik, ic, ck, cc, node):
+    def list_contains(self, ik, ic, ck, cc, node, index=False):
+        """Code for ``item in list``; with ``index``, a temp with the first position of
+        an equal item, or -1."""
         elem = ck.elem
         if elem == BOTTOM:
-            return "False"
+            return "-1" if index else "False"
         self.check_item(elem, node)
         if ik in (INT, BOOL) and elem in (INT, BOOL):
             value = self.temp(self.as_int(ik, ic))
@@ -2546,14 +2568,14 @@ class _ContainerGen:
                 return f"I[{at}] == {value}"
         else:
             self.unsupported(f"{_describe(ik)} in {_describe(ck)}", node)
-        held, found = self.temp(cc[0]), self.temp("False")
+        held, found = self.temp(cc[0]), self.temp("-1")
         self.counter += 1
         step = f"t{self.counter}"
         self.emit(f"for {step} in range(I[{held}]):")
         self.emit(f"    if {test(f'I[{held} + 2] + {step}')}:")
-        self.emit(f"        {found} = True")
+        self.emit(f"        {found} = {step}")
         self.emit("        break")
-        return found
+        return found if index else f"({found} >= 0)"
 
     def compare_containers(self, op, left, right, node):
         """Comparisons that involve a str, dict or set, and ``in``; None for others."""
@@ -2703,6 +2725,99 @@ class _ContainerGen:
 
         self.dict_entries(kind, handle, node, visit, items=view in ("values", "items"))
         return True
+
+    def more_list_method(self, kind, codes, cell, name, args, node):
+        handle = self.temp(codes[0])
+        elem = kind.elem
+        if name in ("remove", "index", "count") and len(args) == 1:
+            if name == "count":
+                if elem == BOTTOM:
+                    return INT, ["0"]
+                total = self.temp("0")
+                start = self.temp("0")
+                self.emit("while True:")
+                self.depth += 1
+                rest = self.temp(f"list_slice(I, top, st, {handle}, {start}, 0, True, False)")
+                self.check()
+                at = self.list_contains(args[0][0], args[0][1], kind, [rest], node, index=True)
+                self.emit(f"if {at} < 0:")
+                self.emit("    break")
+                self.emit(f"{total} += 1")
+                self.emit(f"{start} += {at} + 1")
+                self.depth -= 1
+                return INT, [total]
+            at = self.list_contains(args[0][0], args[0][1], kind, [handle], node, index=True)
+            # Not there: ValueError.
+            self.fail(f"{at} < 0")
+            if name == "index":
+                return INT, [at]
+            cell.mutated = True
+            self.list_close(handle, at)
+            return NONE, ["-1"]
+        if name == "pop" and len(args) == 1 and args[0][0] in (INT, BOOL):
+            cell.mutated = True
+            self.check_item(elem, node)
+            where = self.index((kind, [handle]), args[0], node)
+            value = [self.temp(code) for code in self.slot(elem, where)]
+            self.list_close(handle, f"{where} - I[{handle} + 2]")
+            return elem, value
+        if name == "insert" and len(args) == 2 and args[0][0] in (INT, BOOL):
+            item_kind, item_codes = args[1]
+            self.program.widen_cell(cell, item_kind)
+            cell.mutated = True
+            elem = kind.elem
+            self.check_item(elem, node)
+            at = self.temp(self.as_int(*args[0]))
+            size = self.temp(f"I[{handle}]")
+            self.emit(f"if {at} < 0:")
+            self.emit(f"    {at} = {at} + {size} if {at} + {size} > 0 else 0")
+            self.emit(f"if {at} > {size}:")
+            self.emit(f"    {at} = {size}")
+            self.temp(f"list_room(I, top, st, {handle})")
+            self.check()
+            data = self.temp(f"I[{handle} + 2]")
+            self.counter += 1
+            step = f"t{self.counter}"
+            self.emit(f"for {step} in range({size}, {at}, -1):")
+            self.emit(f"    I[{data} + {step}] = I[{data} + {step} - 1]")
+            self.store(elem, f"{data} + {at}", self.coerce(item_kind, item_codes, elem))
+            return NONE, ["-1"]
+        if name == "extend" and len(args) == 1 and type(args[0][0]) is ListT:
+            other_kind, other_codes = args[0]
+            self.program.join(kind, other_kind)
+            cell.mutated = True
+            other, count = self.temp(other_codes[0]), self.temp(f"I[{other_codes[0]}]")
+            self.counter += 1
+            step = f"t{self.counter}"
+            self.emit(f"for {step} in range({count}):")
+            self.depth += 1
+            where = self.temp(f"list_room(I, top, st, {handle})")
+            self.check()
+            self.emit(f"I[{where}] = I[I[{other} + 2] + {step}]")
+            self.depth -= 1
+            return NONE, ["-1"]
+        if name in ("reverse", "clear") and not args:
+            cell.mutated = True
+            if name == "clear":
+                self.emit(f"I[{handle}] = 0")
+                return NONE, ["-1"]
+            data, size = self.temp(f"I[{handle} + 2]"), self.temp(f"I[{handle}]")
+            self.counter += 1
+            step = f"t{self.counter}"
+            self.emit(f"for {step} in range({size} // 2):")
+            self.emit(f"    I[{data} + {step}], I[{data} + {size} - 1 - {step}] = "
+                      f"I[{data} + {size} - 1 - {step}], I[{data} + {step}]")
+            return NONE, ["-1"]
+        self.unsupported(f"list method '{name}'", node)
+
+    def list_close(self, handle, position):
+        """Take out the item at ``position``, moving the later ones down."""
+        data, size = self.temp(f"I[{handle} + 2]"), self.temp(f"I[{handle}]")
+        self.counter += 1
+        step = f"t{self.counter}"
+        self.emit(f"for {step} in range({position}, {size} - 1):")
+        self.emit(f"    I[{data} + {step}] = I[{data} + {step} + 1]")
+        self.emit(f"I[{handle}] = {size} - 1")
 
     def tuple_loop(self, node, iterable):
         """A for loop over a tuple: by position, each item picked by a branch."""
@@ -3313,6 +3428,10 @@ class _Gen(_ContainerGen):
             return self.str_subscript([self.present_handle(kind, codes)], node)
         if isinstance(kind, DictT):
             return self.dict_subscript(kind, codes, node)
+        if isinstance(kind, ObjT) and not isinstance(node.slice, ast.Slice):
+            # ``obj[i]`` is ``type(obj).__getitem__(obj, i)``.
+            receiver = self.temp(self.handle(kind, codes, node))
+            return self.method_call(kind, receiver, "__getitem__", [self.expr(node.slice)], node)
         if kind in (BOTTOM, NONE):
             self.expr(node.slice) if not isinstance(node.slice, ast.Slice) else None
             if kind == NONE:
@@ -3883,7 +4002,7 @@ class _Gen(_ContainerGen):
             value = [self.temp(code) for code in self.slot(kind.elem, f"I[{codes[0]} + 2] + {size} - 1")]
             self.emit(f"I[{codes[0]}] = {size} - 1")
             return kind.elem, value
-        self.unsupported(f"list method '{name}'", node)
+        return self.more_list_method(kind, codes, cell, name, args, node)
 
     # Statements
 
@@ -4121,6 +4240,10 @@ class _Gen(_ContainerGen):
         elif isinstance(target, ast.Subscript):
             base = self.expr(target.value)
             if base[0] == BOTTOM:
+                return
+            if isinstance(base[0], ObjT) and not isinstance(target.slice, ast.Slice):
+                receiver = self.temp(self.handle(base[0], base[1], node))
+                self.method_call(base[0], receiver, "__setitem__", [self.expr(target.slice), value], node)
                 return
             if isinstance(base[0], DictT) and not isinstance(target.slice, ast.Slice):
                 handle = self.temp(self.present_handle(*base))

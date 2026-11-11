@@ -167,6 +167,16 @@ def set_member(s, values):
     return hits
 
 
+def empty_contains(container, key, effects):
+    effects.append(1)
+    return key in container
+
+
+def empty_not_contains(container, key, effects):
+    effects.append(1)
+    return key not in container
+
+
 def scale(x, factor=2, *, offset=0.5, label="x"):
     return x * factor + offset, label
 
@@ -347,6 +357,25 @@ class ContainerTests(unittest.TestCase):
     def test_sets(self):
         self.agree(sets, [1, 2, 3, 10, 17, 24])
         self.agree(set_member, {1, 5, 9}, [1, 2, 2, 5, 33])
+
+    def test_empty_membership_rejects_unhashable_keys_once(self):
+        for function in (empty_contains, empty_not_contains):
+            for container in ({}, set()):
+                for key in ([], ([1],)):
+                    with self.subTest(function=function.__name__, container=type(container), key=key):
+                        region = lift_region(function)
+                        effects = []
+                        with self.assertRaises(TypeError):
+                            region(container, key, effects)
+                        self.assertEqual(effects, [1])
+                        self.assertEqual(region.compiled_calls, 0)
+                        self.assertEqual(region.fallback_calls, 1)
+
+    def test_empty_membership_of_supported_keys_compiles(self):
+        self.agree(empty_contains, {}, 5, [])
+        self.agree(empty_not_contains, {}, "absent", [])
+        self.agree(empty_contains, set(), (3, "absent"), [])
+        self.agree(empty_not_contains, set(), 5, [])
 
     def test_keyword_and_default_arguments(self):
         self.agree(keywords, 3)
