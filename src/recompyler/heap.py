@@ -1917,6 +1917,9 @@ class _Gen:
         (lk, lc), (rk, rc) = left, right
         if BOTTOM in (lk, rk):
             return "False"
+        if op in (ast.In, ast.NotIn) and isinstance(rk, ListT):
+            found = self.contains(left, right, node)
+            return found if op is ast.In else f"(not {found})"
         if op in (ast.Is, ast.IsNot) and NONE in (lk, rk):
             kind, codes = (rk, rc) if lk == NONE else (lk, lc)
             test = self.none_test(kind, codes)
@@ -1948,6 +1951,39 @@ class _Gen:
             return f"({self.as_int(lk, lc)} {_COMPARISONS[op]} {self.as_int(rk, rc)})"
         # Python compares an int with a float exactly, not after rounding the int.
         return f"({self.as_float(lk, lc, exact=True)} {_COMPARISONS[op]} {self.as_float(rk, rc, exact=True)})"
+
+    def contains(self, left, right, node):
+        """``value in items`` for a list: each item, in order, is the value or equals
+        it, as Python's list.__contains__ tests. Comparing numbers or objects without
+        __eq__ runs no code, so the list cannot change while it is searched."""
+        (lk, lc), (rk, rc) = left, right
+        elem = rk.elem
+        found = self.temp("False")
+        if elem == BOTTOM:
+            return found
+        value = lk, [self.temp(code) for code in lc]
+        if lk in (FLOAT, MIXED):
+            # A NaN is in a list that holds that very object: identity, which the
+            # heap does not keep for numbers.
+            self.fail(f"{value[1][0]} != {value[1][0]}")
+        held = self.temp(rc[0])
+        data = self.temp(f"I[{held} + 2]")
+        self.counter += 1
+        step = f"t{self.counter}"
+        self.emit(f"for {step} in range(I[{held}]):")
+        self.depth += 1
+        item = elem, [self.temp(code) for code in self.slot(elem, f"{data} + {step}")]
+        if isinstance(elem, ObjT) or elem == NONE or isinstance(lk, ObjT) or lk == NONE:
+            # Identity first; then == for objects, which compare() allows only
+            # where no class defines it, so it is identity too.
+            test = self.compare(ast.Is, item, value, node) if NONE in (elem, lk) else self.compare(ast.Eq, item, value, node)
+        else:
+            test = self.compare(ast.Eq, item, value, node)
+        self.emit(f"if {test}:")
+        self.emit(f"    {found} = True")
+        self.emit("    break")
+        self.depth -= 1
+        return found
 
     # Calls
 

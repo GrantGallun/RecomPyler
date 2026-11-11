@@ -216,6 +216,115 @@ def many(n):
     return total
 
 
+def last_index(xs):
+    for i in range(len(xs)):
+        pass
+    return i
+
+
+def sign_of(a):
+    if a < 0:
+        s = -1
+    elif a > 0:
+        s = 1
+    return s
+
+
+def first_above(xs, k):
+    for x in xs:
+        if x > k:
+            found = x
+            break
+    else:
+        found = -1.0
+    return found
+
+
+def carried(n):
+    total = 0
+    i = 0
+    while i < n:
+        if i == 0:
+            prev = 0
+        else:
+            total += prev
+            prev = i
+        i += 1
+    else:
+        total += 1000
+    return total
+
+
+def largest_doubled(xs):
+    try:
+        best = xs[0]
+        for x in xs:
+            if x > best:
+                best = x
+    except IndexError:
+        best = -1.0
+    else:
+        best = best * 2.0
+    return best
+
+
+def bumped(flag, n):
+    if flag:
+        count = n
+    count += 1
+    return count
+
+
+registry = [None]
+
+
+class Shape:
+    def __init__(self, a):
+        self.a = a
+        self.b = a * 2
+        registry[0] = self
+        self.c = 0
+
+    def value(self):
+        return self.a + self.b + self.c
+
+
+class Square(Shape):
+    def __init__(self, a, d):
+        super().__init__(a)
+        self.d = d
+
+    def value(self):
+        return super().value() * 10 + self.d
+
+
+class Bare:
+    def __init__(self):
+        super().__init__()
+        self.x = 1.5
+
+
+def through_super(n):
+    total = 0
+    for i in range(n):
+        total += Square(i, 3).value() + Shape(i).value()
+    return total, Bare().x, registry[0].a
+
+
+def members(xs, ys, nodes, node):
+    n = 0
+    for y in ys:
+        if y in xs:
+            n += 1
+        if y not in xs:
+            n += 100
+    if node in nodes:
+        n += 10000
+    if None in nodes:
+        n += 100000
+    return n
+
+
 def scaled_limit(x):
     return x * LIMIT
 
@@ -783,6 +892,34 @@ class RegionTests(unittest.TestCase):
         self.assertIs(type(region([Pos(2, 3)])), int)
         region = self.agree(mixed_written, [Pos(3, 4), Pos(2.5, -1), Pos(0, -7)])
         self.assertFalse(region.latest.fast_mixed)
+
+    def test_locals_bound_on_some_paths(self):
+        for xs in ([1, 2, 3], []):
+            self.agree(last_index, xs, compiled=bool(xs))
+        for a in (3, -2):
+            self.agree(sign_of, a)
+        self.agree(sign_of, 0, compiled=False)
+        self.agree(first_above, [1.0, 5.0, 2.0], 3.0)
+        self.agree(first_above, [1.0], 3.0)
+        self.agree(carried, 5)
+        self.agree(carried, 0)
+        self.agree(largest_doubled, [1.0, 3.0, 2.0])
+        self.agree(largest_doubled, [], compiled=False)
+        self.agree(bumped, True, 4)
+        self.agree(bumped, False, 4, compiled=False)
+        region = lift_region(sign_of)
+        self.assertRaises(UnboundLocalError, region, 0)
+        self.assertEqual(region(5), 1)
+
+    def test_super_calls_and_an_object_stored_before_its_last_attribute(self):
+        self.agree(through_super, 4)
+
+    def test_membership_in_lists(self):
+        nodes = [Node(1), None, Node(2)]
+        self.agree(members, [1, 2, 3], [0, 2, 3, 7], nodes, nodes[2])
+        self.agree(members, [1.5, 2.0], [2, 3], [Node(1)], Node(1))
+        self.agree(members, [], [1, 2], [], Node(3))
+        self.agree(members, [1.0], [float("nan")], [], Node(3), compiled=False)
 
     def test_small_things(self):
         self.agree(swap, 1.5, 2)
