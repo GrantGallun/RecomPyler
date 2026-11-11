@@ -291,6 +291,8 @@ class _Program:
     def __init__(self, entry):
         self.entry_fn = entry
         self.functions, self.order, self.changed = {}, [], False
+        # Int-or-float as plain floats (floats_unseen), and whether any arithmetic is.
+        self.fast_mixed = self.saw_mixed = False
         # Class -> {attribute: type}, in slot order; and the attributes code assigns
         # outside the constructor, which have to be written back.
         self.fields, self.written = {}, set()
@@ -606,19 +608,13 @@ class _Program:
         """Generate the region's code and compile it. With ``ahead_of_time`` (a map
         from source digest to an exported function of a built module), code that
         hashes to a built entry is used from the module and Numba is not loaded."""
-        for _ in range(60):
-            self.changed, self.order, self.calls, self.specialized = False, [self.entry], {}, {}
-            position = 0
-            while position < len(self.order):
-                info = self.order[position]
-                info.source = _Gen(self, info).run()
-                position += 1
-            if self.mark_recursive():
-                self.changed = True
-            if not self.changed:
-                break
-        else:
-            raise Unsupported("the types in this region did not settle")
+        self.fast_mixed = self.saw_mixed = False
+        self.settle()
+        if self.saw_mixed and self.floats_unseen():
+            # Generate again with int-or-float arithmetic as plain floats; the types
+            # stay as they are.
+            self.fast_mixed = True
+            self.settle()
         try:
             merged = _merge_cycles(self)
         except Unsupported:
@@ -650,6 +646,87 @@ class _Program:
             exec(compile(_plain(self.source), f"<recompyler region:{self.entry_fn.__name__}>", "exec"), module.__dict__)
         self.module = module
         self.run = module.__dict__[self.entry.name]
+
+    def settle(self):
+        """Generate every function's code until the types stop changing."""
+        for _ in range(60):
+            self.changed, self.order, self.calls, self.specialized = False, [self.entry], {}, {}
+            position = 0
+            while position < len(self.order):
+                info = self.order[position]
+                info.source = _Gen(self, info).run()
+                position += 1
+            if self.mark_recursive():
+                self.changed = True
+            if not self.changed:
+                return
+        raise Unsupported("the types in this region did not settle")
+
+    def floats_unseen(self):
+        """True if nothing the region hands back to Python can be a float or an
+        int-or-float: its result, the attributes and lists it writes back, and what
+        they hold.
+
+        Then an int-or-float value can be computed as a plain float, as long as every
+        result stays below 2**53 in size, so int arithmetic stays exact: what would
+        tell an int from an equal float, or 0 from -0.0, never reaches Python. Inside
+        the region nothing does either: // % and bitwise operators need ints, every
+        compiled math function takes one argument and keeps or ignores the sign of a
+        zero, and dividing by either zero raises."""
+        done, written = set(), self.written_set()
+
+        def plain(kind, seen):
+            if isinstance(kind, str):
+                return kind not in (FLOAT, MIXED)
+            if isinstance(kind, OptT):
+                return False
+            if isinstance(kind, TupT):
+                return all(plain(item, seen) for item in kind.items)
+            if isinstance(kind, ListT):
+                root = _find(kind.cell)
+                if id(root) in seen:
+                    return True
+                seen.add(id(root))
+                return plain(root.elem, seen)
+            for cls in kind.classes:
+                if cls in seen:
+                    continue
+                seen.add(cls)
+                fields = self.fields[self.family(cls)]
+                if not all(plain(fields[name], seen) for name in self.class_fields[cls]):
+                    return False
+            return True
+
+        def written_back(kind):
+            """What is written back into objects and lists that came in is plain."""
+            if isinstance(kind, TupT):
+                return all(written_back(item) for item in kind.items)
+            if isinstance(kind, ListT):
+                root = _find(kind.cell)
+                if id(root) in done:
+                    return True
+                done.add(id(root))
+                if root.mutated and not plain(root.elem, set()):
+                    return False
+                return written_back(root.elem)
+            if not isinstance(kind, ObjT):
+                return True
+            for cls in kind.classes:
+                if cls in done:
+                    continue
+                done.add(cls)
+                root = self.family(cls)
+                for name in self.class_fields[cls]:
+                    field = self.fields[root][name]
+                    if (root, name) in written and not plain(field, set()):
+                        return False
+                    if not written_back(field):
+                        return False
+            return True
+
+        inputs = [self.entry.vars.get(name, BOTTOM) for name in self.entry.params]
+        inputs += [kind for _, _, kind in self.global_objects]
+        return plain(self.entry.ret, set()) and all(written_back(kind) for kind in inputs)
 
     def mark_recursive(self):
         """Flag the functions that can reach themselves. True if any flag changed."""
@@ -1332,6 +1409,14 @@ class _Gen:
             (av, at), (bv, bt) = self.as_mixed(lk, lc), self.as_mixed(rk, rc)
             if "False" in (at, bt):
                 return FLOAT, [f"({av} {sign} {bv})"]
+            self.program.saw_mixed = True
+            if self.program.fast_mixed:
+                # No flag at run time: the value may be an int, so every later result
+                # is checked too ("True"), and only its size is: below 2**53, int
+                # arithmetic on floats is exact. See _Program.floats_unseen.
+                value = self.temp(f"{av} {sign} {bv}")
+                self.fail(f"math.fabs({value}) >= {EXACT}.0")
+                return MIXED, [value, "True"]
             value, flag = self.temp(f"{av} {sign} {bv}"), self.temp(f"{at} and {bt}")
             # Two ints: the float result is the int result while it stays exact, and
             # an int zero is never negative.
@@ -1417,6 +1502,8 @@ class _Gen:
         if kind == FLOAT:
             return [f"F[{where}]"]
         if kind == MIXED:
+            if self.program.fast_mixed:
+                return [f"F[{where}]", "True"]
             return [f"F[{where}]", f"(I[{where} + 1] != 0)"]
         if isinstance(kind, OptT):
             return self.slot(kind.base, where) + [f"(I[{where} + {_slots(kind.base)}] != 0)"]
@@ -1461,7 +1548,10 @@ class _Gen:
             self.emit(f"I[{where} + {_slots(kind.base)}] = {codes[-1]}")
         elif kind == MIXED:
             self.emit(f"F[{where}] = {codes[0]}")
-            self.emit(f"I[{where} + 1] = {codes[1]}")
+            # With int-or-float as plain floats no flag is read again: nothing that
+            # holds one is written back (floats_unseen).
+            if not self.program.fast_mixed:
+                self.emit(f"I[{where} + 1] = {codes[1]}")
         else:
             self.emit(f"I[{where}] = {codes[0]}")
 
@@ -1632,6 +1722,8 @@ class _Gen:
             return INT, [f"(-{code})"]
         if kind == FLOAT:
             return FLOAT, [f"(-{codes[0]})"]
+        if self.program.fast_mixed:
+            return MIXED, [self.temp(f"(-{codes[0]})"), codes[1]]
         return MIXED, [self.temp(f"(0.0 - {codes[0]}) if {codes[1]} else (-{codes[0]})"), codes[1]]
 
     def expr_BinOp(self, node):

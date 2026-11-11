@@ -433,6 +433,37 @@ def draw(board, base):
     return total, moved.x, moved.y, board.colour
 
 
+
+class Pos:
+    def __init__(self, x, y):
+        self.x = x
+        self.y = y
+
+
+def pixel_sum(points, k):
+    # Int-or-float arithmetic whose int-ness never reaches Python: the result is an
+    # int made by int(), as raytrace's bytes are.
+    total = 0
+    for p in points:
+        v = p.x * k - p.y * k
+        w = v * -1
+        total += int(w * 0.5 + p.x * p.y)
+    return total
+
+
+def mixed_result(points):
+    acc = 0
+    for p in points:
+        acc = acc + p.x * p.y
+    return acc
+
+
+def mixed_written(points):
+    for p in points:
+        p.x = p.x * 2 + p.y
+    return len(points)
+
+
 @unittest.skipUnless(numba, "numba is not installed")
 class RegionTests(unittest.TestCase):
     """Whole regions compiled over a heap of object handles."""
@@ -733,6 +764,25 @@ class RegionTests(unittest.TestCase):
         self.agree(nearest, [])
         self.agree(hit, 1)
         self.agree(hit, 5)
+
+    def test_int_or_float_as_plain_floats_where_unseen(self):
+        points = [Pos(3, 4), Pos(2.5, -1), Pos(0, 7), Pos(-6, 0.25)]
+        region = self.agree(pixel_sum, points, 5)
+        self.assertTrue(region.latest.fast_mixed)
+        self.agree(pixel_sum, points, 0)
+        # An int product past 2**53 is exact in Python and not as a float: the call
+        # goes back to Python.
+        big = [Pos(2 ** 30 + 1, 3), Pos(1, 2)]
+        self.assertEqual(region(big, 2 ** 23 + 1), pixel_sum(big, 2 ** 23 + 1))
+        self.assertGreater(region.fallback_calls, 0)
+
+    def test_int_or_float_kept_exact_where_it_shows(self):
+        points = [Pos(3, 4), Pos(2.5, -1), Pos(0, -7)]
+        region = self.agree(mixed_result, points)
+        self.assertFalse(region.latest.fast_mixed)
+        self.assertIs(type(region([Pos(2, 3)])), int)
+        region = self.agree(mixed_written, [Pos(3, 4), Pos(2.5, -1), Pos(0, -7)])
+        self.assertFalse(region.latest.fast_mixed)
 
     def test_small_things(self):
         self.agree(swap, 1.5, 2)
