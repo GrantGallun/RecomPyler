@@ -31,6 +31,7 @@ import operator
 import os
 from pathlib import Path
 import platform
+import random
 import struct
 import sys
 import textwrap
@@ -164,6 +165,10 @@ def _same(a, b, seen):
         return len(a) == len(b) and all(_same(x, y, seen) for x, y in zip(a, b))
     if type(a) is array.array:
         return a.typecode == b.typecode and a.tobytes() == b.tobytes()
+    if isinstance(a, random.Random):
+        # A generator is its state, which no attribute shows.
+        if a.getstate() != b.getstate():
+            return False
     if type(a).__module__ != "builtins":
         fields_a, fields_b = _object_fields(a), _object_fields(b)
         if fields_a is None or fields_b is None:

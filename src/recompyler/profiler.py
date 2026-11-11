@@ -3,6 +3,7 @@ import copy
 import json
 import os
 from pathlib import Path
+import random
 import subprocess
 import importlib.util
 import runpy
@@ -38,7 +39,9 @@ def _object_fields(value):
     init = getattr(cls, "__init__", None)
     cached = _CLASS_FIELDS.get(cls)
     if cached is None or cached[0] is not init:
-        if _record_problem(cls) is not None:
+        from .heap import _object_problem
+
+        if _object_problem(cls) is not None:
             fields = None
         else:
             # A plain class whose attributes the lifter cannot list from __init__ (a
@@ -91,6 +94,14 @@ def snapshot(value, budget=None):
         return copied
     if kind is tuple:
         return tuple(snapshot(item, budget) for item in value)
+    if kind is random.Random:
+        # A generator: its state, which compiled code advances as Python would.
+        copied = budget[1][id(value)] = random.Random()
+        copied.setstate(value.getstate())
+        copied.__dict__.update(vars(value))
+        return copied
+    if isinstance(value, random.Random):
+        raise ValueError("cannot copy this generator")
     fields = _object_fields(value)
     if fields is not None:
         # A plain object: a new instance with copies of its attributes.
@@ -239,17 +250,12 @@ def test_region(function, inputs, calls, extra=(), cumulative_s=None):
         for namespace, name, _ in getattr(program, "global_objects", ()):
             value = namespace.get(name)
             try:
-                saved.append((value, copy.deepcopy(value if type(value) is list else vars(value))))
+                saved.append((value, _global_state(value)))
             except Exception:
                 return {"status": "skipped", "reason": f"as a region: the global '{name}' cannot be copied"}
     def reset():
         for value, state in saved:
-            fresh = copy.deepcopy(state)
-            if type(value) is list:
-                value[:] = fresh
-            else:
-                vars(value).clear()
-                vars(value).update(fresh)
+            _restore_global(value, copy.deepcopy(state))
 
     def reference(arguments):
         """(result, arguments afterwards) from Python on the state as it is now, or
@@ -269,11 +275,25 @@ def test_region(function, inputs, calls, extra=(), cumulative_s=None):
                             reference if saved else None, reset)
     finally:
         for value, state in saved:
-            if type(value) is list:
-                value[:] = state
-            else:
-                vars(value).clear()
-                vars(value).update(state)
+            _restore_global(value, state)
+
+
+def _global_state(value):
+    """A copy of what a region may change in an object or list held by a global."""
+    if isinstance(value, random.Random):
+        return value.getstate(), copy.deepcopy(vars(value))
+    return copy.deepcopy(value if type(value) is list else vars(value))
+
+
+def _restore_global(value, state):
+    if type(value) is list:
+        value[:] = state
+        return
+    if isinstance(value, random.Random):
+        value.setstate(state[0])
+        state = state[1]
+    vars(value).clear()
+    vars(value).update(state)
 
 
 def _test_region(region, function, inputs, calls, extra, cumulative_s, start, reference=None, reset=None):

@@ -35,11 +35,12 @@ import inspect
 import itertools
 import math
 from pathlib import Path
+import random
 import re
 import sys
 import textwrap
 import types as pytypes
-from types import FunctionType
+from types import FunctionType, MethodType
 
 from . import flow as _flow
 from .lift import (INT_MAX, INT_MIN, MATH, MATH_CONSTANTS, TRANSCENDENTAL, Unsupported, _check_flow, _init_fields,
@@ -149,8 +150,37 @@ class TupT:
     __hash__ = None
 
 
+class RngT:
+    """A random.Random generator: the handle of its block of state in the heap
+    (recompyler._rng). Its methods run compiled; nothing else may be done with it."""
+
+    nullable = False
+
+    def __eq__(self, other):
+        return isinstance(other, RngT)
+
+    __hash__ = None
+
+
 def _same(a, b):
     return a == b if type(a) is type(b) else False
+
+
+def _object_problem(cls):
+    """Why instances of ``cls`` cannot be objects in a region's heap, or None. Unlike
+    a record, an object may define its own truth or length: truth tests and len()
+    call those methods in compiled code."""
+    problem = _record_problem(cls)
+    if problem is None or not problem.endswith("defines its own truth or length"):
+        return problem
+    from .lift import _ATTRIBUTE_HOOKS
+
+    for klass in cls.__mro__[:-1]:
+        if klass.__module__ == "builtins":
+            return f"'{cls.__name__}' subclasses a built-in type"
+        if any(hook in vars(klass) for hook in _ATTRIBUTE_HOOKS):
+            return f"'{cls.__name__}' customises attribute access"
+    return None
 
 
 def _describe(kind, seen=None):
@@ -164,6 +194,8 @@ def _describe(kind, seen=None):
         return "(" + ", ".join(_describe(item, seen) for item in kind.items) + ")" + ("-or-None" if kind.nullable else "")
     if isinstance(kind, ArrT):
         return "array('B')"
+    if isinstance(kind, RngT):
+        return "random.Random"
     seen = seen or set()
     cell = _find(kind.cell)
     if id(cell) in seen:
@@ -351,6 +383,8 @@ class _Program:
         elif isinstance(a, ListT) and isinstance(b, ListT) and type(a) is type(b):
             self.unify(a.cell, b.cell)
             return a
+        elif isinstance(a, RngT) and isinstance(b, RngT):
+            return a
         raise Unsupported(f"one value can be {_describe(a)} or {_describe(b)}")
 
     def unify(self, first, second):
@@ -387,7 +421,7 @@ class _Program:
         root = self.family(cls)
         if cls in self.class_fields:
             return self.fields[root]
-        problem = _record_problem(cls)
+        problem = _object_problem(cls)
         if problem:
             raise Unsupported(problem)
         init = getattr(cls, "__init__")
@@ -485,7 +519,7 @@ class _Program:
             if item and kind == MIXED:
                 return 9
             return _C_CODES.get(kind, 9)
-        if isinstance(kind, (TupT, ArrT)):
+        if isinstance(kind, (TupT, ArrT, RngT)):
             raise _NoNative
         cache = self.__dict__.setdefault("_c_kinds", {})
         if isinstance(kind, ObjT):
@@ -513,7 +547,7 @@ class _Program:
     def _c_ok(self, kind, seen):
         if isinstance(kind, str):
             return True
-        if isinstance(kind, (TupT, ArrT, OptT)):
+        if isinstance(kind, (TupT, ArrT, OptT, RngT)):
             return False
         if isinstance(kind, ListT):
             root = _find(kind.cell)
@@ -620,7 +654,7 @@ class _Program:
             merged = _merge_cycles(self)
         except Unsupported:
             merged = None
-        self.source = _RUNTIME + "\n\n".join([info.source for info in self.order] + (merged or [])) + "\n"
+        self.source = _RUNTIME + self.extra_runtime() + "\n\n".join([info.source for info in self.order] + (merged or [])) + "\n"
         self.digest = _source_digest(self.source)
         built = (ahead_of_time or {}).get(self.digest)
         if built is not None:
@@ -647,6 +681,14 @@ class _Program:
             exec(compile(_plain(self.source), f"<recompyler region:{self.entry_fn.__name__}>", "exec"), module.__dict__)
         self.module = module
         self.run = module.__dict__[self.entry.name]
+
+    def extra_runtime(self):
+        """Helpers the generated code needs beyond _RUNTIME: the Mersenne Twister
+        when a random.Random is used."""
+        if getattr(self, "rng_used", False):
+            from ._rng import RUNTIME
+            return RUNTIME
+        return ""
 
     def settle(self):
         """Generate every function's code until the types stop changing."""
@@ -681,6 +723,8 @@ class _Program:
                 return kind not in (FLOAT, MIXED)
             if isinstance(kind, OptT):
                 return False
+            if isinstance(kind, RngT):
+                return True
             if isinstance(kind, TupT):
                 return all(plain(item, seen) for item in kind.items)
             if isinstance(kind, ListT):
@@ -1301,6 +1345,38 @@ def mod_i(st, a, b):
 '''
 
 
+_MATH_EXTRA = {name: getattr(math, name) for name in ("floor", "ceil", "trunc", "isnan", "isinf", "isfinite")}
+
+
+def _operator_node(target, node):
+    """``node``, a call of a function of the operator module, as the expression it
+    stands for (``operator.add(a, b)`` is ``a + b``), or None."""
+    import operator
+
+    binary = {operator.add: ast.Add, operator.sub: ast.Sub, operator.mul: ast.Mult, operator.truediv: ast.Div,
+              operator.floordiv: ast.FloorDiv, operator.mod: ast.Mod, operator.and_: ast.BitAnd,
+              operator.or_: ast.BitOr, operator.xor: ast.BitXor}
+    compare = {operator.lt: ast.Lt, operator.le: ast.LtE, operator.gt: ast.Gt, operator.ge: ast.GtE,
+               operator.eq: ast.Eq, operator.ne: ast.NotEq}
+    unary = {operator.neg: ast.USub, operator.pos: ast.UAdd, operator.not_: ast.Not}
+    args = node.args
+    if node.keywords or any(isinstance(arg, ast.Starred) for arg in args):
+        return None
+    try:
+        if target in binary and len(args) == 2:
+            made = ast.BinOp(left=args[0], op=binary[target](), right=args[1])
+        elif target in compare and len(args) == 2:
+            made = ast.Compare(left=args[0], ops=[compare[target]()], comparators=[args[1]])
+        elif target in unary and len(args) == 1:
+            made = ast.UnaryOp(op=unary[target](), operand=args[0])
+        else:
+            return None
+    except TypeError:
+        # An unhashable callable is no operator function.
+        return None
+    return ast.copy_location(made, node)
+
+
 class _Gen:
     """One pass over one function: widens types and writes its compiled form."""
 
@@ -1543,6 +1619,9 @@ class _Gen:
         if kind == NONE:
             return "False"
         if isinstance(kind, ObjT):
+            hook = self.truth_hook(kind, node)
+            if hook is not None:
+                return self.object_truth(kind, codes, hook, node)
             return f"({codes[0]} >= 0)" if kind.nullable else "True"
         if isinstance(kind, ListT):
             return self.temp(f"I[{codes[0]}] != 0")
@@ -1660,6 +1739,11 @@ class _Gen:
     def index(self, base, position, node):
         """A checked position in a list: a temp holding the item's slot."""
         (bk, bc), (pk, pc) = base, position
+        if pk == BOTTOM:
+            # Known in a later pass (the result of a call not typed yet); the types
+            # cannot settle until it is.
+            self.program.changed = True
+            return "0"
         if pk not in (INT, BOOL):
             self.unsupported(f"a list index that is {_describe(pk)}", node)
         size = self.temp(f"I[{bc[0]}]")
@@ -1712,7 +1796,7 @@ class _Gen:
                 return self.constant(value, node)
             if type(value) is list or (
                     not isinstance(value, (type, FunctionType, pytypes.ModuleType, pytypes.BuiltinFunctionType))
-                    and type(value).__module__ != "builtins" and _record_problem(type(value)) is None):
+                    and type(value).__module__ != "builtins" and _object_problem(type(value)) is None):
                 # An object or list held by a module global: loaded into its own slot
                 # before each call and written back after, like an argument.
                 return self.program.global_value(self.namespace, node.id, value)
@@ -1729,6 +1813,9 @@ class _Gen:
             self.program.guard("item", self.namespace, node.value.id, math)
             self.program.guard("const", math.__dict__, node.attr, getattr(math, node.attr))
             return FLOAT, [repr(getattr(math, node.attr))]
+        member = self.module_member(node)
+        if member is not None:
+            return self.module_value(*member, node)
         owner = self.class_named(node.value)
         if owner is not None:
             return self.class_attribute(owner, node.attr, node)
@@ -2010,6 +2097,9 @@ class _Gen:
             if self.is_math(func.value):
                 self.program.guard("item", self.namespace, func.value.id, math)
                 return self.math_call(func.attr, node)
+            member = self.module_member(func)
+            if member is not None:
+                return self.call_value(member[1], f"{member[0].__name__}.{func.attr}", node)
             owner = self.class_named(func.value)
             if owner is not None:
                 # ``Class.method(obj, ...)``: that class's function, called plainly.
@@ -2025,6 +2115,8 @@ class _Gen:
                     and self.builtins.get("super") is super):
                 return self.super_call(func.attr, node)
             base = self.expr(func.value)
+            if isinstance(base[0], RngT):
+                return self.generator_call(base[1][0], func.attr, node)
             if isinstance(base[0], ListT):
                 return self.list_method(base, func.attr, node)
             if base[0] == BOTTOM:
@@ -2053,7 +2145,8 @@ class _Gen:
                 self.program.guard("item", self.namespace, name, target)
                 callee = self.program.function(_unwrap(target))
                 return self.call(callee, self.call_args(node.args), node)
-            self.unsupported(f"a call of '{name}'", node)
+            self.program.guard("item", self.namespace, name, target)
+            return self.call_value(target, name, node)
         if getattr(builtins, name, None) is not None and self.builtins.get(name) is getattr(builtins, name):
             self.program.guard("builtin", self.namespace, name, self.builtins, getattr(builtins, name))
             return self.builtin(name, node)
@@ -2080,7 +2173,7 @@ class _Gen:
             return self.constant(value, node)
         if type(value) is list or (not isinstance(value, (type, FunctionType, pytypes.ModuleType))
                                    and type(value).__module__ != "builtins"
-                                   and _record_problem(type(value)) is None):
+                                   and _object_problem(type(value)) is None):
             return self.program.global_value(vars(definer), attr, value, key=(id(definer), attr))
         self.unsupported(f"'{owner.__name__}.{attr}', which holds {type(value).__name__}", node)
 
@@ -2246,6 +2339,8 @@ class _Gen:
         return ObjT(cls), [made]
 
     def math_call(self, name, node):
+        if name in _MATH_EXTRA and getattr(math, name, None) is _MATH_EXTRA[name]:
+            return self.math_extra(name, node)
         if name not in MATH or getattr(math, name, None) is not MATH[name] or len(node.args) != 1:
             self.unsupported(f"math.{name}", node)
         self.program.guard("item", math.__dict__, name, MATH[name])
@@ -2275,6 +2370,10 @@ class _Gen:
             return BOTTOM, ["0"]
         if name == "len" and len(args) == 1 and isinstance(args[0][0], ListT):
             return INT, [self.temp(f"I[{args[0][1][0]}]")]
+        if name == "len" and len(args) == 1 and isinstance(args[0][0], ObjT):
+            kind, codes = args[0]
+            receiver = self.temp(self.handle(kind, codes, node))
+            return INT, [self.length(ObjT(kind.cls, False, kind.classes), receiver, node)]
         if name == "float" and len(args) == 1 and args[0][0] in (INT, FLOAT, BOOL, MIXED):
             return FLOAT, [self.as_float(*args[0])]
         if name == "int" and len(args) == 1 and args[0][0] in (INT, BOOL):
@@ -2335,6 +2434,250 @@ class _Gen:
         if len(matching) < len(kind.classes):
             tests.append("(" + " or ".join(f"I[{handle}] == {self.program.tag(cls)}" for cls in matching) + ")")
         return BOOL, [self.temp(" and ".join(tests)) if tests else "True"]
+
+    # Objects that define their own truth or length
+
+    def truth_hook(self, kind, node):
+        """"__bool__" or "__len__" if the classes of ``kind`` decide truth by that
+        method, None if by being an object; the same for every class, or refused."""
+        hooks = set()
+        for cls in kind.classes:
+            names = [klass for klass in cls.__mro__[:-1] for name in ("__bool__", "__len__") if name in vars(klass)]
+            for klass in cls.__mro__[:-1]:
+                for name in ("__bool__", "__len__"):
+                    self.program.guard("own", klass, name, vars(klass).get(name))
+            found = None
+            for klass in cls.__mro__[:-1]:
+                if "__bool__" in vars(klass):
+                    found = "__bool__"
+                    break
+            if found is None and names:
+                found = "__len__"
+            hooks.add(found)
+        if len(hooks) > 1:
+            self.unsupported(f"the truth of '{_describe(kind)}', whose classes decide it differently", node)
+        return hooks.pop()
+
+    def length(self, kind, receiver, node):
+        """``len(obj)``: its __len__, which must give an int of at least 0."""
+        result, codes = self.method_call(kind, receiver, "__len__", [], node)
+        if result == BOTTOM:
+            return "0"
+        if result not in (INT, BOOL):
+            self.unsupported(f"__len__ of '{_describe(kind)}' giving {_describe(result)}", node)
+        value = self.temp(self.as_int(result, codes))
+        self.fail(f"{value} < 0")
+        return value
+
+    def object_truth(self, kind, codes, hook, node):
+        """The truth of an object of a class with __bool__ or __len__."""
+        value = self.temp("False")
+        handle = self.temp(codes[0])
+        plain = ObjT(kind.cls, False, kind.classes)
+        if kind.nullable:
+            self.emit(f"if {handle} >= 0:")
+            self.depth += 1
+        if hook == "__len__":
+            self.emit(f"{value} = {self.length(plain, handle, node)} != 0")
+        else:
+            result, found = self.method_call(plain, handle, "__bool__", [], node)
+            if result not in (BOOL, BOTTOM):
+                self.unsupported(f"__bool__ of '{_describe(kind)}' giving {_describe(result)}", node)
+            self.emit(f"{value} = {found[0] if result == BOOL else 'False'}")
+        if kind.nullable:
+            self.depth -= 1
+        return value
+
+    # Module globals: modules, their functions and constants, and random.Random
+
+    def module_member(self, node):
+        """(module, value) for ``mod.attr`` where ``mod`` is a module held by a global
+        (or a module attribute of one, as in ``os.path``), else None. The global and
+        the module's attribute are guarded, so rebinding either sends calls back."""
+        if not isinstance(node, ast.Attribute):
+            return None
+        base = node.value
+        if isinstance(base, ast.Name):
+            if base.id in self.info.locals:
+                return None
+            module = self.namespace.get(base.id)
+            if not isinstance(module, pytypes.ModuleType):
+                return None
+            self.program.guard("item", self.namespace, base.id, module)
+        else:
+            outer = self.module_member(base)
+            if outer is None or not isinstance(outer[1], pytypes.ModuleType):
+                return None
+            module = outer[1]
+        space = vars(module)
+        if node.attr not in space:
+            self.unsupported(f"'{module.__name__}.{node.attr}'", node)
+        value = space[node.attr]
+        self.program.guard("item", space, node.attr, value)
+        return module, value
+
+    def module_value(self, module, value, node):
+        """The value of a module's attribute read in compiled code."""
+        space = vars(module)
+        if type(value) in (int, float, bool) or value is None:
+            self.program.guard("const", space, node.attr, value)
+            return self.constant(value, node)
+        if type(value) is list or type(value) is random.Random or (
+                not isinstance(value, (type, FunctionType, pytypes.ModuleType, pytypes.BuiltinFunctionType))
+                and type(value).__module__ != "builtins" and _object_problem(type(value)) is None):
+            return self.program.global_value(space, node.attr, value)
+        self.unsupported(f"'{module.__name__}.{node.attr}', which holds {type(value).__name__}", node)
+
+    def call_value(self, target, label, node):
+        """A call of ``target``, a module global or module attribute the caller has
+        guarded: a function, a class, a math or operator function, or a method of a
+        random.Random generator held by a module (``random.random``)."""
+        known = getattr(target, "__name__", None)
+        if known in MATH and target is MATH[known]:
+            return self.math_call(known, node)
+        if known in _MATH_EXTRA and target is _MATH_EXTRA[known]:
+            return self.math_extra(known, node)
+        if isinstance(target, type):
+            return self.construct(target, node)
+        if isinstance(target, FunctionType):
+            callee = self.program.function(_unwrap(target))
+            return self.call(callee, self.call_args(node.args), node)
+        if type(target) in (MethodType, pytypes.BuiltinMethodType) and type(
+                getattr(target, "__self__", None)) is random.Random:
+            # random.randrange is a method of a hidden generator; random.random and
+            # random.getrandbits are its C methods.
+            name = target.__name__
+            if type(target) is MethodType and getattr(random.Random, name, None) is not target.__func__ or (
+                    type(target) is not MethodType and name not in ("random", "getrandbits")):
+                self.unsupported(f"'{label}', which is not a method of random.Random", node)
+            generator = target.__self__
+            holders = self.program.__dict__.setdefault("generator_holders", {})
+            holder = holders.setdefault(id(generator), {"gen": generator})
+            _, codes = self.program.global_value(holder, "gen", generator, key=("rng", id(generator)))
+            return self.generator_call(codes[0], name, node)
+        operator_node = _operator_node(target, node)
+        if operator_node is not None:
+            return self.expr(operator_node)
+        self.unsupported(f"a call of '{label}'", node)
+
+    def math_extra(self, name, node):
+        """math.floor, ceil and trunc (an int, or a fallback outside 64 bits) and
+        math.isnan, isinf and isfinite."""
+        if len(node.args) != 1 or node.keywords:
+            self.unsupported(f"math.{name} with other than one argument", node)
+        self.program.guard("item", math.__dict__, name, _MATH_EXTRA[name])
+        kind, codes = self.present(*self.expr(node.args[0]))
+        if kind == BOTTOM:
+            return BOTTOM, ["0"]
+        self.numeric(kind, node)
+        if name in ("isnan", "isinf", "isfinite"):
+            if kind in (INT, BOOL):
+                return BOOL, ["True" if name == "isfinite" else "False"]
+            return BOOL, [self.temp(f"math.{name}({codes[0]})")]
+        if kind in (INT, BOOL):
+            return INT, [self.as_int(kind, codes)]
+        value = self.temp(codes[0])
+        # NaN fails both tests; Python raises for it and for infinities.
+        self.fail(f"not ({value} > -9.2e18 and {value} < 9.2e18)")
+        return INT, [self.temp(f"np.int64(math.{name}({value}))")]
+
+    def generator_call(self, handle, name, node):
+        """Method ``name`` of the random.Random whose block is at ``handle``, as
+        Lib/random.py defines it, on the Mersenne Twister in recompyler._rng."""
+        from . import _rng
+
+        if name not in _rng.METHODS or node.keywords:
+            self.unsupported(f"random method '{name}'" + (" with keyword arguments" if node.keywords else ""), node)
+        for cls, attr, found in _rng.guards():
+            self.program.guard("attr", cls, attr, found)
+        self.program.rng_used = True
+        args = [self.present(*self.expr(arg)) for arg in node.args]
+        if any(kind == BOTTOM for kind, _ in args):
+            return BOTTOM, ["0"]
+        h = self.temp(handle)
+        count = len(args)
+
+        def whole(position):
+            kind, codes = args[position]
+            if kind not in (INT, BOOL):
+                self.unsupported(f"random.{name}() of {_describe(kind)}", node)
+            return self.temp(self.as_int(kind, codes))
+
+        if name == "random" and count == 0:
+            return FLOAT, [self.temp(f"mt_random(I, {h})")]
+        if name == "getrandbits" and count == 1:
+            bits = whole(0)
+            # Python raises below 0; at 64 bits and up the result may not fit.
+            self.fail(f"{bits} < 0 or {bits} > 63")
+            return INT, [self.temp(f"mt_bits(I, {h}, {bits})")]
+        if name == "randrange" and count == 1:
+            stop = whole(0)
+            self.fail(f"{stop} <= 0")
+            return INT, [self.temp(f"mt_below(I, {h}, {stop})")]
+        if name == "randrange" and count in (2, 3):
+            start, stop = whole(0), whole(1)
+            width = self.temp(f"sub_i(st, {stop}, {start})")
+            self.check()
+            unit = count == 2 or (isinstance(node.args[2], ast.Constant) and type(node.args[2].value) is int
+                                  and node.args[2].value == 1)
+            if unit:
+                if count == 3:
+                    whole(2)
+                self.fail(f"{width} <= 0")
+                return INT, [self.temp(f"{start} + mt_below(I, {h}, {width})")]
+            step = whole(2)
+            self.fail(f"{step} == 0")
+            padded = self.temp(f"add_i(st, {width}, {step} - 1) if {step} > 0 else add_i(st, {width}, {step} + 1)")
+            self.check()
+            n = self.temp(f"floordiv_i(st, {padded}, {step})")
+            self.check()
+            self.fail(f"{n} <= 0")
+            offset = self.temp(f"mul_i(st, {step}, mt_below(I, {h}, {n}))")
+            self.check()
+            value = self.temp(f"add_i(st, {start}, {offset})")
+            self.check()
+            return INT, [value]
+        if name == "randint" and count == 2:
+            low, high = whole(0), whole(1)
+            self.fail(f"{high} < {low}")
+            span = self.temp(f"sub_i(st, {high}, {low})")
+            self.check()
+            size = self.temp(f"add_i(st, {span}, 1)")
+            self.check()
+            return INT, [self.temp(f"{low} + mt_below(I, {h}, {size})")]
+        if name == "uniform" and count == 2:
+            low, high = ((kind, [self.temp(code) for code in codes]) for kind, codes in args)
+            difference = self.binop(ast.Sub, high, low, node)
+            drawn = FLOAT, [self.temp(f"mt_random(I, {h})")]
+            return self.binop(ast.Add, low, self.binop(ast.Mult, difference, drawn, node), node)
+        if name in ("choice", "shuffle", "sample") and count in (1, 2):
+            kind, codes = args[0]
+            if type(kind) is not ListT:
+                self.unsupported(f"random.{name}() of {_describe(kind)}", node)
+            sequence = self.temp(codes[0])
+            if name == "choice" and count == 1:
+                size = self.temp(f"I[{sequence}]")
+                self.fail(f"{size} == 0")
+                self.check_item(kind.elem, node)
+                where = self.temp(f"I[{sequence} + 2] + mt_below(I, {h}, {size})")
+                return kind.elem, [self.temp(code) for code in self.slot(kind.elem, where)]
+            if name == "shuffle" and count == 1:
+                _find(kind.cell).mutated = True
+                self.emit(f"mt_shuffle(I, {h}, {sequence})")
+                return NONE, ["-1"]
+            if name == "sample" and count == 2:
+                wanted = whole(1)
+                self.math_used.add("log")
+                made = self.temp(f"mt_sample(I, top, st, {h}, {sequence}, {wanted})")
+                self.check()
+                # A new list of the population's items: it shares their type.
+                return kind, [made]
+        if name == "seed" and count == 1:
+            value = whole(0)
+            self.fail(f"{value} == {INT_MIN}")
+            self.emit(f"mt_seed(I, {h}, {value})")
+            return NONE, ["-1"]
+        self.unsupported(f"random.{name}() with {count} arguments", node)
 
     def list_method(self, base, name, node):
         (kind, codes), cell = base, _find(base[0].cell)
@@ -2844,6 +3187,8 @@ class _Loader:
             return -1
         if isinstance(kind, TupT):
             return self.tuple(kind, value)
+        if type(kind) is RngT:
+            return self.generator(value)
         if self.native and type(kind) in (ObjT, ListT) and self.program.c_ok(kind):
             try:
                 handle, self.top = _native.load(self.program.c_kind(kind), value, self.F, self.I, self.top,
@@ -2911,6 +3256,21 @@ class _Loader:
             self.put(item, block + at, part)
             at += _slots(item)
         return block
+
+    def generator(self, value):
+        """A random.Random: a block with a copy of its state (recompyler._rng)."""
+        from . import _rng
+
+        known = self.handles.get(id(value))
+        if known is not None:
+            return known
+        if not _rng.supported(value):
+            raise _Mismatch
+        handle = self.handles[id(value)] = self.top
+        self.top += _rng.RNG_SLOTS
+        self.__dict__.setdefault("rngs", []).append((value, handle))
+        self.blocks.append((handle, _rng.state_of(value)))
+        return handle
 
     def array(self, kind, value):
         import numpy as np
@@ -2987,6 +3347,7 @@ class _Unloader:
         self.program, self.F, self.I = program, F, I
         self.made = {handle: value for value, handle, _ in loader.objects}
         self.made.update({handle: value for value, handle, _ in loader.lists})
+        self.made.update({handle: value for value, handle in getattr(loader, "rngs", ())})
 
     def value(self, kind, where):
         if kind == FLOAT:
@@ -3137,6 +3498,13 @@ def _seed(program, value, seen):
         return made
     if kind is tuple:
         return TupT(_seed(program, item, seen) for item in value)
+    if kind is random.Random:
+        from . import _rng
+
+        if not _rng.supported(value):
+            raise Unsupported("a random.Random with attributes of its own")
+        made = seen[id(value)] = RngT()
+        return made
     if kind is array.array:
         if value.typecode != "B":
             raise Unsupported(f"an array of typecode '{value.typecode}'")
@@ -3320,6 +3688,11 @@ class Region:
         codes = [] if kind in (NONE, BOTTOM) else (list(result) if _width(kind) > 1 else [result])
         value = unloader.result(kind, codes)
         unloader.write_back(loader)
+        if getattr(loader, "rngs", None):
+            from ._rng import store
+
+            for generator, handle in loader.rngs:
+                store(generator, I, handle)
         return True, value
 
     def __call__(self, *args, **kwargs):
