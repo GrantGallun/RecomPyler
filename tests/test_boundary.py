@@ -110,6 +110,21 @@ def math_rounding(x):
     return math.floor(x) + math.ceil(x * 2) + math.trunc(-x) + (1 if math.isfinite(x) else 0)
 
 
+INF = float("inf")
+STEPS = ((1, 0), (0, -1), (-1, 2.5))
+
+
+def smallest(xs):
+    best = INF
+    worst = -INF
+    for x in xs:
+        if x < best:
+            best = x
+        if x > worst:
+            worst = x
+    return best + STEPS[2][1], worst * STEPS[0][0], math.inf > best
+
+
 def module_constant(x):
     return x * math.pi + heap.EXACT
 
@@ -160,6 +175,169 @@ def count_flags(flags):
 
 def bad_length(bad):
     return len(bad)
+
+
+import numpy as np  # noqa: E402
+
+GRID = np.arange(12, dtype=np.float64).reshape(3, 4) * 0.5
+
+
+def array_sum(a):
+    total = 0.0
+    for i in range(len(a)):
+        total += a[i]
+    return total
+
+
+def int_sum(a):
+    count = 0
+    for x in a:
+        count += x
+    return count
+
+
+def scale_in_place(a, k):
+    for i in range(a.shape[0]):
+        for j in range(a.shape[1]):
+            a[i, j] = a[i, j] * k + 1
+    return None
+
+
+def row_dot(grid, row, weights):
+    line = grid[row]
+    total = 0.0
+    for j in range(line.shape[0]):
+        total += line[j] * weights[j]
+    return total
+
+
+def global_grid(i, j):
+    return GRID[i, j] + GRID[-1, -1]
+
+
+def masks(flags, values):
+    hits = 0
+    for i in range(len(flags)):
+        if flags[i]:
+            hits += 1
+            values[i] += 2
+        else:
+            flags[i] = values[i] > 3
+    return hits
+
+
+def mixed_types(a, i):
+    x = a[i]
+    y = x * 2 + 1
+    z = np.sqrt(a[i] * a[i]) + np.maximum(a[0], a[1])
+    return x, y, z, float(x), int(y), x > 1.0, np.float64(3), np.int64(4) + 1
+
+
+def store_kinds(a, b, c):
+    a[0] = 3
+    a[1] = True
+    b[0] = 2.75
+    b[1] = -2.75
+    c[0] = 5
+    c[1] = 0.0
+    return None
+
+
+def read_only(a):
+    a[0] = 1.0
+    return None
+
+
+@unittest.skipIf(numba is None, "needs Numba")
+class NumpyTests(unittest.TestCase):
+    def check(self, fn, *args):
+        region = lift_region(fn)
+        given = copy.deepcopy(args)
+        reference = copy.deepcopy(args)
+        expected = fn(*reference)
+        ok, got = region.attempt(given)
+        self.assertTrue(ok, region.problem or region.gave_up)
+        self.assertTrue(same(got, expected), (got, expected))
+        self.assertTrue(same(list(given), list(reference)), (given, reference))
+        return region
+
+    def test_sums_keep_numpy_types(self):
+        self.check(array_sum, np.array([1.5, 2.25, -3.0]))
+        self.check(array_sum, np.array([], dtype=np.float64))
+        self.check(int_sum, np.arange(10, dtype=np.int64))
+        self.check(int_sum, np.array([], dtype=np.int64))
+
+    def test_two_dimensions_views_and_globals(self):
+        self.check(scale_in_place, np.arange(6, dtype=np.float64).reshape(2, 3), 1.5)
+        # A transposed array has strides of its own.
+        self.check(scale_in_place, np.arange(6, dtype=np.float64).reshape(2, 3).T.copy().T, 2.0)
+        self.check(row_dot, GRID.copy(), 1, np.array([1.0, -1.0, 0.5, 2.0]))
+        self.check(global_grid, 1, 2)
+        self.check(masks, np.array([True, False, True, False]), np.array([1, 5, 2, 0], dtype=np.int64))
+
+    def test_scalars_and_stores(self):
+        self.check(mixed_types, np.array([1.25, 4.0, -2.0]), 2)
+        self.check(store_kinds, np.zeros(2), np.zeros(2, dtype=np.int64), np.zeros(2, dtype=bool))
+
+    def test_writes_are_in_place(self):
+        a = np.arange(6, dtype=np.float64).reshape(2, 3)
+        region = lift_region(scale_in_place)
+        self.assertTrue(region.attempt((a, 2.0))[0])
+        self.assertEqual(a.tolist(), [[1.0, 3.0, 5.0], [7.0, 9.0, 11.0]])
+
+    def test_fallbacks(self):
+        region = lift_region(array_sum)
+        # Wrong dtype: a different program, refused for float32.
+        self.assertFalse(region.attempt((np.zeros(3, dtype=np.float32),))[0])
+        region = lift_region(global_grid)
+        self.assertFalse(region.attempt((5, 0))[0])
+        frozen = np.zeros(3)
+        frozen.flags.writeable = False
+        region = lift_region(read_only)
+        self.assertFalse(region.attempt((frozen,))[0])
+        self.assertEqual(frozen[0], 0.0)
+        region = lift_region(store_kinds)
+        self.assertFalse(region.attempt((np.zeros(2), np.zeros(2, dtype=np.int64), np.zeros(1, dtype=bool)))[0])
+
+
+class Box:
+    def __init__(self, n):
+        self.n = n
+        self.items = [n, 1]
+
+
+def int_total(xs):
+    s = 0
+    for x in xs:
+        s += x
+    return s
+
+
+def box_total(b):
+    return b.n + b.items[0]
+
+
+@unittest.skipIf(numba is None, "needs Numba")
+class BigIntTests(unittest.TestCase):
+    def test_big_ints_fall_back_and_small_ones_compile(self):
+        for native in (True, False):
+            saved, heap.NATIVE = heap.NATIVE, native
+            try:
+                for fn, args, compiles in ((int_total, ([1, 2, 3],), True), (int_total, ([1, 2 ** 70, 3],), False),
+                                           (int_total, ([2 ** 62, 2 ** 62],), False), (box_total, (Box(3),), True),
+                                           (box_total, (Box(2 ** 64),), False), (box_total, (Box(-2 ** 63),), False)):
+                    ok, got = lift_region(fn).attempt(args)
+                    self.assertEqual(ok, compiles, (fn, args))
+                    if ok:
+                        self.assertEqual(got, fn(*args))
+            finally:
+                heap.NATIVE = saved
+
+    def test_one_region_over_mixed_calls(self):
+        region = lift_region(int_total)
+        for xs in ([1, 2], [2 ** 65], [3, 4], [2 ** 63 - 1, 1], [7], [-2 ** 64, 2 ** 64]):
+            self.assertEqual(region(xs), int_total(xs))
+        self.assertEqual((region.compiled_calls, region.fallback_calls), (3, 3))
 
 
 @unittest.skipIf(numba is None, "needs Numba")
@@ -262,7 +440,8 @@ class RandomTests(unittest.TestCase):
 class ModuleGlobalTests(unittest.TestCase):
     def test_operator_and_math(self):
         for fn, args in ((operators, (7, -3)), (operators, (9, 4)), (math_rounding, (2.75,)),
-                         (math_rounding, (-3.5,)), (module_constant, (2.0,))):
+                         (math_rounding, (-3.5,)), (module_constant, (2.0,)),
+                         (smallest, ([3.0, -1.5, 7.25],)), (smallest, ([],))):
             region = lift_region(fn)
             ok, got = region.attempt(args)
             self.assertTrue(ok, region.problem)

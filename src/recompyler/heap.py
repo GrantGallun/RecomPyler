@@ -37,6 +37,7 @@ import math
 from pathlib import Path
 import random
 import re
+import struct
 import sys
 import textwrap
 import types as pytypes
@@ -65,6 +66,15 @@ MAX_DEPTH = 3000
 
 INT, FLOAT, BOOL, NONE, MIXED, BOTTOM = "i", "f", "b", "n", "m", "?"
 NUMBERS = (INT, FLOAT, BOOL, MIXED)
+# numpy scalars: np.float64, np.int64 and np.bool_, as read from arrays. Each is held
+# as the Python number it equals; a "q" kind may be either the Python or the numpy
+# type, with a flag (a second value) that says numpy. Arithmetic is the same on both
+# as long as it stays exact (anything else hands the call back), so the types only
+# matter for what reaches Python.
+NPF, NPI, NPB, NPFQ, NPIQ, NPBQ = "F", "I", "B", "Fq", "Iq", "Bq"
+_NP_BASE = {NPF: FLOAT, NPI: INT, NPB: BOOL, NPFQ: FLOAT, NPIQ: INT, NPBQ: BOOL}
+_NP_DEFINITE = {FLOAT: NPF, INT: NPI, BOOL: NPB}
+_NP_MAYBE = {FLOAT: NPFQ, INT: NPIQ, BOOL: NPBQ}
 
 
 class OptT:
@@ -150,6 +160,42 @@ class TupT:
     __hash__ = None
 
 
+class NdT:
+    """A numpy array of one dtype ("float64", "int64" or "bool") and number of
+    dimensions: the handle of a block [address, shape..., strides in elements...,
+    handle of the loaded array] (recompyler._nd). ``writable`` mirrors its flag."""
+
+    nullable = False
+
+    def __init__(self, dtype, ndim, writable=True):
+        self.dtype, self.ndim, self.writable = dtype, ndim, writable
+
+    def __eq__(self, other):
+        return isinstance(other, NdT) and (other.dtype, other.ndim, other.writable) == (
+            self.dtype, self.ndim, self.writable)
+
+    __hash__ = None
+
+
+def _np_flag(kind, codes):
+    """The code of the flag that a number of ``kind`` is a numpy scalar."""
+    if kind in (NPF, NPI, NPB):
+        return "True"
+    if kind in (NPFQ, NPIQ, NPBQ):
+        return codes[1]
+    return "False"
+
+
+def _is_np(kind):
+    return isinstance(kind, str) and kind in _NP_BASE
+
+
+def _is_ndarray(value):
+    """True for a numpy array, without importing numpy."""
+    kind = type(value)
+    return kind.__name__ == "ndarray" and kind.__module__ == "numpy"
+
+
 class RngT:
     """A random.Random generator: the handle of its block of state in the heap
     (recompyler._rng). Its methods run compiled; nothing else may be done with it."""
@@ -185,7 +231,11 @@ def _object_problem(cls):
 
 def _describe(kind, seen=None):
     if isinstance(kind, str):
-        return {INT: "int", FLOAT: "float", BOOL: "bool", NONE: "None", MIXED: "int-or-float", BOTTOM: "nothing"}[kind]
+        return {INT: "int", FLOAT: "float", BOOL: "bool", NONE: "None", MIXED: "int-or-float", BOTTOM: "nothing",
+                NPF: "np.float64", NPI: "np.int64", NPB: "np.bool_", NPFQ: "float-or-np.float64",
+                NPIQ: "int-or-np.int64", NPBQ: "bool-or-np.bool_"}[kind]
+    if isinstance(kind, NdT):
+        return f"ndarray[{kind.dtype}, {kind.ndim}d{'' if kind.writable else ', read-only'}]"
     if isinstance(kind, OptT):
         return _describe(kind.base) + "-or-None"
     if isinstance(kind, ObjT):
@@ -205,7 +255,7 @@ def _describe(kind, seen=None):
 
 def _width(kind):
     """Machine values that hold a value of ``kind`` in generated code."""
-    if kind == MIXED:
+    if kind == MIXED or kind in (NPFQ, NPIQ, NPBQ):
         return 2
     if isinstance(kind, OptT):
         return _width(kind.base) + 1
@@ -218,20 +268,24 @@ def _slots(kind):
     """Heap slots that hold a value of ``kind``; a tuple is a handle to its block."""
     if isinstance(kind, OptT):
         return _slots(kind.base) + 1
-    return 2 if kind == MIXED else 1
+    return 2 if kind == MIXED or kind in (NPFQ, NPIQ, NPBQ) else 1
 
 
 def _dummy(kind):
     """Values of the right machine types for a result that will be thrown away."""
-    if kind == FLOAT:
+    if kind in (FLOAT, NPF):
         return ["0.0"]
-    if kind == BOOL:
+    if kind in (BOOL, NPB):
         return ["False"]
-    if kind == MIXED:
+    if kind in (MIXED, NPFQ):
         return ["0.0", "False"]
+    if kind == NPIQ:
+        return ["0", "False"]
+    if kind == NPBQ:
+        return ["False", "False"]
     if isinstance(kind, OptT):
         return _dummy(kind.base) + ["False"]
-    if kind in (INT, BOTTOM):
+    if kind in (INT, BOTTOM, NPI):
         return ["0"]
     if isinstance(kind, TupT):
         return [code for item in kind.items for code in _dummy(item)] + (["False"] if kind.nullable else [])
@@ -358,6 +412,9 @@ class _Program:
                 return MIXED
             if NONE in (a, b) and {a, b} - {NONE} <= set(NUMBERS):
                 return OptT(b if a == NONE else a)
+            if (a in _NP_BASE or b in _NP_BASE) and _NP_BASE.get(a, a) == _NP_BASE.get(b, b):
+                # A Python number and a numpy scalar of the same kind.
+                return _NP_MAYBE[_NP_BASE.get(a, a)]
         elif isinstance(a, OptT) or isinstance(b, OptT):
             if NONE in (a, b):
                 return a if b == NONE else b
@@ -384,6 +441,8 @@ class _Program:
             self.unify(a.cell, b.cell)
             return a
         elif isinstance(a, RngT) and isinstance(b, RngT):
+            return a
+        elif isinstance(a, NdT) and a == b:
             return a
         raise Unsupported(f"one value can be {_describe(a)} or {_describe(b)}")
 
@@ -516,10 +575,12 @@ class _Program:
         if isinstance(kind, OptT):
             raise _NoNative
         if isinstance(kind, str):
+            if _is_np(kind):
+                raise _NoNative
             if item and kind == MIXED:
                 return 9
             return _C_CODES.get(kind, 9)
-        if isinstance(kind, (TupT, ArrT, RngT)):
+        if isinstance(kind, (TupT, ArrT, RngT, NdT)):
             raise _NoNative
         cache = self.__dict__.setdefault("_c_kinds", {})
         if isinstance(kind, ObjT):
@@ -546,8 +607,8 @@ class _Program:
 
     def _c_ok(self, kind, seen):
         if isinstance(kind, str):
-            return True
-        if isinstance(kind, (TupT, ArrT, OptT, RngT)):
+            return kind not in _NP_BASE
+        if isinstance(kind, (TupT, ArrT, OptT, RngT, NdT)):
             return False
         if isinstance(kind, ListT):
             root = _find(kind.cell)
@@ -586,6 +647,8 @@ class _Program:
                 for cls in self.members.get(root, ()):
                     for name, kind in fields.items():
                         if (root, name) in done and not (isinstance(kind, (str, ObjT)) or type(kind) is ListT):
+                            raise _NoNative
+                        if (root, name) in done and _is_np(kind):
                             raise _NoNative
                     written = tuple((name, offsets[name], _C_CODES.get(kind, 20) if isinstance(kind, str) else 20, kind)
                                     for name, kind in fields.items()
@@ -685,10 +748,14 @@ class _Program:
     def extra_runtime(self):
         """Helpers the generated code needs beyond _RUNTIME: the Mersenne Twister
         when a random.Random is used."""
+        extra = ""
+        if getattr(self, "arrays_used", False):
+            from ._nd import IMPORT
+            extra += IMPORT
         if getattr(self, "rng_used", False):
             from ._rng import RUNTIME
-            return RUNTIME
-        return ""
+            extra += RUNTIME
+        return extra
 
     def settle(self):
         """Generate every function's code until the types stop changing."""
@@ -720,10 +787,10 @@ class _Program:
 
         def plain(kind, seen):
             if isinstance(kind, str):
-                return kind not in (FLOAT, MIXED)
+                return kind not in (FLOAT, MIXED, NPF, NPFQ)
             if isinstance(kind, OptT):
                 return False
-            if isinstance(kind, RngT):
+            if isinstance(kind, (RngT, NdT)):
                 return True
             if isinstance(kind, TupT):
                 return all(plain(item, seen) for item in kind.items)
@@ -1096,12 +1163,16 @@ _MACHINE = {"i": "np.int64", "f": "np.float64", "b": "np.bool_"}
 
 def _machine_types(kind):
     """'i', 'f' or 'b' for each machine value that stands for a value of ``kind``."""
-    if kind == FLOAT:
+    if kind in (FLOAT, NPF):
         return ["f"]
-    if kind == BOOL:
+    if kind in (BOOL, NPB):
         return ["b"]
-    if kind == MIXED:
+    if kind in (MIXED, NPFQ):
         return ["f", "b"]
+    if kind == NPIQ:
+        return ["i", "b"]
+    if kind == NPBQ:
+        return ["b", "b"]
     if isinstance(kind, OptT):
         return _machine_types(kind.base) + ["b"]
     if isinstance(kind, TupT):
@@ -1446,6 +1517,8 @@ class _Gen:
         """The codes for a value of ``kind`` stored where ``target`` is expected."""
         if kind == BOTTOM or target == BOTTOM:
             return _dummy(target)
+        if target in (NPFQ, NPIQ, NPBQ) and kind != target:
+            return [codes[0], _np_flag(kind, codes)]
         if target == MIXED and kind != MIXED:
             return list(self.as_mixed(kind, codes))
         if isinstance(target, OptT):
@@ -1517,7 +1590,10 @@ class _Gen:
         return f"float({code})"
 
     def present(self, kind, codes):
-        """A float that may be None, as a float: Python raises TypeError on None."""
+        """A float that may be None, as a float: Python raises TypeError on None.
+        A numpy scalar, as the Python number it equals (see np_binop)."""
+        if _is_np(kind):
+            return _NP_BASE[kind], codes[:1]
         if isinstance(kind, OptT):
             self.fail(f"not {codes[-1]}")
             return kind.base, codes[:-1]
@@ -1536,13 +1612,15 @@ class _Gen:
         return "False"
 
     def numeric(self, kind, node):
-        if kind not in (INT, FLOAT, BOOL, MIXED):
+        if kind not in (INT, FLOAT, BOOL, MIXED, NPF, NPI, NPFQ, NPIQ):
             self.unsupported(f"arithmetic on {_describe(kind)}", node)
 
     def binop(self, op, left, right, node):
         (lk, lc), (rk, rc) = left, right
         if lk == BOTTOM or rk == BOTTOM:
             return BOTTOM, ["0"]
+        if _is_np(lk) or _is_np(rk):
+            return self.np_binop(op, left, right, node)
         (lk, lc), (rk, rc) = self.present(lk, lc), self.present(rk, rc)
         right = rk, rc
         if NONE in (lk, rk):
@@ -1606,6 +1684,8 @@ class _Gen:
         self.unsupported(f"operator {op.__name__} on {_describe(lk)} and {_describe(rk)}", node)
 
     def truth(self, kind, codes, node):
+        if _is_np(kind):
+            return self.truth(_NP_BASE[kind], codes[:1], node)
         if kind == BOOL:
             return codes[0]
         if kind == INT:
@@ -1661,6 +1741,9 @@ class _Gen:
 
     def slot(self, kind, where):
         """Codes that read the value of ``kind`` stored at slot expression ``where``."""
+        if _is_np(kind):
+            base = self.slot(_NP_BASE[kind], where)
+            return base if kind in (NPF, NPI, NPB) else base + [f"(I[{where} + 1] != 0)"]
         if kind == FLOAT:
             return [f"F[{where}]"]
         if kind == MIXED:
@@ -1684,6 +1767,11 @@ class _Gen:
         return [f"I[{where}]"]
 
     def store(self, kind, where, codes):
+        if _is_np(kind):
+            self.store(_NP_BASE[kind], where, codes[:1])
+            if kind in (NPFQ, NPIQ, NPBQ):
+                self.emit(f"I[{where} + 1] = {codes[1]}")
+            return
         if isinstance(kind, TupT):
             # A new block for the tuple's items; the slot holds its handle.
             size = max(1, sum(map(_slots, kind.items)))
@@ -1739,6 +1827,8 @@ class _Gen:
     def index(self, base, position, node):
         """A checked position in a list: a temp holding the item's slot."""
         (bk, bc), (pk, pc) = base, position
+        if pk in (NPI, NPIQ):
+            pk, pc = self.present(pk, pc)
         if pk == BOTTOM:
             # Known in a later pass (the result of a call not typed yet); the types
             # cannot settle until it is.
@@ -1754,6 +1844,8 @@ class _Gen:
         return self.temp(f"I[{bc[0]} + 2] + {at}")
 
     def check_item(self, kind, node):
+        if kind in (NPFQ, NPIQ, NPBQ):
+            self.unsupported(f"a list that holds {_describe(kind)}", node)
         if kind == MIXED or isinstance(kind, OptT):
             self.unsupported("a list that holds both ints and floats, or numbers and None", node)
 
@@ -1779,10 +1871,21 @@ class _Gen:
             return INT, [repr(value)]
         if type(value) is float and math.isfinite(value):
             return FLOAT, [repr(value)]
+        if type(value) is float and value == value and math.copysign(1.0, value) > 0:
+            return FLOAT, ["math.inf"]
+        if type(value) is float and value == value:
+            return FLOAT, ["(-math.inf)"]
+        if type(value) is float and struct.pack("<d", value) == struct.pack("<d", math.nan):
+            return FLOAT, ["math.nan"]
         self.unsupported(f"constant {value!r}", node)
 
     def constant(self, value, node):
         return self.expr_Constant(ast.copy_location(ast.Constant(value=value), node))
+
+    def constant_tuple(self, value, node):
+        items = [self.constant_tuple(item, node) if type(item) is tuple else self.constant(item, node)
+                 for item in value]
+        return TupT(kind for kind, _ in items), [code for _, codes in items for code in codes]
 
     def expr_Name(self, node):
         if node.id in self.info.locals:
@@ -1794,7 +1897,11 @@ class _Gen:
             if type(value) in (int, float, bool) or value is None:
                 self.program.guard("const", self.namespace, node.id, value)
                 return self.constant(value, node)
-            if type(value) is list or (
+            if type(value) is tuple and _constant_tuple(value):
+                # Immutable: its items are constants while the global holds it.
+                self.program.guard("item", self.namespace, node.id, value)
+                return self.constant_tuple(value, node)
+            if type(value) is list or _is_ndarray(value) or (
                     not isinstance(value, (type, FunctionType, pytypes.ModuleType, pytypes.BuiltinFunctionType))
                     and type(value).__module__ != "builtins" and _object_problem(type(value)) is None):
                 # An object or list held by a module global: loaded into its own slot
@@ -1808,11 +1915,11 @@ class _Gen:
 
     def expr_Attribute(self, node):
         if self.is_math(node.value):
-            if node.attr not in MATH_CONSTANTS or node.attr == "inf":
+            if node.attr not in MATH_CONSTANTS + ("nan",):
                 self.unsupported(f"math.{node.attr}", node)
             self.program.guard("item", self.namespace, node.value.id, math)
             self.program.guard("const", math.__dict__, node.attr, getattr(math, node.attr))
-            return FLOAT, [repr(getattr(math, node.attr))]
+            return self.constant(getattr(math, node.attr), node)
         member = self.module_member(node)
         if member is not None:
             return self.module_value(*member, node)
@@ -1820,6 +1927,8 @@ class _Gen:
         if owner is not None:
             return self.class_attribute(owner, node.attr, node)
         kind, codes = self.expr(node.value)
+        if isinstance(kind, NdT):
+            return self.nd_attribute(kind, codes, node.attr, node)
         fields, offset = self.field(kind, node, node.attr)
         if fields is None:
             if kind == NONE:
@@ -1832,6 +1941,9 @@ class _Gen:
 
     def expr_Subscript(self, node):
         kind, codes = self.expr(node.value)
+        if isinstance(kind, NdT):
+            self.program.arrays_used = True
+            return self.nd_read(kind, codes, node.slice, node)
         if isinstance(kind, TupT):
             if kind.nullable:
                 self.fail(f"not {codes[-1]}")
@@ -1874,7 +1986,18 @@ class _Gen:
     def expr_UnaryOp(self, node):
         if isinstance(node.op, ast.Not):
             return BOOL, [f"(not {self.cond(node.operand)})"]
-        kind, codes = self.present(*self.expr(node.operand))
+        operand = self.expr(node.operand)
+        if _is_np(operand[0]) and isinstance(node.op, (ast.USub, ast.UAdd)):
+            if operand[0] in (NPB, NPBQ):
+                self.unsupported(f"{type(node.op).__name__} of {_describe(operand[0])}", node)
+            flag = _np_flag(*operand)
+            kind, codes = self.expr_UnaryOp_plain(node, self.present(*operand))
+            return self.np_result(kind, codes, flag)
+        kind, codes = self.present(*operand)
+        return self.expr_UnaryOp_plain(node, (kind, codes))
+
+    def expr_UnaryOp_plain(self, node, operand):
+        kind, codes = operand
         if kind == NONE:
             self.fail("True")
         if kind in (BOTTOM, NONE):
@@ -1980,6 +2103,14 @@ class _Gen:
         return BOOL, [self.cond(node)]
 
     def expr_Compare(self, node):
+        flags = []
+        if len(node.ops) == 1 and type(node.ops[0]) in _COMPARISONS:
+            left, right = self.expr(node.left), self.expr(node.comparators[0])
+            flags = [_np_flag(*left), _np_flag(*right)]
+            if flags != ["False", "False"]:
+                code = self.compare(type(node.ops[0]), self.present(*left), self.present(*right), node)
+                return self.np_result(BOOL, [code], self.temp(" or ".join(flags)) if "True" not in flags else "True")
+            return BOOL, [self.compare(type(node.ops[0]), left, right, node)]
         left = self.expr(node.left)
         result = None
         for position, (op, comparator) in enumerate(zip(node.ops, node.comparators)):
@@ -1987,6 +2118,8 @@ class _Gen:
                 self.emit(f"if {result}:")
                 self.depth += 1
             right = self.expr(comparator)
+            if len(node.ops) > 1 and (_is_np(left[0]) or _is_np(right[0])):
+                self.unsupported("a chained comparison of numpy scalars", node)
             if len(node.ops) > 1:
                 right = right[0], [self.temp(code) for code in right[1]]
             code = self.compare(type(op), left, right, node)
@@ -2171,7 +2304,7 @@ class _Gen:
         value = vars(definer)[attr]
         if type(value) in (int, float, bool) or value is None:
             return self.constant(value, node)
-        if type(value) is list or (not isinstance(value, (type, FunctionType, pytypes.ModuleType))
+        if type(value) is list or _is_ndarray(value) or (not isinstance(value, (type, FunctionType, pytypes.ModuleType))
                                    and type(value).__module__ != "builtins"
                                    and _object_problem(type(value)) is None):
             return self.program.global_value(vars(definer), attr, value, key=(id(definer), attr))
@@ -2344,7 +2477,7 @@ class _Gen:
         if name not in MATH or getattr(math, name, None) is not MATH[name] or len(node.args) != 1:
             self.unsupported(f"math.{name}", node)
         self.program.guard("item", math.__dict__, name, MATH[name])
-        kind, codes = self.expr(node.args[0])
+        kind, codes = self.present(*self.expr(node.args[0]))
         if kind == BOTTOM:
             return BOTTOM, ["0"]
         self.numeric(kind, node)
@@ -2365,7 +2498,18 @@ class _Gen:
     def builtin(self, name, node):
         if name == "isinstance" and len(node.args) == 2:
             return self.isinstance_test(node)
-        args = [self.present(*self.expr(arg)) for arg in node.args]
+        raw = [self.expr(arg) for arg in node.args]
+        if name == "len" and len(raw) == 1 and isinstance(raw[0][0], NdT):
+            return INT, [self.nd_length(*raw[0], node)]
+        if name in ("abs", "min", "max") and any(_is_np(kind) for kind, _ in raw):
+            if name == "abs" and len(raw) == 1 and raw[0][0] in (NPF, NPI, NPFQ, NPIQ):
+                flag = _np_flag(*raw[0])
+                return self.np_result(*self.builtin_plain(name, [self.present(*raw[0])], node), flag)
+            self.unsupported(f"{name}() of numpy scalars", node)
+        args = [self.present(*item) for item in raw]
+        return self.builtin_plain(name, args, node)
+
+    def builtin_plain(self, name, args, node):
         if any(kind == BOTTOM for kind, _ in args):
             return BOTTOM, ["0"]
         if name == "len" and len(args) == 1 and isinstance(args[0][0], ListT):
@@ -2488,6 +2632,213 @@ class _Gen:
             self.depth -= 1
         return value
 
+    # numpy scalars and arrays
+
+    def np_result(self, kind, codes, flag):
+        """A Python number of ``kind`` made a numpy scalar where ``flag`` holds."""
+        if kind == BOTTOM or flag == "False":
+            return kind, codes
+        if kind not in _NP_DEFINITE:
+            self.unsupported(f"{_describe(kind)} that may be a numpy scalar", None)
+        if flag == "True":
+            return _NP_DEFINITE[kind], codes[:1]
+        return _NP_MAYBE[kind], [codes[0], flag]
+
+    def np_binop(self, op, left, right, node):
+        """Arithmetic with a numpy scalar: the Python result, of numpy type. While
+        results stay exact the values agree; where numpy would warn and go on
+        (division by zero, int overflow) the Python form hands the call back."""
+        for kind, _ in (left, right):
+            if kind in (NPB, NPBQ):
+                self.unsupported(f"arithmetic on {_describe(kind)}", node)
+        flags = [_np_flag(*left), _np_flag(*right)]
+        kind, codes = self.binop(op, self.present(*left), self.present(*right), node)
+        flag = "True" if "True" in flags else self.temp(" or ".join(flags))
+        return self.np_result(kind, codes, flag)
+
+    def nd_field(self, h, kind, part, k=0):
+        """The slot code of an array block's address, a shape, a stride or its root."""
+        offset = {"address": 0, "shape": 1 + k, "stride": 1 + kind.ndim + k, "root": 1 + 2 * kind.ndim}[part]
+        return f"I[{h} + {offset}]" if offset else f"I[{h}]"
+
+    def nd_length(self, kind, codes, node):
+        return self.temp(self.nd_field(codes[0], kind, "shape", 0))
+
+    def nd_attribute(self, kind, codes, attr, node):
+        h = codes[0]
+        if attr == "shape":
+            return TupT([INT] * kind.ndim), [self.temp(self.nd_field(h, kind, "shape", k)) for k in range(kind.ndim)]
+        if attr == "ndim":
+            return INT, [str(kind.ndim)]
+        if attr == "size":
+            return INT, [self.temp(" * ".join(self.nd_field(h, kind, "shape", k) for k in range(kind.ndim)))]
+        self.unsupported(f"attribute '{attr}' of an array", node)
+
+    def nd_indices(self, index, node):
+        """The evaluated integer indices of ``array[index]``."""
+        parts = index.elts if isinstance(index, ast.Tuple) else [index]
+        for part in parts:
+            if isinstance(part, (ast.Slice, ast.Starred)) or (isinstance(part, ast.Constant) and part.value in (None, ...)):
+                self.unsupported("an array index that is not an int", node)
+        return [self.expr(part) for part in parts]
+
+    def nd_locate(self, kind, codes, index, node):
+        """(block, address temp, axes used) for ``array[index]`` with integer
+        indices; ``index`` is an expression or a list of evaluated indices."""
+        parts = index if isinstance(index, list) else self.nd_indices(index, node)
+        if len(parts) > kind.ndim:
+            self.unsupported("more indices than the array has dimensions", node)
+        h = self.temp(codes[0])
+        offsets = []
+        for axis, (part_kind, part_codes) in enumerate(parts):
+            if part_kind in (NPI, NPIQ):
+                part_kind, part_codes = self.present(part_kind, part_codes)
+            if part_kind == BOTTOM:
+                self.program.changed = True
+                part_kind, part_codes = INT, ["0"]
+            if part_kind != INT:
+                # A bool indexes as a mask, a float raises.
+                self.unsupported(f"an array index that is {_describe(part_kind)}", node)
+            size = self.temp(self.nd_field(h, kind, "shape", axis))
+            at = self.temp(part_codes[0])
+            self.emit(f"if {at} < 0:")
+            self.emit(f"    {at} += {size}")
+            self.fail(f"{at} < 0 or {at} >= {size}")
+            offsets.append(f"{at} * {self.nd_field(h, kind, 'stride', axis)}")
+        width = 1 if kind.dtype == "bool" else 8
+        address = self.temp(f"{self.nd_field(h, kind, 'address')} + {width} * ({' + '.join(offsets)})")
+        return h, address, len(parts)
+
+    def nd_read(self, kind, codes, index, node):
+        h, address, used = self.nd_locate(kind, codes, index, node)
+        if used == kind.ndim:
+            if kind.dtype == "float64":
+                return NPF, [self.temp(f"nd_ld_f8({address})")]
+            if kind.dtype == "int64":
+                return NPI, [self.temp(f"nd_ld_i8({address})")]
+            return NPB, [self.temp(f"nd_ld_b1({address}) != 0")]
+        # A view of the remaining axes, on the same memory.
+        rest = NdT(kind.dtype, kind.ndim - used, kind.writable)
+        view = self.temp(f"alloc(I, top, st, {2 + 2 * rest.ndim})")
+        self.check()
+        self.emit(f"I[{view}] = {address}")
+        for k in range(rest.ndim):
+            self.emit(f"{self.nd_field(view, rest, 'shape', k)} = {self.nd_field(h, kind, 'shape', used + k)}")
+            self.emit(f"{self.nd_field(view, rest, 'stride', k)} = {self.nd_field(h, kind, 'stride', used + k)}")
+        self.emit(f"{self.nd_field(view, rest, 'root')} = {self.nd_field(h, kind, 'root')}")
+        return rest, [view]
+
+    def nd_write(self, kind, address, value, node):
+        """Store ``value`` at ``address`` as numpy converts it to the array's dtype."""
+        value_kind, value_codes = self.present(*value)
+        if value_kind == BOTTOM:
+            return
+        if not kind.writable:
+            # Python raises ValueError: the array is read-only.
+            self.fail("True")
+            return
+        if value_kind not in (INT, FLOAT, BOOL, MIXED):
+            self.unsupported(f"storing {_describe(value_kind)} in an array", node)
+        if kind.dtype == "float64":
+            self.emit(f"nd_st_f8({address}, {self.as_float(value_kind, value_codes)})")
+        elif kind.dtype == "int64":
+            if value_kind in (INT, BOOL):
+                self.emit(f"nd_st_i8({address}, {self.as_int(value_kind, value_codes)})")
+            else:
+                number = self.temp(value_codes[0])
+                # numpy raises for NaN and for floats outside 64 bits, else truncates.
+                self.fail(f"not ({number} > -9.2e18 and {number} < 9.2e18)")
+                self.emit(f"nd_st_i8({address}, np.int64({number}))")
+        else:
+            self.emit(f"nd_st_b1({address}, np.uint8(1 if {self.truth(value_kind, value_codes, node)} else 0))")
+
+    def nd_store(self, base, index, value, node):
+        kind, codes = base
+        h, address, used = self.nd_locate(kind, codes, index, node)
+        if used != kind.ndim:
+            self.unsupported("assigning to part of an array", node)
+        self.nd_write(kind, address, value, node)
+
+    def nd_augment(self, base, index, op, operand, node):
+        kind, codes = base
+        h, address, used = self.nd_locate(kind, codes, index, node)
+        if used != kind.ndim:
+            self.unsupported("an in-place operator on part of an array", node)
+        loads = {"float64": (NPF, "nd_ld_f8({})"), "int64": (NPI, "nd_ld_i8({})"), "bool": (NPB, "nd_ld_b1({}) != 0")}
+        current_kind, load = loads[kind.dtype]
+        current = current_kind, [self.temp(load.format(address))]
+        self.nd_write(kind, address, self.binop(op, current, self.expr(operand), node), node)
+
+    def nd_loop(self, node, kind, codes):
+        """``for x in array``: its items (rows of a 2-d array), over its length at the start."""
+        held = self.temp(codes[0])
+        count, position = self.temp(self.nd_field(held, kind, "shape", 0)), self.temp("0")
+        self.emit("while True:")
+        self.depth += 1
+        self.emit(f"if {position} >= {count}:")
+        self.emit("    break")
+        item = self.nd_read(kind, [held], [(INT, [position])], node)
+        self.emit(f"{position} += 1")
+        self.bind(node.target, item, node)
+        self.body(node.body)
+        self.depth -= 1
+
+    def np_call(self, target, node):
+        """A numpy function on scalars, or None if ``target`` is none of them."""
+        import numpy as np
+
+        table = {np.float64: "float64", np.int64: "int64", np.sqrt: "sqrt", np.abs: "abs", np.fabs: "fabs",
+                 np.floor: "floor", np.ceil: "ceil", np.trunc: "trunc", np.isnan: "isnan", np.isinf: "isinf",
+                 np.isfinite: "isfinite", np.minimum: "minimum", np.maximum: "maximum"}
+        try:
+            name = table.get(target)
+        except TypeError:
+            return None
+        if name is None:
+            return None
+        if node.keywords:
+            self.unsupported(f"numpy.{name} with keyword arguments", node)
+        args = [self.present(*self.expr(arg)) for arg in node.args]
+        if any(kind == BOTTOM for kind, _ in args):
+            return BOTTOM, ["0"]
+        wanted = 2 if name in ("minimum", "maximum") else 1
+        if len(args) != wanted or any(kind not in (INT, FLOAT, BOOL) for kind, _ in args):
+            self.unsupported(f"numpy.{name} of {', '.join(_describe(kind) for kind, _ in args)}", node)
+        (kind, codes) = args[0]
+        if name == "int64":
+            if kind in (INT, BOOL):
+                return NPI, [self.as_int(kind, codes)]
+            number = self.temp(codes[0])
+            self.fail(f"not ({number} > -9.2e18 and {number} < 9.2e18)")
+            return NPI, [self.temp(f"np.int64({number})")]
+        if name in ("minimum", "maximum"):
+            (other_kind, other_codes) = args[1]
+            sign = "<=" if name == "minimum" else ">="
+            if {kind, other_kind} <= {INT, BOOL}:
+                a, b = self.temp(self.as_int(kind, codes)), self.temp(self.as_int(other_kind, other_codes))
+                return NPI, [self.temp(f"{a} if {a} {sign} {b} else {b}")]
+            a = self.temp(self.as_float(kind, codes))
+            b = self.temp(self.as_float(other_kind, other_codes))
+            # numpy keeps a NaN from either side, and the first of equal values.
+            return NPF, [self.temp(f"{a} if ({a} {sign} {b} or {a} != {a}) else {b}")]
+        if name == "abs" and kind in (INT, BOOL):
+            number = self.temp(self.as_int(kind, codes))
+            # numpy wraps abs of the smallest int; Python does not.
+            self.fail(f"{number} == -{number} and {number} != 0")
+            return NPI, [f"abs({number})"]
+        number = self.temp(self.as_float(kind, codes))
+        if name == "float64":
+            return NPF, [number]
+        if name in ("isnan", "isinf", "isfinite"):
+            return NPB, [self.temp(f"math.{name}({number})")]
+        if name == "sqrt":
+            # numpy warns and gives NaN below zero.
+            self.fail(f"{number} < 0.0")
+            return NPF, [self.temp(f"math.sqrt({number})")]
+        if name in ("abs", "fabs"):
+            return NPF, [self.temp(f"math.fabs({number})")]
+        return NPF, [self.temp(f"np.{name}({number})")]
+
     # Module globals: modules, their functions and constants, and random.Random
 
     def module_member(self, node):
@@ -2522,7 +2873,7 @@ class _Gen:
         if type(value) in (int, float, bool) or value is None:
             self.program.guard("const", space, node.attr, value)
             return self.constant(value, node)
-        if type(value) is list or type(value) is random.Random or (
+        if type(value) is list or type(value) is random.Random or _is_ndarray(value) or (
                 not isinstance(value, (type, FunctionType, pytypes.ModuleType, pytypes.BuiltinFunctionType))
                 and type(value).__module__ != "builtins" and _object_problem(type(value)) is None):
             return self.program.global_value(space, node.attr, value)
@@ -2537,6 +2888,11 @@ class _Gen:
             return self.math_call(known, node)
         if known in _MATH_EXTRA and target is _MATH_EXTRA[known]:
             return self.math_extra(known, node)
+        if type(target).__module__ == "numpy" or getattr(target, "__module__", None) == "numpy":
+            found = self.np_call(target, node)
+            if found is not None:
+                return found
+            self.unsupported(f"numpy function '{label}'", node)
         if isinstance(target, type):
             return self.construct(target, node)
         if isinstance(target, FunctionType):
@@ -2913,6 +3269,8 @@ class _Gen:
             bounds = []
             for arg in iterable.args:
                 kind, codes = self.expr(arg)
+                if kind in (NPI, NPIQ):
+                    kind, codes = self.present(kind, codes)
                 if kind not in (INT, BOOL, BOTTOM):
                     self.unsupported(f"range() of {_describe(kind)}", node)
                 bounds.append(self.temp(self.as_int(kind, codes) if kind != BOTTOM else "0"))
@@ -2929,6 +3287,9 @@ class _Gen:
             self.depth -= 1
             return
         kind, codes = self.expr(iterable)
+        if isinstance(kind, NdT):
+            self.program.arrays_used = True
+            return self.nd_loop(node, kind, codes)
         if kind == BOTTOM:
             kind = ListT()
         if not isinstance(kind, ListT):
@@ -2977,6 +3338,10 @@ class _Gen:
         elif isinstance(target, ast.Subscript):
             base = self.expr(target.value)
             if base[0] == BOTTOM:
+                return
+            if isinstance(base[0], NdT):
+                self.program.arrays_used = True
+                self.nd_store(base, target.slice, value, node)
                 return
             if not isinstance(base[0], ListT) or isinstance(target.slice, ast.Slice):
                 self.unsupported("this item assignment", node)
@@ -3043,6 +3408,10 @@ class _Gen:
             base = self.expr(target.value)
             if base[0] == BOTTOM:
                 self.expr(node.value)
+                return
+            if isinstance(base[0], NdT):
+                self.program.arrays_used = True
+                self.nd_augment(base, target.slice, op, node.value, node)
                 return
             if not isinstance(base[0], ListT):
                 self.unsupported("this in-place operator", node)
@@ -3152,6 +3521,16 @@ class _Loader:
                 raise _Mismatch
             self.float_at.append(where)
             self.float_values.append(value)
+        elif _is_np(kind):
+            number, flag = self.np_number(kind, value)
+            if _NP_BASE[kind] == FLOAT:
+                self.float_at.append(where)
+            else:
+                self.int_at.append(where)
+            self.float_values.append(number) if _NP_BASE[kind] == FLOAT else self.int_values.append(number)
+            if kind in (NPFQ, NPIQ, NPBQ):
+                self.int_at.append(where + 1)
+                self.int_values.append(int(flag))
 
         elif kind == MIXED:
             if type(value) is float:
@@ -3189,6 +3568,10 @@ class _Loader:
             return self.tuple(kind, value)
         if type(kind) is RngT:
             return self.generator(value)
+        if type(kind) is NdT:
+            return self.ndarray(kind, value)
+        if _is_np(kind):
+            return self.np_number(kind, value)[0]
         if self.native and type(kind) in (ObjT, ListT) and self.program.c_ok(kind):
             try:
                 handle, self.top = _native.load(self.program.c_kind(kind), value, self.F, self.I, self.top,
@@ -3256,6 +3639,38 @@ class _Loader:
             self.put(item, block + at, part)
             at += _slots(item)
         return block
+
+    def np_number(self, kind, value):
+        """(Python number, is numpy) for a value of numpy scalar kind ``kind``."""
+        base = _NP_BASE[kind]
+        python = {FLOAT: float, INT: int, BOOL: bool}[base]
+        numpy_name = {FLOAT: "float64", INT: "int64", BOOL: "bool"}[base]
+        is_np = type(value).__module__ == "numpy" and type(value).__name__ == numpy_name
+        if not (is_np or (kind in (NPFQ, NPIQ, NPBQ) and type(value) is python)):
+            raise _Mismatch
+        if base == INT and not is_np and not INT_MIN <= value <= INT_MAX:
+            raise _Mismatch
+        return python(value), is_np
+
+    def ndarray(self, kind, value):
+        """An array: a block with its address, shape and strides (recompyler._nd)."""
+        known = self.handles.get(id(value))
+        if known is not None:
+            return known
+        if (not _is_ndarray(value) or value.dtype.name != kind.dtype or value.ndim != kind.ndim
+                or bool(value.flags.writeable) != kind.writable or not value.dtype.isnative):
+            raise _Mismatch
+        size = value.itemsize
+        if any(stride % size for stride in value.strides):
+            raise _Mismatch
+        handle = self.handles[id(value)] = self.top
+        self.top += 2 + 2 * kind.ndim
+        self.__dict__.setdefault("arrays", []).append((value, handle))
+        import numpy as np
+
+        self.blocks.append((handle, np.array([value.__array_interface__["data"][0], *value.shape,
+                                              *(stride // size for stride in value.strides), handle], dtype=np.int64)))
+        return handle
 
     def generator(self, value):
         """A random.Random: a block with a copy of its state (recompyler._rng)."""
@@ -3337,6 +3752,9 @@ class _Loader:
             return [value]
         if kind == BOTTOM or isinstance(kind, TupT):
             raise _Mismatch
+        if _is_np(kind):
+            number, flag = self.np_number(kind, value)
+            return [number, flag] if kind in (NPFQ, NPIQ, NPBQ) else [number]
         return [self.scalar(kind, value)]
 
 
@@ -3348,8 +3766,12 @@ class _Unloader:
         self.made = {handle: value for value, handle, _ in loader.objects}
         self.made.update({handle: value for value, handle, _ in loader.lists})
         self.made.update({handle: value for value, handle in getattr(loader, "rngs", ())})
+        self.made.update({handle: value for value, handle in getattr(loader, "arrays", ())})
 
     def value(self, kind, where):
+        if _is_np(kind):
+            number = self.value(_NP_BASE[kind], where)
+            return _np_scalar(kind, number, kind in (NPF, NPI, NPB) or self.I.item(where + 1))
         if kind == FLOAT:
             return self.F.item(where)
         if isinstance(kind, OptT):
@@ -3379,6 +3801,8 @@ class _Unloader:
         known = self.made.get(handle)
         if known is not None:
             return known
+        if isinstance(kind, NdT):
+            return self.view(kind, handle)
         if isinstance(kind, ObjT):
             program = self.program
             root = program.family(kind.cls)
@@ -3396,6 +3820,20 @@ class _Unloader:
         made.extend(self.items(kind, handle))
         return made
 
+    def view(self, kind, handle):
+        """A view made in the region (``grid[i]``), as a view of the array it is of."""
+        import numpy as np
+
+        root = self.made[self.I.item(handle + 1 + 2 * kind.ndim)]
+        size = root.itemsize
+        shape = tuple(self.I.item(handle + 1 + k) for k in range(kind.ndim))
+        strides = tuple(size * self.I.item(handle + 1 + kind.ndim + k) for k in range(kind.ndim))
+        offset = self.I.item(handle) - root.__array_interface__["data"][0]
+        made = np.ndarray(shape, root.dtype, buffer=root, offset=offset, strides=strides)
+        made.flags.writeable = root.flags.writeable
+        self.made[handle] = made
+        return made
+
     def items(self, kind, handle):
         count, data = self.I.item(handle), self.I.item(handle + 2)
         elem = kind.elem
@@ -3408,6 +3846,9 @@ class _Unloader:
     def result(self, kind, codes):
         if kind in (NONE, BOTTOM):
             return None
+        if _is_np(kind):
+            number = self.result(_NP_BASE[kind], codes[:1])
+            return _np_scalar(kind, number, kind in (NPF, NPI, NPB) or bool(codes[1]))
         if kind == FLOAT:
             return float(codes[0])
         if kind == MIXED:
@@ -3466,6 +3907,22 @@ class _Unloader:
                 value[:] = new
 
 
+def _constant_tuple(value, depth=0):
+    """True for a short tuple of numbers, None and such tuples."""
+    return depth < 4 and len(value) <= 64 and all(
+        type(item) in (int, float, bool) or item is None or (type(item) is tuple and _constant_tuple(item, depth + 1))
+        for item in value)
+
+
+def _np_scalar(kind, number, is_np):
+    """``number`` as the numpy scalar it stands for, if ``is_np``."""
+    if not is_np:
+        return number
+    import numpy as np
+
+    return {FLOAT: np.float64, INT: np.int64, BOOL: np.bool_}[_NP_BASE[kind]](number)
+
+
 def _unchanged(old, new):
     """True if replacing ``old`` by ``new`` could not be noticed: equal numbers of one
     type with the same bits."""
@@ -3498,6 +3955,16 @@ def _seed(program, value, seen):
         return made
     if kind is tuple:
         return TupT(_seed(program, item, seen) for item in value)
+    if _is_ndarray(value):
+        dtype = value.dtype
+        if dtype.name not in ("float64", "int64", "bool") or not dtype.isnative or value.ndim < 1:
+            raise Unsupported(f"an array of dtype {dtype.name} and {value.ndim} dimensions")
+        return NdT(dtype.name, value.ndim, bool(value.flags.writeable))
+    if kind.__module__ == "numpy":
+        found = {"float64": NPF, "int64": NPI, "bool": NPB}.get(kind.__name__)
+        if found is None:
+            raise Unsupported(f"an argument of type numpy.{kind.__name__}")
+        return found
     if kind is random.Random:
         from . import _rng
 

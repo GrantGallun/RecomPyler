@@ -94,6 +94,10 @@ def snapshot(value, budget=None):
         return copied
     if kind is tuple:
         return tuple(snapshot(item, budget) for item in value)
+    if kind.__module__ == "numpy":
+        copied = _numpy_copy(value, kind, budget)
+        if copied is not None:
+            return copied
     if kind is random.Random:
         # A generator: its state, which compiled code advances as Python would.
         copied = budget[1][id(value)] = random.Random()
@@ -116,6 +120,26 @@ def snapshot(value, budget=None):
             raise ValueError("cannot copy this object") from None
         return copied
     raise ValueError("unsupported value")
+
+
+_NP_SCALARS = ("float64", "int64", "bool", "float32", "int32", "int16", "int8", "uint8", "uint16", "uint32",
+               "uint64")
+
+
+def _numpy_copy(value, kind, budget):
+    """A copy of a numpy array (dtype, shape and read-only flag kept) or scalar;
+    None for other numpy values."""
+    if kind.__name__ in _NP_SCALARS:
+        # Scalars are immutable.
+        return value
+    if kind.__name__ != "ndarray" or value.dtype.hasobject:
+        return None
+    budget[0] -= value.size // 256
+    if budget[0] < 0:
+        raise ValueError("too large to capture")
+    copied = budget[1][id(value)] = value.copy()
+    copied.flags.writeable = value.flags.writeable
+    return copied
 
 
 def _holds_object(value):
@@ -280,12 +304,18 @@ def test_region(function, inputs, calls, extra=(), cumulative_s=None):
 
 def _global_state(value):
     """A copy of what a region may change in an object or list held by a global."""
+    if type(value).__name__ == "ndarray" and type(value).__module__ == "numpy":
+        return value.copy()
     if isinstance(value, random.Random):
         return value.getstate(), copy.deepcopy(vars(value))
     return copy.deepcopy(value if type(value) is list else vars(value))
 
 
 def _restore_global(value, state):
+    if type(value).__name__ == "ndarray" and type(value).__module__ == "numpy":
+        if value.flags.writeable:
+            value[...] = state
+        return
     if type(value) is list:
         value[:] = state
         return

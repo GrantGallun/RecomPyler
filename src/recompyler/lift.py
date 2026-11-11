@@ -165,6 +165,9 @@ def _same(a, b, seen):
         return len(a) == len(b) and all(_same(x, y, seen) for x, y in zip(a, b))
     if type(a) is array.array:
         return a.typecode == b.typecode and a.tobytes() == b.tobytes()
+    if type(a).__module__ == "numpy" and hasattr(a, "dtype"):
+        # A numpy array or scalar: the same dtype, shape and bytes.
+        return a.dtype == b.dtype and a.shape == b.shape and a.tobytes() == b.tobytes()
     if isinstance(a, random.Random):
         # A generator is its state, which no attribute shows.
         if a.getstate() != b.getstate():
