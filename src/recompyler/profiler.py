@@ -405,7 +405,12 @@ def test_region(function, inputs, calls, extra=(), cumulative_s=None):
         return {"status": "skipped", "reason": f"as a region: {exc}"}
     saved = []
     if inputs:
-        program = region.program_for(tuple(fresh_copy(inputs[0][0])))
+        arguments = tuple(fresh_copy(inputs[0][0]))
+        if function.__code__.co_flags & _GENERATORS:
+            # Discovery uses the same collecting-list parameter as attempt(),
+            # even before any generator code is executed.
+            arguments += ([],)
+        program = region.program_for(arguments)
         for namespace, name, _ in getattr(program, "global_objects", ()):
             value = namespace.get(name)
             try:

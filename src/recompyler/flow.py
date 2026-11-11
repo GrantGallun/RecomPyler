@@ -57,7 +57,14 @@ def function_locals(node):
             declared.update(item.names)
         elif isinstance(item, ast.Name) and isinstance(item.ctx, (ast.Store, ast.Del)):
             names.add(item.id)
-        elif isinstance(item, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+        elif isinstance(item, ast.ClassDef):
+            names.add(item.name)
+            # Only the class header runs in the enclosing scope. The class body
+            # and type parameters have their own bindings.
+            for part in item.decorator_list + item.bases + [keyword.value for keyword in item.keywords]:
+                walk(part)
+            return
+        elif isinstance(item, (ast.FunctionDef, ast.AsyncFunctionDef)):
             names.add(item.name)
             for part in item.decorator_list + _defaults(item):
                 walk(part)
