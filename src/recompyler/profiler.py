@@ -10,6 +10,7 @@ import runpy
 import statistics
 import sys
 from time import perf_counter
+from types import GetSetDescriptorType
 import weakref
 
 from .lift import Unsupported, _record_fields, _record_problem, lift, same
@@ -179,7 +180,8 @@ def fresh_copy(value):
 
 # Defining any of these changes what pickling an object does.
 _PICKLE_HOOKS = ("__reduce__", "__reduce_ex__", "__getstate__", "__setstate__", "__getnewargs__",
-                 "__getnewargs_ex__", "__copy__", "__deepcopy__")
+                 "__getnewargs_ex__", "__copy__", "__deepcopy__", "__new__",
+                 "__getattribute__", "__getattr__", "__slots__")
 
 
 class _Copies:
@@ -194,6 +196,8 @@ class _Copies:
         import pickle
 
         self.blob, self.classes = None, []
+        if not _plain_pickle_graph(arguments):
+            return
         classes = self.classes
 
         class Pickler(pickle.Pickler):
@@ -237,6 +241,47 @@ def _plain_pickle(cls):
     for klass in cls.__mro__[:-1]:
         if klass.__module__ == "builtins" or any(hook in vars(klass) for hook in _PICKLE_HOOKS):
             return False
+    return True
+
+
+def _plain_pickle_graph(value):
+    """Check the complete graph before pickle can invoke any user copy hooks.
+
+    Unknown types and slot-only objects use snapshot instead. Repeated references
+    are visited once so ordinary cyclic object graphs still take the fast path.
+    """
+    pending, seen = [value], set()
+    while pending:
+        item = pending.pop()
+        kind = type(item)
+        if kind in (bool, int, float, str, type(None), bytes, array.array):
+            continue
+        if id(item) in seen:
+            continue
+        seen.add(id(item))
+        if kind in (tuple, list):
+            pending.extend(item)
+        elif kind is dict:
+            # Rebuilding keys must not invoke user-defined hashing either.
+            if not all(_plain_value(key) for key in item):
+                return False
+            pending.extend(item.values())
+        elif kind in (set, frozenset):
+            if not all(_plain_value(part) for part in item):
+                return False
+        else:
+            if not _plain_pickle(kind):
+                return False
+            # Only the ordinary instance dictionary is inspected. A custom
+            # descriptor named __dict__ must not execute during this preflight.
+            descriptor = next((vars(cls)["__dict__"] for cls in kind.__mro__
+                               if "__dict__" in vars(cls)), None)
+            if not isinstance(descriptor, GetSetDescriptorType):
+                return False
+            fields = object.__getattribute__(item, "__dict__")
+            if type(fields) is not dict:
+                return False
+            pending.extend(fields.values())
     return True
 
 
