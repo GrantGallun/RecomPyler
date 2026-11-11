@@ -152,6 +152,10 @@ def same(a, b):
         return a.typecode == b.typecode and a.tobytes() == b.tobytes()
     if type(a).__module__ != "builtins":
         fields_a, fields_b = _object_fields(a), _object_fields(b)
+        if fields_a is None or fields_b is None:
+            # Objects whose attributes the lifter cannot list (a base class's
+            # __init__ sets some): compare what they hold.
+            fields_a, fields_b = getattr(a, "__dict__", None), getattr(b, "__dict__", None)
         if fields_a is not None and fields_b is not None:
             return fields_a.keys() == fields_b.keys() and all(same(fields_a[k], fields_b[k]) for k in fields_a)
     return a == b

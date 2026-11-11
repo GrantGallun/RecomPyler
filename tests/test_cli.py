@@ -276,7 +276,7 @@ class CliTests(unittest.TestCase):
             plan.write_text(json.dumps(report))
             forced = cli("run", "--force", "--plan", plan, script, cwd=root)
             self.assertEqual((forced.returncode, forced.stdout), (0, plain.stdout), forced.stderr)
-            self.assertIn("build: compiled as one region, 40 compiled calls, 0 handed back", forced.stderr)
+            self.assertRegex(forced.stderr, r"build: compiled as one region( ahead of time)?, 40 compiled calls, 0 handed back")
 
     @unittest.skipUnless(importlib.util.find_spec("numba"), "optional compiler unavailable")
     def test_profile_checks_functions_that_change_their_arguments(self):

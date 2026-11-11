@@ -51,6 +51,9 @@ class _Mark(ast.NodeTransformer):
             node.decorator_list = [ast.copy_location(ast.Name(id=USE, ctx=ast.Load()), node)]
         return node
 
+    # A coroutine function is swapped in the same way; its stand-in returns a coroutine.
+    visit_AsyncFunctionDef = visit_FunctionDef
+
 
 def run_script(script, script_args, plan, force=False):
     """Run ``script`` as ``__main__`` with recommended functions compiled.
@@ -63,6 +66,9 @@ def run_script(script, script_args, plan, force=False):
     section = json.loads(Path(plan).read_text(encoding="utf-8")).get("plan", {}).get("aot")
     built = {(item["function"], item["line"]): item for item in section["functions"]} if section else {}
     regions = regional(plan)
+    region_section = json.loads(Path(plan).read_text(encoding="utf-8")).get("plan", {}).get("aot_regions")
+    region_exports = {(item["function"], item["line"]): item["exports"]
+                      for item in region_section["functions"]} if region_section else {}
     extension = {}
     with tokenize.open(script) as handle:
         source = handle.read()
@@ -94,7 +100,17 @@ def run_script(script, script_args, plan, force=False):
             if state["region"]:
                 from .heap import lift_region
 
-                state["lifted"] = lift_region(fn)
+                exports, built_ahead = region_exports.get(key), {}
+                if exports:
+                    from .aot import load
+
+                    if "regions" not in extension:
+                        extension["regions"] = load(region_section)
+                    if extension["regions"] is not None:
+                        built_ahead = {digest: getattr(extension["regions"], name)
+                                       for digest, name in exports.items()}
+                state["lifted"] = lift_region(fn, built_ahead)
+                state["ahead_of_time"] = bool(built_ahead)
                 return
             from .lift import lift
 
@@ -142,8 +158,8 @@ def run_script(script, script_args, plan, force=False):
 def print_run(report):
     print(f"\nRecomPyler run — {report['script']}", file=sys.stderr)
     for row in report["functions"]:
-        how = ("compiled ahead of time" if row.get("ahead_of_time")
-               else "compiled as one region" if row.get("region") else "compiled")
+        how = ("compiled as one region" if row.get("region") else "compiled") + (
+            " ahead of time" if row.get("ahead_of_time") else "")
         state = how if row["lifted"] else "ran in Python"
         print(f"  {row['function']}: {state}, {row['compiled_calls']:,} compiled calls, "
               f"{row['fallback_calls']:,} handed back to Python", file=sys.stderr)

@@ -6,7 +6,8 @@
  * program as small integers and lists (see heap._Program.c_kind):
  *
  *   0 float, 1 int-or-float ("mixed"), 2 int, 3 bool, 4 None, 9 anything else (no fit)
- *   [10, cls, nullable, [size, names, offsets, kinds]]   an object of class cls
+ *   [10, {cls: [size, names, offsets, kinds, tag]}, nullable]   an object of one of
+ *                                                        the classes (tag -1: none)
  *   [11, item kind, ListT]                               a list
  *
  * A value that does not fit raises Mismatch, and the call is handed back to Python;
@@ -104,16 +105,18 @@ static int remember(State *s, PyObject *key, PyObject *value, long long handle, 
 }
 
 static int load_instance(State *s, PyObject *kind, PyObject *value, long long *out) {
-    PyObject *cls = PyList_GET_ITEM(kind, 1), *plan = PyList_GET_ITEM(kind, 3), *key;
+    PyObject *cls = (PyObject *)Py_TYPE(value), *key;
     int found = known(s, value, &key, out);
     if (found != 0) {
         Py_XDECREF(key);
         return found < 0 ? -1 : 0;
     }
-    if ((PyObject *)Py_TYPE(value) != cls) {
+    PyObject *plan = PyDict_GetItemWithError(PyList_GET_ITEM(kind, 1), cls);
+    if (plan == NULL) {
         Py_DECREF(key);
-        return mismatch();
+        return PyErr_Occurred() ? -1 : mismatch();
     }
+    long long tag = PyLong_AsLongLong(PyList_GET_ITEM(plan, 4));
     Py_ssize_t size = PyLong_AsSsize_t(PyList_GET_ITEM(plan, 0));
     PyObject *names = PyList_GET_ITEM(plan, 1), *offsets = PyList_GET_ITEM(plan, 2), *kinds = PyList_GET_ITEM(plan, 3);
     Py_ssize_t count = PyTuple_GET_SIZE(names);
@@ -133,6 +136,8 @@ static int load_instance(State *s, PyObject *kind, PyObject *value, long long *o
         return -1;
     }
     s->top += size;
+    if (tag >= 0)
+        s->I[handle] = tag;
     int failed = remember(s, key, value, handle, cls, s->objects) < 0;
     Py_DECREF(key);
     for (Py_ssize_t i = 0; !failed && i < count; i++) {

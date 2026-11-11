@@ -239,6 +239,97 @@ def chained(a, b, c):
     return a < b <= c, (a if a > b else b)
 
 
+
+async def afib(n):
+    if n <= 1:
+        return n
+    return await afib(n - 1) + await afib(n - 2)
+
+
+def drive(coroutine):
+    try:
+        while True:
+            coroutine.send(None)
+    except StopIteration as stop:
+        return stop.value
+
+
+class Shape:
+    def __init__(self, size):
+        self.size = size
+
+    def area(self):
+        return self.size * self.size
+
+    def describe(self):
+        return self.area() + 0.5
+
+
+class Circle(Shape):
+    def __init__(self, size):
+        Shape.__init__(self, size)
+        self.turns = 1
+
+    def area(self):
+        return 3.0 * self.size * self.size
+
+
+class Square(Shape):
+    def __init__(self, size):
+        Shape.__init__(self, size)
+        self.corners = 4
+
+
+class Tally:
+    def __init__(self):
+        self.count = 0
+        self.last = None
+
+
+TALLY = Tally()
+VERBOSE = False
+FOUR = range(4)
+
+
+def shapes_total(shapes):
+    total = 0.0
+    for shape in shapes:
+        total += shape.describe()
+        if isinstance(shape, Circle):
+            TALLY.count += 1
+            TALLY.last = shape
+        if VERBOSE:
+            print("shape", shape)
+    return total
+
+
+def corners(shapes):
+    found = 0
+    for shape in shapes:
+        assert isinstance(shape, Square)
+        found += shape.corners
+    return found
+
+
+def make_shapes(n):
+    out = []
+    for i in range(n):
+        if i % 3 == 0:
+            out.append(Circle(i * 0.5))
+        elif i % 3 == 1:
+            out.append(Square(i * 0.5))
+        else:
+            out.append(Shape(i * 0.5))
+    return out
+
+
+def mixing(n):
+    acc = 0
+    for i in FOUR:
+        acc = (acc ^ (n * 31 + i)) & 0xffff | i
+    return acc, (n & 1) == 1
+
+
 @unittest.skipUnless(numba, "numba is not installed")
 class RegionTests(unittest.TestCase):
     """Whole regions compiled over a heap of object handles."""
@@ -399,11 +490,120 @@ class RegionTests(unittest.TestCase):
             self.assertEqual(first[:4], second[:4])
             self.assertEqual(second[2:5], ["0", "True", "0"])
 
-    def test_functions_that_call_each_other_compile_without_the_cache(self):
-        # Numba's disk cache crashes when it reloads functions that call each other.
+    def test_recursion_reloads_from_the_disk_cache(self):
+        # Numba's disk cache crashes when it reloads functions that call each other,
+        # or a recursive function compiled for more than one set of types (as literal
+        # arguments cause). Groups that call each other are merged into one function,
+        # and recursive calls pass typed values; a second process must load it all.
         region = lift_region(count_even)
         self.assertEqual(region(10), 5)
-        self.assertFalse(region.latest.cached)
+        self.assertTrue(region.latest.cached)
+        self.assertEqual(len([name for name in vars(region.latest.module) if name.startswith("s0_")]), 1)
+        with tempfile.TemporaryDirectory() as tmp:
+            folder = Path(tmp)
+            (folder / "calls.py").write_text(
+                "def is_even(n, flag):\n    if n == 0:\n        return True\n    return is_odd(n - 1, 0)\n\n"
+                "def is_odd(n, flag):\n    if n == 0:\n        return False\n    return is_even(n - 1, 1)\n\n"
+                "def depth(n, step):\n    if n <= 0:\n        return 0.5\n    return depth(n - 1, 2) + step\n\n"
+                "def both(n):\n    total = 0.0\n    for i in range(n):\n        if is_even(i, 0):\n"
+                "            total += depth(i, 1)\n    return total\n", encoding="utf-8")
+            code = ("import sys; sys.path[:0] = [sys.argv[1], sys.argv[2]]; import calls; "
+                    "from recompyler.heap import lift_region; region = lift_region(calls.both); "
+                    "print(region(40), region.fallback_calls, region.latest.cached, "
+                    "len(region.latest.run.stats.cache_misses))")
+            env = dict(os.environ, RECOMPYLER_CACHE=str(folder / "cache"), PYTHONWARNINGS="ignore")
+            src = str(Path(__file__).resolve().parents[1] / "src")
+            runs = [subprocess.run([sys.executable, "-c", code, tmp, src], capture_output=True, text=True, env=env,
+                                   timeout=300) for _ in range(2)]
+            for run in runs:
+                self.assertEqual(run.returncode, 0, run.stderr[-2000:])
+            first, second = (run.stdout.split() for run in runs)
+            self.assertEqual(first[0], second[0])
+            self.assertEqual(second[1:4], ["0", "True", "0"])
+
+    def test_regions_built_ahead_of_time_run_without_numba(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            folder = Path(tmp)
+            (folder / "trees.py").write_text(
+                "class Node:\n    def __init__(self, key):\n        self.key = key\n        self.left = None\n"
+                "        self.right = None\n\n"
+                "    def insert(self, key):\n        if key < self.key:\n            if self.left is None:\n"
+                "                self.left = Node(key)\n            else:\n                self.left.insert(key)\n"
+                "        elif self.right is None:\n            self.right = Node(key)\n        else:\n"
+                "            self.right.insert(key)\n\n"
+                "def grow(root, keys):\n    for key in keys:\n        root.insert(key)\n    return root.key\n", encoding="utf-8")
+            src = str(Path(__file__).resolve().parents[1] / "src")
+            env = dict(os.environ, RECOMPYLER_CACHE=str(folder / "cache"), PYTHONWARNINGS="ignore")
+            build = ("import sys, json; sys.path[:0] = [sys.argv[1], sys.argv[2]]; import trees; "
+                     "from recompyler.heap import lift_region, build_regions; region = lift_region(trees.grow); "
+                     "region(trees.Node(5.0), [1.0, 7.5, 3.0]); "
+                     "print(json.dumps(build_regions([(('grow', 1), trees.grow, region)], sys.argv[1])))")
+            use = ("import sys, json; sys.path[:0] = [sys.argv[1], sys.argv[2]]; import trees; "
+                   "from recompyler.heap import lift_region; from recompyler.aot import load; "
+                   "section = json.loads(sys.argv[3]); module = load(section); "
+                   "built = {d: getattr(module, e) for d, e in section['functions'][0]['exports'].items()}; "
+                   "region = lift_region(trees.grow, built); root = trees.Node(5.0); "
+                   "print(region(root, [2.0, 9.0, 1.0, 6.5]), root.left.key, root.right.left.key, "
+                   "region.fallback_calls, region.latest.ahead_of_time, 'numba' in sys.modules)")
+            made = subprocess.run([sys.executable, "-c", build, tmp, src], capture_output=True, text=True, env=env,
+                                  timeout=600)
+            self.assertEqual(made.returncode, 0, made.stderr[-2000:])
+            section = made.stdout.strip().splitlines()[-1]
+            self.assertIn("rcaotr_", section)
+            run = subprocess.run([sys.executable, "-c", use, tmp, src, section], capture_output=True, text=True,
+                                 env=env, timeout=300)
+            self.assertEqual(run.returncode, 0, run.stderr[-2000:])
+            self.assertEqual(run.stdout.split(), ["5.0", "2.0", "6.5", "0", "True", "False"])
+
+    def test_awaited_coroutines_run_as_calls(self):
+        region = lift_region(afib)
+        made = region(15)
+        self.assertEqual(drive(made), drive(afib(15)))
+        self.assertEqual(region.compiled_calls, 1, (region.problem, region.gave_up))
+        self.assertEqual(drive(region(0)), 0)
+
+    def test_subclasses_through_one_variable(self):
+        global VERBOSE
+        region = lift_region(shapes_total)
+        TALLY.count, TALLY.last = 0, None
+        shapes = make_shapes(9)
+        expected = shapes_total(copy.deepcopy(shapes))
+        TALLY.count, TALLY.last = 0, None
+        self.assertTrue(same(region(shapes), expected))
+        self.assertEqual(region.fallback_calls, 0, (region.problem, region.gave_up))
+        self.assertEqual(TALLY.count, 3)
+        self.assertIs(TALLY.last, shapes[6])
+        # A changed constant sends calls back to Python, which prints here.
+        VERBOSE = True
+        try:
+            import contextlib
+            import io
+            with contextlib.redirect_stdout(io.StringIO()) as out:
+                region(shapes)
+            self.assertIn("shape", out.getvalue())
+        finally:
+            VERBOSE = False
+
+    def test_isinstance_and_assert(self):
+        region = lift_region(corners)
+        squares = [Square(1.0), Square(2.0)]
+        self.assertEqual(region(squares), 8)
+        self.assertEqual(region.fallback_calls, 0, (region.problem, region.gave_up))
+        mixed = [Square(1.0), Circle(1.0)]
+        self.assertRaises(AssertionError, region, mixed)
+
+    def test_made_subclass_objects_come_back_as_their_classes(self):
+        region = lift_region(make_shapes)
+        got = region(7)
+        self.assertEqual(region.fallback_calls, 0, (region.problem, region.gave_up))
+        self.assertEqual([type(shape) for shape in got], [type(shape) for shape in make_shapes(7)])
+        self.assertTrue(same(got, make_shapes(7)))
+        self.assertEqual((got[0].turns, got[1].corners), (1, 4))
+        self.assertFalse(hasattr(got[2], "turns"))
+
+    def test_bitwise_and_a_global_range(self):
+        region = self.agree(mixing, 12345)
+        self.assertEqual(region(7), mixing(7))
 
     def test_small_things(self):
         self.agree(swap, 1.5, 2)
@@ -425,6 +625,8 @@ class PythonLoaderTests(RegionTests):
         heap.NATIVE = True
 
     test_regions_load_from_the_disk_cache = None
+    test_recursion_reloads_from_the_disk_cache = None
+    test_regions_built_ahead_of_time_run_without_numba = None
 
 
 class NativeLoaderTests(unittest.TestCase):

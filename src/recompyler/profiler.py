@@ -183,13 +183,21 @@ def compare_backends(lifted, rows, expected, python_s, cpu_s):
     return ratios, note
 
 
-def test_candidate(function, inputs, calls, list_reuse=0.0, extra=()):
+def test_candidate(function, inputs, calls, list_reuse=0.0, extra=(), cumulative_s=None):
     """Test the usual lifter on one function, and where it does not apply, the
     whole-region lifter (recompyler.heap), which also takes the functions it calls."""
-    result = test_lifted(function, inputs, calls, list_reuse, extra)
+    result = test_lifted(function, inputs, calls, list_reuse, extra, cumulative_s)
+    if result["status"] == "verified" and result["_lifted"]._records.infos:
+        # Code on objects of Python classes cannot be built ahead of time by the usual
+        # lifter; the region lifter's can. Keep whichever is faster a call.
+        region = test_region(function, inputs, calls, extra, cumulative_s)
+        if region["status"] == "verified" and region["speedup"] > result["speedup"]:
+            region["lift_reason"] = f"the usual lifter was {result['speedup']:.2f}x; as a region, {region['speedup']:.2f}x"
+            return region
+        return result
     if result["status"] != "skipped" or not inputs:
         return result
-    region = test_region(function, inputs, calls, extra)
+    region = test_region(function, inputs, calls, extra, cumulative_s)
     if region["status"] == "skipped":
         result["region_reason"] = region["reason"]
         return result
@@ -197,7 +205,7 @@ def test_candidate(function, inputs, calls, list_reuse=0.0, extra=()):
     return region
 
 
-def test_region(function, inputs, calls, extra=()):
+def test_region(function, inputs, calls, extra=(), cumulative_s=None):
     """test_lifted for recompyler.heap: the function and everything it calls compiled
     as one region, with objects held in the region's own heap. Never batched."""
     from .heap import lift_region
@@ -239,15 +247,26 @@ def test_region(function, inputs, calls, extra=()):
             return {"status": "skipped", "reason": f"as a region, only {compiled} of {len(inputs)} captured calls "
                                                    "ran compiled"}
         first_pass = perf_counter() - start
-        python_s = warm_time(function, inputs, fresh=mutates)
-        compiled_s = warm_time(region, inputs, fresh=mutates)
-        warm_start = warm_start_time(function, inputs, lift_region)
+        # A later run loads the region from an ahead-of-time module: it pays for type
+        # inference and code generation, not for Numba. Stand the compiled functions
+        # in for the module's to time that.
+        built = {program.digest: program.run for program in region.programs.values()
+                 if program is not None and not program.broken and hasattr(program, "digest")}
+        if function.__code__.co_flags & 0x80:
+            # A coroutine function's call only makes a coroutine: time running it.
+            python_s = warm_time(_driven(function), inputs, fresh=mutates)
+            compiled_s = warm_time(_driven(region), inputs, fresh=mutates)
+            warm_start = warm_start_time(function, inputs, lambda fn: _driven(lift_region(fn, built)))
+        else:
+            python_s = warm_time(function, inputs, fresh=mutates)
+            compiled_s = warm_time(region, inputs, fresh=mutates)
+            warm_start = warm_start_time(function, inputs, lambda fn: lift_region(fn, built))
     except Exception as exc:
         return {"status": "rejected", "engine": "region",
                 "reason": f"a captured call raised {type(exc).__name__} when replayed"}
-    advice = recommend(calls, python_s, compiled_s, first_pass, warm_start)
+    advice = recommend(calls, python_s, compiled_s, first_pass, warm_start, cumulative_s)
     cached = all(getattr(program, "cached", False) for program in region.programs.values() if program is not None)
-    return {"status": "verified", "engine": "region", "_lifted": None, "_rows": None,
+    return {"status": "verified", "engine": "region", "_lifted": None, "_rows": None, "_region": region,
             "samples": len(inputs), "compiled_samples": compiled, "fallback_samples": fallback,
             "rare_samples_checked": len(extra), **advice, "first_pass_s": first_pass, "warm_start_s": warm_start,
             "python_us_per_call": python_s * 1e6, "compiled_cpu_us_per_call": compiled_s * 1e6,
@@ -255,7 +274,21 @@ def test_region(function, inputs, calls, extra=()):
             "batch_backends": {}, "backend_note": "not batched: compiled as one region"}
 
 
-def test_lifted(function, inputs, calls, list_reuse=0.0, extra=()):
+def _driven(function):
+    """``function``, a coroutine function, as a plain function: it runs the coroutine
+    to the end without an event loop and returns its result."""
+    def run(*args):
+        coroutine = function(*args)
+        try:
+            while True:
+                coroutine.send(None)
+        except StopIteration as stop:
+            return stop.value
+
+    return run
+
+
+def test_lifted(function, inputs, calls, list_reuse=0.0, extra=(), cumulative_s=None):
     """Lift one function and compare it with what the script itself computed.
 
     A function that lifts is pure, so calling it again here cannot repeat a side effect.
@@ -320,7 +353,7 @@ def test_lifted(function, inputs, calls, list_reuse=0.0, extra=()):
         warm_start = warm_start_time(function, inputs)
     except Exception as exc:
         return {"status": "rejected", "reason": f"a captured call raised {type(exc).__name__} when replayed"}
-    advice = recommend(calls, python_s, compiled_s, first_pass, warm_start)
+    advice = recommend(calls, python_s, compiled_s, first_pass, warm_start, cumulative_s)
     # "_lifted" and "_rows" stay in this process: an ahead-of-time build needs them.
     return {"status": "verified", "_lifted": lifted, "_rows": rows,
             "samples": len(inputs), "compiled_samples": compiled, "fallback_samples": fallback,
@@ -345,7 +378,7 @@ def warm_start_time(function, inputs, lifter=lift):
     return perf_counter() - start
 
 
-def recommend(calls, python_s, compiled_s, first_pass_s, warm_start_s):
+def recommend(calls, python_s, compiled_s, first_pass_s, warm_start_s, cumulative_s=None):
     """Whether swapping in the compiled version pays off for a run like the profiled one.
 
     It must be at least MIN_SPEEDUP faster a call, and the time it saves over the
@@ -353,6 +386,11 @@ def recommend(calls, python_s, compiled_s, first_pass_s, warm_start_s):
     Batch speedups are not counted: they need the caller rewritten to batch.
     """
     saved = calls * (python_s - compiled_s)
+    if cumulative_s is not None and python_s > 0:
+        # The run spent cumulative_s in the function, nested calls counted once; a
+        # recursive function's inner calls are part of its outer ones, so calls times
+        # the saving a call would count them again.
+        saved = min(saved, cumulative_s * max(0.0, 1 - compiled_s / python_s))
     net_cold, net_warm = saved - first_pass_s, saved - warm_start_s
     ratio = python_s / compiled_s
     if ratio < MIN_SPEEDUP:
@@ -405,7 +443,7 @@ def profile_script(script, script_args, limit, sample_limit, try_compile, includ
             candidate = {"status": "skipped", "reason": f"not captured: the function {monitor.skipped.get(key)}"}
         else:
             candidate = test_candidate(sampler.function, sampler.samples, row["calls"], sampler.list_reuse,
-                                       sampler.extra())
+                                       sampler.extra(), row.get("cumulative_s"))
         row["candidate"] = candidate
     # total_s is the whole run with the profiler's own time taken out.
     report = {"script": str(script), "profiler": monitor.backend, "total_s": monitor.total_s,
@@ -418,12 +456,35 @@ def profile_script(script, script_args, limit, sample_limit, try_compile, includ
         section = build_ahead_of_time([((row["function"], row["line"]), sampler.function,
                                          row["candidate"]["_lifted"], row["candidate"]["_rows"])
                                         for row, sampler in built])
+    regions = [(row, sampler) for row, sampler in chosen if row["candidate"].get("engine") == "region"]
+    region_section = None
+    if regions:
+        region_section = build_regions_ahead_of_time([((row["function"], row["line"]), sampler.function,
+                                                       row["candidate"]["_region"]) for row, sampler in regions])
     for row in rows:
         row["candidate"].pop("_lifted", None)
         row["candidate"].pop("_rows", None)
+        row["candidate"].pop("_region", None)
     if chosen:
-        report["plan"] = run_plan([row["candidate"] for row, _ in chosen], section)
+        report["plan"] = run_plan([row["candidate"] for row, _ in chosen], section, region_section)
     return report
+
+
+def build_regions_ahead_of_time(entries):
+    """build_ahead_of_time for regions (recompyler.heap.build_regions)."""
+    from .lift import _cache_dir
+
+    folder = _cache_dir()
+    if folder is None:
+        return None
+    try:
+        from .heap import build_regions
+
+        return build_regions(entries, folder)
+    except Exception as exc:
+        print(f"recompyler: ahead-of-time build of regions skipped ({type(exc).__name__}: {str(exc)[:120]})",
+              file=sys.stderr)
+        return None
 
 
 def build_ahead_of_time(entries):
@@ -454,7 +515,7 @@ def process_startup(ahead_of_time=False):
     from .lift import _cache_dir, _runtime_key
 
     folder = _cache_dir()
-    kind = "startup-aot" if ahead_of_time else "startup"
+    kind = "startup-aot-regions" if ahead_of_time else "startup"
     saved = folder and folder / f"{kind}-{_runtime_key()[:24]}.json"
     if saved:
         try:
@@ -468,7 +529,7 @@ def process_startup(ahead_of_time=False):
         sample.write_text("def probe(n):\n    total = 0.0\n    for i in range(n):\n        total += i * 0.5\n"
                           "    return total\n", encoding="utf-8")
     if ahead_of_time:
-        probe = ("import time; start = time.perf_counter(); import numpy; import recompyler.aot; "
+        probe = ("import time; start = time.perf_counter(); import numpy; import recompyler.aot, recompyler.heap; "
                  "print(time.perf_counter() - start)")
     else:
         probe = ("import sys, time; start = time.perf_counter(); from recompyler.lift import _runtime, _math_agrees, lift; "
@@ -494,19 +555,22 @@ def process_startup(ahead_of_time=False):
     return seconds
 
 
-def run_plan(chosen, section=None):
+def run_plan(chosen, section=None, region_section=None):
     """Whether ``recompyler run`` pays off for the whole script: the recommended
     functions must together save more than a process spends loading the compiler.
 
     When every recommended function went into an ahead-of-time module, a run never
     loads Numba, so its much smaller start-up is what counts.
     """
-    covered = section is not None and len(section["functions"]) == len(chosen)
+    built = (len(section["functions"]) if section else 0) + (len(region_section["functions"]) if region_section else 0)
+    covered = built == len(chosen)
     startup = process_startup(ahead_of_time=covered)
     saving = sum(candidate["net_s_cached"] for candidate in chosen)
     plan = {"startup_s": startup, "saving_s": saving, "worth_running": saving > startup}
     if section is not None:
         plan["aot"] = section
+    if region_section is not None:
+        plan["aot_regions"] = region_section
     return plan
 
 

@@ -49,7 +49,7 @@ _LIBRARY_LOCAL = _E.PY_RETURN | _E.PY_YIELD | _E.PY_RESUME
 # Calling one of these returns an object without running its code.
 _LAZY = 0x20 | 0x80 | 0x100 | 0x200
 _UNSUPPORTED = ((0x04, "takes *args"), (0x08, "takes **kwargs"), (0x20, "is a generator"),
-                (0x80, "is a coroutine"), (0x200, "is an async generator"))
+                (0x200, "is an async generator"))
 MAX_RARE = 16
 MAX_CAPTURE_FAILURES = 32
 LIST_CHECK_CALLS = 64
