@@ -4693,6 +4693,7 @@ class _Gen(_ContainerGen):
                 return NPI, [self.temp(f"nd_ld_i8({address})")]
             return NPB, [self.temp(f"nd_ld_b1({address}) != 0")]
         # A view of the remaining axes, on the same memory.
+        self.program.array_views = True
         rest = NdT(kind.dtype, kind.ndim - used, kind.writable)
         view = self.temp(f"alloc(I, top, st, {2 + 2 * rest.ndim})")
         self.check()
@@ -5952,6 +5953,11 @@ class _Loader:
         if (not _is_ndarray(value) or value.dtype.name != kind.dtype or value.ndim != kind.ndim
                 or bool(value.flags.writeable) != kind.writable or not value.dtype.isnative):
             raise _Mismatch
+        if getattr(self.program, "array_views", False) and not (
+                value.flags.c_contiguous or value.flags.f_contiguous):
+            # Reconstructing a returned view requires a contiguous buffer owner.
+            # Refuse before native stores rather than exposing a conversion error.
+            raise _Mismatch
         size = value.itemsize
         if any(stride % size for stride in value.strides):
             raise _Mismatch
@@ -6134,7 +6140,10 @@ class _Unloader:
         shape = tuple(self.I.item(handle + 1 + k) for k in range(kind.ndim))
         strides = tuple(size * self.I.item(handle + 1 + kind.ndim + k) for k in range(kind.ndim))
         offset = self.I.item(handle) - root.__array_interface__["data"][0]
-        made = np.ndarray(shape, root.dtype, buffer=root, offset=offset, strides=strides)
+        try:
+            made = np.ndarray(shape, root.dtype, buffer=root, offset=offset, strides=strides)
+        except (ValueError, TypeError, BufferError):
+            raise _Mismatch from None
         made.flags.writeable = root.flags.writeable
         self.made[handle] = made
         return made
@@ -6606,7 +6615,14 @@ class Region:
         unloader = _Unloader(program, loader, F, I)
         kind = program.entry.ret
         codes = [] if kind in (NONE, BOTTOM) else (list(result) if _width(kind) > 1 else [result])
-        value = unloader.result(kind, codes)
+        try:
+            value = unloader.result(kind, codes)
+        except (_Mismatch, MemoryError):
+            # Conversion precedes heap write-back. Zero-copy stores must also be
+            # undone before Python retries the call.
+            for array_value, state in array_states:
+                array_value[...] = state
+            return False, None
         unloader.write_back(loader)
         if getattr(loader, "rngs", None):
             from ._rng import store

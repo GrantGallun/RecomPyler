@@ -10,9 +10,6 @@ import tokenize
 import types
 
 USE = "__recompyler_use__"
-# Stand-ins for the iterable of a loop whose body does nothing (_QuietLoops).
-EACH, EACH_CALL, EACH_ASYNC, EACH_CALL_ASYNC = ("__recompyler_each__", "__recompyler_each_call__",
-                                                "__recompyler_each_async__", "__recompyler_each_call_async__")
 
 
 def recommended(plan, force=False):
@@ -72,32 +69,6 @@ class _Mark(ast.NodeTransformer):
     visit_AsyncFunctionDef = visit_FunctionDef
 
 
-class _QuietLoops(ast.NodeTransformer):
-    """Route the iterable of each loop whose body is only ``pass`` through a stand-in.
-    A generator the profile compiled as a region can then run all at once there: no
-    Python code runs between its values, so nothing it reads can change meanwhile.
-    The generator function itself is left in place, so everywhere else it runs as
-    Python does, at no cost."""
-
-    def visit_For(self, node, single=EACH, call=EACH_CALL):
-        self.generic_visit(node)
-        if node.orelse or not isinstance(node.target, ast.Name) or not all(
-                isinstance(statement, ast.Pass) for statement in node.body):
-            return node
-        iterable = node.iter
-        if isinstance(iterable, ast.Call):
-            node.iter = ast.copy_location(ast.Call(func=ast.Name(id=call, ctx=ast.Load()),
-                                                   args=[iterable.func, *iterable.args],
-                                                   keywords=iterable.keywords), iterable)
-        else:
-            node.iter = ast.copy_location(ast.Call(func=ast.Name(id=single, ctx=ast.Load()), args=[iterable],
-                                                   keywords=[]), iterable)
-        return node
-
-    def visit_AsyncFor(self, node):
-        return self.visit_For(node, EACH_ASYNC, EACH_CALL_ASYNC)
-
-
 def run_script(script, script_args, plan, force=False):
     """Run ``script`` as ``__main__`` with recommended functions compiled.
 
@@ -137,50 +108,8 @@ def run_script(script, script_args, plan, force=False):
     batches = Batches(ratios)
     marker = _Mark(picks | set(ratios))
     tree = marker.visit(tree)
-    if any(row.get("generator") for row in data.get("functions") or []
-           if (row["function"], row["line"]) in picks & regions):
-        tree = ast.fix_missing_locations(_QuietLoops().visit(tree))
     code = compile(tree, str(script), "exec")
     used = []
-    # Generator functions compiled as regions, by code object: (state, prepare).
-    generators = {}
-
-    def generator_values(found, args):
-        state, prepare = found
-        if state["lifted"] is None and not state["failed"]:
-            try:
-                prepare()
-            except Exception:
-                state["failed"] = True
-        return None if state["lifted"] is None else state["lifted"].values(args)
-
-    def each(value, method="__iter__"):
-        found = generators.get(getattr(getattr(type(value), method, None), "__code__", None))
-        if found is None:
-            return value
-        values = generator_values(found, (value,))
-        if values is None:
-            return value
-        if method == "__aiter__":
-            from .heap import _replay
-
-            return _replay(values)
-        return iter(values)
-
-    def each_call(function, *args, **kwargs):
-        found = None if kwargs else generators.get(getattr(function, "__code__", None))
-        if found is None:
-            return function(*args, **kwargs)
-        given = (function.__self__, *args) if isinstance(function, types.MethodType) else args
-        values = generator_values(found, given)
-        if values is None:
-            return function(*args)
-        if function.__code__.co_flags & 0x200:
-            from .heap import _replay
-
-            return _replay(values)
-        return iter(values)
-
     def use(fn):
         key = fn.__name__, fn.__code__.co_firstlineno
         state = {"lifted": None, "failed": False, "ahead_of_time": False, "region": key in regions}
@@ -224,9 +153,8 @@ def run_script(script, script_args, plan, force=False):
             state["lifted"] = lift(fn)
 
         if state["region"] and fn.__code__.co_flags & 0x220:
-            # A generator stays as it is; loops that do nothing with its values run
-            # its compiled version (_QuietLoops).
-            generators[fn.__code__] = state, prepare
+            # Even a pass-only loop assigns its target between yields. Keep
+            # generator calls lazy until those intervening writes can be proven safe.
             used.append((fn.__qualname__, state))
             return fn
 
@@ -247,9 +175,7 @@ def run_script(script, script_args, plan, force=False):
         return fast
 
     module = types.ModuleType("__main__")
-    module.__dict__.update({"__file__": str(script), "__builtins__": builtins, USE: use, **batches.namespace(),
-                            EACH: each, EACH_CALL: each_call, EACH_ASYNC: lambda value: each(value, "__aiter__"),
-                            EACH_CALL_ASYNC: each_call})
+    module.__dict__.update({"__file__": str(script), "__builtins__": builtins, USE: use, **batches.namespace()})
     saved = sys.modules.get("__main__"), sys.argv, sys.path[:]
     sys.modules["__main__"], sys.argv = module, [str(script), *script_args]
     sys.path.insert(0, str(script.parent))

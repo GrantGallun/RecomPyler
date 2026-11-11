@@ -416,7 +416,7 @@ def test_region(function, inputs, calls, extra=(), cumulative_s=None):
                 saved.append((value, state))
     def reset():
         for value, state in saved:
-            _restore_global(value, copy.deepcopy(state))
+            _restore_global(value, state)
 
     def reference(arguments):
         """(result, arguments afterwards) from Python on the state as it is now, or
@@ -443,35 +443,69 @@ def test_region(function, inputs, calls, extra=(), cumulative_s=None):
 
 
 def _global_state(value):
-    """A copy of what a region may change in an object or list held by a global."""
-    if type(value).__name__ == "ndarray" and type(value).__module__ == "numpy":
-        return value.copy()
-    if isinstance(value, random.Random):
-        return value.getstate(), copy.deepcopy(vars(value))
-    if type(value) in (str, tuple):
-        return None
-    return copy.deepcopy(value if type(value) in (list, dict, set) else vars(value))
+    """Shallow states of the original reachable nodes, retaining every edge's identity."""
+    pending, seen, nodes = [value], set(), []
+    while pending:
+        item = pending.pop()
+        if id(item) in seen:
+            continue
+        seen.add(id(item))
+        kind = type(item)
+        if kind in (str, bool, int, float, bytes, type(None)):
+            continue
+        if kind is tuple:
+            pending.extend(item)
+        elif kind is list:
+            state = tuple(item)
+            nodes.append((item, "list", state))
+            pending.extend(state)
+        elif kind is dict:
+            if not all(_plain_value(key) for key in item):
+                raise ValueError("cannot restore custom global keys")
+            state = dict(item)
+            nodes.append((item, "dict", state))
+            pending.extend(state.values())
+        elif kind is set:
+            if not all(_plain_value(part) for part in item):
+                raise ValueError("cannot restore a global set of objects")
+            nodes.append((item, "set", item.copy()))
+        elif kind is array.array:
+            nodes.append((item, "array", item[:]))
+        elif kind.__name__ == "ndarray" and kind.__module__ == "numpy":
+            if item.dtype.hasobject:
+                raise ValueError("cannot restore a global object array")
+            nodes.append((item, "numpy", item.copy()))
+        elif kind is random.Random:
+            fields = dict(vars(item))
+            nodes.append((item, "random", (item.getstate(), fields)))
+            pending.extend(fields.values())
+        else:
+            if _object_fields(item) is None or not hasattr(item, "__dict__"):
+                raise ValueError("cannot restore this global object")
+            state = dict(vars(item))
+            nodes.append((item, "object", state))
+            pending.extend(state.values())
+    return nodes or None
 
 
 def _restore_global(value, state):
     if state is None:
         return
-    if type(value) in (dict, set):
-        value.clear()
-        value.update(state)
-        return
-    if type(value).__name__ == "ndarray" and type(value).__module__ == "numpy":
-        if value.flags.writeable:
-            value[...] = state
-        return
-    if type(value) is list:
-        value[:] = state
-        return
-    if isinstance(value, random.Random):
-        value.setstate(state[0])
-        state = state[1]
-    vars(value).clear()
-    vars(value).update(state)
+    for item, kind, saved in state:
+        if kind in ("list", "array"):
+            item[:] = saved
+        elif kind in ("dict", "set"):
+            item.clear()
+            item.update(saved)
+        elif kind == "numpy":
+            if item.flags.writeable:
+                item[...] = saved
+        else:
+            if kind == "random":
+                item.setstate(saved[0])
+                saved = saved[1]
+            vars(item).clear()
+            vars(item).update(saved)
 
 
 def _test_region(region, function, inputs, calls, extra, cumulative_s, start, reference=None, reset=None):

@@ -150,3 +150,112 @@ def test_plain_copy_optimization_preserves_cycles_and_aliases():
     assert copied is not obj
     assert copied.value[0] is copied
     assert copied.value[1] is copied
+
+
+_ROOT = [[1]]
+_ALIAS = _ROOT[0]
+
+
+def read_nested_global(n):
+    return _ROOT[0][0] + n
+
+
+def mutate_nested_global(n):
+    _ROOT[0].append(n)
+    return len(_ROOT[0])
+
+
+def first_row(array):
+    return array[0]
+
+
+def changed_first_row(array):
+    array[0, 0] += 1.0
+    return array[0]
+
+
+def test_quiet_generator_loop_preserves_target_interleaving(tmp_path, capsys):
+    import json
+    from recompyler.runner import run_script
+    script = tmp_path / "quiet.py"
+    script.write_text("x = 0\ndef values():\n    for i in range(3):\n        yield x + 1\nfor x in values():\n    pass\nprint(x)\n")
+    plan = tmp_path / "plan.json"
+    plan.write_text(json.dumps({"plan": {"worth_running": True}, "functions": [
+        {"function": "values", "line": 2, "generator": True,
+         "candidate": {"status": "verified", "recommended": True, "engine": "region"}}]}))
+    run_script(script, [], plan)
+    assert capsys.readouterr().out == "3\n"
+
+
+@pytest.mark.parametrize("native", [True, False])
+@pytest.mark.parametrize("function", [first_row, changed_first_row])
+def test_strided_returned_array_view_preserves_effects(native, function, monkeypatch):
+    import numpy as np
+    from recompyler import heap
+    monkeypatch.setattr(heap, "NATIVE", native)
+    actual = np.arange(12.0).reshape(3, 4)[:, ::-1]
+    expected = actual.copy()
+    expected_result = function(expected)
+    region = lift_region(function)
+    result = region(actual)
+    np.testing.assert_array_equal(actual, expected)
+    np.testing.assert_array_equal(result, expected_result)
+    assert np.shares_memory(result, actual)
+    assert result.strides == actual[0].strides
+
+
+@pytest.mark.parametrize("function,expected", [(read_nested_global, 3), (mutate_nested_global, 2)])
+def test_global_verification_preserves_nested_aliases(function, expected, monkeypatch):
+    from recompyler import profiler
+    monkeypatch.setattr(profiler, "warm_time", lambda *a, **k: 1.0)
+    monkeypatch.setattr(profiler, "warm_start_time", lambda *a, **k: 0.0)
+    _ROOT[:] = [_ALIAS]
+    _ALIAS[:] = [1]
+    result = profiler.test_region(function, [((2,), expected, (2,))], 1)
+    assert result["status"] == "verified"
+    assert _ROOT[0] is _ALIAS
+    assert _ALIAS == [1]
+
+
+
+def test_global_restore_preserves_cycles_and_original_nodes():
+    from recompyler.profiler import _global_state, _restore_global
+    child = []
+    obj = PlainCopy(child)
+    root = [child, obj]
+    child.append(root)
+    saved = _global_state(root)
+    root[:] = [99]
+    child[:] = [3]
+    obj.value = [5]
+    _restore_global(root, saved)
+    assert root[0] is child
+    assert root[1] is obj
+    assert obj.value is child
+    assert child[0] is root
+
+
+def conversion_result(log, array):
+    log.append(1)
+    array[0, 0] += 1.0
+    return array[0]
+
+
+@pytest.mark.parametrize("native", [True, False])
+def test_result_conversion_failure_rolls_back_before_heap_writeback(native, monkeypatch):
+    import numpy as np
+    from recompyler import heap
+    monkeypatch.setattr(heap, "NATIVE", native)
+    def reject_conversion(*args):
+        raise heap._Mismatch
+    monkeypatch.setattr(heap._Unloader, "result", reject_conversion)
+    array = np.arange(6.0).reshape(2, 3)
+    log = []
+    region = lift_region(conversion_result)
+    assert region.attempt((log, array))[0] is False
+    assert log == []
+    assert array[0, 0] == 0.0
+    result = region(log, array)
+    assert log == [1]
+    assert array[0, 0] == 1.0
+    assert np.shares_memory(result, array)
