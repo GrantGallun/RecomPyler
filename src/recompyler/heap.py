@@ -1595,6 +1595,163 @@ def str_join(I, top, st, sep, items):
 
 
 @njit(error_model="numpy", inline="always")
+def str_space(cp):
+    # Whitespace as str.isspace() has it, for code points below 128; -1 above.
+    if cp >= 128:
+        return -1
+    return 1 if cp == 32 or 9 <= cp <= 13 or 28 <= cp <= 31 else 0
+
+
+@njit(error_model="numpy", inline="always")
+def str_strip(I, top, st, h, left, right):
+    low, high = 0, I[h]
+    while left and low < high:
+        space = str_space(I[h + 2 + low])
+        if space < 0:
+            st[0] = 1
+            return 0
+        if space == 0:
+            break
+        low += 1
+    while right and high > low:
+        space = str_space(I[h + 1 + high])
+        if space < 0:
+            st[0] = 1
+            return 0
+        if space == 0:
+            break
+        high -= 1
+    return str_slice(I, top, st, h, low, high, True, True)
+
+
+@njit(error_model="numpy", inline="always")
+def str_case(I, top, st, h, upper):
+    n = I[h]
+    out = str_new(I, top, st, n)
+    if st[0]:
+        return 0
+    for k in range(n):
+        cp = I[h + 2 + k]
+        if cp >= 128:
+            st[0] = 1
+            return 0
+        if upper and 97 <= cp <= 122:
+            cp -= 32
+        elif not upper and 65 <= cp <= 90:
+            cp += 32
+        I[out + 2 + k] = cp
+    return out
+
+
+@njit(error_model="numpy", inline="always")
+def str_split(I, top, st, h, sep):
+    # sep < 0: runs of whitespace, as str.split() with no argument.
+    out = list_new(I, top, st, 0, 0)
+    if st[0]:
+        return 0
+    n = I[h]
+    if sep < 0:
+        k = 0
+        while True:
+            while k < n:
+                space = str_space(I[h + 2 + k])
+                if space < 0:
+                    st[0] = 1
+                    return 0
+                if space == 0:
+                    break
+                k += 1
+            if k >= n:
+                return out
+            start = k
+            while k < n:
+                space = str_space(I[h + 2 + k])
+                if space < 0:
+                    st[0] = 1
+                    return 0
+                if space == 1:
+                    break
+                k += 1
+            part = str_slice(I, top, st, h, start, k, True, True)
+            at = list_room(I, top, st, out)
+            if st[0]:
+                return 0
+            I[at] = part
+    m = I[sep]
+    if m == 0:
+        st[0] = 1
+        return 0
+    start = 0
+    while True:
+        found = str_find(I, h, sep, start)
+        end = found if found >= 0 else n
+        part = str_slice(I, top, st, h, start, end, True, True)
+        at = list_room(I, top, st, out)
+        if st[0]:
+            return 0
+        I[at] = part
+        if found < 0:
+            return out
+        start = found + m
+
+
+@njit(error_model="numpy", inline="always")
+def str_count(I, h, sub):
+    n, m = I[h], I[sub]
+    if m == 0:
+        return n + 1
+    count, k = 0, 0
+    while True:
+        found = str_find(I, h, sub, k)
+        if found < 0:
+            return count
+        count += 1
+        k = found + m
+
+
+@njit(error_model="numpy", inline="always")
+def str_replace(I, top, st, h, old, new):
+    n, m, r = I[h], I[old], I[new]
+    if m == 0:
+        st[0] = 1
+        return 0
+    count = str_count(I, h, old)
+    out = str_new(I, top, st, n + count * (r - m))
+    if st[0]:
+        return 0
+    k, at = 0, out + 2
+    while True:
+        found = str_find(I, h, old, k)
+        end = found if found >= 0 else n
+        for j in range(k, end):
+            I[at] = I[h + 2 + j]
+            at += 1
+        if found < 0:
+            return out
+        for j in range(r):
+            I[at] = I[new + 2 + j]
+            at += 1
+        k = found + m
+
+
+@njit(error_model="numpy", inline="always")
+def str_repeat(I, top, st, h, count):
+    n = I[h]
+    if count < 0:
+        count = 0
+    if n * count > 1 << 40:
+        st[0] = 1
+        return 0
+    out = str_new(I, top, st, n * count)
+    if st[0]:
+        return 0
+    for c in range(count):
+        for k in range(n):
+            I[out + 2 + c * n + k] = I[h + 2 + k]
+    return out
+
+
+@njit(error_model="numpy", inline="always")
 def mix_i(x):
     x = (x ^ (x >> 31)) * np.int64(-7046029254386353131)
     return x ^ (x >> 29)
@@ -2069,6 +2226,28 @@ class _ContainerGen:
             return BOOL, [self.temp(f"str_starts(I, {handle}, {part}, {at})")]
         if name == "find" and len(args) == 1:
             return INT, [self.temp(f"str_find(I, {handle}, {text(0)}, 0)")]
+        if name in ("strip", "lstrip", "rstrip") and not args:
+            made = self.temp(f"str_strip(I, top, st, {handle}, {name != 'rstrip'}, {name != 'lstrip'})")
+            self.check()
+            return StrT(), [made]
+        if name in ("lower", "upper") and not args:
+            made = self.temp(f"str_case(I, top, st, {handle}, {name == 'upper'})")
+            self.check()
+            return StrT(), [made]
+        if name == "split" and len(args) <= 1:
+            sep = text(0) if args else "-1"
+            made = self.temp(f"str_split(I, top, st, {handle}, {sep})")
+            self.check()
+            made_kind = ListT()
+            made_kind.cell.elem = StrT()
+            return made_kind, [made]
+        if name == "count" and len(args) == 1:
+            return INT, [self.temp(f"str_count(I, {handle}, {text(0)})")]
+        if name == "replace" and len(args) == 2:
+            old, new = self.temp(text(0)), self.temp(text(1))
+            made = self.temp(f"str_replace(I, top, st, {handle}, {old}, {new})")
+            self.check()
+            return StrT(), [made]
         if name == "join" and len(args) == 1:
             kind, codes = args[0]
             if not (type(kind) is ListT and (isinstance(kind.elem, StrT) or kind.elem == BOTTOM)):
@@ -2411,6 +2590,11 @@ class _ContainerGen:
         if op is ast.Add and isinstance(lk, StrT) and isinstance(rk, StrT):
             a, b = self.present_handle(lk, lc), self.present_handle(rk, rc)
             made = self.temp(f"str_concat(I, top, st, {a}, {b})")
+            self.check()
+            return StrT(), [made]
+        if op is ast.Mult and (isinstance(lk, StrT) and rk in (INT, BOOL) or isinstance(rk, StrT) and lk in (INT, BOOL)):
+            (sk, sc), (nk, nc) = (left, right) if isinstance(lk, StrT) else (right, left)
+            made = self.temp(f"str_repeat(I, top, st, {self.present_handle(sk, sc)}, {self.as_int(nk, nc)})")
             self.check()
             return StrT(), [made]
         self.unsupported(f"operator {op.__name__} on {_describe(lk)} and {_describe(rk)}", node)

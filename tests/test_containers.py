@@ -285,6 +285,13 @@ def only_keywords(a, *, b, c=2):
     return a + b * c
 
 
+def text_methods(text):
+    words = text.split()
+    parts = text.split(",")
+    return (words, parts, text.strip(), text.lstrip(), text.rstrip(), text.upper(), text.lower(),
+            text.count("a"), text.replace("a", "<>"), "-" * 3 + text * 2, len(words))
+
+
 class ContainerTests(unittest.TestCase):
 
     def agree(self, function, *args, compiled=True, **kwargs):
@@ -359,6 +366,11 @@ class ContainerTests(unittest.TestCase):
     def test_made_objects_with_strings(self):
         region = self.agree(make_items, 5)
         self.assertEqual([item.name for item in region(4)], ["item0", "item1", "item2", "item0"])
+
+    def test_str_methods(self):
+        self.agree(text_methods, "  a,b  c,,aa 	")
+        self.agree(text_methods, "")
+        self.agree(text_methods, "x y", compiled=False)
 
     def test_unicode_and_extremes(self):
         self.agree(unicode_bits, "a😀bc")
