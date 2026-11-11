@@ -74,7 +74,7 @@ def snapshot(value, budget=None):
     """
     budget = [MAX_ELEMENTS, {}] if budget is None else budget
     kind = type(value)
-    if kind in (bool, int, float, type(None)):
+    if kind in (bool, int, float, type(None), str):
         budget[0] -= 1
         if budget[0] < 0:
             raise ValueError("too large to capture")
@@ -106,6 +106,21 @@ def snapshot(value, budget=None):
         return copied
     if isinstance(value, random.Random):
         raise ValueError("cannot copy this generator")
+    if kind is dict:
+        copied = budget[1][id(value)] = {}
+        for key, item in value.items():
+            copied[snapshot(key, budget)] = snapshot(item, budget)
+        return copied
+    if kind is set:
+        # A copy of a set of plain values keeps its order; new objects would not.
+        if not all(_plain_value(item) for item in value):
+            raise ValueError("a set of objects")
+        budget[0] -= len(value)
+        if budget[0] < 0:
+            raise ValueError("too large to capture")
+        copied = budget[1][id(value)] = value.copy()
+        return copied
+
     fields = _object_fields(value)
     if fields is not None:
         # A plain object: a new instance with copies of its attributes.
@@ -140,6 +155,16 @@ def _numpy_copy(value, kind, budget):
     copied = budget[1][id(value)] = value.copy()
     copied.flags.writeable = value.flags.writeable
     return copied
+
+
+def _plain_value(value):
+    """True for a number, str, None, or a tuple of these: values that hash the same in
+    a copy."""
+    if type(value) is tuple:
+        return all(map(_plain_value, value))
+    return type(value) in (bool, int, float, str, type(None))
+
+
 
 
 def _holds_object(value):
@@ -274,9 +299,11 @@ def test_region(function, inputs, calls, extra=(), cumulative_s=None):
         for namespace, name, _ in getattr(program, "global_objects", ()):
             value = namespace.get(name)
             try:
-                saved.append((value, _global_state(value)))
+                state = _global_state(value)
             except Exception:
                 return {"status": "skipped", "reason": f"as a region: the global '{name}' cannot be copied"}
+            if state is not None:
+                saved.append((value, state))
     def reset():
         for value, state in saved:
             _restore_global(value, copy.deepcopy(state))
@@ -308,10 +335,18 @@ def _global_state(value):
         return value.copy()
     if isinstance(value, random.Random):
         return value.getstate(), copy.deepcopy(vars(value))
-    return copy.deepcopy(value if type(value) is list else vars(value))
+    if type(value) in (str, tuple):
+        return None
+    return copy.deepcopy(value if type(value) in (list, dict, set) else vars(value))
 
 
 def _restore_global(value, state):
+    if state is None:
+        return
+    if type(value) in (dict, set):
+        value.clear()
+        value.update(state)
+        return
     if type(value).__name__ == "ndarray" and type(value).__module__ == "numpy":
         if value.flags.writeable:
             value[...] = state

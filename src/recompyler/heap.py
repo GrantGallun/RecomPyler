@@ -177,6 +177,20 @@ class NdT:
     __hash__ = None
 
 
+class StrT:
+    """A str, and with ``nullable`` maybe None. In the heap a string is an immutable
+    block ``[length, hash, code points...]`` referred to by handle; None is -1. The
+    hash is the region's own (0 until worked out), never Python's."""
+
+    def __init__(self, nullable=False):
+        self.nullable = nullable
+
+    def __eq__(self, other):
+        return isinstance(other, StrT) and other.nullable == self.nullable
+
+    __hash__ = None
+
+
 def _np_flag(kind, codes):
     """The code of the flag that a number of ``kind`` is a numpy scalar."""
     if kind in (NPF, NPI, NPB):
@@ -206,6 +220,56 @@ class RngT:
         return isinstance(other, RngT)
 
     __hash__ = None
+
+class DictT:
+    """A dict: the key and value types shared by every expression that may hold it
+    (like a list's item type), and with ``nullable`` maybe None. In the heap a header
+    ``[len, entries used, capacity, entries, table size, table, stride, -1]`` and
+    entries ``[hash, key, alive, value slots...]`` in insertion order, as CPython
+    keeps them. A key takes one slot: an int or bool itself, a str, tuple or object
+    by handle. The hash table is built on first lookup (table size 0 until then)."""
+
+    def __init__(self, kcell=None, vcell=None, nullable=False):
+        self.kcell, self.vcell, self.nullable = kcell or _Cell(), vcell or _Cell(), nullable
+
+    def __eq__(self, other):
+        return (isinstance(other, DictT) and _find(self.kcell) is _find(other.kcell)
+                and _find(self.vcell) is _find(other.vcell) and other.nullable == self.nullable)
+
+    __hash__ = None
+
+    @property
+    def key(self):
+        return _find(self.kcell).elem
+
+    @property
+    def value(self):
+        return _find(self.vcell).elem
+
+
+class SetT:
+    """A set: its item type, shared like a list's, and with ``nullable`` maybe None.
+    In the heap a dict without values whose header slot 7 is a log of the adds and
+    discards that changed it, so the Python set it becomes is made by the same
+    operations, in the same order, and has Python's own iteration order. A set loaded
+    from Python can be iterated in the region until it changes; header slot 8 is 1 for
+    a set made in the region."""
+
+    def __init__(self, cell=None, nullable=False):
+        self.cell, self.nullable = cell or _Cell(), nullable
+
+    def __eq__(self, other):
+        return isinstance(other, SetT) and _find(self.cell) is _find(other.cell) and other.nullable == self.nullable
+
+    __hash__ = None
+
+    @property
+    def elem(self):
+        return _find(self.cell).elem
+
+
+# Kinds held by handle that may be None (-1), besides objects.
+_HANDLES = (StrT, DictT, SetT)
 
 
 def _same(a, b):
@@ -246,11 +310,26 @@ def _describe(kind, seen=None):
         return "array('B')"
     if isinstance(kind, RngT):
         return "random.Random"
+    if isinstance(kind, _HANDLES):
+        return _describe_handle(kind, seen) + ("-or-None" if kind.nullable else "")
     seen = seen or set()
     cell = _find(kind.cell)
     if id(cell) in seen:
         return "list[...]"
     return f"list[{_describe(cell.elem, seen | {id(cell)})}]"
+
+
+def _describe_handle(kind, seen):
+    if isinstance(kind, StrT):
+        return "str"
+    seen = seen or set()
+    cells = [kind.kcell, kind.vcell] if isinstance(kind, DictT) else [kind.cell]
+    roots = [_find(cell) for cell in cells]
+    if any(id(root) in seen for root in roots):
+        return "dict[...]" if isinstance(kind, DictT) else "set[...]"
+    inner = seen | {id(root) for root in roots}
+    parts = ", ".join(_describe(root.elem, inner) for root in roots)
+    return f"dict[{parts}]" if isinstance(kind, DictT) else f"set[{parts}]"
 
 
 def _width(kind):
@@ -337,10 +416,8 @@ class _Function:
         # A coroutine function (async def) is allowed: awaited at once inside the
         # region, a call of one that never suspends is just a call.
         self.coroutine = bool(code.co_flags & 0x80)
-        # The class a method that calls super() is defined in (its __class__ cell).
-        self.defining = _defining_class(fn)
-        if (fn.__closure__ and self.defining is None) or code.co_kwonlyargcount or code.co_flags & 0x22C:
-            raise Unsupported(f"'{fn.__qualname__}' has a closure, keyword-only arguments, *args or is a generator")
+        if code.co_flags & 0x228:
+            raise Unsupported(f"'{fn.__qualname__}' is a generator or takes **kwargs")
         try:
             tree = ast.parse(textwrap.dedent(inspect.getsource(fn)))
         except (OSError, TypeError, SyntaxError) as exc:
@@ -350,7 +427,7 @@ class _Function:
         if not isinstance(node, expected) or node.decorator_list or node.name != fn.__name__:
             raise Unsupported(f"'{fn.__qualname__}' is decorated or not a plain def")
         self.node = node
-        self.params = [arg.arg for arg in node.args.posonlyargs + node.args.args]
+        self.params = _signature_names(fn)
         self.locals = _local_names(node) | set(self.params) | _rename_comprehensions(node, fn)
         for item in ast.walk(node):
             if isinstance(item, (ast.Global, ast.Nonlocal, ast.Lambda, ast.FunctionDef, ast.ClassDef,
@@ -444,7 +521,32 @@ class _Program:
             return a
         elif isinstance(a, NdT) and a == b:
             return a
+        elif isinstance(a, _HANDLES) or isinstance(b, _HANDLES):
+            joined = self.join_handles(a, b)
+            if joined is not None:
+                return joined
         raise Unsupported(f"one value can be {_describe(a)} or {_describe(b)}")
+
+    def join_handles(self, a, b):
+        """The join of a str, dict or set with None or one of its own kind, or None."""
+        if a == NONE or b == NONE:
+            kind = b if a == NONE else a
+            if isinstance(kind, StrT):
+                return StrT(True)
+            if isinstance(kind, DictT):
+                return DictT(kind.kcell, kind.vcell, True)
+            return SetT(kind.cell, True)
+        if type(a) is not type(b):
+            return None
+        nullable = a.nullable or b.nullable
+        if isinstance(a, StrT):
+            return StrT(nullable)
+        if isinstance(a, DictT):
+            self.unify(a.kcell, b.kcell)
+            self.unify(a.vcell, b.vcell)
+            return DictT(a.kcell, a.vcell, nullable)
+        self.unify(a.cell, b.cell)
+        return SetT(a.cell, nullable)
 
     def unify(self, first, second):
         first, second = _find(first), _find(second)
@@ -554,6 +656,29 @@ class _Program:
             self.guard("item", namespace, name, value)
         return self.global_objects[slot][2], [f"I[{slot}]"]
 
+    def constant_blocks(self):
+        """(slots, {global slot: handle}, [(handle, length, code points)]) for the str
+        constants, laid out just after the global slots; worked out once."""
+        cached = self.__dict__.get("_constant_blocks")
+        if cached is None:
+            import numpy as np
+
+            holder = self.__dict__.get("str_constants")
+            start = at = len(self.global_objects)
+            slots, blocks = {}, []
+            for slot, (namespace, name, _) in enumerate(self.global_objects):
+                if holder is not None and namespace is holder:
+                    points = np.frombuffer(name.encode("utf-32-le", "surrogatepass"), dtype=np.uint32).astype(np.int64)
+                    slots[slot] = at
+                    blocks.append((at, len(name), points))
+                    at += 2 + len(name)
+            cached = self._constant_blocks = (at - start, slots, blocks)
+        return cached
+
+    def constant_strings(self):
+        size, slots, _ = self.constant_blocks()
+        return [(self.global_objects[slot][1], handle) for slot, handle in slots.items()]
+
     def load_plan(self, cls):
         """(attribute names, slots, [(name, offset, type, is float)]) for loading
         objects of ``cls``; worked out once, since types are fixed after compiling."""
@@ -580,7 +705,7 @@ class _Program:
             if item and kind == MIXED:
                 return 9
             return _C_CODES.get(kind, 9)
-        if isinstance(kind, (TupT, ArrT, RngT, NdT)):
+        if isinstance(kind, (TupT, ArrT, RngT, NdT) + _HANDLES):
             raise _NoNative
         cache = self.__dict__.setdefault("_c_kinds", {})
         if isinstance(kind, ObjT):
@@ -608,7 +733,7 @@ class _Program:
     def _c_ok(self, kind, seen):
         if isinstance(kind, str):
             return kind not in _NP_BASE
-        if isinstance(kind, (TupT, ArrT, OptT, RngT, NdT)):
+        if isinstance(kind, (TupT, ArrT, OptT, RngT, NdT) + _HANDLES):
             return False
         if isinstance(kind, ListT):
             root = _find(kind.cell)
@@ -689,6 +814,9 @@ class _Program:
                               kind.nullable))
             elif kind in NUMBERS:
                 parts.append(kind)
+            elif isinstance(kind, TupT):
+                # Tuples of different lengths can never share a copy.
+                parts.append(("t", len(kind.items)))
             else:
                 parts.append("*")
         key = tuple(parts)
@@ -717,7 +845,8 @@ class _Program:
             merged = _merge_cycles(self)
         except Unsupported:
             merged = None
-        self.source = _RUNTIME + self.extra_runtime() + "\n\n".join([info.source for info in self.order] + (merged or [])) + "\n"
+        helpers = "".join(source for _, source in sorted(self.__dict__.get("helpers", {}).items()))
+        self.source = _RUNTIME + self.extra_runtime() + helpers + "\n\n".join([info.source for info in self.order] + (merged or [])) + "\n"
         self.digest = _source_digest(self.source)
         built = (ahead_of_time or {}).get(self.digest)
         if built is not None:
@@ -800,6 +929,8 @@ class _Program:
                     return True
                 seen.add(id(root))
                 return plain(root.elem, seen)
+            if isinstance(kind, _HANDLES):
+                return all(plain(elem, seen) for elem in _contained(kind, seen))
             for cls in kind.classes:
                 if cls in seen:
                     continue
@@ -821,6 +952,12 @@ class _Program:
                 if root.mutated and not plain(root.elem, set()):
                     return False
                 return written_back(root.elem)
+            if isinstance(kind, (DictT, SetT)):
+                mutated = any(_find(cell).mutated for cell in _cells(kind))
+                elems = _contained(kind, done)
+                if mutated and not all(plain(elem, set()) for elem in elems):
+                    return False
+                return all(written_back(elem) for elem in elems)
             if not isinstance(kind, ObjT):
                 return True
             for cls in kind.classes:
@@ -881,6 +1018,25 @@ class _Program:
         return True
 
 
+def _cells(kind):
+    """The item cells of a dict or set."""
+    if isinstance(kind, DictT):
+        return [kind.kcell, kind.vcell]
+    return [kind.cell] if isinstance(kind, SetT) else []
+
+
+def _contained(kind, seen):
+    """The item types of a dict or set not yet in ``seen`` (ids of cells), which it
+    then holds."""
+    out = []
+    for cell in _cells(kind):
+        root = _find(cell)
+        if id(root) not in seen:
+            seen.add(id(root))
+            out.append(root.elem)
+    return out
+
+
 def _rename_comprehensions(node, fn):
     """Give each list comprehension's variables names of their own, as Python's
     separate scope does, and a name for the list it builds. Returns those names, which
@@ -932,27 +1088,6 @@ def _super_call(node):
     return func.attr
 
 
-def _super_init(statement, init, cls):
-    """For ``super().__init__(...)`` in ``init`` (an __init__ of a class in
-    ``cls``'s MRO, with single inheritance from there on): the class whose __init__
-    it runs, ``object`` when that is object's, or None for anything else."""
-    if not isinstance(statement, ast.Expr) or _super_call(statement.value) != "__init__":
-        return None
-    defining = _defining_class(init)
-    if defining is None or defining not in cls.__mro__ or init.__globals__.get("super", builtins.super) is not super:
-        return None
-    rest = cls.__mro__[cls.__mro__.index(defining) + 1:]
-    if rest != defining.__mro__[1:]:
-        return None
-    for klass in rest:
-        if "__init__" in vars(klass):
-            found = vars(klass)["__init__"]
-            if klass is object:
-                return object
-            return klass if isinstance(found, FunctionType) else None
-    return None
-
-
 def _base_init(statement, me, init, cls):
     """The base class if ``statement`` is ``Base.__init__(me, ...)`` for a base of
     ``cls`` with a plain __init__, else None."""
@@ -985,6 +1120,35 @@ def _plain_store(statement, unset):
     return True
 
 
+# (class, __init__) -> whether it stores the new object somewhere before the end.
+_ESCAPES = {}
+
+
+def _super_init(statement, init, cls):
+    """The __init__ that ``statement`` calls if it is ``super().__init__(...)`` in
+    ``init`` on an object of ``cls``, else None."""
+    if not (isinstance(statement, ast.Expr) and isinstance(statement.value, ast.Call)):
+        return None
+    func = statement.value.func
+    if not (isinstance(func, ast.Attribute) and func.attr == "__init__" and isinstance(func.value, ast.Call)
+            and isinstance(func.value.func, ast.Name) and func.value.func.id == "super"
+            and not func.value.args and not func.value.keywords):
+        return None
+    if init.__globals__.get("super", init.__builtins__.get("super")) is not super:
+        return None
+    cell = dict(zip(init.__code__.co_freevars, init.__closure__ or ())).get("__class__")
+    if cell is None or cell.cell_contents not in cls.__mro__:
+        return None
+    mro = cls.__mro__
+    for klass in mro[mro.index(cell.cell_contents) + 1:]:
+        if "__init__" in vars(klass):
+            found = vars(klass)["__init__"]
+            if found is not object.__init__ and not isinstance(found, FunctionType):
+                raise Unsupported(f"'{klass.__name__}.__init__' is not a plain function")
+            return found
+    return None
+
+
 def _init_assigned(cls, init):
     """The attributes ``__init__`` sets, after checking it sets every one of them
     before the new object is used for anything else, so no attribute of an object
@@ -995,23 +1159,25 @@ def _init_assigned(cls, init):
     names = set(names)
     node = ast.parse(textwrap.dedent(inspect.getsource(init))).body[0]
     me = node.args.args[0].arg
-    assigned = set()
-    # Once the new object is stored somewhere, only plain stores may follow until its
-    # last attribute is set: no code runs that could read an unset one.
-    escaped = False
+    assigned, escaped = set(), False
     for statement in node.body:
-        sup = _super_init(statement, init, cls)
-        if assigned == names and not _base_init(statement, me, init, cls) and sup is None:
+        found = _super_init(statement, init, cls)
+        if assigned == names and not _base_init(statement, me, init, cls) and found is None:
             break
-        if escaped and not _plain_store(statement, names - assigned):
+        calls = any(isinstance(item, ast.Call) for item in ast.walk(statement))
+        if escaped and (calls or not isinstance(statement, (ast.Assign, ast.AugAssign, ast.AnnAssign, ast.Pass))):
+            # Once stored somewhere, the new object may be seen by any code that runs.
             raise Unsupported(f"'{cls.__name__}.__init__' uses the new object before setting all its attributes")
         mentions = [item for item in ast.walk(statement) if isinstance(item, ast.Name) and item.id == me]
-        if sup is not None and not mentions:
+        if found is not None:
             # ``super().__init__(...)``: what the next __init__ sets, it sets here.
-            if sup is not object:
-                inherited = _init_assigned(sup, vars(sup)["__init__"])
+            if mentions:
+                raise Unsupported(f"'{cls.__name__}.__init__' passes the new object to super().__init__")
+            if found is not object.__init__:
+                inherited = _init_assigned(cls, found)
                 names |= inherited
                 assigned |= inherited
+                escaped = escaped or _ESCAPES.get((cls, found), False)
             continue
         if not mentions:
             continue
@@ -1023,6 +1189,7 @@ def _init_assigned(cls, init):
             inherited = _init_assigned(base, base.__init__)
             names |= inherited
             assigned |= inherited
+            escaped = escaped or _ESCAPES.get((base, base.__init__), False)
             continue
         # Every use of the new object must read an attribute already set, or be the
         # target of a plain assignment that sets one.
@@ -1036,12 +1203,17 @@ def _init_assigned(cls, init):
                 if item in own or item.attr in assigned:
                     allowed += 1
         if allowed != len(mentions):
-            if not _plain_store(statement, names - assigned):
+            # The object stored as a plain value (``table[i] = self``), by a statement
+            # that runs no code: allowed if no code runs until its attributes are set.
+            if (isinstance(statement, ast.Assign) and isinstance(statement.value, ast.Name)
+                    and statement.value.id == me and allowed == len(mentions) - 1 and not calls):
+                escaped = True
+            else:
                 raise Unsupported(f"'{cls.__name__}.__init__' uses the new object before setting all its attributes")
-            escaped = True
         assigned.update(target.attr for target in own)
     if assigned != names:
         raise Unsupported(f"'{cls.__name__}.__init__' does not always set every attribute")
+    _ESCAPES[cls, init] = escaped
     return names
 
 
@@ -1415,6 +1587,1537 @@ def mod_i(st, a, b):
 
 '''
 
+# Strings, dicts and sets (see StrT, DictT and SetT).
+_RUNTIME += '''
+@njit(error_model="numpy", inline="always")
+def str_new(I, top, st, n):
+    h = alloc(I, top, st, n + 2)
+    if st[0]:
+        return 0
+    I[h] = n
+    I[h + 1] = 0
+    return h
+
+
+@njit(error_model="numpy", inline="always")
+def str_hash(I, h):
+    v = I[h + 1]
+    if v != 0:
+        return v
+    v = np.int64(-3750763034362895579)
+    for k in range(I[h]):
+        v = (v ^ I[h + 2 + k]) * np.int64(1099511628211)
+    if v == 0:
+        v = np.int64(1)
+    I[h + 1] = v
+    return v
+
+
+@njit(error_model="numpy", inline="always")
+def str_eq(I, a, b):
+    if a == b:
+        return True
+    if a < 0 or b < 0:
+        return False
+    n = I[a]
+    if n != I[b]:
+        return False
+    if I[a + 1] != 0 and I[b + 1] != 0 and I[a + 1] != I[b + 1]:
+        return False
+    for k in range(n):
+        if I[a + 2 + k] != I[b + 2 + k]:
+            return False
+    return True
+
+
+@njit(error_model="numpy", inline="always")
+def str_cmp(I, a, b):
+    n, m = I[a], I[b]
+    size = n if n < m else m
+    for k in range(size):
+        x, y = I[a + 2 + k], I[b + 2 + k]
+        if x != y:
+            return -1 if x < y else 1
+    if n == m:
+        return 0
+    return -1 if n < m else 1
+
+
+@njit(error_model="numpy", inline="always")
+def str_concat(I, top, st, a, b):
+    n, m = I[a], I[b]
+    h = str_new(I, top, st, n + m)
+    if st[0]:
+        return 0
+    for k in range(n):
+        I[h + 2 + k] = I[a + 2 + k]
+    for k in range(m):
+        I[h + 2 + n + k] = I[b + 2 + k]
+    return h
+
+
+@njit(error_model="numpy", inline="always")
+def str_slice(I, top, st, h, low, high, has_low, has_high):
+    size = I[h]
+    if not has_low:
+        low = 0
+    elif low < 0:
+        low = low + size if low + size > 0 else 0
+    elif low > size:
+        low = size
+    if not has_high:
+        high = size
+    elif high < 0:
+        high = high + size if high + size > 0 else 0
+    elif high > size:
+        high = size
+    count = high - low if high > low else 0
+    out = str_new(I, top, st, count)
+    if st[0]:
+        return 0
+    for k in range(count):
+        I[out + 2 + k] = I[h + 2 + low + k]
+    return out
+
+
+@njit(error_model="numpy", inline="always")
+def str_char(I, top, st, cp):
+    out = str_new(I, top, st, 1)
+    if st[0]:
+        return 0
+    I[out + 2] = cp
+    return out
+
+
+@njit(error_model="numpy", inline="always")
+def str_find(I, h, sub, start):
+    n, m = I[h], I[sub]
+    for k in range(start, n - m + 1):
+        same = True
+        for j in range(m):
+            if I[h + 2 + k + j] != I[sub + 2 + j]:
+                same = False
+                break
+        if same:
+            return k
+    return -1
+
+
+@njit(error_model="numpy", inline="always")
+def str_starts(I, h, part, at):
+    m = I[part]
+    if at < 0 or at + m > I[h]:
+        return False
+    for j in range(m):
+        if I[h + 2 + at + j] != I[part + 2 + j]:
+            return False
+    return True
+
+
+@njit(error_model="numpy", inline="always")
+def str_from_int(I, top, st, v):
+    # Digits of the value made negative, so the smallest int needs no special case.
+    m = v if v < 0 else -v
+    count = 1
+    t = m // -10
+    while t != 0:
+        count += 1
+        t = t // 10
+    size = count + (1 if v < 0 else 0)
+    out = str_new(I, top, st, size)
+    if st[0]:
+        return 0
+    if v < 0:
+        I[out + 2] = 45
+    for k in range(count):
+        q = m // -10
+        I[out + 1 + size - k] = 48 - (m + q * 10)
+        m = -q
+    return out
+
+
+@njit(error_model="numpy", inline="always")
+def str_join(I, top, st, sep, items):
+    count = I[items]
+    data = I[items + 2]
+    size = 0
+    for k in range(count):
+        size += I[I[data + k]]
+    if count > 1:
+        size += I[sep] * (count - 1)
+    out = str_new(I, top, st, size)
+    if st[0]:
+        return 0
+    at = out + 2
+    for k in range(count):
+        if k:
+            for j in range(I[sep]):
+                I[at + j] = I[sep + 2 + j]
+            at += I[sep]
+        part = I[data + k]
+        for j in range(I[part]):
+            I[at + j] = I[part + 2 + j]
+        at += I[part]
+    return out
+
+
+@njit(error_model="numpy", inline="always")
+def str_space(cp):
+    # Whitespace as str.isspace() has it, for code points below 128; -1 above.
+    if cp >= 128:
+        return -1
+    return 1 if cp == 32 or 9 <= cp <= 13 or 28 <= cp <= 31 else 0
+
+
+@njit(error_model="numpy", inline="always")
+def str_strip(I, top, st, h, left, right):
+    low, high = 0, I[h]
+    while left and low < high:
+        space = str_space(I[h + 2 + low])
+        if space < 0:
+            st[0] = 1
+            return 0
+        if space == 0:
+            break
+        low += 1
+    while right and high > low:
+        space = str_space(I[h + 1 + high])
+        if space < 0:
+            st[0] = 1
+            return 0
+        if space == 0:
+            break
+        high -= 1
+    return str_slice(I, top, st, h, low, high, True, True)
+
+
+@njit(error_model="numpy", inline="always")
+def str_case(I, top, st, h, upper):
+    n = I[h]
+    out = str_new(I, top, st, n)
+    if st[0]:
+        return 0
+    for k in range(n):
+        cp = I[h + 2 + k]
+        if cp >= 128:
+            st[0] = 1
+            return 0
+        if upper and 97 <= cp <= 122:
+            cp -= 32
+        elif not upper and 65 <= cp <= 90:
+            cp += 32
+        I[out + 2 + k] = cp
+    return out
+
+
+@njit(error_model="numpy", inline="always")
+def str_split(I, top, st, h, sep):
+    # sep < 0: runs of whitespace, as str.split() with no argument.
+    out = list_new(I, top, st, 0, 0)
+    if st[0]:
+        return 0
+    n = I[h]
+    if sep < 0:
+        k = 0
+        while True:
+            while k < n:
+                space = str_space(I[h + 2 + k])
+                if space < 0:
+                    st[0] = 1
+                    return 0
+                if space == 0:
+                    break
+                k += 1
+            if k >= n:
+                return out
+            start = k
+            while k < n:
+                space = str_space(I[h + 2 + k])
+                if space < 0:
+                    st[0] = 1
+                    return 0
+                if space == 1:
+                    break
+                k += 1
+            part = str_slice(I, top, st, h, start, k, True, True)
+            at = list_room(I, top, st, out)
+            if st[0]:
+                return 0
+            I[at] = part
+    m = I[sep]
+    if m == 0:
+        st[0] = 1
+        return 0
+    start = 0
+    while True:
+        found = str_find(I, h, sep, start)
+        end = found if found >= 0 else n
+        part = str_slice(I, top, st, h, start, end, True, True)
+        at = list_room(I, top, st, out)
+        if st[0]:
+            return 0
+        I[at] = part
+        if found < 0:
+            return out
+        start = found + m
+
+
+@njit(error_model="numpy", inline="always")
+def str_count(I, h, sub):
+    n, m = I[h], I[sub]
+    if m == 0:
+        return n + 1
+    count, k = 0, 0
+    while True:
+        found = str_find(I, h, sub, k)
+        if found < 0:
+            return count
+        count += 1
+        k = found + m
+
+
+@njit(error_model="numpy", inline="always")
+def str_replace(I, top, st, h, old, new):
+    n, m, r = I[h], I[old], I[new]
+    if m == 0:
+        st[0] = 1
+        return 0
+    count = str_count(I, h, old)
+    out = str_new(I, top, st, n + count * (r - m))
+    if st[0]:
+        return 0
+    k, at = 0, out + 2
+    while True:
+        found = str_find(I, h, old, k)
+        end = found if found >= 0 else n
+        for j in range(k, end):
+            I[at] = I[h + 2 + j]
+            at += 1
+        if found < 0:
+            return out
+        for j in range(r):
+            I[at] = I[new + 2 + j]
+            at += 1
+        k = found + m
+
+
+@njit(error_model="numpy", inline="always")
+def str_repeat(I, top, st, h, count):
+    n = I[h]
+    if count < 0:
+        count = 0
+    if n * count > 1 << 40:
+        st[0] = 1
+        return 0
+    out = str_new(I, top, st, n * count)
+    if st[0]:
+        return 0
+    for c in range(count):
+        for k in range(n):
+            I[out + 2 + c * n + k] = I[h + 2 + k]
+    return out
+
+
+@njit(error_model="numpy", inline="always")
+def mix_i(x):
+    x = (x ^ (x >> 31)) * np.int64(-7046029254386353131)
+    return x ^ (x >> 29)
+
+
+@njit(error_model="numpy", inline="always")
+def mix_t(acc, x):
+    return (acc ^ x) * np.int64(1000003) + np.int64(97531)
+
+
+@njit(error_model="numpy", inline="always")
+def dict_new(I, top, st, stride, made):
+    h = alloc(I, top, st, 9)
+    if st[0]:
+        return 0
+    I[h] = 0
+    I[h + 1] = 0
+    I[h + 2] = 0
+    I[h + 3] = 0
+    I[h + 4] = 0
+    I[h + 5] = 0
+    I[h + 6] = stride
+    I[h + 7] = -1
+    I[h + 8] = made
+    return h
+
+
+@njit(error_model="numpy", inline="always")
+def set_log(I, top, st, h, op, key):
+    log = I[h + 7]
+    if log < 0:
+        log = list_new(I, top, st, 0, 0)
+        if st[0]:
+            return
+        I[h + 7] = log
+    at = list_room(I, top, st, log)
+    if st[0]:
+        return
+    I[at] = op
+    at = list_room(I, top, st, log)
+    if st[0]:
+        return
+    I[at] = key
+
+
+@njit(error_model="numpy", inline="always")
+def set_pristine(I, h):
+    return I[h + 8] == 0 and (I[h + 7] < 0 or I[I[h + 7]] == 0)
+
+
+@njit(error_model="numpy", inline="always")
+def dict_copy(I, top, st, h, made):
+    out = alloc(I, top, st, 9)
+    if st[0]:
+        return 0
+    stride = I[h + 6]
+    alive = I[h]
+    cap = alive if alive > 0 else 1
+    entries = alloc(I, top, st, cap * stride)
+    if st[0]:
+        return 0
+    old, m = I[h + 3], 0
+    for e in range(I[h + 1]):
+        at = old + e * stride
+        if I[at + 2] == 0:
+            continue
+        for k in range(stride):
+            I[entries + m * stride + k] = I[at + k]
+        m += 1
+    I[out] = alive
+    I[out + 1] = alive
+    I[out + 2] = cap
+    I[out + 3] = entries
+    I[out + 4] = 0
+    I[out + 5] = 0
+    I[out + 6] = stride
+    I[out + 7] = -1
+    I[out + 8] = made
+    return out
+
+
+@njit(error_model="numpy", inline="always")
+def dict_clear(I, h):
+    I[h] = 0
+    I[h + 1] = 0
+    I[h + 4] = 0
+'''
+
+# The dict and set operations for one kind of key: KEY is the tag, HASH(x) and EQ(a, b)
+# expressions over the one-slot keys x, a and b.
+_DICT_TEMPLATE = '''
+@njit(error_model="numpy", inline="always")
+def dict_rebuild_KEY(F, I, top, st, h, room):
+    alive, stride, old, n = I[h], I[h + 6], I[h + 3], I[h + 1]
+    fresh = I[h + 4] == 0
+    cap = alive * 2 if alive * 2 > room else room
+    if cap < 8:
+        cap = 8
+    tsize = 8
+    while tsize * 2 < cap * 3:
+        tsize *= 2
+    entries = alloc(I, top, st, cap * stride)
+    table = alloc(I, top, st, tsize)
+    if st[0]:
+        return
+    mask = tsize - 1
+    for k in range(tsize):
+        I[table + k] = -1
+    m = 0
+    for e in range(n):
+        at = old + e * stride
+        if I[at + 2] == 0:
+            continue
+        to = entries + m * stride
+        for k in range(stride):
+            I[to + k] = I[at + k]
+        if fresh:
+            x = I[to + 1]
+            I[to] = HASH
+        i = I[to] & mask
+        while I[table + i] >= 0:
+            i = (i + 1) & mask
+        I[table + i] = m
+        m += 1
+    I[h + 1] = m
+    I[h + 2] = cap
+    I[h + 3] = entries
+    I[h + 4] = tsize
+    I[h + 5] = table
+
+
+@njit(error_model="numpy", inline="always")
+def dict_find_KEY(F, I, top, st, h, key):
+    if I[h + 4] == 0:
+        dict_rebuild_KEY(F, I, top, st, h, 0)
+        if st[0]:
+            return -1
+    x = key
+    hv = HASH
+    mask, table, entries, stride = I[h + 4] - 1, I[h + 5], I[h + 3], I[h + 6]
+    i = hv & mask
+    while True:
+        e = I[table + i]
+        if e < 0:
+            return -1
+        at = entries + e * stride
+        if I[at + 2] != 0 and I[at] == hv:
+            a = I[at + 1]
+            b = key
+            if EQ:
+                return at
+        i = (i + 1) & mask
+
+
+@njit(error_model="numpy", inline="always")
+def dict_put_KEY(F, I, top, st, h, key):
+    at = dict_find_KEY(F, I, top, st, h, key)
+    if st[0]:
+        return 0, False
+    if at >= 0:
+        return at, False
+    n = I[h + 1]
+    if n == I[h + 2] or (n + 1) * 3 > I[h + 4] * 2:
+        dict_rebuild_KEY(F, I, top, st, h, I[h] + 1)
+        if st[0]:
+            return 0, False
+        n = I[h + 1]
+    x = key
+    hv = HASH
+    stride = I[h + 6]
+    at = I[h + 3] + n * stride
+    I[at] = hv
+    I[at + 1] = key
+    I[at + 2] = 1
+    mask, table = I[h + 4] - 1, I[h + 5]
+    i = hv & mask
+    while I[table + i] >= 0:
+        i = (i + 1) & mask
+    I[table + i] = n
+    I[h + 1] = n + 1
+    I[h] += 1
+    return at, True
+
+
+@njit(error_model="numpy", inline="always")
+def dict_del_KEY(F, I, top, st, h, key):
+    at = dict_find_KEY(F, I, top, st, h, key)
+    if at >= 0:
+        I[at + 2] = 0
+        I[h] -= 1
+    return at
+'''
+
+
+def _key_tag(kind):
+    """A name for the way keys of ``kind`` hash and compare, or None if they cannot be
+    dict keys in a region."""
+    if kind in (INT, BOOL):
+        return "i"
+    if isinstance(kind, ObjT) and not kind.nullable:
+        if any("__eq__" in vars(klass) or "__hash__" in vars(klass) for cls in kind.classes
+               for klass in cls.__mro__[:-1]):
+            return None
+        return "i"
+    if isinstance(kind, StrT) and not kind.nullable:
+        return "s"
+    if isinstance(kind, TupT) and not kind.nullable and kind.items:
+        parts = [_key_tag(item) for item in kind.items]
+        if None in parts:
+            return None
+        return "t" + "".join(parts) + "e"
+    return None
+
+
+def _hash_code(kind, code):
+    if kind in (INT, BOOL) or isinstance(kind, ObjT):
+        return f"mix_i({code})"
+    if isinstance(kind, StrT):
+        return f"str_hash(I, {code})"
+    acc, at = "np.int64(3430008)", 0
+    for item in kind.items:
+        acc = f"mix_t({acc}, {_hash_code(item, f'I[{code} + {at}]')})"
+        at += _slots(item)
+    return acc
+
+
+def _eq_code(kind, a, b):
+    if kind in (INT, BOOL) or isinstance(kind, ObjT):
+        return f"({a} == {b})"
+    if isinstance(kind, StrT):
+        return f"str_eq(I, {a}, {b})"
+    parts, at = [], 0
+    for item in kind.items:
+        parts.append(_eq_code(item, f"I[{a} + {at}]", f"I[{b} + {at}]"))
+        at += _slots(item)
+    return "(" + " and ".join(parts) + ")"
+
+
+def _dict_helpers(kind, tag):
+    return (_DICT_TEMPLATE.replace("KEY", tag).replace("HASH", _hash_code(kind, "x"))
+            .replace("EQ", _eq_code(kind, "a", "b")))
+
+
+class _CellView:
+    """A closure cell seen as a namespace of one name, so its contents load and are
+    guarded like a module global's."""
+
+    def __init__(self, cell, name):
+        self.cell, self.name = cell, name
+
+    def get(self, name, default=None):
+        try:
+            return self.cell.cell_contents if name == self.name else default
+        except ValueError:
+            return default
+
+
+_VARARGS = 0x04
+
+
+def _signature_names(fn):
+    """The parameter names in compiled order: positional, keyword-only, then *args."""
+    code = fn.__code__
+    names = list(code.co_varnames[:code.co_argcount + code.co_kwonlyargcount])
+    if code.co_flags & _VARARGS:
+        names.append(code.co_varnames[len(names)])
+    return names
+
+
+class _ContainerGen:
+    """Strings, dicts, sets, constants and calling conventions, for _Gen."""
+
+    # Constants
+
+    def str_constant(self, value):
+        """A str constant: loaded into its own fixed slot before each call, as an
+        object held by a module global is."""
+        holder = self.program.__dict__.setdefault("str_constants", {})
+        value = holder.setdefault(value, value)
+        _, codes = self.program.global_value(holder, value, value, key=("str", value))
+        return StrT(), codes
+
+    def value_constant(self, value, node):
+        """(type, codes) for a number, None, str, or tuple of these; None for others."""
+        if type(value) in (int, float, bool) or value is None:
+            return self.constant(value, node)
+        if type(value) is str:
+            return self.str_constant(value)
+        if type(value) is tuple:
+            parts = [self.value_constant(item, node) for item in value]
+            if any(part is None for part in parts):
+                return None
+            return TupT(kind for kind, _ in parts), [code for _, codes in parts for code in codes]
+        return None
+
+    def cells(self):
+        fn = self.info.fn
+        return dict(zip(fn.__code__.co_freevars, fn.__closure__ or ()))
+
+    def cell_view(self, name):
+        cell = self.cells()[name]
+        views = self.program.__dict__.setdefault("cell_views", {})
+        view = views.get(id(cell))
+        if view is None:
+            view = views[id(cell)] = _CellView(cell, name)
+        return view
+
+    def cell_name(self, node):
+        """A free variable of a closure: its cell's contents, read only, guarded like a
+        module global. None if ``node`` is not one."""
+        if node.id in self.info.locals or node.id not in self.cells():
+            return None
+        view = self.cell_view(node.id)
+        try:
+            value = view.cell.cell_contents
+        except ValueError:
+            self.unsupported(f"free variable '{node.id}' before it is set", node)
+        if type(value) in (int, float, bool, str, tuple) or value is None:
+            made = self.value_constant(value, node)
+            if made is not None:
+                self.program.guard("const", view, node.id, value)
+                return made
+        if type(value) in (list, dict, set) or (
+                not isinstance(value, (type, FunctionType, pytypes.ModuleType, pytypes.BuiltinFunctionType))
+                and type(value).__module__ != "builtins" and _record_problem(type(value)) is None):
+            return self.program.global_value(view, node.id, value, key=("cell", id(view.cell)))
+        self.unsupported(f"free variable '{node.id}' that holds {type(value).__name__}", node)
+
+    def global_constant(self, node, value):
+        """A module global that holds a str or a tuple of constants, or None."""
+        if type(value) not in (str, tuple):
+            return None
+        made = self.value_constant(value, node)
+        if made is not None:
+            self.program.guard("const", self.namespace, node.id, value)
+        return made
+
+    # Handles
+
+    def present_handle(self, kind, codes):
+        """The handle of a str, dict or set that Python would use: None raises."""
+        if kind == NONE:
+            self.fail("True")
+            return "0"
+        if kind.nullable:
+            self.fail(f"{codes[0]} < 0")
+        return codes[0]
+
+    def box(self, kind, codes):
+        """One slot for a key: an int or bool itself, a tuple as a new block."""
+        if kind == BOOL:
+            return f"(1 if {codes[0]} else 0)"
+        if isinstance(kind, TupT):
+            size = max(1, sum(map(_slots, kind.items)))
+            block = self.temp(f"alloc(I, top, st, {size})")
+            self.check()
+            at = position = 0
+            for item in kind.items:
+                width = _width(item)
+                self.store(item, f"{block} + {at}", codes[position:position + width])
+                at += _slots(item)
+                position += width
+            return block
+        return codes[0]
+
+    def key_tag(self, kind, node):
+        """The helpers' tag for dict or set keys of ``kind``, registering the helpers."""
+        tag = _key_tag(kind)
+        if tag is None:
+            self.unsupported(f"dict or set keys that are {_describe(kind)}", node)
+        helpers = self.program.__dict__.setdefault("helpers", {})
+        if f"dict_{tag}" not in helpers:
+            helpers[f"dict_{tag}"] = _dict_helpers(kind, tag)
+        return tag
+
+    def keyed(self, kind, key, node):
+        """(tag, boxed key code) for a lookup of ``key`` in a dict or set of ``kind``,
+        widening its key type to take it."""
+        cell = kind.kcell if isinstance(kind, DictT) else kind.cell
+        self.program.widen_cell(cell, key[0])
+        found = _find(cell).elem
+        if found == BOTTOM:
+            raise _Pending
+        tag = self.key_tag(found, node)
+        return tag, self.box(found, self.coerce(key[0], key[1], found))
+
+    def stride(self, kind):
+        return 3 + (_slots(kind.value) if isinstance(kind, DictT) else 0)
+
+    # Strings
+
+    def to_str(self, kind, codes, node):
+        """``str(value)`` for a str, int, bool or None."""
+        if isinstance(kind, StrT):
+            if kind.nullable:
+                none = self.str_constant("None")[1][0]
+                return self.temp(f"{codes[0]} if {codes[0]} >= 0 else {none}")
+            return codes[0]
+        if kind == INT:
+            made = self.temp(f"str_from_int(I, top, st, {codes[0]})")
+            self.check()
+            return made
+        if kind == BOOL:
+            yes, no = self.str_constant("True")[1][0], self.str_constant("False")[1][0]
+            return self.temp(f"{yes} if {codes[0]} else {no}")
+        if kind == NONE:
+            return self.str_constant("None")[1][0]
+        self.unsupported(f"str() of {_describe(kind)}", node)
+
+    def expr_JoinedStr(self, node):
+        pieces = []
+        for part in node.values:
+            if isinstance(part, ast.Constant) and type(part.value) is str:
+                pieces.append(self.str_constant(part.value)[1][0])
+                continue
+            if not isinstance(part, ast.FormattedValue) or part.format_spec is not None or part.conversion not in (
+                    -1, ord("s")):
+                self.unsupported("an f-string field with a format or conversion", node)
+            kind, codes = self.expr(part.value)
+            if kind == BOTTOM:
+                return BOTTOM, ["0"]
+            pieces.append(self.temp(self.to_str(kind, codes, part)))
+        if not pieces:
+            return self.str_constant("")
+        made = pieces[0]
+        for piece in pieces[1:]:
+            made = self.temp(f"str_concat(I, top, st, {made}, {piece})")
+            self.check()
+        return StrT(), [made]
+
+    def str_subscript(self, codes, node):
+        handle = self.temp(codes[0])
+        if isinstance(node.slice, ast.Slice):
+            if node.slice.step is not None:
+                self.unsupported("a str slice with a step", node)
+            bounds = []
+            for part in (node.slice.lower, node.slice.upper):
+                if part is None:
+                    bounds.append(None)
+                    continue
+                part_kind, part_codes = self.expr(part)
+                if part_kind not in (INT, BOOL, BOTTOM):
+                    self.unsupported(f"a slice bound that is {_describe(part_kind)}", node)
+                bounds.append(self.as_int(part_kind, part_codes))
+            low, high = bounds
+            made = self.temp(f"str_slice(I, top, st, {handle}, {low or 0}, {high or 0}, "
+                             f"{low is not None}, {high is not None})")
+            self.check()
+            return StrT(), [made]
+        pk, pc = self.expr(node.slice)
+        if pk not in (INT, BOOL):
+            self.unsupported(f"a str index that is {_describe(pk)}", node)
+        size = self.temp(f"I[{handle}]")
+        at = self.temp(self.as_int(pk, pc))
+        self.emit(f"if {at} < 0:")
+        self.emit(f"    {at} += {size}")
+        self.fail(f"{at} < 0 or {at} >= {size}")
+        made = self.temp(f"str_char(I, top, st, I[{handle} + 2 + {at}])")
+        self.check()
+        return StrT(), [made]
+
+    def str_method(self, handle, name, args, node):
+        def text(position):
+            kind, codes = args[position]
+            if not isinstance(kind, StrT):
+                self.unsupported(f"str.{name}() of {_describe(kind)}", node)
+            return self.present_handle(kind, codes)
+
+        if name in ("startswith", "endswith") and len(args) == 1:
+            part = self.temp(text(0))
+            at = "0" if name == "startswith" else f"I[{handle}] - I[{part}]"
+            return BOOL, [self.temp(f"str_starts(I, {handle}, {part}, {at})")]
+        if name == "find" and len(args) == 1:
+            return INT, [self.temp(f"str_find(I, {handle}, {text(0)}, 0)")]
+        if name in ("strip", "lstrip", "rstrip") and not args:
+            made = self.temp(f"str_strip(I, top, st, {handle}, {name != 'rstrip'}, {name != 'lstrip'})")
+            self.check()
+            return StrT(), [made]
+        if name in ("lower", "upper") and not args:
+            made = self.temp(f"str_case(I, top, st, {handle}, {name == 'upper'})")
+            self.check()
+            return StrT(), [made]
+        if name == "split" and len(args) <= 1:
+            sep = text(0) if args else "-1"
+            made = self.temp(f"str_split(I, top, st, {handle}, {sep})")
+            self.check()
+            made_kind = ListT()
+            made_kind.cell.elem = StrT()
+            return made_kind, [made]
+        if name == "count" and len(args) == 1:
+            return INT, [self.temp(f"str_count(I, {handle}, {text(0)})")]
+        if name == "replace" and len(args) == 2:
+            old, new = self.temp(text(0)), self.temp(text(1))
+            made = self.temp(f"str_replace(I, top, st, {handle}, {old}, {new})")
+            self.check()
+            return StrT(), [made]
+        if name == "join" and len(args) == 1:
+            kind, codes = args[0]
+            if not (type(kind) is ListT and (isinstance(kind.elem, StrT) or kind.elem == BOTTOM)):
+                self.unsupported(f"str.join() of {_describe(kind)}", node)
+            if isinstance(kind.elem, StrT) and kind.elem.nullable:
+                self.unsupported("str.join() of strings that may be None", node)
+            made = self.temp(f"str_join(I, top, st, {handle}, {codes[0]})")
+            self.check()
+            return StrT(), [made]
+        self.unsupported(f"str method '{name}'", node)
+
+    # Dicts and sets
+
+    def expr_Dict(self, node):
+        if any(key is None for key in node.keys):
+            self.unsupported("** in a dict display", node)
+        items = [(self.expr(key), self.expr(value)) for key, value in zip(node.keys, node.values)]
+        made = DictT()
+        for (kk, _), (vk, _) in items:
+            # A new dict starts with its own types; that is not a change to anything.
+            made.kcell.elem = self.program.join(made.kcell.elem, kk)
+            made.vcell.elem = self.program.join(made.vcell.elem, vk)
+        self.check_item(made.value, node)
+        self.check_item(made.key, node)
+        handle = self.temp(f"dict_new(I, top, st, {self.stride(made)}, 1)")
+        self.check()
+        for key, (vk, vc) in items:
+            self.dict_store(made, handle, key, (vk, vc), node)
+        return made, [handle]
+
+    def dict_store(self, kind, handle, key, value, node):
+        """``d[key] = value``, after both are worked out."""
+        cell = _find(kind.vcell)
+        self.program.widen_cell(cell, value[0])
+        cell.mutated = True
+        _find(kind.kcell).mutated = True
+        tag, boxed = self.keyed(kind, key, node)
+        self.counter += 1
+        at = f"t{self.counter}"
+        self.emit(f"{at}, {at}_new = dict_put_{tag}(F, I, top, st, {handle}, {boxed})")
+        self.check()
+        self.store(cell.elem, f"{at} + 3", self.coerce(value[0], value[1], cell.elem))
+        return at
+
+    def dict_find(self, kind, handle, key, node):
+        """A temp holding the slot of ``key``'s entry, or -1."""
+        tag, boxed = self.keyed(kind, key, node)
+        at = self.temp(f"dict_find_{tag}(F, I, top, st, {handle}, {boxed})")
+        self.check()
+        return at
+
+    def dict_subscript(self, kind, codes, node):
+        if isinstance(node.slice, ast.Slice):
+            self.unsupported("a slice of a dict", node)
+        handle = self.temp(self.present_handle(kind, codes))
+        key = self.expr(node.slice)
+        if key[0] == BOTTOM:
+            return BOTTOM, ["0"]
+        at = self.dict_find(kind, handle, key, node)
+        # A missing key raises KeyError.
+        self.fail(f"{at} < 0")
+        elem = kind.value
+        if elem == BOTTOM:
+            return BOTTOM, ["0"]
+        return elem, [self.temp(code) for code in self.slot(elem, f"{at} + 3")]
+
+    def dict_method(self, kind, handle, name, args, node):
+        elem = kind.value
+        if name == "get" and len(args) in (1, 2):
+            default = args[1] if len(args) == 2 else (NONE, ["-1"])
+            joined = self.program.join(elem, default[0])
+            if joined == BOTTOM:
+                return BOTTOM, ["0"]
+            at = self.dict_find(kind, handle, args[0], node)
+            self.counter += 1
+            names = [f"t{self.counter}_{index}" for index in range(_width(joined))]
+            self.emit(f"if {at} >= 0:")
+            self.depth += 1
+            found = self.slot(elem, f"{at} + 3") if elem != BOTTOM else _dummy(joined)
+            for target, code in zip(names, self.coerce(elem, found, joined)):
+                self.emit(f"{target} = {code}")
+            self.depth -= 1
+            self.emit("else:")
+            self.depth += 1
+            for target, code in zip(names, self.coerce(default[0], default[1], joined)):
+                self.emit(f"{target} = {code}")
+            self.depth -= 1
+            return joined, names
+        if name == "setdefault" and len(args) in (1, 2):
+            default = args[1] if len(args) == 2 else (NONE, ["-1"])
+            cell = _find(kind.vcell)
+            self.program.widen_cell(cell, default[0])
+            cell.mutated = True
+            _find(kind.kcell).mutated = True
+            elem = cell.elem
+            tag, boxed = self.keyed(kind, args[0], node)
+            self.counter += 1
+            at = f"t{self.counter}"
+            self.emit(f"{at}, {at}_new = dict_put_{tag}(F, I, top, st, {handle}, {boxed})")
+            self.check()
+            self.emit(f"if {at}_new:")
+            self.depth += 1
+            self.store(elem, f"{at} + 3", self.coerce(default[0], default[1], elem))
+            self.depth -= 1
+            return elem, [self.temp(code) for code in self.slot(elem, f"{at} + 3")]
+        if name == "pop" and len(args) in (1, 2):
+            _find(kind.vcell).mutated = _find(kind.kcell).mutated = True
+            tag, boxed = self.keyed(kind, args[0], node)
+            at = self.temp(f"dict_del_{tag}(F, I, top, st, {handle}, {boxed})")
+            self.check()
+            if len(args) == 1:
+                self.fail(f"{at} < 0")
+                if elem == BOTTOM:
+                    return BOTTOM, ["0"]
+                return elem, [self.temp(code) for code in self.slot(elem, f"{at} + 3")]
+            default = args[1]
+            joined = self.program.join(elem, default[0])
+            self.counter += 1
+            names = [f"t{self.counter}_{index}" for index in range(_width(joined))]
+            self.emit(f"if {at} >= 0:")
+            self.depth += 1
+            found = self.slot(elem, f"{at} + 3") if elem != BOTTOM else _dummy(joined)
+            for target, code in zip(names, self.coerce(elem, found, joined)):
+                self.emit(f"{target} = {code}")
+            self.depth -= 1
+            self.emit("else:")
+            self.depth += 1
+            for target, code in zip(names, self.coerce(default[0], default[1], joined)):
+                self.emit(f"{target} = {code}")
+            self.depth -= 1
+            return joined, names
+        if name == "clear" and not args:
+            _find(kind.vcell).mutated = _find(kind.kcell).mutated = True
+            self.emit(f"dict_clear(I, {handle})")
+            return NONE, ["-1"]
+        if name == "copy" and not args:
+            made = self.temp(f"dict_copy(I, top, st, {handle}, 1)")
+            self.check()
+            return DictT(kind.kcell, kind.vcell), [made]
+        if name == "update" and len(args) == 1 and isinstance(args[0][0], DictT):
+            other_kind, other_codes = args[0]
+            joined = self.program.join(DictT(kind.kcell, kind.vcell), DictT(other_kind.kcell, other_kind.vcell))
+            other = self.temp(self.present_handle(other_kind, other_codes))
+            self.dict_entries(joined, other, node, lambda key, value: self.dict_store(
+                joined, handle, key, value, node), items=True)
+            return NONE, ["-1"]
+        self.unsupported(f"dict method '{name}'", node)
+
+    def dict_entries(self, kind, handle, node, visit, items=False, check=True):
+        """Call ``visit(key, value)`` inside a loop over the live entries of a dict or
+        set, in order; a change in its size or entries stops the call, as Python
+        raises RuntimeError."""
+        size, used, position = self.temp(f"I[{handle}]"), self.temp(f"I[{handle} + 1]"), self.temp("0")
+        self.emit("while True:")
+        self.depth += 1
+        if check:
+            self.fail(f"I[{handle}] != {size} or I[{handle} + 1] != {used}")
+        self.emit(f"if {position} >= {used}:")
+        self.emit("    break")
+        at = self.temp(f"I[{handle} + 3] + {position} * I[{handle} + 6]")
+        self.emit(f"{position} += 1")
+        self.emit(f"if I[{at} + 2] == 0:")
+        self.emit("    continue")
+        key_kind = kind.key if isinstance(kind, DictT) else kind.elem
+        key = key_kind, [self.temp(code) for code in self.slot(key_kind, f"{at} + 1")]
+        value = None
+        if isinstance(kind, DictT) and items:
+            value = kind.value, [self.temp(code) for code in self.slot(kind.value, f"{at} + 3")]
+        visit(key, value)
+        self.depth -= 1
+
+    def expr_Set(self, node):
+        items = [self.expr(item) for item in node.elts]
+        made = SetT()
+        for kind, _ in items:
+            made.cell.elem = self.program.join(made.cell.elem, kind)
+        self.check_item(made.elem, node)
+        handle = self.temp("dict_new(I, top, st, 3, 1)")
+        self.check()
+        # Python fills a display of three or more constants from a frozenset.
+        op = 3 if len(node.elts) >= 3 and all(isinstance(item, ast.Constant) for item in node.elts) else 1
+        for item in items:
+            self.set_add(made, handle, item, node, op)
+        return made, [handle]
+
+    def set_add(self, kind, handle, item, node, op=1):
+        cell = _find(kind.cell)
+        cell.mutated = True
+        tag, boxed = self.keyed(kind, item, node)
+        key = self.temp(boxed)
+        self.counter += 1
+        at = f"t{self.counter}"
+        self.emit(f"{at}, {at}_new = dict_put_{tag}(F, I, top, st, {handle}, {key})")
+        self.check()
+        self.emit(f"if {at}_new:")
+        self.emit(f"    set_log(I, top, st, {handle}, {op}, {key})")
+        self.check()
+
+    def set_method(self, kind, handle, name, args, node):
+        if name == "add" and len(args) == 1:
+            self.set_add(kind, handle, args[0], node)
+            return NONE, ["-1"]
+        if name in ("discard", "remove") and len(args) == 1:
+            _find(kind.cell).mutated = True
+            tag, boxed = self.keyed(kind, args[0], node)
+            key = self.temp(boxed)
+            at = self.temp(f"dict_del_{tag}(F, I, top, st, {handle}, {key})")
+            self.check()
+            if name == "remove":
+                self.fail(f"{at} < 0")
+            self.emit(f"if {at} >= 0:")
+            self.emit(f"    set_log(I, top, st, {handle}, 0, {key})")
+            self.check()
+            return NONE, ["-1"]
+        if name == "clear" and not args:
+            _find(kind.cell).mutated = True
+            self.emit(f"dict_clear(I, {handle})")
+            self.emit(f"set_log(I, top, st, {handle}, 2, 0)")
+            self.check()
+            return NONE, ["-1"]
+        if name == "update" and len(args) == 1 and type(args[0][0]) is ListT:
+            self.set_fill(kind, handle, args[0], node)
+            return NONE, ["-1"]
+        self.unsupported(f"set method '{name}'", node)
+
+    def set_fill(self, kind, handle, items, node):
+        """Add every item of a list, in order."""
+        list_kind, codes = items
+        elem = list_kind.elem
+        if elem == BOTTOM:
+            return
+        self.check_item(elem, node)
+        held, position = self.temp(codes[0]), self.temp("0")
+        self.emit("while True:")
+        self.depth += 1
+        self.emit(f"if {position} >= I[{held}]:")
+        self.emit("    break")
+        item = [self.temp(code) for code in self.slot(elem, f"I[{held} + 2] + {position}")]
+        self.emit(f"{position} += 1")
+        self.set_add(kind, handle, (elem, item), node)
+        self.depth -= 1
+
+    def contains(self, item, container, node, negate):
+        """``item in container``."""
+        (ik, ic), (ck, cc) = item, container
+        if BOTTOM in (ik, ck):
+            return "False"
+        if isinstance(ck, StrT):
+            if not isinstance(ik, StrT):
+                self.unsupported(f"{_describe(ik)} in a str", node)
+            found = f"(str_find(I, {self.present_handle(ck, cc)}, {self.present_handle(ik, ic)}, 0) >= 0)"
+        elif isinstance(ck, (DictT, SetT)):
+            handle = self.temp(self.present_handle(ck, cc))
+            cell = ck.kcell if isinstance(ck, DictT) else ck.cell
+            if _find(cell).elem == BOTTOM and ik != BOTTOM:
+                # Nothing was ever put in: an empty dict or set.
+                # Python still hashes the key. Unsupported hashing must fall back
+                # even here, to preserve exceptions and user-defined __hash__.
+                self.key_tag(ik, node)
+                found = "False"
+            else:
+                found = f"({self.dict_find(ck, handle, item, node)} >= 0)"
+        elif type(ck) is ListT:
+            found = self.list_contains(ik, ic, ck, cc, node)
+        else:
+            self.unsupported(f"'in' on {_describe(ck)}", node)
+        return f"(not {found})" if negate else found
+
+    def list_contains(self, ik, ic, ck, cc, node, index=False):
+        """Code for ``item in list``; with ``index``, a temp with the first position of
+        an equal item, or -1."""
+        elem = ck.elem
+        if elem == BOTTOM:
+            return "-1" if index else "False"
+        self.check_item(elem, node)
+        if ik in (INT, BOOL) and elem in (INT, BOOL):
+            value = self.temp(self.as_int(ik, ic))
+
+            def test(at):
+                return f"{self.as_int(elem, self.slot(elem, at))} == {value}"
+        elif ik == FLOAT and elem == FLOAT:
+            value = self.temp(ic[0])
+            # A NaN is found only as the same object, which a float in the heap is not.
+            self.fail(f"{value} != {value}")
+
+            def test(at):
+                return f"F[{at}] == {value}"
+        elif isinstance(ik, StrT) and isinstance(elem, StrT):
+            value = self.temp(ic[0])
+
+            def test(at):
+                return f"str_eq(I, I[{at}], {value})"
+        elif isinstance(ik, ObjT) and isinstance(elem, ObjT) or (ik == NONE and isinstance(elem, (ObjT, StrT))):
+            for kind in (ik, elem):
+                if isinstance(kind, ObjT) and any("__eq__" in vars(klass) for cls in kind.classes
+                                                  for klass in cls.__mro__[:-1]):
+                    self.unsupported(f"'in' on '{_describe(kind)}' objects that define ==", node)
+            value = self.temp(ic[0])
+
+            def test(at):
+                return f"I[{at}] == {value}"
+        else:
+            self.unsupported(f"{_describe(ik)} in {_describe(ck)}", node)
+        held, found = self.temp(cc[0]), self.temp("-1")
+        self.counter += 1
+        step = f"t{self.counter}"
+        self.emit(f"for {step} in range(I[{held}]):")
+        self.emit(f"    if {test(f'I[{held} + 2] + {step}')}:")
+        self.emit(f"        {found} = {step}")
+        self.emit("        break")
+        return found if index else f"({found} >= 0)"
+
+    def compare_containers(self, op, left, right, node):
+        """Comparisons that involve a str, dict or set, and ``in``; None for others."""
+        (lk, lc), (rk, rc) = left, right
+        if op in (ast.In, ast.NotIn):
+            return self.contains(left, right, node, op is ast.NotIn)
+        if not (isinstance(lk, _HANDLES) or isinstance(rk, _HANDLES)):
+            return None
+        if op in (ast.Is, ast.IsNot):
+            if isinstance(lk, StrT) or isinstance(rk, StrT):
+                self.unsupported("'is' between strings", node)
+            if lk == NONE or rk == NONE:
+                return None
+            return f"({lc[0]} {'==' if op is ast.Is else '!='} {rc[0]})"
+        if isinstance(lk, StrT) and isinstance(rk, StrT):
+            if op in (ast.Eq, ast.NotEq):
+                test = f"str_eq(I, {lc[0]}, {rc[0]})"
+                return test if op is ast.Eq else f"(not {test})"
+            if op in _COMPARISONS:
+                a, b = self.present_handle(lk, lc), self.present_handle(rk, rc)
+                return f"(str_cmp(I, {a}, {b}) {_COMPARISONS[op]} 0)"
+        if op in (ast.Eq, ast.NotEq) and NONE in (lk, rk):
+            kind, codes = (rk, rc) if lk == NONE else (lk, lc)
+            test = self.none_test(kind, codes)
+            return test if op is ast.Eq else f"(not {test})"
+        if op in (ast.Eq, ast.NotEq) and isinstance(lk, StrT) != isinstance(rk, StrT) and (
+                lk in NUMBERS or rk in NUMBERS):
+            # A str never equals a number.
+            return "False" if op is ast.Eq else "True"
+        self.unsupported(f"comparing {_describe(lk)} with {_describe(rk)}", node)
+
+    def container_binop(self, op, left, right, node):
+        (lk, lc), (rk, rc) = left, right
+        if op is ast.Add and isinstance(lk, StrT) and isinstance(rk, StrT):
+            a, b = self.present_handle(lk, lc), self.present_handle(rk, rc)
+            made = self.temp(f"str_concat(I, top, st, {a}, {b})")
+            self.check()
+            return StrT(), [made]
+        if op is ast.Mult and (isinstance(lk, StrT) and rk in (INT, BOOL) or isinstance(rk, StrT) and lk in (INT, BOOL)):
+            (sk, sc), (nk, nc) = (left, right) if isinstance(lk, StrT) else (right, left)
+            made = self.temp(f"str_repeat(I, top, st, {self.present_handle(sk, sc)}, {self.as_int(nk, nc)})")
+            self.check()
+            return StrT(), [made]
+        self.unsupported(f"operator {op.__name__} on {_describe(lk)} and {_describe(rk)}", node)
+
+    def container_truth(self, kind, codes):
+        if kind.nullable:
+            return self.temp(f"{codes[0]} >= 0 and I[{codes[0]}] != 0")
+        return self.temp(f"I[{codes[0]}] != 0")
+
+    def container_method(self, base, name, node):
+        if node.keywords:
+            self.unsupported("a keyword argument", node)
+        kind, codes = base
+        args = [self.expr(arg) for arg in node.args]
+        if any(arg[0] == BOTTOM for arg in args):
+            return BOTTOM, ["0"]
+        handle = self.temp(self.present_handle(kind, codes))
+        if isinstance(kind, StrT):
+            return self.str_method(handle, name, args, node)
+        if isinstance(kind, DictT):
+            return self.dict_method(kind, handle, name, args, node)
+        return self.set_method(kind, handle, name, args, node)
+
+    def container_builtin(self, name, args, node):
+        """len, str, ord, chr, dict and set on what this mixin adds; None for others."""
+        kinds = [kind for kind, _ in args]
+        if name == "len" and len(args) == 1 and isinstance(kinds[0], _HANDLES):
+            return INT, [self.temp(f"I[{self.present_handle(*args[0])}]")]
+        if name == "str" and len(args) == 1 and (isinstance(kinds[0], StrT) or kinds[0] in (INT, BOOL, NONE)):
+            return StrT(), [self.to_str(kinds[0], args[0][1], node)]
+        if name == "str" and not args:
+            return self.str_constant("")
+        if name == "ord" and len(args) == 1 and isinstance(kinds[0], StrT):
+            handle = self.temp(self.present_handle(*args[0]))
+            self.fail(f"I[{handle}] != 1")
+            return INT, [self.temp(f"I[{handle} + 2]")]
+        if name == "chr" and len(args) == 1 and kinds[0] in (INT, BOOL):
+            value = self.temp(self.as_int(*args[0]))
+            self.fail(f"{value} < 0 or {value} > 1114111")
+            made = self.temp(f"str_char(I, top, st, {value})")
+            self.check()
+            return StrT(), [made]
+        if name == "dict" and not args:
+            made = DictT()
+            handle = self.temp(f"dict_new(I, top, st, {self.stride(made)}, 1)")
+            self.check()
+            return made, [handle]
+        if name == "dict" and len(args) == 1 and isinstance(kinds[0], DictT):
+            made = self.temp(f"dict_copy(I, top, st, {self.present_handle(*args[0])}, 1)")
+            self.check()
+            return DictT(kinds[0].kcell, kinds[0].vcell), [made]
+        if name == "set" and len(args) <= 1 and (not args or type(kinds[0]) is ListT):
+            made = SetT()
+            handle = self.temp("dict_new(I, top, st, 3, 1)")
+            self.check()
+            if args:
+                made.cell.elem = kinds[0].elem
+                self.set_fill(made, handle, args[0], node)
+            return made, [handle]
+        return None
+
+    def container_loop(self, node, iterable):
+        """A for loop over a str, dict, dict view or set. False if ``iterable`` is not one."""
+        view = None
+        if (isinstance(iterable, ast.Call) and isinstance(iterable.func, ast.Attribute)
+                and iterable.func.attr in ("keys", "values", "items") and not iterable.args
+                and not iterable.keywords):
+            if isinstance(self.peek(iterable.func.value), DictT):
+                view, iterable = iterable.func.attr, iterable.func.value
+        if view is None and isinstance(self.peek(iterable), TupT):
+            return self.tuple_loop(node, iterable)
+        if view is None and not isinstance(self.peek(iterable), _HANDLES):
+            return False
+        kind, codes = self.expr(iterable)
+        if not isinstance(kind, _HANDLES):
+            return False
+        handle = self.temp(self.present_handle(kind, codes))
+        if isinstance(kind, StrT):
+            position = self.temp("0")
+            self.emit("while True:")
+            self.depth += 1
+            self.emit(f"if {position} >= I[{handle}]:")
+            self.emit("    break")
+            item = self.temp(f"str_char(I, top, st, I[{handle} + 2 + {position}])")
+            self.check()
+            self.emit(f"{position} += 1")
+            self.bind(node.target, (StrT(), [item]), node)
+            self.body(node.body)
+            self.depth -= 1
+            return True
+        if isinstance(kind, SetT):
+            # Only a set as Python made it has Python's order here.
+            self.fail(f"not set_pristine(I, {handle})")
+        if (kind.key if isinstance(kind, DictT) else kind.elem) == BOTTOM:
+            # Nothing was ever put in: the loop never runs.
+            return True
+
+        def visit(key, value):
+            if view == "values":
+                self.bind(node.target, value, node)
+            elif view == "items":
+                self.bind(node.target, (TupT((key[0], value[0])), key[1] + value[1]), node)
+            else:
+                self.bind(node.target, key, node)
+            self.body(node.body)
+
+        self.dict_entries(kind, handle, node, visit, items=view in ("values", "items"))
+        return True
+
+    def more_list_method(self, kind, codes, cell, name, args, node):
+        handle = self.temp(codes[0])
+        elem = kind.elem
+        if name in ("remove", "index", "count") and len(args) == 1:
+            if name == "count":
+                if elem == BOTTOM:
+                    return INT, ["0"]
+                total = self.temp("0")
+                start = self.temp("0")
+                self.emit("while True:")
+                self.depth += 1
+                rest = self.temp(f"list_slice(I, top, st, {handle}, {start}, 0, True, False)")
+                self.check()
+                at = self.list_contains(args[0][0], args[0][1], kind, [rest], node, index=True)
+                self.emit(f"if {at} < 0:")
+                self.emit("    break")
+                self.emit(f"{total} += 1")
+                self.emit(f"{start} += {at} + 1")
+                self.depth -= 1
+                return INT, [total]
+            at = self.list_contains(args[0][0], args[0][1], kind, [handle], node, index=True)
+            # Not there: ValueError.
+            self.fail(f"{at} < 0")
+            if name == "index":
+                return INT, [at]
+            cell.mutated = True
+            self.list_close(handle, at)
+            return NONE, ["-1"]
+        if name == "pop" and len(args) == 1 and args[0][0] in (INT, BOOL):
+            cell.mutated = True
+            self.check_item(elem, node)
+            where = self.index((kind, [handle]), args[0], node)
+            value = [self.temp(code) for code in self.slot(elem, where)]
+            self.list_close(handle, f"{where} - I[{handle} + 2]")
+            return elem, value
+        if name == "insert" and len(args) == 2 and args[0][0] in (INT, BOOL):
+            item_kind, item_codes = args[1]
+            self.program.widen_cell(cell, item_kind)
+            cell.mutated = True
+            elem = kind.elem
+            self.check_item(elem, node)
+            at = self.temp(self.as_int(*args[0]))
+            size = self.temp(f"I[{handle}]")
+            self.emit(f"if {at} < 0:")
+            self.emit(f"    {at} = {at} + {size} if {at} + {size} > 0 else 0")
+            self.emit(f"if {at} > {size}:")
+            self.emit(f"    {at} = {size}")
+            self.temp(f"list_room(I, top, st, {handle})")
+            self.check()
+            data = self.temp(f"I[{handle} + 2]")
+            self.counter += 1
+            step = f"t{self.counter}"
+            self.emit(f"for {step} in range({size}, {at}, -1):")
+            self.emit(f"    I[{data} + {step}] = I[{data} + {step} - 1]")
+            self.store(elem, f"{data} + {at}", self.coerce(item_kind, item_codes, elem))
+            return NONE, ["-1"]
+        if name == "extend" and len(args) == 1 and type(args[0][0]) is ListT:
+            other_kind, other_codes = args[0]
+            self.program.join(kind, other_kind)
+            cell.mutated = True
+            other, count = self.temp(other_codes[0]), self.temp(f"I[{other_codes[0]}]")
+            self.counter += 1
+            step = f"t{self.counter}"
+            self.emit(f"for {step} in range({count}):")
+            self.depth += 1
+            where = self.temp(f"list_room(I, top, st, {handle})")
+            self.check()
+            self.emit(f"I[{where}] = I[I[{other} + 2] + {step}]")
+            self.depth -= 1
+            return NONE, ["-1"]
+        if name in ("reverse", "clear") and not args:
+            cell.mutated = True
+            if name == "clear":
+                self.emit(f"I[{handle}] = 0")
+                return NONE, ["-1"]
+            data, size = self.temp(f"I[{handle} + 2]"), self.temp(f"I[{handle}]")
+            self.counter += 1
+            step = f"t{self.counter}"
+            self.emit(f"for {step} in range({size} // 2):")
+            self.emit(f"    I[{data} + {step}], I[{data} + {size} - 1 - {step}] = "
+                      f"I[{data} + {size} - 1 - {step}], I[{data} + {step}]")
+            return NONE, ["-1"]
+        self.unsupported(f"list method '{name}'", node)
+
+    def list_close(self, handle, position):
+        """Take out the item at ``position``, moving the later ones down."""
+        data, size = self.temp(f"I[{handle} + 2]"), self.temp(f"I[{handle}]")
+        self.counter += 1
+        step = f"t{self.counter}"
+        self.emit(f"for {step} in range({position}, {size} - 1):")
+        self.emit(f"    I[{data} + {step}] = I[{data} + {step} + 1]")
+        self.emit(f"I[{handle}] = {size} - 1")
+
+    def tuple_loop(self, node, iterable):
+        """A for loop over a tuple: by position, each item picked by a branch."""
+        kind, codes = self.expr(iterable)
+        if kind.nullable:
+            self.fail(f"not {codes[-1]}")
+        if not kind.items:
+            return True
+        joined = BOTTOM
+        for item in kind.items:
+            joined = self.program.join(joined, item)
+        held, at = [], 0
+        for item in kind.items:
+            width = _width(item)
+            held.append([self.temp(code) for code in self.coerce(item, codes[at:at + width], joined)])
+            at += width
+        self.counter += 1
+        step = f"t{self.counter}"
+        names = [f"{step}_{index}" for index in range(_width(joined))]
+        self.emit(f"for {step} in range({len(kind.items)}):")
+        self.depth += 1
+        for position, values in enumerate(held):
+            self.emit(f"{'if' if position == 0 else 'elif'} {step} == {position}:")
+            for name, code in zip(names, values):
+                self.emit(f"    {name} = {code}")
+        self.emit("else:")
+        for name, code in zip(names, _dummy(joined)):
+            self.emit(f"    {name} = {code}")
+        self.bind(node.target, (joined, names), node)
+        self.body(node.body)
+        self.depth -= 1
+        return True
+
+    def do_Delete(self, node):
+        for target in node.targets:
+            if not isinstance(target, ast.Subscript) or isinstance(target.slice, ast.Slice):
+                self.unsupported("this del", node)
+            kind, codes = self.expr(target.value)
+            if kind == BOTTOM:
+                return
+            if not isinstance(kind, DictT):
+                self.unsupported(f"del of an item of {_describe(kind)}", node)
+            handle = self.temp(self.present_handle(kind, codes))
+            key = self.expr(target.slice)
+            if key[0] == BOTTOM:
+                return
+            _find(kind.vcell).mutated = _find(kind.kcell).mutated = True
+            tag, boxed = self.keyed(kind, key, node)
+            at = self.temp(f"dict_del_{tag}(F, I, top, st, {handle}, {boxed})")
+            self.check()
+            self.fail(f"{at} < 0")
+
+    def dict_augassign(self, base, target, node):
+        """``d[k] op= value``: Python reads d[k], works out the result, then stores it."""
+        kind, codes = base
+        handle = self.temp(self.present_handle(kind, codes))
+        key = self.expr(target.slice)
+        key = key[0], [self.temp(code) for code in key[1]]
+        if key[0] == BOTTOM:
+            self.expr(node.value)
+            return
+        at = self.dict_find(kind, handle, key, node)
+        self.fail(f"{at} < 0")
+        elem = kind.value
+        current = elem, [self.temp(code) for code in self.slot(elem, f"{at} + 3")]
+        result = self.binop(type(node.op), current, self.expr(node.value), node)
+        self.dict_store(kind, handle, key, result, node)
+
+    # Calls
+
+    def call_keywords(self, node):
+        """Evaluated keyword arguments, in order: [(name, (type, codes))]."""
+        out = []
+        for keyword in node.keywords:
+            if keyword.arg is None:
+                self.unsupported("** in a call", node)
+            out.append((keyword.arg, self.expr(keyword.value)))
+        return out
+
+    def bind_call(self, callee, args, keywords, node):
+        """The arguments of a call in the callee's parameter order: positional ones,
+        keywords, defaults that are constants, and extra positional ones as the
+        tuple ``*args`` takes."""
+        fn = callee.fn
+        code = fn.__code__
+        count = code.co_argcount
+        names = _signature_names(fn)
+        star = bool(code.co_flags & _VARARGS)
+        named = names[:count + code.co_kwonlyargcount]
+        if len(args) > count and not star:
+            self.unsupported(f"a call of '{fn.__qualname__}' with the wrong number of arguments", node)
+        bound = dict(zip(named[:count], args[:count]))
+        for name, value in keywords:
+            if name not in named or named.index(name) < code.co_posonlyargcount or name in bound:
+                self.unsupported(f"a call of '{fn.__qualname__}' with a keyword it does not take", node)
+            bound[name] = value
+        defaults, kwdefaults = fn.__defaults__ or (), fn.__kwdefaults__ or {}
+        out = []
+        for index, name in enumerate(named):
+            if name in bound:
+                out.append(bound[name])
+                continue
+            if count - len(defaults) <= index < count:
+                self.program.guard("attr", fn, "__defaults__", fn.__defaults__)
+                value = defaults[index - (count - len(defaults))]
+            elif index >= count and name in kwdefaults:
+                self.program.guard("attr", fn, "__kwdefaults__", fn.__kwdefaults__)
+                self.program.guard("item", fn.__kwdefaults__, name, kwdefaults[name])
+                value = kwdefaults[name]
+            else:
+                self.unsupported(f"a call of '{fn.__qualname__}' with the wrong number of arguments", node)
+            made = self.value_constant(value, node)
+            if made is None:
+                self.unsupported(f"a call of '{fn.__qualname__}' that relies on a default that is "
+                                 f"{type(value).__name__}", node)
+            out.append(made)
+        if star:
+            extra = args[count:]
+            out.append((TupT(kind for kind, _ in extra), [code for _, codes in extra for code in codes]))
+        return out
+
+    def is_super(self, node):
+        return (isinstance(node, ast.Call) and isinstance(node.func, ast.Name) and node.func.id == "super"
+                and not node.args and not node.keywords and "super" not in self.info.locals
+                and "super" not in self.namespace and self.builtins.get("super") is super)
+
+    def super_call(self, name, node):
+        """``super().name(...)`` in a method: the method the classes of ``self`` find
+        after the class that defines this one."""
+        cell = self.cells().get("__class__")
+        if cell is None or not self.info.params:
+            self.unsupported("super() outside a method", node)
+        self.program.guard("builtin", self.namespace, "super", self.builtins, super)
+        definer = cell.cell_contents
+        me = self.info.params[0]
+        kind, codes = self.expr(ast.copy_location(ast.Name(id=me, ctx=ast.Load()), node))
+        if kind == BOTTOM:
+            raise _Pending
+        if not isinstance(kind, ObjT) or any(definer not in cls.__mro__ for cls in kind.classes):
+            self.unsupported(f"super() on {_describe(kind)}", node)
+        args, keywords = self.call_args(node.args), self.call_keywords(node)
+        resolved = [next((vars(klass)[name] for klass in cls.__mro__[cls.__mro__.index(definer) + 1:]
+                          if name in vars(klass)), None) for cls in kind.classes]
+        if name == "__init__" and all(found is object.__init__ for found in resolved):
+            if args or keywords:
+                self.unsupported("arguments to object.__init__", node)
+            return NONE, ["-1"]
+        receiver = self.temp(self.handle(kind, codes, node))
+        return self.method_call(kind, receiver, name, args, node, keywords, definer)
+
 
 _MATH_EXTRA = {name: getattr(math, name) for name in ("floor", "ceil", "trunc", "isnan", "isinf", "isfinite")}
 
@@ -1448,7 +3151,8 @@ def _operator_node(target, node):
     return ast.copy_location(made, node)
 
 
-class _Gen:
+class _Gen(_ContainerGen):
+
     """One pass over one function: widens types and writes its compiled form."""
 
     def __init__(self, program, info):
@@ -1529,7 +3233,7 @@ class _Gen:
             return self.coerce(kind, codes, target.base) + ["True"]
         if isinstance(target, TupT) and kind == NONE:
             return _dummy(target)
-        if isinstance(target, ObjT):
+        if isinstance(target, (ObjT,) + _HANDLES):
             return ["-1"] if kind == NONE else codes
         if isinstance(target, TupT):
             out, at = [], 0
@@ -1607,7 +3311,7 @@ class _Gen:
             return f"(not {codes[-1]})"
         if isinstance(kind, TupT):
             return f"(not {codes[-1]})" if kind.nullable else "False"
-        if isinstance(kind, ObjT) and kind.nullable:
+        if isinstance(kind, (ObjT,) + _HANDLES) and kind.nullable:
             return f"({codes[0]} < 0)"
         return "False"
 
@@ -1621,6 +3325,8 @@ class _Gen:
             return BOTTOM, ["0"]
         if _is_np(lk) or _is_np(rk):
             return self.np_binop(op, left, right, node)
+        if isinstance(lk, _HANDLES) or isinstance(rk, _HANDLES):
+            return self.container_binop(op, left, right, node)
         (lk, lc), (rk, rc) = self.present(lk, lc), self.present(rk, rc)
         right = rk, rc
         if NONE in (lk, rk):
@@ -1705,6 +3411,8 @@ class _Gen:
             return f"({codes[0]} >= 0)" if kind.nullable else "True"
         if isinstance(kind, ListT):
             return self.temp(f"I[{codes[0]}] != 0")
+        if isinstance(kind, _HANDLES):
+            return self.container_truth(kind, codes)
         if isinstance(kind, OptT):
             return f"({codes[-1]} and {self.truth(kind.base, codes[:-1], node)})"
         if isinstance(kind, TupT):
@@ -1877,6 +3585,8 @@ class _Gen:
             return FLOAT, ["(-math.inf)"]
         if type(value) is float and struct.pack("<d", value) == struct.pack("<d", math.nan):
             return FLOAT, ["math.nan"]
+        if type(value) is str:
+            return self.str_constant(value)
         self.unsupported(f"constant {value!r}", node)
 
     def constant(self, value, node):
@@ -1892,16 +3602,18 @@ class _Gen:
             self.bound_check(node, node.id)
             kind = self.info.vars.get(node.id, BOTTOM)
             return kind, (self.var_codes(node.id, kind) if kind != BOTTOM else ["0"])
+        free = self.cell_name(node)
+        if free is not None:
+            return free
         if node.id in self.namespace:
             value = self.namespace[node.id]
             if type(value) in (int, float, bool) or value is None:
                 self.program.guard("const", self.namespace, node.id, value)
                 return self.constant(value, node)
-            if type(value) is tuple and _constant_tuple(value):
-                # Immutable: its items are constants while the global holds it.
-                self.program.guard("item", self.namespace, node.id, value)
-                return self.constant_tuple(value, node)
-            if type(value) is list or _is_ndarray(value) or (
+            made = self.global_constant(node, value)
+            if made is not None:
+                return made
+            if type(value) in (list, dict, set) or _is_ndarray(value) or (
                     not isinstance(value, (type, FunctionType, pytypes.ModuleType, pytypes.BuiltinFunctionType))
                     and type(value).__module__ != "builtins" and _object_problem(type(value)) is None):
                 # An object or list held by a module global: loaded into its own slot
@@ -1953,6 +3665,14 @@ class _Gen:
             position = node.slice.value % len(kind.items)
             start = sum(map(_width, kind.items[:position]))
             return kind.items[position], codes[start:start + _width(kind.items[position])]
+        if isinstance(kind, StrT):
+            return self.str_subscript([self.present_handle(kind, codes)], node)
+        if isinstance(kind, DictT):
+            return self.dict_subscript(kind, codes, node)
+        if isinstance(kind, ObjT) and not isinstance(node.slice, ast.Slice):
+            # ``obj[i]`` is ``type(obj).__getitem__(obj, i)``.
+            receiver = self.temp(self.handle(kind, codes, node))
+            return self.method_call(kind, receiver, "__getitem__", [self.expr(node.slice)], node)
         if kind in (BOTTOM, NONE):
             self.expr(node.slice) if not isinstance(node.slice, ast.Slice) else None
             if kind == NONE:
@@ -2138,7 +3858,7 @@ class _Gen:
         if BOTTOM in (lk, rk):
             return "False"
         if op in (ast.In, ast.NotIn) and isinstance(rk, ListT):
-            found = self.contains(left, right, node)
+            found = self.contains_list_legacy(left, right, node)
             return found if op is ast.In else f"(not {found})"
         if op in (ast.Is, ast.IsNot) and NONE in (lk, rk):
             kind, codes = (rk, rc) if lk == NONE else (lk, lc)
@@ -2151,8 +3871,12 @@ class _Gen:
             self.fail("True")
             return "False"
 
+        handled = self.compare_containers(op, (lk, lc), (rk, rc), node)
+        if handled is not None:
+            return handled
+
         def reference(kind):
-            return kind == NONE or isinstance(kind, (ObjT, ListT))
+            return kind == NONE or isinstance(kind, (ObjT, ListT) + _HANDLES)
 
         if op in (ast.Is, ast.IsNot, ast.Eq, ast.NotEq) and reference(lk) and reference(rk):
             if op in (ast.Eq, ast.NotEq):
@@ -2172,7 +3896,7 @@ class _Gen:
         # Python compares an int with a float exactly, not after rounding the int.
         return f"({self.as_float(lk, lc, exact=True)} {_COMPARISONS[op]} {self.as_float(rk, rc, exact=True)})"
 
-    def contains(self, left, right, node):
+    def contains_list_legacy(self, left, right, node):
         """``value in items`` for a list: each item, in order, is the value or equals
         it, as Python's list.__contains__ tests. Comparing numbers or objects without
         __eq__ runs no code, so the list cannot change while it is searched."""
@@ -2223,11 +3947,15 @@ class _Gen:
             return BOTTOM, ["0"]
 
     def call_expr(self, node):
-        if node.keywords:
-            self.unsupported("a keyword argument", node)
         func = node.func
+        if node.keywords and not (isinstance(func, ast.Attribute) or isinstance(func, ast.Name)):
+            self.unsupported("a keyword argument", node)
         if isinstance(func, ast.Attribute):
+            if self.is_super(func.value):
+                return self.super_call(func.attr, node)
             if self.is_math(func.value):
+                if node.keywords:
+                    self.unsupported("a keyword argument", node)
                 self.program.guard("item", self.namespace, func.value.id, math)
                 return self.math_call(func.attr, node)
             member = self.module_member(func)
@@ -2242,15 +3970,16 @@ class _Gen:
                     self.unsupported(f"'{owner.__name__}.{func.attr}' is not a plain function", node)
                 self.program.guard("attr", owner, func.attr, found)
                 callee = self.program.function(_unwrap(found), owner)
-                return self.call(callee, self.call_args(node.args), node)
-            if _super_call(node) is not None and self.info.defining is not None and (
-                    "super" not in self.info.locals and "super" not in self.namespace
-                    and self.builtins.get("super") is super):
-                return self.super_call(func.attr, node)
+                args = self.call_args(node.args)
+                return self.call(callee, args, node, self.call_keywords(node))
             base = self.expr(func.value)
+            if isinstance(base[0], _HANDLES):
+                return self.container_method(base, func.attr, node)
             if isinstance(base[0], RngT):
                 return self.generator_call(base[1][0], func.attr, node)
             if isinstance(base[0], ListT):
+                if node.keywords:
+                    self.unsupported("a keyword argument", node)
                 return self.list_method(base, func.attr, node)
             if base[0] == BOTTOM:
                 [self.expr(arg) for arg in node.args]
@@ -2261,13 +3990,25 @@ class _Gen:
             if not isinstance(base[0], ObjT):
                 self.unsupported(f"method '{func.attr}' of {_describe(base[0])}", node)
             receiver = self.temp(self.handle(base[0], base[1], node))
-            return self.method_call(base[0], receiver, func.attr, self.call_args(node.args), node)
+            args = self.call_args(node.args)
+            return self.method_call(base[0], receiver, func.attr, args, node, self.call_keywords(node))
         if not isinstance(func, ast.Name) or func.id in self.info.locals:
             self.unsupported("a call of something that is not a named function, class or method", node)
         name = func.id
+        if name in self.cells() and isinstance(self.cell_view(name).get(name), (type, FunctionType)):
+            # A function or class held by a closure cell.
+            view = self.cell_view(name)
+            target = view.get(name)
+            self.program.guard("item", view, name, target)
+            if isinstance(target, type):
+                return self.construct(target, node)
+            args = self.call_args(node.args)
+            return self.call(self.program.function(_unwrap(target)), args, node, self.call_keywords(node))
         if name in self.namespace:
             target = self.namespace[name]
             known = getattr(target, "__name__", None)
+            if node.keywords and not isinstance(target, (type, FunctionType)):
+                self.unsupported("a keyword argument", node)
             if known in MATH and target is MATH[known]:
                 self.program.guard("item", self.namespace, name, target)
                 return self.math_call(known, node)
@@ -2277,9 +4018,12 @@ class _Gen:
             if isinstance(target, FunctionType):
                 self.program.guard("item", self.namespace, name, target)
                 callee = self.program.function(_unwrap(target))
-                return self.call(callee, self.call_args(node.args), node)
+                args = self.call_args(node.args)
+                return self.call(callee, args, node, self.call_keywords(node))
             self.program.guard("item", self.namespace, name, target)
             return self.call_value(target, name, node)
+        if node.keywords:
+            self.unsupported("a keyword argument", node)
         if getattr(builtins, name, None) is not None and self.builtins.get(name) is getattr(builtins, name):
             self.program.guard("builtin", self.namespace, name, self.builtins, getattr(builtins, name))
             return self.builtin(name, node)
@@ -2329,37 +4073,13 @@ class _Gen:
                 out.append(self.expr(arg))
         return out
 
-    def super_call(self, name, node):
-        """``super().name(...)`` in a method: ``name`` looked up on the first
-        argument's class after the class the method is defined in."""
-        info, defining = self.info, self.info.defining
-        me = info.params[0] if info.params else None
-        if me is None or any(isinstance(item, ast.Name) and item.id == me and not isinstance(item.ctx, ast.Load)
-                             for item in ast.walk(info.node)):
-            self.unsupported("super() where the first argument is not a plain parameter", node)
-        self.program.guard("builtin", self.namespace, "super", self.builtins, super)
-        kind, codes = self.expr(ast.copy_location(ast.Name(id=me, ctx=ast.Load()), node))
-        if kind == BOTTOM:
-            raise _Pending
-        if not isinstance(kind, ObjT) or kind.nullable or any(defining not in cls.__mro__ for cls in kind.classes):
-            self.unsupported(f"super() on {_describe(kind)}", node)
-        if name == "__init__" and not node.args and all(
-                not any("__init__" in vars(klass) for klass in cls.__mro__[cls.__mro__.index(defining) + 1:-1])
-                for cls in kind.classes):
-            # object.__init__ with no arguments does nothing.
-            return NONE, ["-1"]
-        receiver = self.temp(codes[0])
-        return self.method_call(kind, receiver, name, self.call_args(node.args), node, after=defining)
-
-    def method_call(self, kind, receiver, name, args, node, after=None):
+    def method_call(self, kind, receiver, name, args, node, keywords=(), after=None):
         """Call method ``name`` on an object of ``kind``. When its classes resolve the
         name to different functions, branch on the object's tag. With ``after``, the
-        lookup starts past that class in each class's MRO, as super() does."""
+        method is looked up past that class, as ``super()`` does."""
         groups, missing = {}, []
         for cls in sorted(kind.classes, key=self.program.tag):
-            mro = cls.__mro__[:-1]
-            if after is not None:
-                mro = mro[cls.__mro__.index(after) + 1:]
+            mro = cls.__mro__[:-1] if after is None else cls.__mro__[cls.__mro__.index(after) + 1:-1]
             found = next((vars(klass)[name] for klass in mro if name in vars(klass)), None)
             if found is None:
                 missing.append(cls)
@@ -2372,12 +4092,14 @@ class _Gen:
             groups.setdefault(_unwrap(found), []).append(cls)
         if not groups:
             self.unsupported(f"'{_describe(kind)}' has no method '{name}'", node)
-        callees = [(self.program.specialize(self.program.function(fn, classes[0]),
-                                            [(ObjT(kind.cls, False, classes), [receiver])] + list(args)), classes)
-                   for fn, classes in groups.items()]
+        callees = []
+        for fn, classes in groups.items():
+            info = self.program.function(fn, classes[0])
+            bound = self.bind_call(info, [(ObjT(kind.cls, False, classes), [receiver])] + list(args), keywords, node)
+            callees.append((self.program.specialize(info, bound), classes))
         if len(callees) == 1 and not missing:
             callee, classes = callees[0]
-            return self.call(callee, [(ObjT(kind.cls, False, classes), [receiver])] + args, node)
+            return self.call(callee, [(ObjT(kind.cls, False, classes), [receiver])] + args, node, keywords)
         joined = BOTTOM
         for callee, _ in callees:
             joined = self.program.join(joined, callee.ret)
@@ -2389,7 +4111,8 @@ class _Gen:
             test = " or ".join(f"{tag} == {self.program.tag(cls)}" for cls in classes)
             self.emit(f"{'if' if number == 0 else 'elif'} {test}:")
             self.depth += 1
-            kind_i, codes_i = self.call(callee, [(ObjT(kind.cls, False, classes), [receiver])] + list(args), node)
+            kind_i, codes_i = self.call(callee, [(ObjT(kind.cls, False, classes), [receiver])] + list(args), node,
+                                        keywords)
             if width:
                 for result, code in zip(results, self.coerce(kind_i, codes_i, joined)):
                     self.emit(f"{result} = {code}")
@@ -2405,22 +4128,16 @@ class _Gen:
             return joined, (["-1"] if joined == NONE else ["0"])
         return joined, results
 
-    def call(self, callee, args, node):
-        if any(kind == BOTTOM for kind, _ in args):
+    def call(self, callee, args, node, keywords=()):
+        if any(kind == BOTTOM for kind, _ in args) or any(kind == BOTTOM for _, (kind, _) in keywords):
             # An argument not typed in this pass would get a copy of its own typed
             # from nothing: call once it is known.
             raise _Pending
+        args = self.bind_call(callee, args, keywords, node)
         callee = self.program.specialize(callee, args)
         fn = callee.fn
         if callee.coroutine != (node is getattr(self, "awaited", None)):
             self.unsupported(f"'{fn.__qualname__}' called without await, or an await of a plain function", node)
-        missing = len(callee.params) - len(args)
-        defaults = fn.__defaults__ or ()
-        if missing < 0 or missing > len(defaults):
-            self.unsupported(f"a call of '{fn.__qualname__}' with the wrong number of arguments", node)
-        if missing:
-            self.program.guard("attr", fn, "__defaults__", defaults)
-            args = args + [self.constant(value, node) for value in defaults[len(defaults) - missing:]]
         passed = []
         for name, (kind, codes) in zip(callee.params, args):
             wanted = self.program.widen(callee.vars, name, kind)
@@ -2457,17 +4174,18 @@ class _Gen:
     def construct(self, cls, node):
         fields = self.program.register(cls)
         args = self.call_args(node.args)
+        keywords = self.call_keywords(node)
         made = self.temp(f"alloc(I, top, st, {self.program.layout(cls)[1]})")
         self.check()
         if self.program.polymorphic(_root(cls)):
             self.emit(f"I[{made}] = {self.program.tag(cls)}")
         init = getattr(cls, "__init__")
         if init is object.__init__:
-            if args:
+            if args or keywords:
                 self.unsupported(f"arguments to '{cls.__name__}', which has no __init__", node)
         else:
             callee = self.program.function(_unwrap(init), cls)
-            self.call(callee, [(ObjT(cls), [made])] + args, node)
+            self.call(callee, [(ObjT(cls), [made])] + args, node, keywords)
         del fields
         return ObjT(cls), [made]
 
@@ -2512,6 +4230,9 @@ class _Gen:
     def builtin_plain(self, name, args, node):
         if any(kind == BOTTOM for kind, _ in args):
             return BOTTOM, ["0"]
+        made = self.container_builtin(name, args, node)
+        if made is not None:
+            return made
         if name == "len" and len(args) == 1 and isinstance(args[0][0], ListT):
             return INT, [self.temp(f"I[{args[0][1][0]}]")]
         if name == "len" and len(args) == 1 and isinstance(args[0][0], ObjT):
@@ -2563,7 +4284,7 @@ class _Gen:
         if wanted is None:
             self.unsupported("isinstance() with something other than one class", node)
         kind, codes = self.expr(node.args[0])
-        if kind in (NONE, BOTTOM) or kind in (INT, FLOAT, BOOL, MIXED) or isinstance(kind, ListT):
+        if kind in (NONE, BOTTOM) or kind in (INT, FLOAT, BOOL, MIXED) or isinstance(kind, (ListT,) + _HANDLES):
             # None, numbers and lists are never instances of a class written in Python.
             return BOOL, ["False"]
         if not isinstance(kind, ObjT):
@@ -2898,7 +4619,8 @@ class _Gen:
             return self.construct(target, node)
         if isinstance(target, FunctionType):
             callee = self.program.function(_unwrap(target))
-            return self.call(callee, self.call_args(node.args), node)
+            args = self.call_args(node.args)
+            return self.call(callee, args, node, self.call_keywords(node))
         if type(target) in (MethodType, pytypes.BuiltinMethodType) and type(
                 getattr(target, "__self__", None)) is random.Random:
             # random.randrange is a method of a hidden generator; random.random and
@@ -3059,7 +4781,7 @@ class _Gen:
             value = [self.temp(code) for code in self.slot(kind.elem, f"I[{codes[0]} + 2] + {size} - 1")]
             self.emit(f"I[{codes[0]}] = {size} - 1")
             return kind.elem, value
-        self.unsupported(f"list method '{name}'", node)
+        return self.more_list_method(kind, codes, cell, name, args, node)
 
     # Statements
 
@@ -3287,6 +5009,8 @@ class _Gen:
             self.body(node.body)
             self.depth -= 1
             return
+        if self.container_loop(node, iterable):
+            return
         kind, codes = self.expr(iterable)
         if isinstance(kind, NdT):
             self.program.arrays_used = True
@@ -3343,6 +5067,16 @@ class _Gen:
             if isinstance(base[0], NdT):
                 self.program.arrays_used = True
                 self.nd_store(base, target.slice, value, node)
+                return
+            if isinstance(base[0], ObjT) and not isinstance(target.slice, ast.Slice):
+                receiver = self.temp(self.handle(base[0], base[1], node))
+                self.method_call(base[0], receiver, "__setitem__", [self.expr(target.slice), value], node)
+                return
+            if isinstance(base[0], DictT) and not isinstance(target.slice, ast.Slice):
+                handle = self.temp(self.present_handle(*base))
+                key = self.expr(target.slice)
+                if key[0] != BOTTOM:
+                    self.dict_store(base[0], handle, key, value, node)
                 return
             if not isinstance(base[0], ListT) or isinstance(target.slice, ast.Slice):
                 self.unsupported("this item assignment", node)
@@ -3414,6 +5148,8 @@ class _Gen:
                 self.program.arrays_used = True
                 self.nd_augment(base, target.slice, op, node.value, node)
                 return
+            if isinstance(base[0], DictT):
+                return self.dict_augassign(base, target, node)
             if not isinstance(base[0], ListT):
                 self.unsupported("this in-place operator", node)
             where = self.index(base, self.expr(target.slice), node)
@@ -3497,6 +5233,8 @@ class _Loader:
         self.top = len(program.global_objects)
         # id(value) -> handle; and every object and list loaded, kept alive, in order.
         self.handles, self.objects, self.lists = {}, [], []
+        # str -> handle (equal strings share one block); dicts and sets loaded.
+        self.strings, self.dicts = {}, []
 
     def put(self, kind, where, value):
         if type(kind) is OptT:
@@ -3573,6 +5311,8 @@ class _Loader:
             return self.ndarray(kind, value)
         if _is_np(kind):
             return self.np_number(kind, value)[0]
+        if isinstance(kind, _HANDLES):
+            return self.container(kind, value)
         if self.native and type(kind) in (ObjT, ListT) and self.program.c_ok(kind):
             try:
                 handle, self.top = _native.load(self.program.c_kind(kind), value, self.F, self.I, self.top,
@@ -3591,6 +5331,62 @@ class _Loader:
         if isinstance(kind, ListT):
             return self.list(kind, value)
         raise _Mismatch
+
+    def container(self, kind, value):
+        if value is None:
+            if not kind.nullable:
+                raise _Mismatch
+            return -1
+        if isinstance(kind, StrT):
+            if type(value) is not str:
+                raise _Mismatch
+            known = self.strings.get(value)
+            if known is not None:
+                return known
+            import numpy as np
+
+            handle = self.strings[value] = self.top
+            count = len(value)
+            self.top += 2 + count
+            self.int_at += (handle, handle + 1)
+            self.int_values += (count, 0)
+            if count:
+                self.blocks.append((handle + 2, np.frombuffer(value.encode("utf-32-le", "surrogatepass"),
+                                                              dtype=np.uint32).astype(np.int64)))
+            return handle
+        known = self.handles.get(id(value))
+        if known is not None:
+            return known
+        is_dict = isinstance(kind, DictT)
+        if type(value) is not (dict if is_dict else set):
+            raise _Mismatch
+        key = kind.key if is_dict else kind.elem
+        count = len(value)
+        if count and (key == BOTTOM or _key_tag(key) is None or (is_dict and kind.value == BOTTOM)):
+            raise _Mismatch
+        stride = 3 + (_slots(kind.value) if is_dict else 0)
+        handle = self.handles[id(value)] = self.top
+        entries = handle + 9
+        cap = max(count, 1)
+        self.top = entries + cap * stride
+        self.dicts.append((value, handle, kind))
+        self.int_at += range(handle, handle + 9)
+        self.int_values += (count, count, cap, entries, 0, 0, stride, -1, 0)
+        if is_dict:
+            vkind = kind.value
+            for position, (item, part) in enumerate(value.items()):
+                at = entries + position * stride
+                self.int_at += (at, at + 2)
+                self.int_values += (0, 1)
+                self.put(key, at + 1, item)
+                self.put(vkind, at + 3, part)
+        else:
+            for position, item in enumerate(value):
+                at = entries + position * stride
+                self.int_at += (at, at + 2)
+                self.int_values += (0, 1)
+                self.put(key, at + 1, item)
+        return handle
 
     def instance(self, kind, value):
         known = self.handles.get(id(value))
@@ -3751,7 +5547,16 @@ class _Loader:
             if type(value) is not bool:
                 raise _Mismatch
             return [value]
-        if kind == BOTTOM or isinstance(kind, TupT):
+        if isinstance(kind, TupT):
+            if value is None:
+                if not kind.nullable:
+                    raise _Mismatch
+                return [{"f": 0.0, "i": 0, "b": False}[letter] for letter in _machine_types(kind)[:-1]] + [False]
+            if type(value) is not tuple or len(value) != len(kind.items):
+                raise _Mismatch
+            return [code for item, part in zip(kind.items, value) for code in self.argument(item, part)] + (
+                [True] if kind.nullable else [])
+        if kind == BOTTOM:
             raise _Mismatch
         if _is_np(kind):
             number, flag = self.np_number(kind, value)
@@ -3768,6 +5573,8 @@ class _Unloader:
         self.made.update({handle: value for value, handle, _ in loader.lists})
         self.made.update({handle: value for value, handle in getattr(loader, "rngs", ())})
         self.made.update({handle: value for value, handle in getattr(loader, "arrays", ())})
+        self.made.update({handle: value for value, handle in loader.strings.items()})
+        self.made.update({handle: value for value, handle, _ in loader.dicts})
 
     def value(self, kind, where):
         if _is_np(kind):
@@ -3804,6 +5611,8 @@ class _Unloader:
             return known
         if isinstance(kind, NdT):
             return self.view(kind, handle)
+        if isinstance(kind, _HANDLES):
+            return self.container(kind, handle)
         if isinstance(kind, ObjT):
             program = self.program
             root = program.family(kind.cls)
@@ -3834,6 +5643,58 @@ class _Unloader:
         made.flags.writeable = root.flags.writeable
         self.made[handle] = made
         return made
+
+    def container(self, kind, handle):
+        I = self.I
+        if isinstance(kind, StrT):
+            count = I.item(handle)
+            made = self.made[handle] = I[handle + 2:handle + 2 + count].astype("<u4").tobytes().decode(
+                "utf-32-le", "surrogatepass")
+            return made
+        if isinstance(kind, DictT):
+            made = self.made[handle] = {}
+            made.update(self.entries(kind, handle))
+            return made
+        made = self.made[handle] = set()
+        self.replay(kind, handle, made)
+        return made
+
+    def entries(self, kind, handle):
+        """The live (key, value) pairs of a dict in the heap, in order."""
+        I = self.I
+        used, entries, stride = I.item(handle + 1), I.item(handle + 3), I.item(handle + 6)
+        key, value = kind.key, kind.value
+        out = []
+        for position in range(used):
+            at = entries + position * stride
+            if I.item(at + 2):
+                out.append((self.value(key, at + 1), self.value(value, at + 3)))
+        return out
+
+    def replay(self, kind, handle, target):
+        """Make on ``target`` the adds and discards the region made on a set, in order."""
+        I = self.I
+        log = I.item(handle + 7)
+        if log < 0:
+            return
+        count, data, elem = I.item(log), I.item(log + 2), kind.elem
+        position, frozen = 0, []
+        while position < count:
+            op = I.item(data + position)
+            item = self.value(elem, data + position + 1) if op != 2 else None
+            position += 2
+            if op == 3:
+                frozen.append(item)
+                if position < count and I.item(data + position) == 3:
+                    continue
+                target.update(frozenset(frozen))
+                frozen = []
+            elif op == 1:
+                target.add(item)
+            elif op == 0:
+                target.discard(item)
+            else:
+                target.clear()
 
     def items(self, kind, handle):
         count, data = self.I.item(handle), self.I.item(handle + 2)
@@ -3906,6 +5767,30 @@ class _Unloader:
                 continue
             if len(new) != len(value) or any(a is not b and not _unchanged(a, b) for a, b in zip(value, new)):
                 value[:] = new
+        for value, handle, kind in loader.dicts:
+            if not any(_find(cell).mutated for cell in _cells(kind)):
+                continue
+            if isinstance(kind, SetT):
+                self.replay(kind, handle, value)
+                continue
+            new = self.entries(kind, handle)
+            if len(new) != len(value) or any(not _kept(a, c) or not _kept(b, d)
+                                             for (a, b), (c, d) in zip(value.items(), new)):
+                value.clear()
+                value.update(new)
+
+
+def _kept(old, new):
+    """True if ``new`` may stay as ``old``: the same object, or an equal number, str
+    or tuple of these."""
+    if old is new or _unchanged(old, new):
+        return True
+    kind = type(old)
+    if kind is not type(new):
+        return False
+    if kind is str:
+        return old == new
+    return kind is tuple and len(old) == len(new) and all(map(_kept, old, new))
 
 
 def _constant_tuple(value, depth=0):
@@ -3978,7 +5863,25 @@ def _seed(program, value, seen):
             raise Unsupported(f"an array of typecode '{value.typecode}'")
         made = seen[id(value)] = ArrT()
         return made
+    if kind is str:
+        return StrT()
+    if kind is dict:
+        made = seen[id(value)] = DictT()
+        for key, item in value.items():
+            program.widen_cell(made.kcell, _seed(program, key, seen))
+            program.widen_cell(made.vcell, _seed(program, item, seen))
+        if value and _key_tag(made.key) is None:
+            raise Unsupported(f"a dict with keys that are {_describe(made.key)}")
+        return made
+    if kind is set:
+        made = seen[id(value)] = SetT()
+        for item in value:
+            program.widen_cell(made.cell, _seed(program, item, seen))
+        if value and _key_tag(made.elem) is None:
+            raise Unsupported(f"a set of {_describe(made.elem)}")
+        return made
     if kind in (dict, set, str, bytes) or kind.__module__ in ("builtins", "array"):
+
         raise Unsupported(f"an argument of type {kind.__name__}")
     fields = program.register(kind)
     made = seen[id(value)] = ObjT(kind)
@@ -4055,11 +5958,14 @@ class Region:
         while True:
             F, I = self.arrays()[:2] if NATIVE else (None, None)
             loader = _Loader(program, F, I)
+            constants = self.constants(program, loader)
             try:
                 passed = [code for name, value in zip(entry.params, args)
                           for code in loader.argument(entry.vars.get(name, BOTTOM), value)]
                 for slot, (namespace, name, kind) in enumerate(program.global_objects):
-                    handle = loader.scalar(kind, namespace.get(name))
+                    handle = constants.get(slot)
+                    if handle is None:
+                        handle = loader.scalar(kind, namespace.get(name))
                     if loader.native:
                         loader.I[slot] = handle
                     else:
@@ -4077,16 +5983,49 @@ class Region:
                 continue
             return loader, passed
 
-    def attempt(self, args):
+    def constants(self, program, loader):
+        """Put the program's str constants just after the global slots, and start the
+        loader past them. They are copied into the arrays only when another program
+        or new arrays were there last. Returns {global slot: handle}."""
+        size, slots, blocks = program.constant_blocks()
+        if not blocks:
+            return slots
+        loader.top += size
+        loader.strings.update((value, handle) for value, handle in program.constant_strings())
+        if loader.native and loader.top + 64 <= len(loader.F):
+            prefix = getattr(self, "_prefix", None)
+            if prefix is None or prefix[0] is not program or prefix[1] is not loader.F:
+                for handle, count, points in blocks:
+                    loader.I[handle] = count
+                    loader.I[handle + 1] = 0
+                    loader.I[handle + 2:handle + 2 + count] = points
+                self._prefix = program, loader.F
+        else:
+            self._prefix = None
+            for handle, count, points in blocks:
+                loader.int_at += (handle, handle + 1)
+                loader.int_values += (count, 0)
+                if count:
+                    loader.blocks.append((handle + 2, points))
+        return slots
+
+    def attempt(self, args, kwargs=None):
         """(True, result) from compiled code, or (False, None)."""
+
         import numpy as np
 
-        entry_params = self.original.__code__.co_argcount
-        defaults = self.original.__defaults__ or ()
-        if not 0 <= entry_params - len(args) <= len(defaults):
-            return False, None
-        if len(args) < entry_params:
-            args = args + defaults[len(defaults) - (entry_params - len(args)):]
+        code = self.original.__code__
+        if kwargs or code.co_kwonlyargcount or code.co_flags & _VARARGS:
+            args = _bind_entry(self.original, args, kwargs or {})
+            if args is None:
+                return False, None
+        else:
+            entry_params = code.co_argcount
+            defaults = self.original.__defaults__ or ()
+            if not 0 <= entry_params - len(args) <= len(defaults):
+                return False, None
+            if len(args) < entry_params:
+                args = args + defaults[len(defaults) - (entry_params - len(args)):]
         program, loaded = self.latest, None
         if program is not None and program.broken:
             program = None
@@ -4180,31 +6119,46 @@ class Region:
             # Calling a coroutine function makes a coroutine; the work runs when it is
             # first resumed, so the compiled call waits until then too.
             return self._resumed(args, kwargs)
-        if not kwargs:
-            try:
-                ok, value = self.attempt(args)
-            except RecursionError:
-                ok = False
-            if ok:
-                self.compiled_calls += 1
-                return value
+        try:
+            ok, value = self.attempt(args, kwargs)
+        except RecursionError:
+            ok = False
+        if ok:
+            self.compiled_calls += 1
+            return value
         self.fallback_calls += 1
         return self.original(*args, **kwargs)
 
     async def _resumed(self, args, kwargs):
-        if not kwargs:
-            try:
-                ok, value = self.attempt(args)
-            except RecursionError:
-                ok = False
-            if ok:
-                self.compiled_calls += 1
-                return value
+        try:
+            ok, value = self.attempt(args, kwargs)
+        except RecursionError:
+            ok = False
+        if ok:
+            self.compiled_calls += 1
+            return value
         self.fallback_calls += 1
         return await self.original(*args, **kwargs)
 
 
+def _bind_entry(fn, args, kwargs):
+    """The arguments of a call of ``fn`` in its compiled parameter order, defaults
+    filled in and extra positional ones as one tuple; None where Python raises."""
+    try:
+        bound = inspect.signature(fn).bind(*args, **kwargs)
+    except TypeError:
+        return None
+    bound.apply_defaults()
+    values = bound.arguments
+    code = fn.__code__
+    out = [values[name] for name in code.co_varnames[:code.co_argcount + code.co_kwonlyargcount]]
+    if code.co_flags & _VARARGS:
+        out.append(tuple(values[code.co_varnames[len(out)]]))
+    return tuple(out)
+
+
 def lift_region(fn, ahead_of_time=None):
+
     """Compile ``fn`` and everything it reaches as one region. Compilation happens on
     the first call, when the argument types are known; a region that cannot be
     compiled runs as plain Python, and ``problem`` says why. ``ahead_of_time`` maps

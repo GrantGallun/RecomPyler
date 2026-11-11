@@ -155,7 +155,7 @@ def _same(a, b, seen):
         return False
     if type(a) is float:
         return struct.pack("d", a) == struct.pack("d", b)
-    if type(a) in (list, array.array) or type(a).__module__ != "builtins":
+    if type(a) in (list, array.array, dict) or type(a).__module__ != "builtins":
         # A pair already being compared further up: cycles compare equal there.
         key = id(a), id(b)
         if key in seen:
@@ -163,6 +163,12 @@ def _same(a, b, seen):
         seen.add(key)
     if type(a) in (tuple, list):
         return len(a) == len(b) and all(_same(x, y, seen) for x, y in zip(a, b))
+    if type(a) is dict:
+        # Equal in order too: iteration shows it.
+        return len(a) == len(b) and all(_same(k, m, seen) and _same(v, w, seen)
+                                        for (k, v), (m, w) in zip(a.items(), b.items()))
+    if type(a) is set:
+        return a == b and all(_same(x, y, seen) for x, y in zip(a, b))
     if type(a) is array.array:
         return a.typecode == b.typecode and a.tobytes() == b.tobytes()
     if type(a).__module__ == "numpy" and hasattr(a, "dtype"):
