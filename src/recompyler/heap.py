@@ -5388,7 +5388,12 @@ class _Gen(_ContainerGen):
             return False
         fn, owner, args, receiver = source
         if fn in self.inlining:
-            self.delegate(node, fn, owner, args, receiver)
+            try:
+                self.delegate(node, fn, owner, args, receiver)
+            except _Pending:
+                # A helper result used by delegation may be learned later in
+                # this pass. Regenerate the statement once inference advances.
+                self.program.changed = True
             return True
         cache = node.__dict__.setdefault("_rc_inlined", {})
         statements = cache.get(fn)
