@@ -177,16 +177,81 @@ def fresh_copy(value):
     return snapshot(value, [float("inf"), {}])
 
 
+# Defining any of these changes what pickling an object does.
+_PICKLE_HOOKS = ("__reduce__", "__reduce_ex__", "__getstate__", "__setstate__", "__getnewargs__",
+                 "__getnewargs_ex__", "__copy__", "__deepcopy__")
+
+
+class _Copies:
+    """Fresh copies of one captured argument tuple, made by unpickling a pickle of
+    it: several times faster than ``fresh_copy`` for object graphs. Classes travel
+    by identity, so classes a script defines under ``__main__`` work. Used only
+    when each class leaves pickling to the default, and when one copy is ``same``
+    as the arguments; otherwise ``fresh_copy``."""
+
+    def __init__(self, arguments):
+        import io
+        import pickle
+
+        self.blob, self.classes = None, []
+        classes = self.classes
+
+        class Pickler(pickle.Pickler):
+            def persistent_id(self, obj):
+                if type(obj) is type:
+                    classes.append(obj)
+                    return len(classes) - 1
+                return None
+
+        try:
+            buffer = io.BytesIO()
+            Pickler(buffer, protocol=5).dump(arguments)
+        except Exception:
+            return
+        if not all(_plain_pickle(cls) for cls in classes if cls.__module__ not in ("builtins", "array")):
+            return
+        self.blob = buffer.getvalue()
+        try:
+            if not same(self._load(), arguments):
+                self.blob = None
+        except Exception:
+            self.blob = None
+
+    def _load(self):
+        import io
+        import pickle
+
+        classes = self.classes
+
+        class Unpickler(pickle.Unpickler):
+            def persistent_load(self, pid):
+                return classes[pid]
+
+        return Unpickler(io.BytesIO(self.blob)).load()
+
+    def __call__(self, arguments):
+        return fresh_copy(arguments) if self.blob is None else self._load()
+
+
+def _plain_pickle(cls):
+    for klass in cls.__mro__[:-1]:
+        if klass.__module__ == "builtins" or any(hook in vars(klass) for hook in _PICKLE_HOOKS):
+            return False
+    return True
+
+
 def warm_time(function, inputs, fresh=False):
     """Seconds per call. With ``fresh``, each call gets its own copy of the captured
     arguments, made outside the timed part, so a function that changes its
     arguments always starts from the captured state."""
+    copiers = [_Copies(arguments) for arguments, *_ in inputs] if fresh else None
+
     def timed(repeats):
         if fresh:
             elapsed = 0.0
             for _ in range(repeats):
-                for arguments, *_ in inputs:
-                    copied = fresh_copy(arguments)
+                for (arguments, *_), copier in zip(inputs, copiers):
+                    copied = copier(arguments)
                     start = perf_counter()
                     function(*copied)
                     elapsed += perf_counter() - start

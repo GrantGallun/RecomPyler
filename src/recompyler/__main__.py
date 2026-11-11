@@ -1,4 +1,3 @@
-import argparse
 import json
 from pathlib import Path
 import sys
@@ -7,11 +6,74 @@ import sys
 def positive(value):
     number = int(value)
     if number < 1:
+        import argparse
+
         raise argparse.ArgumentTypeError("must be positive")
     return number
 
 
+def quick_run(argv):
+    """The arguments of a plain ``run`` command line (``run [--plan P] [--json J]
+    [--force] script args...``), or None for anything else, which argparse parses.
+    Building the full parser loads modules a script that compiles nothing would
+    otherwise not pay for."""
+    if argv[:1] != ["run"]:
+        return None
+    options, at = {"plan": None, "json": None, "force": False}, 1
+    while at < len(argv) and argv[at].startswith("-"):
+        flag = argv[at]
+        if flag == "--force":
+            options["force"] = True
+            at += 1
+        elif flag in ("--plan", "--json") and at + 1 < len(argv) and not argv[at + 1].startswith("-"):
+            options[flag[2:]] = argv[at + 1]
+            at += 2
+        else:
+            return None
+    if at >= len(argv) or options["plan"] is None:
+        return None
+    forwarded = argv[at + 1:]
+    return argparse_free(command="run", plan=Path(options["plan"]), json=options["json"] and Path(options["json"]),
+                         force=options["force"], script=Path(argv[at]),
+                         script_args=forwarded[1:] if forwarded[:1] == ["--"] else forwarded)
+
+
+class argparse_free:
+    def __init__(self, **values):
+        self.__dict__.update(values)
+
+
+def run_main(args):
+    from .runner import print_run, run_script
+
+    script = args.script.resolve()
+    if not script.is_file():
+        return None
+    if not args.plan.is_file():
+        return None
+    if args.json:
+        args.json = args.json.resolve()
+    report = run_script(script, args.script_args, args.plan.resolve(), args.force)
+    print_run(report)
+    if args.json:
+        try:
+            args.json.write_text(json.dumps(report, indent=2, allow_nan=False) + "\n", encoding="utf-8")
+        except OSError as exc:
+            print(f"recompyler: could not write report: {exc}", file=sys.stderr)
+            return 2
+    if report["exit_code"] not in (None, 0):
+        return report["exit_code"] if isinstance(report["exit_code"], int) else 1
+    return 0
+
+
 def main(argv=None):
+    quick = quick_run(sys.argv[1:] if argv is None else list(argv))
+    if quick is not None:
+        status = run_main(quick)
+        if status is not None:
+            return status
+    import argparse
+
     parser = argparse.ArgumentParser(prog="recompyler", description="Profile Python and test verified speedups.")
     commands = parser.add_subparsers(dest="command", required=True)
     profile = commands.add_parser("profile", help="run a Python script and report its hotspots")

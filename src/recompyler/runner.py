@@ -105,10 +105,16 @@ def run_script(script, script_args, plan, force=False):
     call, when the helpers it uses exist; if it cannot be, Python runs it as before.
     Returns the per-function call counts.
     """
-    from .batch import Batches, Sites, plan_ratios
-
     picks = recommended(plan, force)
     data = json.loads(Path(plan).read_text(encoding="utf-8"))
+    if not picks and not _batch_candidates(data):
+        return _run_plain(script, script_args)
+    from .batch import Batches, Sites, plan_ratios
+
+    ratios = plan_ratios(data)
+    if not picks and not force and not batch_pays(data, ratios, picks):
+        return _run_plain(script, script_args)
+
     section = data.get("plan", {}).get("aot")
     built = {(item["function"], item["line"]): item for item in section["functions"]} if section else {}
     regions = regional(plan)
@@ -119,12 +125,15 @@ def run_script(script, script_args, plan, force=False):
     with tokenize.open(script) as handle:
         source = handle.read()
     tree = ast.parse(source, str(script))
-    ratios = plan_ratios(data)
     sites = Sites({name for name, _ in ratios})
     tree = sites.visit(tree)
     ratios = {key: value for key, value in ratios.items() if key[0] in {name for name, _ in sites.found}}
     if ratios and not force and not batch_pays(data, ratios, picks):
         ratios = {}
+    if not picks and not ratios:
+        # No accepted sites remain. Execute the original source so each rejected
+        # site costs nothing and the script receives no unused runtime hooks.
+        return _run_plain(script, script_args)
     batches = Batches(ratios)
     marker = _Mark(picks | set(ratios))
     tree = marker.visit(tree)
@@ -263,6 +272,39 @@ def run_script(script, script_args, plan, force=False):
     missing = sorted(picks - marker.found)
     return {"script": str(script), "functions": report, "not_found": [f"{name}:{line}" for name, line in missing],
             "batches": batches.used, "batch_failures": {f"{name}:{line}": why for (name, line), why in batches.failed.items()},
+            "exit_code": exit_code}
+
+
+def _batch_candidates(data):
+    """Whether any function in the profile could be used at batch sites (batch.plan_ratios)."""
+    for row in data.get("functions") or []:
+        candidate = row.get("candidate", {})
+        ratios = candidate.get("batch_backends") or {}
+        if candidate.get("status") == "verified" and ratios and max(ratios.values()) >= 1.05:
+            return True
+    return False
+
+
+def _run_plain(script, script_args):
+    """run_script when the plan uses nothing: the script runs as ``python script`` would
+    run it, compiled straight from its source with no rewriting and no hooks."""
+    with tokenize.open(script) as handle:
+        source = handle.read()
+    code = compile(source, str(script), "exec")
+    module = types.ModuleType("__main__")
+    module.__dict__.update({"__file__": str(script), "__builtins__": builtins})
+    saved = sys.modules.get("__main__"), sys.argv, sys.path[:]
+    sys.modules["__main__"], sys.argv = module, [str(script), *script_args]
+    sys.path.insert(0, str(script.parent))
+    exit_code = None
+    try:
+        exec(code, module.__dict__)
+    except SystemExit as exc:
+        exit_code = exc.code
+    finally:
+        sys.modules["__main__"], sys.argv = saved[0], saved[1]
+        sys.path[:] = saved[2]
+    return {"script": str(script), "functions": [], "not_found": [], "batches": {}, "batch_failures": {},
             "exit_code": exit_code}
 
 
