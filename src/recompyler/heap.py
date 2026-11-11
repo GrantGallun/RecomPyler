@@ -41,6 +41,7 @@ import textwrap
 import types as pytypes
 from types import FunctionType
 
+from . import flow as _flow
 from .lift import (INT_MAX, INT_MIN, MATH, MATH_CONSTANTS, TRANSCENDENTAL, Unsupported, _check_flow, _init_fields,
                    _cache_dir, _local_names, _math_agrees, _record_problem, _runtime_key, _start_numba, _unwrap,
                    _target_names, _write_once)
@@ -269,14 +270,12 @@ class _Function:
                 raise Unsupported(f"'{fn.__qualname__}' declares globals or defines functions inside itself")
             if isinstance(item, (ast.AsyncFor, ast.AsyncWith, ast.Yield, ast.YieldFrom)):
                 raise Unsupported(f"'{fn.__qualname__}' uses async for, async with or yield")
-        try:
-            _check_flow(node, self.params, self.locals)
-        except Unsupported as exc:
-            # A function may return None on some paths here; a local read before it
-            # is assigned is still refused, and that is checked before these.
-            if "may be read before assignment" in str(exc):
-                raise
-        self.falls_through = not _terminates(node.body)
+        # Locals that may be read unbound are held with a flag that they are bound
+        # (u_name), checked at those reads only: Python raises there, so the call
+        # goes back to Python. A function may return None on some paths.
+        flow = _flow.analyse(node, self.params, self.locals)
+        self.unbound, self.flagged = flow.unbound, flow.names
+        self.falls_through = not _terminates(node.body) and flow.falls_through
         self.vars, self.ret = {}, BOTTOM
         # The codes every return gives, when they are all the same constant.
         self.constant = None
@@ -1238,6 +1237,8 @@ class _Gen:
         # Enclosing finally blocks (statements, loop depth at the try), and loop depth.
         self.finals, self.loop_depth = [], 0
         self.math_used = set()
+        # Per enclosing loop, the flag a break sets when the loop has an else block.
+        self.loop_flags = []
         self.me = info.params[0] if info.owner is not None and info.fn.__name__ == "__init__" and info.params else None
 
     # Output
@@ -1321,6 +1322,13 @@ class _Gen:
         joined = self.program.widen(self.info.vars, name, kind)
         for target, code in zip(self.var_codes(name, joined), self.coerce(kind, codes, joined)):
             self.emit(f"{target} = {code}")
+        if name in self.info.flagged:
+            self.emit(f"u_{name} = True")
+
+    def bound_check(self, node, name):
+        """A read that may find ``name`` unbound: Python raises UnboundLocalError."""
+        if id(node) in self.info.unbound:
+            self.fail(f"not u_{name}")
 
     # Numbers
 
@@ -1619,6 +1627,7 @@ class _Gen:
 
     def expr_Name(self, node):
         if node.id in self.info.locals:
+            self.bound_check(node, node.id)
             kind = self.info.vars.get(node.id, BOTTOM)
             return kind, (self.var_codes(node.id, kind) if kind != BOTTOM else ["0"])
         if node.id in self.namespace:
@@ -2235,7 +2244,22 @@ class _Gen:
 
     def do_Break(self, node):
         self.leave_check(node)
+        if self.loop_flags and self.loop_flags[-1] is not None:
+            self.emit(f"{self.loop_flags[-1]} = True")
         self.emit("break")
+
+    def loop_else(self, node, emit_loop):
+        """A loop, then its else block, which runs unless a break left the loop."""
+        flag = None
+        if node.orelse:
+            flag = self.temp("False")
+        self.loop_flags.append(flag)
+        try:
+            emit_loop()
+        finally:
+            self.loop_flags.pop()
+        if node.orelse:
+            self.block(f"if not {flag}:", node.orelse)
 
     def do_Continue(self, node):
         self.leave_check(node)
@@ -2246,8 +2270,9 @@ class _Gen:
             self.unsupported("break or continue out of a try ... finally", node)
 
     def do_Try(self, node):
-        if node.handlers or node.orelse or not node.finalbody:
-            self.unsupported("try with except or else", node)
+        if node.handlers or node.orelse:
+            self.try_except(node)
+            return
         if any(isinstance(item, (ast.Return, ast.Break, ast.Continue))
                for statement in node.finalbody for item in ast.walk(statement)):
             self.unsupported("return, break or continue in a finally block", node)
@@ -2258,6 +2283,25 @@ class _Gen:
         self.finals = self.finals[:-1]
         if not _terminates(node.body):
             self.body(node.finalbody)
+
+    def try_except(self, node):
+        """``try`` with except or else blocks. Where Python would raise, compiled code
+        hands the whole call back to Python, which then runs the handlers itself; so
+        only the body, the else block and the finally block are compiled."""
+        if any(isinstance(item, (ast.Return, ast.Break, ast.Continue))
+               for statement in node.finalbody for item in ast.walk(statement)):
+            self.unsupported("return, break or continue in a finally block", node)
+        if node.finalbody:
+            self.finals = self.finals + [(node.finalbody, self.loop_depth)]
+        self.body(node.body)
+        ends = _terminates(node.body)
+        if node.orelse and not ends:
+            self.body(node.orelse)
+            ends = _terminates(node.orelse)
+        if node.finalbody:
+            self.finals = self.finals[:-1]
+            if not ends:
+                self.body(node.finalbody)
 
     def expr_ListComp(self, node):
         name = node.recompyler_list
@@ -2344,8 +2388,9 @@ class _Gen:
         self.fail(f"not {self.cond(node.test)}")
 
     def do_While(self, node):
-        if node.orelse:
-            self.unsupported("while ... else", node)
+        self.loop_else(node, lambda: self.while_loop(node))
+
+    def while_loop(self, node):
         self.emit("while True:")
         self.depth += 1
         self.loop_depth += 1
@@ -2356,13 +2401,16 @@ class _Gen:
         self.depth -= 1
 
     def do_For(self, node):
-        if node.orelse or not isinstance(node.target, (ast.Name, ast.Tuple)):
-            self.unsupported("for ... else, or a loop target that is not names", node)
-        self.loop_depth += 1
-        try:
-            self.for_loop(node)
-        finally:
-            self.loop_depth -= 1
+        if not isinstance(node.target, (ast.Name, ast.Tuple)):
+            self.unsupported("a loop target that is not names", node)
+        def loop():
+            self.loop_depth += 1
+            try:
+                self.for_loop(node)
+            finally:
+                self.loop_depth -= 1
+
+        self.loop_else(node, loop)
 
     def for_loop(self, node):
         iterable = node.iter
@@ -2489,6 +2537,7 @@ class _Gen:
     def do_AugAssign(self, node):
         target, op = node.target, type(node.op)
         if isinstance(target, ast.Name):
+            self.bound_check(target, target.id)
             current = self.expr(ast.copy_location(ast.Name(id=target.id, ctx=ast.Load()), target))
             result = self.binop(op, current, self.expr(node.value), node)
             self.assign(target.id, *result)
@@ -2535,12 +2584,23 @@ class _Gen:
             info.constant, program.changed = constant, True
         return source
 
+    def unbound_prologue(self):
+        """Each flagged local starts unbound, holding a value of its type."""
+        lines = []
+        for name in sorted(self.info.flagged):
+            kind = self.info.vars.get(name, BOTTOM)
+            if kind != BOTTOM:
+                lines += [f"    {target} = {code}" for target, code in zip(self.var_codes(name, kind), _dummy(kind))]
+            lines.append(f"    u_{name} = False")
+        return lines
+
     def generate(self):
         info, program = self.info, self.program
         statements = info.node.body
         self.body(statements)
         closing = self.result_codes()
         self.emit("return " + ", ".join(closing) if closing else "return")
+        self.lines[:0] = self.unbound_prologue()
         info.math_used = self.math_used
         params = [code for name in info.params for code in self.var_codes(name, info.vars.get(name, BOTTOM))]
         inline = not info.recursive and info is not program.entry and len(self.lines) <= INLINE_LINES
