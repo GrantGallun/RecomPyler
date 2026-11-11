@@ -1,3 +1,4 @@
+import array
 import copy
 import math
 import os
@@ -330,6 +331,108 @@ def mixing(n):
     return acc, (n & 1) == 1
 
 
+
+class Arrow:
+    def __init__(self, x, y):
+        self.x = x
+        self.y = y
+
+    def __add__(self, other):
+        if other.isSpot():
+            return Spot(self.x + other.x, self.y + other.y)
+        return Arrow(self.x + other.x, self.y + other.y)
+
+    def __sub__(self, other):
+        return Arrow(self.x - other.x, self.y - other.y)
+
+    def isSpot(self):
+        return False
+
+
+class Spot:
+    def __init__(self, x, y):
+        self.x = x
+        self.y = y
+
+    def __sub__(self, other):
+        if other.isSpot():
+            return Arrow(self.x - other.x, self.y - other.y)
+        return Spot(self.x - other.x, self.y - other.y)
+
+    def isSpot(self):
+        return True
+
+
+Arrow.UNIT = Arrow(1, 0)
+
+
+class Board:
+    def __init__(self, width, colour):
+        self.cells = array.array("B", [0] * width)
+        for i in range(width):
+            self.cells[i] = 1
+        self.width = width
+        self.colour = colour
+        self.depth = 0
+        self.items = [(Spot(0, 0), 1.5), (Spot(2, 1), None)]
+
+    def paint(self, at, r, g, b):
+        self.cells[at] = max(0, min(255, int(r * 255) + int(g) + int(b)))
+
+
+def hit(t):
+    if t > 2:
+        return None
+    return t * 0.5
+
+
+def nearest(pairs):
+    best = None
+    for pair in pairs:
+        t = pair[1]
+        if t is not None and (best is None or t < best[1]):
+            best = pair
+    return best
+
+
+def guarded(board):
+    if board.depth > 2:
+        return (0, 0, 0)
+    try:
+        board.depth = board.depth + 1
+        found = nearest([(spot, hit(i)) for i, (spot, t) in enumerate_items(board.items) if t is None or t > 0])
+        if found is None:
+            return (0, 0, 0)
+        else:
+            (spot, t) = found
+            return (spot.x * t, 1, t)
+    finally:
+        board.depth = board.depth - 1
+
+
+def enumerate_items(items):
+    out = []
+    i = 0
+    for item in items:
+        out.append((i, item))
+        i += 1
+    return out
+
+
+def draw(board, base):
+    total = 0
+    moved = base + Arrow.UNIT - Spot(1, 1)
+    for at in range(board.width):
+        colour = guarded(board)
+        board.paint(at, *colour)
+        amount = 0
+        for spot, t in board.items:
+            if t is not None:
+                amount = amount + t
+        total = total + min(1, amount) + max(at, 0.25)
+    return total, moved.x, moved.y, board.colour
+
+
 @unittest.skipUnless(numba, "numba is not installed")
 class RegionTests(unittest.TestCase):
     """Whole regions compiled over a heap of object handles."""
@@ -604,6 +707,27 @@ class RegionTests(unittest.TestCase):
     def test_bitwise_and_a_global_range(self):
         region = self.agree(mixing, 12345)
         self.assertEqual(region(7), mixing(7))
+
+    def test_raytrace_shaped_code(self):
+        # Unrelated classes in one value, operators and class attributes on objects,
+        # numbers and tuples that may be None, tuples in attributes and lists,
+        # try/finally, a list comprehension, *args, array('B') and mixed min/max.
+        for base in (Arrow(2, 3), Arrow(0.5, 1)):
+            region = lift_region(draw)
+            board, expected_board = Board(6, (1, 0.5, 0)), Board(6, (1, 0.5, 0))
+            got, expected = region(board, base), draw(expected_board, copy.deepcopy(base))
+            self.assertTrue(same(got, expected), (got, expected, region.problem, region.gave_up))
+            self.assertEqual(region.fallback_calls, 0, (region.problem, region.gave_up))
+            self.assertEqual(board.cells, expected_board.cells)
+            self.assertTrue(same(board.items, expected_board.items))
+            self.assertEqual(board.depth, 0)
+
+    def test_tuples_and_optional_numbers_round_trip(self):
+        region = self.agree(nearest, [(Spot(0, 0), 2.5), (Spot(1, 1), None), (Spot(2, 2), 0.5)])
+        self.assertIsNone(region([(Spot(0, 0), None)]))
+        self.agree(nearest, [])
+        self.agree(hit, 1)
+        self.agree(hit, 5)
 
     def test_small_things(self):
         self.agree(swap, 1.5, 2)

@@ -28,6 +28,7 @@ GPU_MINIMUM = 1024
 # instances cannot be copied). Finding the fields parses __init__'s source, far too
 # slow to repeat for every object copied while the script runs.
 _CLASS_FIELDS = weakref.WeakKeyDictionary()
+_ANY_FIELDS = ("<instance dictionary>",)
 
 
 def _object_fields(value):
@@ -36,7 +37,12 @@ def _object_fields(value):
     init = getattr(cls, "__init__", None)
     cached = _CLASS_FIELDS.get(cls)
     if cached is None or cached[0] is not init:
-        fields = None if _record_problem(cls) is not None else _record_fields(cls)
+        if _record_problem(cls) is not None:
+            fields = None
+        else:
+            # A plain class whose attributes the lifter cannot list from __init__ (a
+            # base class's __init__ sets some): its instance dictionary says.
+            fields = _record_fields(cls) or _ANY_FIELDS
         try:
             _CLASS_FIELDS[cls] = init, fields
         except TypeError:
@@ -45,8 +51,12 @@ def _object_fields(value):
         fields = cached[1]
     if fields is None:
         return None
+    if fields is _ANY_FIELDS:
+        found = getattr(value, "__dict__", None)
+        return dict(found) if found is not None else None
     if hasattr(value, "__dict__") and vars(value).keys() != set(fields):
-        return None
+        # Attributes set elsewhere too (a base class's __init__): copy what it holds.
+        return dict(vars(value))
     try:
         return {name: getattr(value, name) for name in fields}
     except AttributeError:
@@ -67,7 +77,8 @@ def snapshot(value, budget=None):
         return value
     if id(value) in budget[1]:
         return budget[1][id(value)]
-    budget[0] -= 1 + (len(value) if kind is array.array else 0)
+    # An array is copied in one block, far cheaper per item than a list.
+    budget[0] -= 1 + (len(value) // 256 if kind is array.array else 0)
     if budget[0] < 0:
         raise ValueError("too large to capture")
     if kind is array.array:

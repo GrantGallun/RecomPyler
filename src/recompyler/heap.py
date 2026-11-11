@@ -25,6 +25,7 @@ A number that may be an int at one time and a float at another (``total = 0`` th
 an int, so its type on the way out is right.
 """
 
+import array
 import ast
 import builtins
 import functools
@@ -41,7 +42,7 @@ from types import FunctionType
 
 from .lift import (INT_MAX, INT_MIN, MATH, MATH_CONSTANTS, TRANSCENDENTAL, Unsupported, _check_flow, _init_fields,
                    _cache_dir, _local_names, _math_agrees, _record_problem, _runtime_key, _start_numba, _unwrap,
-                   _write_once)
+                   _target_names, _write_once)
 
 try:
     from . import _heap as _native
@@ -59,6 +60,19 @@ MAX_SLOTS = 1 << 27
 MAX_DEPTH = 3000
 
 INT, FLOAT, BOOL, NONE, MIXED, BOTTOM = "i", "f", "b", "n", "m", "?"
+NUMBERS = (INT, FLOAT, BOOL, MIXED)
+
+
+class OptT:
+    """A number of type ``base``, or None: its codes and a flag that it is there."""
+
+    def __init__(self, base):
+        self.base = base
+
+    def __eq__(self, other):
+        return isinstance(other, OptT) and other.base == self.base
+
+    __hash__ = None
 
 
 class _Cell:
@@ -94,6 +108,15 @@ def _root(cls):
     return [klass for klass in cls.__mro__ if klass is not object][-1]
 
 
+class ArrT(ListT):
+    """An array.array('B'): a list of ints from 0 to 255."""
+
+    def __init__(self, cell=None):
+        super().__init__(cell)
+        if cell is None:
+            self.cell.elem = INT
+
+
 class ObjT:
     """An object of one family (``cls``, the root), of one of ``classes``."""
 
@@ -103,19 +126,22 @@ class ObjT:
         self.nullable = nullable
 
     def __eq__(self, other):
-        return (isinstance(other, ObjT) and other.cls is self.cls and other.nullable == self.nullable
-                and other.classes == self.classes)
+        return isinstance(other, ObjT) and other.nullable == self.nullable and other.classes == self.classes
 
     __hash__ = None
 
 
 class TupT:
-    def __init__(self, items):
+    """A tuple: its items' values, and with ``nullable`` a flag that it is not None.
+    In the heap a tuple is a block of its items, referred to by handle."""
+
+    def __init__(self, items, nullable=False):
         self.items = tuple(items)
+        self.nullable = nullable
 
     def __eq__(self, other):
         return isinstance(other, TupT) and len(other.items) == len(self.items) and all(
-            a == b for a, b in zip(self.items, other.items))
+            a == b for a, b in zip(self.items, other.items)) and other.nullable == self.nullable
 
     __hash__ = None
 
@@ -127,10 +153,14 @@ def _same(a, b):
 def _describe(kind, seen=None):
     if isinstance(kind, str):
         return {INT: "int", FLOAT: "float", BOOL: "bool", NONE: "None", MIXED: "int-or-float", BOTTOM: "nothing"}[kind]
+    if isinstance(kind, OptT):
+        return _describe(kind.base) + "-or-None"
     if isinstance(kind, ObjT):
         return "|".join(sorted(cls.__name__ for cls in kind.classes)) + ("-or-None" if kind.nullable else "")
     if isinstance(kind, TupT):
-        return "(" + ", ".join(_describe(item, seen) for item in kind.items) + ")"
+        return "(" + ", ".join(_describe(item, seen) for item in kind.items) + ")" + ("-or-None" if kind.nullable else "")
+    if isinstance(kind, ArrT):
+        return "array('B')"
     seen = seen or set()
     cell = _find(kind.cell)
     if id(cell) in seen:
@@ -139,11 +169,21 @@ def _describe(kind, seen=None):
 
 
 def _width(kind):
+    """Machine values that hold a value of ``kind`` in generated code."""
     if kind == MIXED:
         return 2
+    if isinstance(kind, OptT):
+        return _width(kind.base) + 1
     if isinstance(kind, TupT):
-        return sum(map(_width, kind.items))
+        return sum(map(_width, kind.items)) + kind.nullable
     return 1
+
+
+def _slots(kind):
+    """Heap slots that hold a value of ``kind``; a tuple is a handle to its block."""
+    if isinstance(kind, OptT):
+        return _slots(kind.base) + 1
+    return 2 if kind == MIXED else 1
 
 
 def _dummy(kind):
@@ -154,10 +194,12 @@ def _dummy(kind):
         return ["False"]
     if kind == MIXED:
         return ["0.0", "False"]
+    if isinstance(kind, OptT):
+        return _dummy(kind.base) + ["False"]
     if kind in (INT, BOTTOM):
         return ["0"]
     if isinstance(kind, TupT):
-        return [code for item in kind.items for code in _dummy(item)]
+        return [code for item in kind.items for code in _dummy(item)] + (["False"] if kind.nullable else [])
     return ["-1"]
 
 
@@ -174,6 +216,8 @@ def _terminates(statements):
         return True
     if isinstance(last, ast.If):
         return _terminates(last.body) and _terminates(last.orelse)
+    if isinstance(last, ast.Try) and not last.handlers:
+        return _terminates(last.body) or _terminates(last.finalbody)
     if isinstance(last, ast.While):
         endless = isinstance(last.test, ast.Constant) and bool(last.test.value)
         return endless and not any(isinstance(item, ast.Break) for item in ast.walk(last))
@@ -201,7 +245,7 @@ class _Function:
             raise Unsupported(f"'{fn.__qualname__}' is decorated or not a plain def")
         self.node = node
         self.params = [arg.arg for arg in node.args.posonlyargs + node.args.args]
-        self.locals = _local_names(node) | set(self.params)
+        self.locals = _local_names(node) | set(self.params) | _rename_comprehensions(node, fn)
         for item in ast.walk(node):
             if isinstance(item, (ast.Global, ast.Nonlocal, ast.Lambda, ast.FunctionDef, ast.ClassDef,
                                  ast.AsyncFunctionDef)) and item is not node:
@@ -235,6 +279,8 @@ class _Program:
         # classes in tag order. Objects a region reads from module globals sit in
         # fixed heap slots 0, 1, ... as (namespace, name, type).
         self.class_fields, self.members = {}, {}
+        # Family root -> the root it was merged into.
+        self.alias = {}
         self.global_objects, self.global_index = [], {}
         self.guards, self.calls = {}, {}
         self.broken = False
@@ -256,18 +302,33 @@ class _Program:
                 return a
             if {a, b} <= {INT, FLOAT, MIXED}:
                 return MIXED
+            if NONE in (a, b) and {a, b} - {NONE} <= set(NUMBERS):
+                return OptT(b if a == NONE else a)
+        elif isinstance(a, OptT) or isinstance(b, OptT):
+            if NONE in (a, b):
+                return a if b == NONE else b
+            base = self.join(a.base if isinstance(a, OptT) else a, b.base if isinstance(b, OptT) else b)
+            if base in NUMBERS:
+                return OptT(base)
+        elif isinstance(a, TupT) or isinstance(b, TupT):
+            if a == NONE:
+                return TupT(b.items, True)
+            if b == NONE:
+                return TupT(a.items, True)
+            if isinstance(a, TupT) and isinstance(b, TupT) and len(a.items) == len(b.items):
+                return TupT((self.join(x, y) for x, y in zip(a.items, b.items)), a.nullable or b.nullable)
         elif isinstance(a, ObjT) or isinstance(b, ObjT):
             if a == NONE:
                 return ObjT(b.cls, True, b.classes)
             if b == NONE:
                 return ObjT(a.cls, True, a.classes)
-            if isinstance(a, ObjT) and isinstance(b, ObjT) and a.cls is b.cls:
+            if isinstance(a, ObjT) and isinstance(b, ObjT):
+                # Unrelated classes that meet in one value share a family from now on.
+                self.merge(a.cls, b.cls)
                 return ObjT(a.cls, a.nullable or b.nullable, a.classes | b.classes)
-        elif isinstance(a, ListT) and isinstance(b, ListT):
+        elif isinstance(a, ListT) and isinstance(b, ListT) and type(a) is type(b):
             self.unify(a.cell, b.cell)
             return a
-        elif isinstance(a, TupT) and isinstance(b, TupT) and len(a.items) == len(b.items):
-            return TupT(self.join(x, y) for x, y in zip(a.items, b.items))
         raise Unsupported(f"one value can be {_describe(a)} or {_describe(b)}")
 
     def unify(self, first, second):
@@ -287,8 +348,8 @@ class _Program:
         joined = self.join(cell.elem, kind)
         if not _same(joined, cell.elem):
             cell.elem, self.changed = joined, True
-            if joined == MIXED or isinstance(joined, TupT):
-                raise Unsupported("a list holds both ints and floats, or tuples")
+            if joined == MIXED or isinstance(joined, OptT):
+                raise Unsupported("a list holds both ints and floats, or floats and None")
 
     def widen(self, store, key, kind):
         old = store.get(key, BOTTOM)
@@ -301,7 +362,7 @@ class _Program:
 
     def register(self, cls):
         """Note a concrete class; returns its family's attribute types."""
-        root = _root(cls)
+        root = self.family(cls)
         if cls in self.class_fields:
             return self.fields[root]
         problem = _record_problem(cls)
@@ -325,27 +386,51 @@ class _Program:
         self.changed = True
         return family
 
+    def canon(self, root):
+        """The family ``root`` now belongs to, after merges."""
+        while root in self.alias:
+            root = self.alias[root]
+        return root
+
+    def family(self, cls):
+        return self.canon(_root(cls))
+
+    def merge(self, first, second):
+        first, second = self.family(first), self.family(second)
+        if first is second:
+            return first
+        fields = self.fields.setdefault(first, {})
+        for name, kind in self.fields.pop(second, {}).items():
+            fields[name] = self.join(fields.get(name, BOTTOM), kind)
+        self.members.setdefault(first, []).extend(self.members.pop(second, []))
+        self.alias[second] = first
+        self.changed = True
+        return first
+
+    def written_set(self):
+        """(family, attribute) pairs written outside constructors, after merges."""
+        return {(self.canon(root), name) for root, name in self.written}
+
     def polymorphic(self, root):
-        return len(self.members.get(root, ())) > 1
+        return len(self.members.get(self.family(root), ())) > 1
 
     def tag(self, cls):
-        return self.members[_root(cls)].index(cls)
+        return self.members[self.family(cls)].index(cls)
 
     def layout(self, cls):
         """({attribute: slot offset}, slots) for the current attribute types of the
         family of ``cls``. A family of several classes keeps the class's tag in slot 0."""
-        root = _root(cls)
+        root = self.family(cls)
         offsets, at = {}, 1 if self.polymorphic(root) else 0
         for name, kind in self.fields[root].items():
-            if isinstance(kind, TupT):
-                raise Unsupported(f"'{root.__name__}.{name}' holds a tuple")
             offsets[name] = at
-            at += _width(kind)
+            at += _slots(kind)
         return offsets, max(at, 1)
 
-    def global_value(self, namespace, name, value):
-        """The type and code of a module global that holds an object or list."""
-        key = id(namespace), name
+    def global_value(self, namespace, name, value, key=None):
+        """The type and code of a module global (or class attribute) that holds an
+        object or list."""
+        key = key or (id(namespace), name)
         slot = self.global_index.get(key)
         if slot is None:
             kind = _seed(self, value, {})
@@ -360,7 +445,7 @@ class _Program:
         plans = self.__dict__.setdefault("_load_plans", {})
         plan = plans.get(cls)
         if plan is None:
-            root = _root(cls)
+            root = self.family(cls)
             fields, names = self.fields[root], self.class_fields[cls]
             offsets, size = self.layout(cls)
             tag = self.tag(cls) if self.polymorphic(root) else -1
@@ -372,15 +457,17 @@ class _Program:
     # objects and lists, which may refer to themselves.
 
     def c_kind(self, kind, item=False):
+        if isinstance(kind, OptT):
+            raise _NoNative
         if isinstance(kind, str):
             if item and kind == MIXED:
                 return 9
             return _C_CODES.get(kind, 9)
-        if isinstance(kind, TupT):
-            return 9
+        if isinstance(kind, (TupT, ArrT)):
+            raise _NoNative
         cache = self.__dict__.setdefault("_c_kinds", {})
         if isinstance(kind, ObjT):
-            key = kind.cls, kind.nullable, kind.classes
+            key = self.family(kind.cls), kind.nullable, kind.classes
             made = cache.get(key)
             if made is None:
                 made = cache[key] = [10, {}, kind.nullable]
@@ -393,11 +480,39 @@ class _Program:
             made[1] = self.c_kind(root.elem, item=True)
         return made
 
+    def c_ok(self, kind):
+        """True if the C loader handles every type reachable from ``kind``."""
+        cache = self.__dict__.setdefault("_c_ok_cache", {})
+        hit = cache.get(id(kind))
+        if hit is None or hit[0] is not kind:
+            hit = cache[id(kind)] = kind, self._c_ok(kind, set())
+        return hit[1]
+
+    def _c_ok(self, kind, seen):
+        if isinstance(kind, str):
+            return True
+        if isinstance(kind, (TupT, ArrT, OptT)):
+            return False
+        if isinstance(kind, ListT):
+            root = _find(kind.cell)
+            if id(root) in seen:
+                return True
+            seen.add(id(root))
+            return self._c_ok(root.elem, seen)
+        for cls in kind.classes:
+            if cls in seen:
+                continue
+            seen.add(cls)
+            fields = self.fields[self.family(cls)]
+            if not all(self._c_ok(fields[name], seen) for name in self.class_fields[cls]):
+                return False
+        return True
+
     def c_plan(self, cls):
         plans = self.__dict__.setdefault("_c_plans", {})
         plan = plans.get(cls)
         if plan is None:
-            root = _root(cls)
+            root = self.family(cls)
             names = [name for name in self.fields[root] if name in self.class_fields[cls]]
             offsets, size = self.layout(cls)
             tag = self.tag(cls) if self.polymorphic(root) else -1
@@ -409,13 +524,16 @@ class _Program:
         """{class: ((name, offset, code, type), ...)} for the attributes code writes."""
         plans = self.__dict__.get("_c_write_plans")
         if plans is None:
-            plans = {}
+            plans, done = {}, self.written_set()
             for root, fields in self.fields.items():
                 offsets = self.layout(root)[0]
                 for cls in self.members.get(root, ()):
+                    for name, kind in fields.items():
+                        if (root, name) in done and not (isinstance(kind, (str, ObjT)) or type(kind) is ListT):
+                            raise _NoNative
                     written = tuple((name, offsets[name], _C_CODES.get(kind, 20) if isinstance(kind, str) else 20, kind)
                                     for name, kind in fields.items()
-                                    if (root, name) in self.written and name in self.class_fields[cls])
+                                    if (root, name) in done and name in self.class_fields[cls])
                     if written:
                         plans[cls] = written
             self._c_write_plans = plans
@@ -532,6 +650,34 @@ class _Program:
         return True
 
 
+def _rename_comprehensions(node, fn):
+    """Give each list comprehension's variables names of their own, as Python's
+    separate scope does, and a name for the list it builds. Returns those names, which
+    the generated code holds as locals."""
+    names = set()
+    comprehensions = [item for item in ast.walk(node) if isinstance(item, ast.ListComp)]
+    for number, comprehension in enumerate(comprehensions):
+        if any(isinstance(inner, ast.ListComp) and inner is not comprehension for inner in ast.walk(comprehension)):
+            raise Unsupported(f"a list comprehension inside another in '{fn.__qualname__}'")
+        if any(generator.is_async for generator in comprehension.generators):
+            raise Unsupported(f"an async comprehension in '{fn.__qualname__}'")
+        own = set()
+        for generator in comprehension.generators:
+            own.update(_target_names(generator.target))
+        prefix = f"_c{number}_"
+        # The first iterable is evaluated outside the comprehension's scope.
+        inside = [comprehension.elt] + [part for index, generator in enumerate(comprehension.generators)
+                                        for part in ([generator.target] + generator.ifs
+                                                     + ([generator.iter] if index else []))]
+        for part in inside:
+            for item in ast.walk(part):
+                if isinstance(item, ast.Name) and item.id in own:
+                    item.id = prefix + item.id
+        comprehension.recompyler_list = f"{prefix}list"
+        names |= {prefix + name for name in own} | {comprehension.recompyler_list}
+    return names
+
+
 def _base_init(statement, me, init, cls):
     """The base class if ``statement`` is ``Base.__init__(me, ...)`` for a base of
     ``cls`` with a plain __init__, else None."""
@@ -540,7 +686,9 @@ def _base_init(statement, me, init, cls):
     call = statement.value
     func = call.func
     if not (isinstance(func, ast.Attribute) and func.attr == "__init__" and isinstance(func.value, ast.Name)
-            and call.args and isinstance(call.args[0], ast.Name) and call.args[0].id == me and not call.keywords):
+            and call.args and isinstance(call.args[0], ast.Name) and call.args[0].id == me):
+        return None
+    if any(isinstance(item, ast.Name) and item.id == me for keyword in call.keywords for item in ast.walk(keyword)):
         return None
     base = init.__globals__.get(func.value.id)
     if not isinstance(base, type) or base not in cls.__mro__[1:] or not isinstance(base.__init__, FunctionType):
@@ -574,12 +722,18 @@ def _init_assigned(cls, init):
             names |= inherited
             assigned |= inherited
             continue
-        simple = isinstance(statement, ast.Assign) and not any(
-            isinstance(item, ast.Name) and item.id == me for item in ast.walk(statement.value))
-        targets = [target for target in statement.targets] if simple else []
-        own = [target for target in targets if isinstance(target, ast.Attribute)
-               and isinstance(target.value, ast.Name) and target.value.id == me]
-        if not simple or len(own) != len(mentions):
+        # Every use of the new object must read an attribute already set, or be the
+        # target of a plain assignment that sets one.
+        own = []
+        if isinstance(statement, ast.Assign):
+            own = [target for target in statement.targets if isinstance(target, ast.Attribute)
+                   and isinstance(target.value, ast.Name) and target.value.id == me]
+        allowed = 0
+        for item in ast.walk(statement):
+            if isinstance(item, ast.Attribute) and isinstance(item.value, ast.Name) and item.value.id == me:
+                if item in own or item.attr in assigned:
+                    allowed += 1
+        if allowed != len(mentions):
             raise Unsupported(f"'{cls.__name__}.__init__' uses the new object before setting all its attributes")
         assigned.update(target.attr for target in own)
     if assigned != names:
@@ -698,8 +852,10 @@ def _machine_types(kind):
         return ["b"]
     if kind == MIXED:
         return ["f", "b"]
+    if isinstance(kind, OptT):
+        return _machine_types(kind.base) + ["b"]
     if isinstance(kind, TupT):
-        return [letter for item in kind.items for letter in _machine_types(item)]
+        return [letter for item in kind.items for letter in _machine_types(item)] + (["b"] if kind.nullable else [])
     return ["i"]
 
 
@@ -796,6 +952,7 @@ def _cached_module(source):
         return None
     return module
 _ARITHMETIC = {ast.Add: ("+", "add_i"), ast.Sub: ("-", "sub_i"), ast.Mult: ("*", "mul_i")}
+_OPERATOR_METHODS = {ast.Add: "__add__", ast.Sub: "__sub__", ast.Mult: "__mul__", ast.Div: "__truediv__"}
 _BITWISE = {ast.BitAnd: "&", ast.BitOr: "|", ast.BitXor: "^"}
 _COMPARISONS = {ast.Lt: "<", ast.LtE: "<=", ast.Gt: ">", ast.GtE: ">=", ast.Eq: "==", ast.NotEq: "!="}
 
@@ -945,6 +1102,8 @@ class _Gen:
         self.program, self.info = program, info
         self.namespace, self.builtins = info.fn.__globals__, info.fn.__builtins__
         self.lines, self.depth, self.counter, self.line = [], 1, 0, 0
+        # Enclosing finally blocks (statements, loop depth at the try), and loop depth.
+        self.finals, self.loop_depth = [], 0
         self.math_used = set()
         self.me = info.params[0] if info.owner is not None and info.fn.__name__ == "__init__" and info.params else None
 
@@ -1004,6 +1163,14 @@ class _Gen:
             return _dummy(target)
         if target == MIXED and kind != MIXED:
             return list(self.as_mixed(kind, codes))
+        if isinstance(target, OptT):
+            if kind == NONE:
+                return _dummy(target)
+            if isinstance(kind, OptT):
+                return self.coerce(kind.base, codes[:-1], target.base) + [codes[-1]]
+            return self.coerce(kind, codes, target.base) + ["True"]
+        if isinstance(target, TupT) and kind == NONE:
+            return _dummy(target)
         if isinstance(target, ObjT):
             return ["-1"] if kind == NONE else codes
         if isinstance(target, TupT):
@@ -1012,6 +1179,8 @@ class _Gen:
                 width = _width(item)
                 out += self.coerce(item, codes[at:at + width], wanted)
                 at += width
+            if target.nullable:
+                out.append(codes[-1] if kind.nullable else "True")
             return out
         return codes
 
@@ -1055,6 +1224,25 @@ class _Gen:
             self.fail(f"{code} > {EXACT} or {code} < -{EXACT}")
         return f"float({code})"
 
+    def present(self, kind, codes):
+        """A float that may be None, as a float: Python raises TypeError on None."""
+        if isinstance(kind, OptT):
+            self.fail(f"not {codes[-1]}")
+            return kind.base, codes[:-1]
+        return kind, codes
+
+    def none_test(self, kind, codes):
+        """Code for ``value is None``."""
+        if kind == NONE:
+            return "True"
+        if isinstance(kind, OptT):
+            return f"(not {codes[-1]})"
+        if isinstance(kind, TupT):
+            return f"(not {codes[-1]})" if kind.nullable else "False"
+        if isinstance(kind, ObjT) and kind.nullable:
+            return f"({codes[0]} < 0)"
+        return "False"
+
     def numeric(self, kind, node):
         if kind not in (INT, FLOAT, BOOL, MIXED):
             self.unsupported(f"arithmetic on {_describe(kind)}", node)
@@ -1063,6 +1251,17 @@ class _Gen:
         (lk, lc), (rk, rc) = left, right
         if lk == BOTTOM or rk == BOTTOM:
             return BOTTOM, ["0"]
+        (lk, lc), (rk, rc) = self.present(lk, lc), self.present(rk, rc)
+        right = rk, rc
+        if NONE in (lk, rk):
+            # Arithmetic on None raises TypeError.
+            self.fail("True")
+            return BOTTOM, ["0"]
+        if isinstance(lk, ObjT) and op in _OPERATOR_METHODS:
+            # ``a - b`` on objects is ``type(a).__sub__(a, b)``. Methods that return
+            # NotImplemented are refused when compiled, so no reflected call is needed.
+            receiver = self.temp(self.handle(lk, lc, node))
+            return self.method_call(lk, receiver, _OPERATOR_METHODS[op], [right], node)
         self.numeric(lk, node)
         self.numeric(rk, node)
         whole = lk in (INT, BOOL) and rk in (INT, BOOL)
@@ -1119,6 +1318,12 @@ class _Gen:
             return f"({codes[0]} >= 0)" if kind.nullable else "True"
         if isinstance(kind, ListT):
             return self.temp(f"I[{codes[0]}] != 0")
+        if isinstance(kind, OptT):
+            return f"({codes[-1]} and {self.truth(kind.base, codes[:-1], node)})"
+        if isinstance(kind, TupT):
+            if kind.nullable:
+                return codes[-1]
+            return "True" if kind.items else "False"
         self.unsupported(f"truth of {_describe(kind)}", node)
 
     def cond(self, node):
@@ -1153,15 +1358,47 @@ class _Gen:
             return [f"F[{where}]"]
         if kind == MIXED:
             return [f"F[{where}]", f"(I[{where} + 1] != 0)"]
+        if isinstance(kind, OptT):
+            return self.slot(kind.base, where) + [f"(I[{where} + {_slots(kind.base)}] != 0)"]
         if kind == BOOL:
             return [f"(I[{where}] != 0)"]
+        if isinstance(kind, TupT):
+            handle, out, at = f"I[{where}]", [], 0
+            for item in kind.items:
+                if kind.nullable and isinstance(item, TupT):
+                    raise Unsupported("a tuple that may be None holding a tuple")
+                out += self.slot(item, f"{handle} + {at}")
+                at += _slots(item)
+            return out + ([f"({handle} >= 0)"] if kind.nullable else [])
         if kind in (NONE, BOTTOM):
             return ["-1"] if kind == NONE else ["0"]
         return [f"I[{where}]"]
 
     def store(self, kind, where, codes):
-        if kind == FLOAT:
+        if isinstance(kind, TupT):
+            # A new block for the tuple's items; the slot holds its handle.
+            size = max(1, sum(map(_slots, kind.items)))
+            if kind.nullable:
+                self.emit(f"if {codes[-1]}:")
+                self.depth += 1
+            block = self.temp(f"alloc(I, top, st, {size})")
+            self.check()
+            at = position = 0
+            for item in kind.items:
+                width = _width(item)
+                self.store(item, f"{block} + {at}", codes[position:position + width])
+                at += _slots(item)
+                position += width
+            self.emit(f"I[{where}] = {block}")
+            if kind.nullable:
+                self.depth -= 1
+                self.emit("else:")
+                self.emit(f"    I[{where}] = -1")
+        elif kind == FLOAT:
             self.emit(f"F[{where}] = {codes[0]}")
+        elif isinstance(kind, OptT):
+            self.store(kind.base, where, codes[:-1])
+            self.emit(f"I[{where} + {_slots(kind.base)}] = {codes[-1]}")
         elif kind == MIXED:
             self.emit(f"F[{where}] = {codes[0]}")
             self.emit(f"I[{where} + 1] = {codes[1]}")
@@ -1175,7 +1412,7 @@ class _Gen:
             self.unsupported(f"attribute '{attr}' of {_describe(kind)}", node)
         if kind == NONE:
             return None, None
-        fields = self.program.fields[kind.cls]
+        fields = self.program.fields[self.program.family(kind.cls)]
         if not any(attr in self.program.class_fields[cls] for cls in kind.classes):
             self.unsupported(f"'{_describe(kind)}.{attr}', which __init__ does not set", node)
         return fields, self.program.layout(kind.cls)[0][attr]
@@ -1200,8 +1437,8 @@ class _Gen:
         return self.temp(f"I[{bc[0]} + 2] + {at}")
 
     def check_item(self, kind, node):
-        if kind == MIXED or isinstance(kind, TupT):
-            self.unsupported("a list that holds both ints and floats, or tuples", node)
+        if kind == MIXED or isinstance(kind, OptT):
+            self.unsupported("a list that holds both ints and floats, or numbers and None", node)
 
     # Expressions
 
@@ -1254,6 +1491,9 @@ class _Gen:
             self.program.guard("item", self.namespace, node.value.id, math)
             self.program.guard("const", math.__dict__, node.attr, getattr(math, node.attr))
             return FLOAT, [repr(getattr(math, node.attr))]
+        owner = self.class_named(node.value)
+        if owner is not None:
+            return self.class_attribute(owner, node.attr, node)
         kind, codes = self.expr(node.value)
         fields, offset = self.field(kind, node, node.attr)
         if fields is None:
@@ -1268,20 +1508,25 @@ class _Gen:
     def expr_Subscript(self, node):
         kind, codes = self.expr(node.value)
         if isinstance(kind, TupT):
+            if kind.nullable:
+                self.fail(f"not {codes[-1]}")
             if not (isinstance(node.slice, ast.Constant) and type(node.slice.value) is int
                     and -len(kind.items) <= node.slice.value < len(kind.items)):
                 self.unsupported("a tuple index that is not a constant in range", node)
             position = node.slice.value % len(kind.items)
             start = sum(map(_width, kind.items[:position]))
             return kind.items[position], codes[start:start + _width(kind.items[position])]
-        if kind == BOTTOM:
+        if kind in (BOTTOM, NONE):
             self.expr(node.slice) if not isinstance(node.slice, ast.Slice) else None
+            if kind == NONE:
+                # None[...] raises TypeError.
+                self.fail("True")
             return BOTTOM, ["0"]
         if not isinstance(kind, ListT):
             self.unsupported(f"indexing {_describe(kind)}", node)
         if isinstance(node.slice, ast.Slice):
-            if node.slice.step is not None:
-                self.unsupported("a slice with a step", node)
+            if node.slice.step is not None or isinstance(kind, ArrT):
+                self.unsupported("a slice with a step, or of an array", node)
             bounds = []
             for part in (node.slice.lower, node.slice.upper):
                 if part is None:
@@ -1304,8 +1549,10 @@ class _Gen:
     def expr_UnaryOp(self, node):
         if isinstance(node.op, ast.Not):
             return BOOL, [f"(not {self.cond(node.operand)})"]
-        kind, codes = self.expr(node.operand)
-        if kind == BOTTOM:
+        kind, codes = self.present(*self.expr(node.operand))
+        if kind == NONE:
+            self.fail("True")
+        if kind in (BOTTOM, NONE):
             return BOTTOM, ["0"]
         self.numeric(kind, node)
         if isinstance(node.op, ast.UAdd):
@@ -1430,6 +1677,16 @@ class _Gen:
         (lk, lc), (rk, rc) = left, right
         if BOTTOM in (lk, rk):
             return "False"
+        if op in (ast.Is, ast.IsNot) and NONE in (lk, rk):
+            kind, codes = (rk, rc) if lk == NONE else (lk, lc)
+            test = self.none_test(kind, codes)
+            return test if op is ast.Is else f"(not {test})"
+        if not (op in (ast.Is, ast.IsNot, ast.Eq, ast.NotEq) and isinstance(lk, ObjT) and isinstance(rk, ObjT)):
+            (lk, lc), (rk, rc) = self.present(lk, lc), self.present(rk, rc)
+        if NONE in (lk, rk) and op in _COMPARISONS and op not in (ast.Eq, ast.NotEq):
+            # Ordering None raises TypeError.
+            self.fail("True")
+            return "False"
 
         def reference(kind):
             return kind == NONE or isinstance(kind, (ObjT, ListT))
@@ -1463,8 +1720,15 @@ class _Gen:
         return self.expr(node.value)
 
     def expr_Call(self, node):
-        if node.keywords or any(isinstance(arg, ast.Starred) for arg in node.args):
-            self.unsupported("a keyword or starred argument", node)
+        try:
+            return self.call_expr(node)
+        except _Pending:
+            self.program.changed = True
+            return BOTTOM, ["0"]
+
+    def call_expr(self, node):
+        if node.keywords:
+            self.unsupported("a keyword argument", node)
         func = node.func
         if isinstance(func, ast.Attribute):
             if self.is_math(func.value):
@@ -1479,7 +1743,7 @@ class _Gen:
                     self.unsupported(f"'{owner.__name__}.{func.attr}' is not a plain function", node)
                 self.program.guard("attr", owner, func.attr, found)
                 callee = self.program.function(_unwrap(found), owner)
-                return self.call(callee, [self.expr(arg) for arg in node.args], node)
+                return self.call(callee, self.call_args(node.args), node)
             base = self.expr(func.value)
             if isinstance(base[0], ListT):
                 return self.list_method(base, func.attr, node)
@@ -1492,7 +1756,7 @@ class _Gen:
             if not isinstance(base[0], ObjT):
                 self.unsupported(f"method '{func.attr}' of {_describe(base[0])}", node)
             receiver = self.temp(self.handle(base[0], base[1], node))
-            return self.method_call(base[0], receiver, func.attr, [self.expr(arg) for arg in node.args], node)
+            return self.method_call(base[0], receiver, func.attr, self.call_args(node.args), node)
         if not isinstance(func, ast.Name) or func.id in self.info.locals:
             self.unsupported("a call of something that is not a named function, class or method", node)
         name = func.id
@@ -1508,7 +1772,7 @@ class _Gen:
             if isinstance(target, FunctionType):
                 self.program.guard("item", self.namespace, name, target)
                 callee = self.program.function(_unwrap(target))
-                return self.call(callee, [self.expr(arg) for arg in node.args], node)
+                return self.call(callee, self.call_args(node.args), node)
             self.unsupported(f"a call of '{name}'", node)
         if getattr(builtins, name, None) is not None and self.builtins.get(name) is getattr(builtins, name):
             self.program.guard("builtin", self.namespace, name, self.builtins, getattr(builtins, name))
@@ -1523,6 +1787,41 @@ class _Gen:
                 self.program.guard("item", self.namespace, node.id, value)
                 return value
         return None
+
+    def class_attribute(self, owner, attr, node):
+        """``Class.attr``: a constant, or an object or list held by the class."""
+        definer = next((klass for klass in owner.__mro__ if attr in vars(klass)), None)
+        if definer is None or definer is object:
+            self.unsupported(f"'{owner.__name__}.{attr}'", node)
+        for klass in owner.__mro__[:owner.__mro__.index(definer) + 1]:
+            self.program.guard("own", klass, attr, vars(klass).get(attr))
+        value = vars(definer)[attr]
+        if type(value) in (int, float, bool) or value is None:
+            return self.constant(value, node)
+        if type(value) is list or (not isinstance(value, (type, FunctionType, pytypes.ModuleType))
+                                   and type(value).__module__ != "builtins"
+                                   and _record_problem(type(value)) is None):
+            return self.program.global_value(vars(definer), attr, value, key=(id(definer), attr))
+        self.unsupported(f"'{owner.__name__}.{attr}', which holds {type(value).__name__}", node)
+
+    def call_args(self, args):
+        """Evaluated arguments; ``*t`` of a tuple adds its items."""
+        out = []
+        for arg in args:
+            if isinstance(arg, ast.Starred):
+                kind, codes = self.expr(arg.value)
+                if kind == BOTTOM:
+                    # Its type comes from a later pass; until then the call has none.
+                    raise _Pending
+                if not isinstance(kind, TupT) or kind.nullable:
+                    self.unsupported(f"*{_describe(kind)} as arguments", arg)
+                at = 0
+                for item in kind.items:
+                    out.append((item, codes[at:at + _width(item)]))
+                    at += _width(item)
+            else:
+                out.append(self.expr(arg))
+        return out
 
     def method_call(self, kind, receiver, name, args, node):
         """Call method ``name`` on an object of ``kind``. When its classes resolve the
@@ -1612,7 +1911,7 @@ class _Gen:
 
     def construct(self, cls, node):
         fields = self.program.register(cls)
-        args = [self.expr(arg) for arg in node.args]
+        args = self.call_args(node.args)
         made = self.temp(f"alloc(I, top, st, {self.program.layout(cls)[1]})")
         self.check()
         if self.program.polymorphic(_root(cls)):
@@ -1652,7 +1951,7 @@ class _Gen:
     def builtin(self, name, node):
         if name == "isinstance" and len(node.args) == 2:
             return self.isinstance_test(node)
-        args = [self.expr(arg) for arg in node.args]
+        args = [self.present(*self.expr(arg)) for arg in node.args]
         if any(kind == BOTTOM for kind, _ in args):
             return BOTTOM, ["0"]
         if name == "len" and len(args) == 1 and isinstance(args[0][0], ListT):
@@ -1679,6 +1978,22 @@ class _Gen:
                 other = self.temp(codes[0])
                 best = self.temp(f"{other} if {other} {'<' if name == 'min' else '>'} {best} else {best}")
             return args[0][0], [best]
+        if name == "int" and len(args) == 1 and args[0][0] == MIXED:
+            value = self.temp(args[0][1][0])
+            self.fail(f"not ({-2.0 ** 63!r} < {value} < {2.0 ** 63!r})")
+            return INT, [self.temp(f"np.int64({value})")]
+        if name == "abs" and len(args) == 1 and args[0][0] == MIXED:
+            return MIXED, [self.temp(f"math.fabs({args[0][1][0]})"), args[0][1][1]]
+        if name in ("min", "max") and len(args) >= 2 and all(kind in (INT, FLOAT, MIXED) for kind, _ in args):
+            # Ints and floats together: Python compares the values exactly and keeps
+            # the first of equal ones, with its type.
+            best, flag = (self.temp(code) for code in self.as_mixed(*args[0]))
+            for kind, codes in args[1:]:
+                value, other = (self.temp(code) for code in self.as_mixed(kind, codes))
+                better = self.temp(f"{value} {'<' if name == 'min' else '>'} {best}")
+                best = self.temp(f"{value} if {better} else {best}")
+                flag = self.temp(f"{other} if {better} else {flag}")
+            return MIXED, [best, flag]
         self.unsupported(f"{name}() on {', '.join(_describe(kind) for kind, _ in args) or 'nothing'}", node)
 
     def isinstance_test(self, node):
@@ -1704,6 +2019,8 @@ class _Gen:
 
     def list_method(self, base, name, node):
         (kind, codes), cell = base, _find(base[0].cell)
+        if isinstance(kind, ArrT):
+            self.unsupported(f"array method '{name}'", node)
         args = [self.expr(arg) for arg in node.args]
         if name == "append" and len(args) == 1:
             item_kind, item_codes = args[0]
@@ -1748,10 +2065,45 @@ class _Gen:
         pass
 
     def do_Break(self, node):
+        self.leave_check(node)
         self.emit("break")
 
     def do_Continue(self, node):
+        self.leave_check(node)
         self.emit("continue")
+
+    def leave_check(self, node):
+        if self.finals and self.finals[-1][1] == self.loop_depth:
+            self.unsupported("break or continue out of a try ... finally", node)
+
+    def do_Try(self, node):
+        if node.handlers or node.orelse or not node.finalbody:
+            self.unsupported("try with except or else", node)
+        if any(isinstance(item, (ast.Return, ast.Break, ast.Continue))
+               for statement in node.finalbody for item in ast.walk(statement)):
+            self.unsupported("return, break or continue in a finally block", node)
+        # An exception hands the whole call back to Python, so the finally block runs
+        # only on the way out by return (in do_Return) or by falling through.
+        self.finals = self.finals + [(node.finalbody, self.loop_depth)]
+        self.body(node.body)
+        self.finals = self.finals[:-1]
+        if not _terminates(node.body):
+            self.body(node.finalbody)
+
+    def expr_ListComp(self, node):
+        name = node.recompyler_list
+        self.assign(name, *self.expr(ast.copy_location(ast.List(elts=[], ctx=ast.Load()), node)))
+        inner = ast.Expr(value=ast.Call(func=ast.Attribute(value=ast.Name(id=name, ctx=ast.Load()), attr="append",
+                                                           ctx=ast.Load()), args=[node.elt], keywords=[]))
+        for generator in reversed(node.generators):
+            for test in reversed(generator.ifs):
+                inner = ast.If(test=test, body=[inner], orelse=[])
+            inner = ast.For(target=generator.target, iter=generator.iter, body=[inner], orelse=[])
+        for item in ast.walk(inner):
+            if "lineno" in item._attributes and not hasattr(item, "lineno"):
+                ast.copy_location(item, node)
+        self.body([inner])
+        return self.expr(ast.copy_location(ast.Name(id=name, ctx=ast.Load()), node))
 
     def do_Expr(self, node):
         if isinstance(node.value, ast.Constant) and isinstance(node.value.value, str):
@@ -1763,10 +2115,16 @@ class _Gen:
     def do_Return(self, node):
         kind, codes = (NONE, ["-1"]) if node.value is None else self.expr(node.value)
         joined = self.program.widen(self.info.__dict__, "ret", kind)
-        if joined in (NONE, BOTTOM):
-            self.emit("return")
-        else:
-            self.emit("return " + ", ".join(self.coerce(kind, codes, joined)))
+        out = [] if joined in (NONE, BOTTOM) else self.coerce(kind, codes, joined)
+        if self.finals:
+            # The value is worked out first; then the finally blocks run, innermost first.
+            out = [self.temp(code) for code in out]
+            saved = self.finals
+            for depth in range(len(saved) - 1, -1, -1):
+                self.finals = saved[:depth]
+                self.body(saved[depth][0])
+            self.finals = saved
+        self.emit("return " + ", ".join(out) if out else "return")
 
     def do_Raise(self, node):
         self.emit("st[0] = 1")
@@ -1806,15 +2164,25 @@ class _Gen:
             self.unsupported("while ... else", node)
         self.emit("while True:")
         self.depth += 1
+        self.loop_depth += 1
         self.emit(f"if not {self.cond(node.test)}:")
         self.emit("    break")
         self.body(node.body)
+        self.loop_depth -= 1
         self.depth -= 1
 
     def do_For(self, node):
-        if node.orelse or not isinstance(node.target, ast.Name):
-            self.unsupported("for ... else, or a loop target that is not one name", node)
-        iterable, name = node.iter, node.target.id
+        if node.orelse or not isinstance(node.target, (ast.Name, ast.Tuple)):
+            self.unsupported("for ... else, or a loop target that is not names", node)
+        self.loop_depth += 1
+        try:
+            self.for_loop(node)
+        finally:
+            self.loop_depth -= 1
+
+    def for_loop(self, node):
+        iterable = node.iter
+        name = node.target.id if isinstance(node.target, ast.Name) else None
         if isinstance(iterable, ast.Name) and iterable.id not in self.info.locals and (
                 type(self.namespace.get(iterable.id)) is range):
             # A range held by a module global: its bounds are constants.
@@ -1838,6 +2206,8 @@ class _Gen:
             step = f"t{self.counter}"
             self.emit(f"for {step} in range({', '.join(bounds)}):")
             self.depth += 1
+            if name is None:
+                self.unsupported("unpacking a number from range()", node)
             self.assign(name, INT, [step])
             self.body(node.body)
             self.depth -= 1
@@ -1857,7 +2227,7 @@ class _Gen:
         self.check_item(elem, node)
         item = [self.temp(code) for code in self.slot(elem, f"I[{held} + 2] + {position}")]
         self.emit(f"{position} += 1")
-        self.assign(name, elem, item)
+        self.bind(node.target, (elem, item), node)
         self.body(node.body)
         self.depth -= 1
 
@@ -1879,6 +2249,8 @@ class _Gen:
                 return
             if not isinstance(kind, TupT) or len(kind.items) != len(target.elts):
                 self.unsupported(f"unpacking {_describe(kind)} into {len(target.elts)} names", node)
+            if kind.nullable:
+                self.fail(f"not {codes[-1]}")
             at = 0
             for item, part in zip(target.elts, kind.items):
                 self.bind(item, (part, codes[at:at + _width(part)]), node)
@@ -1908,7 +2280,7 @@ class _Gen:
         kind, codes = value
         joined = self.program.widen(fields, target.attr, kind)
         if not (self.me is not None and isinstance(target.value, ast.Name) and target.value.id == self.me):
-            self.program.written.add((base_kind.cls, target.attr))
+            self.program.written.add((self.program.family(base_kind.cls), target.attr))
         # The layout may have moved if this store widened an attribute.
         offset = self.program.layout(base_kind.cls)[0][target.attr]
         self.store(joined, f"{base} + {offset}", self.coerce(kind, codes, joined))
@@ -1916,6 +2288,15 @@ class _Gen:
     def set_item(self, list_kind, where, value, node):
         kind, codes = value
         cell = _find(list_kind.cell)
+        if isinstance(list_kind, ArrT):
+            if kind not in (INT, BOOL):
+                self.unsupported(f"storing {_describe(kind)} in an array('B')", node)
+            item = self.temp(self.as_int(kind, codes))
+            # array('B') raises OverflowError outside 0..255.
+            self.fail(f"{item} < 0 or {item} > 255")
+            cell.mutated = True
+            self.store(INT, where, [item])
+            return
         self.program.widen_cell(cell, kind)
         cell.mutated = True
         self.check_item(cell.elem, node)
@@ -1974,6 +2355,14 @@ class _Gen:
 _C_CODES = {FLOAT: 0, MIXED: 1, INT: 2, BOOL: 3, NONE: 4}
 
 
+class _Pending(Exception):
+    """A value whose type is not known yet in this pass."""
+
+
+class _NoNative(Exception):
+    """A type the C loader does not handle: that part loads in Python."""
+
+
 class _Grow(Exception):
     """The heap is too small for the arguments."""
 
@@ -1992,12 +2381,26 @@ class _Loader:
         self.native = _native is not None and F is not None
         self.F, self.I = F, I
         self.float_at, self.float_values, self.int_at, self.int_values = [], [], [], []
+        # (first slot, int64 array) copied in whole: the items of byte arrays.
+        self.blocks = []
         # Slots 0, 1, ... hold the handles of objects read from module globals.
         self.top = len(program.global_objects)
         # id(value) -> handle; and every object and list loaded, kept alive, in order.
         self.handles, self.objects, self.lists = {}, [], []
 
     def put(self, kind, where, value):
+        if type(kind) is OptT:
+            # The number (zeros for None), then the flag that it is there.
+            self.int_at.append(where + _slots(kind.base))
+            self.int_values.append(value is not None)
+            if value is None:
+                self.int_at.append(where)
+                self.int_values.append(0)
+                if _slots(kind.base) == 2:
+                    self.int_at.append(where + 1)
+                    self.int_values.append(0)
+                return
+            kind = kind.base
         if type(kind) is not str:
             # An object or list: it adds its own slots first, so find the value
             # before recording where it goes.
@@ -2009,6 +2412,7 @@ class _Loader:
                 raise _Mismatch
             self.float_at.append(where)
             self.float_values.append(value)
+
         elif kind == MIXED:
             if type(value) is float:
                 whole = 0
@@ -2041,7 +2445,9 @@ class _Loader:
             if value is not None:
                 raise _Mismatch
             return -1
-        if self.native and type(kind) in (ObjT, ListT):
+        if isinstance(kind, TupT):
+            return self.tuple(kind, value)
+        if self.native and type(kind) in (ObjT, ListT) and self.program.c_ok(kind):
             try:
                 handle, self.top = _native.load(self.program.c_kind(kind), value, self.F, self.I, self.top,
                                                 self.handles, self.objects, self.lists)
@@ -2094,14 +2500,47 @@ class _Loader:
                 self.put(kind, handle + offset, item)
         return handle
 
+    def tuple(self, kind, value):
+        if value is None:
+            if not kind.nullable:
+                raise _Mismatch
+            return -1
+        if type(value) is not tuple or len(value) != len(kind.items):
+            raise _Mismatch
+        block = self.top
+        self.top += max(1, sum(map(_slots, kind.items)))
+        at = 0
+        for item, part in zip(kind.items, value):
+            self.put(item, block + at, part)
+            at += _slots(item)
+        return block
+
+    def array(self, kind, value):
+        import numpy as np
+
+        if type(value) is not array.array or value.typecode != "B":
+            raise _Mismatch
+        count = len(value)
+        handle = self.handles[id(value)] = self.top
+        data = handle + 3
+        self.top = data + count
+        self.lists.append((value, handle, kind))
+        self.int_at += (handle, handle + 1, handle + 2)
+        self.int_values += (count, count, data)
+        if count:
+            self.blocks.append((data, np.frombuffer(value, dtype=np.uint8).astype(np.int64)))
+        return handle
+
     def list(self, kind, value):
         known = self.handles.get(id(value))
         if known is not None:
             return known
+        if isinstance(kind, ArrT):
+            return self.array(kind, value)
         if type(value) is not list:
             raise _Mismatch
         elem, count = kind.elem, len(value)
-        if count and (elem in (BOTTOM, MIXED) or isinstance(elem, TupT)):
+        if count and (elem in (BOTTOM, MIXED) or isinstance(elem, OptT)):
             raise _Mismatch
         handle = self.handles[id(value)] = self.top
         data = handle + 3
@@ -2121,6 +2560,10 @@ class _Loader:
 
     def argument(self, kind, value):
         """The machine values passed for one argument."""
+        if isinstance(kind, OptT):
+            if value is None:
+                return [{"f": 0.0, "i": 0, "b": False}[letter] for letter in _machine_types(kind)[:-1]] + [False]
+            return self.argument(kind.base, value) + [True]
         if kind == FLOAT:
             if type(value) is not float:
                 raise _Mismatch
@@ -2151,6 +2594,17 @@ class _Unloader:
     def value(self, kind, where):
         if kind == FLOAT:
             return self.F.item(where)
+        if isinstance(kind, OptT):
+            return self.value(kind.base, where) if self.I.item(where + _slots(kind.base)) else None
+        if isinstance(kind, TupT):
+            block = self.I.item(where)
+            if block < 0:
+                return None
+            out, at = [], 0
+            for item in kind.items:
+                out.append(self.value(item, block + at))
+                at += _slots(item)
+            return tuple(out)
         if kind == MIXED:
             number = self.F.item(where)
             return int(number) if self.I.item(where + 1) else number
@@ -2169,13 +2623,16 @@ class _Unloader:
             return known
         if isinstance(kind, ObjT):
             program = self.program
-            cls = (program.members[kind.cls][self.I.item(handle)] if program.polymorphic(kind.cls)
-                   else next(iter(kind.classes)))
+            root = program.family(kind.cls)
+            cls = program.members[root][self.I.item(handle)] if program.polymorphic(root) else next(iter(kind.classes))
             made = self.made[handle] = cls.__new__(cls)
             offsets = program.layout(cls)[0]
-            for name, field in program.fields[kind.cls].items():
+            for name, field in program.fields[root].items():
                 if name in program.class_fields[cls]:
                     setattr(made, name, self.value(field, handle + offsets[name]))
+            return made
+        if isinstance(kind, ArrT):
+            made = self.made[handle] = array.array("B", self.items(kind, handle))
             return made
         made = self.made[handle] = []
         made.extend(self.items(kind, handle))
@@ -2197,11 +2654,15 @@ class _Unloader:
             return float(codes[0])
         if kind == MIXED:
             return int(codes[0]) if codes[1] else float(codes[0])
+        if isinstance(kind, OptT):
+            return self.result(kind.base, codes[:-1]) if codes[-1] else None
         if kind == INT:
             return int(codes[0])
         if kind == BOOL:
             return bool(codes[0])
         if isinstance(kind, TupT):
+            if kind.nullable and not codes[-1]:
+                return None
             out, at = [], 0
             for item in kind.items:
                 out.append(self.result(item, codes[at:at + _width(item)]))
@@ -2214,18 +2675,23 @@ class _Unloader:
         """Store what the region changed into the objects and lists that came in."""
         program = self.program
         by_class = {}
-        if loader.native:
-            plans = program.c_write_plans()
-            if plans:
-                _native.write_back(loader.objects, plans, self.F, self.I, loader.handles, self.value)
-        for value, handle, cls in ([] if loader.native else loader.objects):
+        native = loader.native
+        if native:
+            try:
+                plans = program.c_write_plans()
+            except _NoNative:
+                native = False
+            else:
+                if plans:
+                    _native.write_back(loader.objects, plans, self.F, self.I, loader.handles, self.value)
+        for value, handle, cls in ([] if native else loader.objects):
             names = by_class.get(cls)
             if names is None:
-                root = _root(cls)
+                root, done = program.family(cls), program.written_set()
                 offsets = program.layout(cls)[0]
                 names = by_class[cls] = [(name, program.fields[root][name], offsets[name])
                                          for name in program.fields[root]
-                                         if (root, name) in program.written and name in program.class_fields[cls]]
+                                         if (root, name) in done and name in program.class_fields[cls]]
             for name, kind, offset in names:
                 new, old = self.value(kind, handle + offset), getattr(value, name)
                 if new is not old and not _unchanged(old, new):
@@ -2234,6 +2700,10 @@ class _Unloader:
             if not _find(kind.cell).mutated:
                 continue
             new = self.items(kind, handle)
+            if isinstance(kind, ArrT):
+                if value.tolist() != new:
+                    value[:] = array.array("B", new)
+                continue
             if len(new) != len(value) or any(a is not b and not _unchanged(a, b) for a, b in zip(value, new)):
                 value[:] = new
 
@@ -2268,7 +2738,14 @@ def _seed(program, value, seen):
         for item in value:
             program.widen_cell(made.cell, _seed(program, item, seen))
         return made
-    if kind in (tuple, dict, set, str, bytes) or kind.__module__ == "builtins":
+    if kind is tuple:
+        return TupT(_seed(program, item, seen) for item in value)
+    if kind is array.array:
+        if value.typecode != "B":
+            raise Unsupported(f"an array of typecode '{value.typecode}'")
+        made = seen[id(value)] = ArrT()
+        return made
+    if kind in (dict, set, str, bytes) or kind.__module__ in ("builtins", "array"):
         raise Unsupported(f"an argument of type {kind.__name__}")
     fields = program.register(kind)
     made = seen[id(value)] = ObjT(kind)
@@ -2355,6 +2832,10 @@ class Region:
                     else:
                         loader.int_at.append(slot)
                         loader.int_values.append(handle)
+                if loader.native and loader.top + 64 > len(F):
+                    # Parts loaded in Python are copied in after the load; make room
+                    # for them in these arrays rather than in new ones.
+                    raise _Grow
             except _Grow:
                 self.slots *= 2
                 if self.slots > MAX_SLOTS:
@@ -2403,6 +2884,8 @@ class Region:
                 F[np.array(loader.float_at, dtype=np.int64)] = loader.float_values
             if loader.int_at:
                 I[np.array(loader.int_at, dtype=np.int64)] = loader.int_values
+            for start, values in loader.blocks:
+                I[start:start + len(values)] = values
             top[0], top[1], top[3] = loader.top, 0, -1
             frame, depth = sys._getframe(), 0
             while frame is not None:

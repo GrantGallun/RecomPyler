@@ -937,6 +937,13 @@ def _check_flow(node, params, local_names):
                 if after is None:
                     return None, breaks
                 defined = after
+            elif isinstance(statement, ast.Try) and not statement.handlers and not statement.orelse:
+                after, inner_breaks = block(statement.body, set(defined))
+                final, final_breaks = block(statement.finalbody, set(defined))
+                breaks += inner_breaks + final_breaks
+                if after is None or final is None:
+                    return None, breaks
+                defined = after | final
             else:
                 read(statement, defined)
         return defined, breaks
