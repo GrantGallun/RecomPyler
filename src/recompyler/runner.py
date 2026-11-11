@@ -112,7 +112,7 @@ def run_script(script, script_args, plan, force=False):
     used = []
     def use(fn):
         key = fn.__name__, fn.__code__.co_firstlineno
-        state = {"lifted": None, "failed": False, "ahead_of_time": False, "region": key in regions}
+        state = {"lifted": None, "failed": False, "aot_loaded": False, "region": key in regions}
         if key not in picks:
             # Only batch sites use this function compiled; single calls stay in Python
             # and pay nothing, so the function itself is kept, just registered.
@@ -129,7 +129,7 @@ def run_script(script, script_args, plan, force=False):
                     extension["module"] = load(section)
                 if extension["module"] is not None:
                     try:
-                        state["lifted"], state["ahead_of_time"] = AotLifted(fn, entry, extension["module"]), True
+                        state["lifted"], state["aot_loaded"] = AotLifted(fn, entry, extension["module"]), True
                         return
                     except Exception:
                         pass
@@ -146,7 +146,7 @@ def run_script(script, script_args, plan, force=False):
                         built_ahead = {digest: getattr(extension["regions"], name)
                                        for digest, name in exports.items()}
                 state["lifted"] = lift_region(fn, built_ahead)
-                state["ahead_of_time"] = bool(built_ahead)
+                state["aot_loaded"] = bool(built_ahead)
                 return
             from .lift import lift
 
@@ -194,11 +194,31 @@ def run_script(script, script_args, plan, force=False):
         lifted = state["lifted"]
         report.append({"function": name, "compiled_calls": lifted.compiled_calls if lifted else 0,
                        "fallback_calls": lifted.fallback_calls if lifted else 0, "lifted": lifted is not None,
-                       "ahead_of_time": state["ahead_of_time"], "region": state["region"]})
+                       "ahead_of_time": _executed_ahead_of_time(state),
+                       "aot_loaded": state["aot_loaded"], "region": state["region"]})
     missing = sorted(picks - marker.found)
     return {"script": str(script), "functions": report, "not_found": [f"{name}:{line}" for name, line in missing],
             "batches": batches.used, "batch_failures": {f"{name}:{line}": why for (name, line), why in batches.failed.items()},
             "exit_code": exit_code}
+
+
+def _executed_ahead_of_time(state):
+    """Whether compiled calls ran with an exclusively AOT-prepared implementation.
+
+    Export availability alone says nothing about a region's digest matches. With
+    no per-signature execution counters, conservatively require every prepared
+    region program to be a valid AOT program, as well as a compiled call. False
+    can therefore mean mixed/unknown preparation, not necessarily JIT execution.
+    ``aot_loaded`` separately records that usable AOT exports were loaded.
+    """
+    lifted = state["lifted"]
+    if lifted is None or not lifted.compiled_calls:
+        return False
+    if not state["region"]:
+        return state["aot_loaded"]
+    programs = tuple(lifted.programs.values())
+    return bool(programs) and all(program is not None and not program.broken
+                                  and getattr(program, "ahead_of_time", False) for program in programs)
 
 
 def _batch_candidates(data):
