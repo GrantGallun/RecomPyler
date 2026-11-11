@@ -35,6 +35,7 @@ import inspect
 import itertools
 import math
 from pathlib import Path
+import re
 import sys
 import textwrap
 import types as pytypes
@@ -52,6 +53,7 @@ except ImportError:
 # Ints up to this size are exact as floats.
 EXACT = 2 ** 53
 MAX_SIGNATURES = 8
+MAX_SPECIALIZATIONS = 6
 START_SLOTS = 1 << 16
 # Copy objects with the C loader when it is built; tests turn it off to check both.
 NATIVE = True
@@ -203,6 +205,21 @@ def _dummy(kind):
     return ["-1"]
 
 
+_LITERAL = re.compile(r"True|False|-?\d+(\.\d+)?")
+
+
+def _literal_truth(code):
+    """The truth of a test made only of True, False, numbers, not, and, or; else None."""
+    try:
+        tree = ast.parse(code, mode="eval")
+    except SyntaxError:
+        return None
+    if not all(isinstance(item, (ast.Expression, ast.Constant, ast.UnaryOp, ast.Not, ast.BoolOp, ast.And, ast.Or))
+               for item in ast.walk(tree)):
+        return None
+    return bool(eval(compile(tree, "<test>", "eval"), {"__builtins__": {}}))
+
+
 def _is_literal_int(code):
     return code.lstrip("-").isdigit()
 
@@ -261,6 +278,8 @@ class _Function:
                 raise
         self.falls_through = not _terminates(node.body)
         self.vars, self.ret = {}, BOTTOM
+        # The codes every return gives, when they are all the same constant.
+        self.constant = None
         self.name = f"f{len(program.functions)}_{fn.__name__}"
         self.recursive = False
         self.source = ""
@@ -549,14 +568,37 @@ class _Program:
                 return self.function(_unwrap(found), cls)
         raise Unsupported(f"'{cls.__name__}' has no method '{name}'")
 
-    def function(self, fn, owner=None):
-        info = self.functions.get(fn)
+    def function(self, fn, owner=None, key=None):
+        """The copy of ``fn`` compiled for argument types ``key`` (None: the shared
+        copy). It is generated only once a call uses it."""
+        info = self.functions.get((fn, key))
         if info is None:
-            info = self.functions[fn] = _Function(self, fn, owner)
+            info = self.functions[fn, key] = _Function(self, fn, owner)
             self.guard("code", fn, fn.__code__)
-        if info not in self.order:
-            self.order.append(info)
         return info
+
+    def specialize(self, info, args):
+        """The copy of ``info``'s function for these argument types. Objects are told
+        apart by their possible classes and numbers by type, so a method called on a
+        Vector is compiled without the code its Point callers need. A function gets at
+        most MAX_SPECIALIZATIONS copies a pass; further calls share one."""
+        parts = []
+        for kind, _ in args:
+            if isinstance(kind, ObjT):
+                parts.append(("o", tuple(sorted(cls.__qualname__ + "@" + cls.__module__ for cls in kind.classes)),
+                              kind.nullable))
+            elif kind in NUMBERS:
+                parts.append(kind)
+            else:
+                parts.append("*")
+        key = tuple(parts)
+        seen = self.specialized.setdefault(info.fn, [])
+        if key not in seen:
+            if len(seen) >= MAX_SPECIALIZATIONS:
+                key = None
+            else:
+                seen.append(key)
+        return self.function(info.fn, info.owner, key)
 
     # Compiling
 
@@ -565,7 +607,7 @@ class _Program:
         from source digest to an exported function of a built module), code that
         hashes to a built entry is used from the module and Numba is not loaded."""
         for _ in range(60):
-            self.changed, self.order, self.calls = False, [self.entry], {}
+            self.changed, self.order, self.calls, self.specialized = False, [self.entry], {}, {}
             position = 0
             while position < len(self.order):
                 info = self.order[position]
@@ -600,12 +642,12 @@ class _Program:
         # Numba's disk cache cannot reload functions that call each other (the
         # reloaded code crashes). Merged groups only call themselves; a region whose
         # groups could not be merged compiles afresh in each process.
-        module = None if merged is None else _cached_module(self.source)
+        module = None if merged is None else _cached_module(_plain(self.source))
         self.cached = module is not None
         if module is None:
             module = pytypes.ModuleType(f"recompyler_generated_heap{next(_MODULE_NUMBERS)}")
             sys.modules[module.__name__] = module
-            exec(compile(self.source, f"<recompyler region:{self.entry_fn.__name__}>", "exec"), module.__dict__)
+            exec(compile(_plain(self.source), f"<recompyler region:{self.entry_fn.__name__}>", "exec"), module.__dict__)
         self.module = module
         self.run = module.__dict__[self.entry.name]
 
@@ -743,6 +785,19 @@ def _init_assigned(cls, init):
 
 _MODULE_NUMBERS = itertools.count()
 _DECORATOR = '@njit(error_model="numpy")'
+# Functions that are not recursive are inlined where they are called in modules built
+# ahead of time: a call passes the four heap arrays and is followed by an error-flag
+# check, and in code made of many small methods that costs as much as the work
+# (raytrace: 12.2 ms to 5.1 ms). Inlining makes Numba type each function again at
+# every call site (raytrace: about 9 s to 44 s), so code compiled at run time and
+# while profiling keeps plain calls; see _plain.
+_INLINED = '@njit(error_model="numpy", inline="always")'
+INLINE_LINES = 400
+
+
+def _plain(source):
+    """Generated source with every function compiled on its own."""
+    return source.replace(_INLINED, _DECORATOR)
 _SHARED = {"F", "I", "top", "st"}
 
 
@@ -827,7 +882,7 @@ def _merge_cycles(program):
             # The wrapper keeps the member's name and parameters for outside callers.
             result = pick(index, direct(index, _params(info)))
             body_text = f"    {result}\n    return" if slots[index][1] == 0 else f"    return {result}"
-            wrappers[info] = (f"{_DECORATOR}\ndef {info.name}(F, I, top, st"
+            wrappers[info] = (f"{_INLINED}\ndef {info.name}(F, I, top, st"
                               f"{''.join(', ' + p for p in _params(info))}):\n{body_text}\n")
         lines = [f"{_DECORATOR}",
                  f"def {name}(F, I, top, st, which{''.join(', ' + p for own in params for p in own)}):"]
@@ -936,7 +991,7 @@ def _cached_module(source):
     folder = _cache_dir()
     if folder is None:
         return None
-    cached = source.replace(_DECORATOR, '@njit(error_model="numpy", cache=True)')
+    cached = source.replace('@njit(error_model="numpy"', '@njit(cache=True, error_model="numpy"')
     # The "rc_" prefix marks the functions as RecomPyler's for reference-count removal.
     stem = "rc_heap_" + hashlib.sha256((_heap_key() + cached).encode()).hexdigest()[:24]
     path = folder / f"{stem}.py"
@@ -962,7 +1017,7 @@ import numpy as np
 from numba import njit
 
 
-@njit(error_model="numpy")
+@njit(error_model="numpy", inline="always")
 def alloc(I, top, st, slots):
     start = top[0]
     if start + slots > len(I):
@@ -972,7 +1027,7 @@ def alloc(I, top, st, slots):
     return start
 
 
-@njit(error_model="numpy")
+@njit(error_model="numpy", inline="always")
 def list_new(I, top, st, length, capacity):
     data = alloc(I, top, st, capacity)
     h = alloc(I, top, st, 3)
@@ -984,7 +1039,7 @@ def list_new(I, top, st, length, capacity):
     return h
 
 
-@njit(error_model="numpy")
+@njit(error_model="numpy", inline="always")
 def list_fill(I, top, st, count, value):
     size = count if count > 0 else 0
     h = list_new(I, top, st, size, size)
@@ -996,7 +1051,7 @@ def list_fill(I, top, st, count, value):
     return h
 
 
-@njit(error_model="numpy")
+@njit(error_model="numpy", inline="always")
 def list_fill_f(F, I, top, st, count, value):
     size = count if count > 0 else 0
     h = list_new(I, top, st, size, size)
@@ -1008,7 +1063,7 @@ def list_fill_f(F, I, top, st, count, value):
     return h
 
 
-@njit(error_model="numpy")
+@njit(error_model="numpy", inline="always")
 def list_room(I, top, st, h):
     length = I[h]
     if length == I[h + 1]:
@@ -1025,7 +1080,7 @@ def list_room(I, top, st, h):
     return I[h + 2] + length
 
 
-@njit(error_model="numpy")
+@njit(error_model="numpy", inline="always")
 def list_slice(I, top, st, h, low, high, has_low, has_high):
     size = I[h]
     if not has_low:
@@ -1050,7 +1105,7 @@ def list_slice(I, top, st, h, low, high, has_low, has_high):
     return out
 
 
-@njit(error_model="numpy")
+@njit(error_model="numpy", inline="always")
 def add_i(st, a, b):
     r = a + b
     if ((a ^ r) & (b ^ r)) < 0:
@@ -1058,7 +1113,7 @@ def add_i(st, a, b):
     return r
 
 
-@njit(error_model="numpy")
+@njit(error_model="numpy", inline="always")
 def sub_i(st, a, b):
     r = a - b
     if ((a ^ b) & (a ^ r)) < 0:
@@ -1066,7 +1121,7 @@ def sub_i(st, a, b):
     return r
 
 
-@njit(error_model="numpy")
+@njit(error_model="numpy", inline="always")
 def mul_i(st, a, b):
     estimate = float(a) * float(b)
     if estimate >= 9.2e18 or estimate <= -9.2e18:
@@ -1075,7 +1130,7 @@ def mul_i(st, a, b):
     return a * b
 
 
-@njit(error_model="numpy")
+@njit(error_model="numpy", inline="always")
 def floordiv_i(st, a, b):
     if b == 0 or (b == -1 and a == -a and a != 0):
         st[0] = 1
@@ -1083,7 +1138,7 @@ def floordiv_i(st, a, b):
     return a // b
 
 
-@njit(error_model="numpy")
+@njit(error_model="numpy", inline="always")
 def mod_i(st, a, b):
     if b == 0 or b == -1:
         if b == 0:
@@ -1102,6 +1157,7 @@ class _Gen:
         self.program, self.info = program, info
         self.namespace, self.builtins = info.fn.__globals__, info.fn.__builtins__
         self.lines, self.depth, self.counter, self.line = [], 1, 0, 0
+        self.returned, self.unknown_test = [], False
         # Enclosing finally blocks (statements, loop depth at the try), and loop depth.
         self.finals, self.loop_depth = [], 0
         self.math_used = set()
@@ -1312,7 +1368,11 @@ class _Gen:
             return f"({codes[0]} != 0)"
         if kind in (FLOAT, MIXED):
             return f"({codes[0]} != 0.0)"
-        if kind in (NONE, BOTTOM):
+        if kind == BOTTOM:
+            # Not known in this pass: an if on it waits for a later one (do_If).
+            self.unknown_test = True
+            return "False"
+        if kind == NONE:
             return "False"
         if isinstance(kind, ObjT):
             return f"({codes[0]} >= 0)" if kind.nullable else "True"
@@ -1446,7 +1506,11 @@ class _Gen:
         method = getattr(self, "expr_" + type(node).__name__, None)
         if method is None:
             self.unsupported(type(node).__name__, node)
-        return method(node)
+        try:
+            return method(node)
+        except _Pending:
+            self.program.changed = True
+            return BOTTOM, ["0"]
 
     def expr_Constant(self, node):
         value = node.value
@@ -1840,7 +1904,9 @@ class _Gen:
             groups.setdefault(_unwrap(found), []).append(cls)
         if not groups:
             self.unsupported(f"'{_describe(kind)}' has no method '{name}'", node)
-        callees = [(self.program.function(fn, classes[0]), classes) for fn, classes in groups.items()]
+        callees = [(self.program.specialize(self.program.function(fn, classes[0]),
+                                            [(ObjT(kind.cls, False, classes), [receiver])] + list(args)), classes)
+                   for fn, classes in groups.items()]
         if len(callees) == 1 and not missing:
             callee, classes = callees[0]
             return self.call(callee, [(ObjT(kind.cls, False, classes), [receiver])] + args, node)
@@ -1872,6 +1938,11 @@ class _Gen:
         return joined, results
 
     def call(self, callee, args, node):
+        if any(kind == BOTTOM for kind, _ in args):
+            # An argument not typed in this pass would get a copy of its own typed
+            # from nothing: call once it is known.
+            raise _Pending
+        callee = self.program.specialize(callee, args)
         fn = callee.fn
         if callee.coroutine != (node is getattr(self, "awaited", None)):
             self.unsupported(f"'{fn.__qualname__}' called without await, or an await of a plain function", node)
@@ -1889,7 +1960,8 @@ class _Gen:
             # A literal argument would make Numba compile a second version of a
             # recursive function, which its disk cache cannot reload.
             passed += _typed(wanted, coerced) if callee.recursive else coerced
-        self.program.function(fn, callee.owner)
+        if callee not in self.program.order:
+            self.program.order.append(callee)
         self.program.calls.setdefault(self.info, set()).add(callee)
         invoke = f"{callee.name}(F, I, top, st{''.join(', ' + code for code in passed)})"
         if callee.recursive:
@@ -1900,6 +1972,11 @@ class _Gen:
             self.emit(invoke)
             self.check()
             codes = ["-1"] if kind == NONE else ["0"]
+        elif callee.constant is not None:
+            # Every return gives the same constant: use it, so tests on it fold.
+            self.emit(invoke)
+            self.check()
+            codes = list(callee.constant)
         else:
             self.counter += 1
             codes = [f"t{self.counter}_{index}" for index in range(_width(kind))]
@@ -2116,6 +2193,7 @@ class _Gen:
         kind, codes = (NONE, ["-1"]) if node.value is None else self.expr(node.value)
         joined = self.program.widen(self.info.__dict__, "ret", kind)
         out = [] if joined in (NONE, BOTTOM) else self.coerce(kind, codes, joined)
+        self.returned.append(tuple(out))
         if self.finals:
             # The value is worked out first; then the finally blocks run, innermost first.
             out = [self.temp(code) for code in out]
@@ -2145,6 +2223,20 @@ class _Gen:
 
     def do_If(self, node):
         truth = self.static_truth(node.test)
+        test = None
+        if truth is None:
+            self.unknown_test = False
+            test = self.cond(node.test)
+            if self.unknown_test:
+                # Typing either branch on a guess would widen types for good, and
+                # folding on a placeholder could pick the wrong branch: compile
+                # neither, and type them in a pass where the test is known. A test
+                # that never becomes known leaves the types unsettled, and the
+                # region is refused.
+                self.program.changed = True
+                self.emit("pass")
+                return
+            truth = _literal_truth(test)
         if truth is not None:
             # Only the branch the constant picks is compiled; the guard on the
             # constant sends calls back to Python if it ever changes.
@@ -2152,7 +2244,7 @@ class _Gen:
             if chosen:
                 self.body(chosen)
             return
-        self.block(f"if {self.cond(node.test)}:", node.body)
+        self.block(f"if {test}:", node.body)
         if node.orelse:
             self.block("else:", node.orelse)
 
@@ -2342,13 +2434,25 @@ class _Gen:
         info, program = self.info, self.program
         if info.falls_through:
             program.widen(info.__dict__, "ret", NONE)
+        source = self.generate()
+        constant = None
+        if (self.returned and not info.falls_through and len(set(self.returned)) == 1 and self.returned[0]
+                and all(_LITERAL.fullmatch(code) for code in self.returned[0])):
+            constant = self.returned[0]
+        if constant != info.constant:
+            info.constant, program.changed = constant, True
+        return source
+
+    def generate(self):
+        info, program = self.info, self.program
         statements = info.node.body
         self.body(statements)
         closing = self.result_codes()
         self.emit("return " + ", ".join(closing) if closing else "return")
         info.math_used = self.math_used
         params = [code for name in info.params for code in self.var_codes(name, info.vars.get(name, BOTTOM))]
-        header = f"@njit(error_model=\"numpy\")\ndef {info.name}(F, I, top, st{''.join(', ' + p for p in params)}):"
+        inline = not info.recursive and info is not program.entry and len(self.lines) <= INLINE_LINES
+        header = f"{_INLINED if inline else _DECORATOR}\ndef {info.name}(F, I, top, st{''.join(', ' + p for p in params)}):"
         return header + "\n" + "\n".join(self.lines) + "\n"
 
 
@@ -2962,6 +3066,15 @@ def lift_region(fn, ahead_of_time=None):
     return Region(_unwrap(fn), ahead_of_time)
 
 
+def _inlined_entry(program):
+    """The program's entry function from its source with small functions inlined, for
+    an ahead-of-time build. The module is registered so recursive calls link."""
+    module = pytypes.ModuleType(f"rc_inlined_heap{next(_MODULE_NUMBERS)}")
+    sys.modules[module.__name__] = module
+    exec(compile(program.source, f"<recompyler region:{program.entry_fn.__name__}>", "exec"), module.__dict__)
+    return module.__dict__[program.entry.name].py_func
+
+
 def _source_digest(source):
     """A hash of a region's generated code (constants included) and of the code that
     generates and runs it, computed without loading Numba."""
@@ -2992,7 +3105,7 @@ def build_regions(entries, folder):
             if len(overloads) != 1:
                 continue
             export = f"r{len(exports)}"
-            exports.append((export, overloads[0].signature, program.run.py_func))
+            exports.append((export, overloads[0].signature, _inlined_entry(program)))
             digests[program.digest] = export
         if digests:
             planned.append({"function": name, "line": line, "qualname": fn.__qualname__, "exports": digests})

@@ -1,4 +1,5 @@
 import array
+import copy
 import json
 import os
 from pathlib import Path
@@ -218,7 +219,13 @@ def test_candidate(function, inputs, calls, list_reuse=0.0, extra=(), cumulative
 
 def test_region(function, inputs, calls, extra=(), cumulative_s=None):
     """test_lifted for recompyler.heap: the function and everything it calls compiled
-    as one region, with objects held in the region's own heap. Never batched."""
+    as one region, with objects held in the region's own heap. Never batched.
+
+    A region that reads objects held by module globals depends on their state, which
+    the run and earlier replays have since changed. Each captured call is then checked
+    against Python run on the same state: both start from a copy of the state as it
+    is now, which is put back afterwards. Running the original is safe here: a region
+    compiles only if its whole body does, so it changes nothing but those objects."""
     from .heap import lift_region
 
     start = perf_counter()
@@ -226,6 +233,52 @@ def test_region(function, inputs, calls, extra=(), cumulative_s=None):
         region = lift_region(function)
     except Unsupported as exc:
         return {"status": "skipped", "reason": f"as a region: {exc}"}
+    saved = []
+    if inputs:
+        program = region.program_for(tuple(fresh_copy(inputs[0][0])))
+        for namespace, name, _ in getattr(program, "global_objects", ()):
+            value = namespace.get(name)
+            try:
+                saved.append((value, copy.deepcopy(value if type(value) is list else vars(value))))
+            except Exception:
+                return {"status": "skipped", "reason": f"as a region: the global '{name}' cannot be copied"}
+    def reset():
+        for value, state in saved:
+            fresh = copy.deepcopy(state)
+            if type(value) is list:
+                value[:] = fresh
+            else:
+                vars(value).clear()
+                vars(value).update(fresh)
+
+    def reference(arguments):
+        """(result, arguments afterwards) from Python on the state as it is now, or
+        None if Python raises."""
+        reset()
+        given = fresh_copy(arguments)
+        try:
+            result = (_driven(function) if function.__code__.co_flags & 0x80 else function)(*given)
+        except Exception:
+            return None
+        finally:
+            reset()
+        return result, given
+
+    try:
+        return _test_region(region, function, inputs, calls, extra, cumulative_s, start,
+                            reference if saved else None, reset)
+    finally:
+        for value, state in saved:
+            if type(value) is list:
+                value[:] = state
+            else:
+                vars(value).clear()
+                vars(value).update(state)
+
+
+def _test_region(region, function, inputs, calls, extra, cumulative_s, start, reference=None, reset=None):
+    from .heap import lift_region
+
     mutates = any(not same(arguments, after) for arguments, _, after in inputs)
     compiled = fallback = 0
     try:
@@ -233,8 +286,16 @@ def test_region(function, inputs, calls, extra=(), cumulative_s=None):
         # known to be free of side effects must not be called again. One that compiles
         # is, since its whole body had to fit the compiled subset.
         for arguments, expected, after in inputs:
+            if reference is not None:
+                found = reference(arguments)
+                if found is None:
+                    fallback += 1
+                    continue
+                expected, after = found
             given = fresh_copy(arguments)
             ok, got = region.attempt(tuple(given))
+            if reset is not None:
+                reset()
             if not ok:
                 fallback += 1
                 continue
@@ -245,8 +306,15 @@ def test_region(function, inputs, calls, extra=(), cumulative_s=None):
                 return {"status": "rejected", "engine": "region",
                         "reason": "arguments were changed differently from a captured call"}
         for arguments, expected, after in extra:
+            if reference is not None:
+                found = reference(arguments)
+                if found is None:
+                    continue
+                expected, after = found
             given = fresh_copy(arguments)
             ok, got = region.attempt(tuple(given))
+            if reset is not None:
+                reset()
             if ok and (not same(got, expected) or not same(given, after)):
                 return {"status": "rejected", "engine": "region",
                         "reason": "a call with rarer argument types gave a different result"}

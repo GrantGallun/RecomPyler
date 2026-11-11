@@ -721,6 +721,11 @@ class RegionTests(unittest.TestCase):
             self.assertEqual(board.cells, expected_board.cells)
             self.assertTrue(same(board.items, expected_board.items))
             self.assertEqual(board.depth, 0)
+            # Arrow.__add__ is compiled for an Arrow argument, where isSpot() is a
+            # constant False: Spot never meets Arrow in one value, so the two
+            # classes keep layouts of their own.
+            for members in region.latest.members.values():
+                self.assertFalse({Arrow, Spot} <= set(members), members)
 
     def test_tuples_and_optional_numbers_round_trip(self):
         region = self.agree(nearest, [(Spot(0, 0), 2.5), (Spot(1, 1), None), (Spot(2, 2), 0.5)])
