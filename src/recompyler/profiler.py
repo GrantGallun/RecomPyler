@@ -484,9 +484,12 @@ def recommend(calls, python_s, compiled_s, first_pass_s, warm_start_s, cumulativ
     return {"recommended": verdict, "recommendation": why, "net_s_first_run": net_cold, "net_s_cached": net_warm}
 
 
-def profile_script(script, script_args, limit, sample_limit, try_compile, include=()):
+def profile_script(script, script_args, limit, sample_limit, try_compile, include=(), declared=None):
     """Run ``script`` once, timing the functions in it and in ``include`` (more files
-    or folders), and test compiled versions of the hottest ones."""
+    or folders), and test compiled versions of the hottest ones.
+
+    ``declared`` maps script inputs to the number types they can select
+    (``recompyler.variants``); those variants are checked and built as well."""
     can_compile = try_compile and importlib.util.find_spec("numba") is not None
     monitor = CallMonitor([script, *include], sample_limit if can_compile else 0, snapshot)
     original_argv, original_path = sys.argv, sys.path[:]
@@ -527,6 +530,10 @@ def profile_script(script, script_args, limit, sample_limit, try_compile, includ
     # total_s is the whole run with the profiler's own time taken out.
     report = {"script": str(script), "profiler": monitor.backend, "total_s": monitor.total_s,
               "script_self_s": sum(row["self_s"] for row in monitor.rows()), "functions": rows}
+    if declared:
+        from .variants import add_variants
+
+        report["declared"] = add_variants(script, rows, declared)
     chosen = [(row, sampler) for row, sampler in zip(rows, samplers) if row["candidate"].get("recommended")]
     section = None
     # Regions are not built ahead of time; they run through Numba's JIT and disk cache.
@@ -543,6 +550,7 @@ def profile_script(script, script_args, limit, sample_limit, try_compile, includ
     for row in rows:
         row["candidate"].pop("_lifted", None)
         row["candidate"].pop("_rows", None)
+        row["candidate"].pop("_captured", None)
         row["candidate"].pop("_region", None)
     if chosen:
         report["plan"] = run_plan([row["candidate"] for row, _ in chosen], section, region_section)

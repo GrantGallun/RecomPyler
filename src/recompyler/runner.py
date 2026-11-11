@@ -37,6 +37,20 @@ def regional(plan):
             if row.get("candidate", {}).get("engine") == "region"}
 
 
+def batch_pays(data, ratios, picks):
+    """Whether the run pays off once batch sites count: the time the batch functions'
+    calls would save at their best measured ratio, plus what the single-call plan
+    saves, must exceed the start-up cost. Assumes the calls go through the sites."""
+    plan = data.get("plan", {})
+    saving = plan.get("saving_s", 0.0) if picks else 0.0
+    for row in data.get("functions") or []:
+        key = row["function"], row["line"]
+        if key in ratios:
+            python_s = row["calls"] * (row["candidate"].get("python_us_per_call") or 0) / 1e6
+            saving += python_s * (1 - 1 / max(ratios[key].values()))
+    return saving > plan.get("startup_s", 0.0)
+
+
 class _Mark(ast.NodeTransformer):
     """Decorate the chosen definitions, wherever they are, with the swap-in hook."""
 
@@ -62,8 +76,11 @@ def run_script(script, script_args, plan, force=False):
     call, when the helpers it uses exist; if it cannot be, Python runs it as before.
     Returns the per-function call counts.
     """
+    from .batch import Batches, Sites, plan_ratios
+
     picks = recommended(plan, force)
-    section = json.loads(Path(plan).read_text(encoding="utf-8")).get("plan", {}).get("aot")
+    data = json.loads(Path(plan).read_text(encoding="utf-8"))
+    section = data.get("plan", {}).get("aot")
     built = {(item["function"], item["line"]): item for item in section["functions"]} if section else {}
     regions = regional(plan)
     region_section = json.loads(Path(plan).read_text(encoding="utf-8")).get("plan", {}).get("aot_regions")
@@ -73,7 +90,14 @@ def run_script(script, script_args, plan, force=False):
     with tokenize.open(script) as handle:
         source = handle.read()
     tree = ast.parse(source, str(script))
-    marker = _Mark(picks)
+    ratios = plan_ratios(data)
+    sites = Sites({name for name, _ in ratios})
+    tree = sites.visit(tree)
+    ratios = {key: value for key, value in ratios.items() if key[0] in {name for name, _ in sites.found}}
+    if ratios and not force and not batch_pays(data, ratios, picks):
+        ratios = {}
+    batches = Batches(ratios)
+    marker = _Mark(picks | set(ratios))
     tree = marker.visit(tree)
     code = compile(tree, str(script), "exec")
     used = []
@@ -81,6 +105,10 @@ def run_script(script, script_args, plan, force=False):
     def use(fn):
         key = fn.__name__, fn.__code__.co_firstlineno
         state = {"lifted": None, "failed": False, "ahead_of_time": False, "region": key in regions}
+        if key not in picks:
+            # Only batch sites use this function compiled; single calls stay in Python
+            # and pay nothing, so the function itself is kept, just registered.
+            return batches.mark(fn)
         entry = built.get(key)
 
         def prepare():
@@ -128,20 +156,23 @@ def run_script(script, script_args, plan, force=False):
             return state["lifted"](*args, **kwargs)
 
         fast.__recompyler_original__ = fn
+        fast.__recompyler_lifted__ = lambda: state["lifted"]
         used.append((fn.__qualname__, state))
         return fast
 
     module = types.ModuleType("__main__")
-    module.__dict__.update({"__file__": str(script), "__builtins__": builtins, USE: use})
+    module.__dict__.update({"__file__": str(script), "__builtins__": builtins, USE: use, **batches.namespace()})
     saved = sys.modules.get("__main__"), sys.argv, sys.path[:]
     sys.modules["__main__"], sys.argv = module, [str(script), *script_args]
     sys.path.insert(0, str(script.parent))
     exit_code = None
+    undo = batches.intercept() if ratios else (lambda: None)
     try:
         exec(code, module.__dict__)
     except SystemExit as exc:
         exit_code = exc.code
     finally:
+        undo()
         sys.modules["__main__"], sys.argv = saved[0], saved[1]
         sys.path[:] = saved[2]
     report = []
@@ -152,6 +183,7 @@ def run_script(script, script_args, plan, force=False):
                        "ahead_of_time": state["ahead_of_time"], "region": state["region"]})
     missing = sorted(picks - marker.found)
     return {"script": str(script), "functions": report, "not_found": [f"{name}:{line}" for name, line in missing],
+            "batches": batches.used, "batch_failures": {f"{name}:{line}": why for (name, line), why in batches.failed.items()},
             "exit_code": exit_code}
 
 
@@ -163,7 +195,13 @@ def print_run(report):
         state = how if row["lifted"] else "ran in Python"
         print(f"  {row['function']}: {state}, {row['compiled_calls']:,} compiled calls, "
               f"{row['fallback_calls']:,} handed back to Python", file=sys.stderr)
+    for name, stats in report.get("batches", {}).items():
+        where = ", ".join(f"{backend} x{count}" for backend, count in stats["backends"].items())
+        print(f"  {name}: {stats['rows']:,} calls in {stats['batches']:,} batches ({where}), "
+              f"{stats['fallback']:,} handed back to Python", file=sys.stderr)
+    for name, why in report.get("batch_failures", {}).items():
+        print(f"  {name}: batch sites ran in Python ({why})", file=sys.stderr)
     for name in report["not_found"]:
         print(f"  {name}: in the plan but not found in the script; it may have changed", file=sys.stderr)
-    if not report["functions"] and not report["not_found"]:
+    if not report["functions"] and not report["not_found"] and not report.get("batches"):
         print("  The plan recommends nothing for this script, so it ran in plain Python.", file=sys.stderr)

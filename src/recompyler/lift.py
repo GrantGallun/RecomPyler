@@ -141,13 +141,27 @@ class _Fallback(Exception):
 
 
 def same(a, b):
-    """Exact equality: same types all the way down and bit-identical floats."""
+    """Exact equality: same types all the way down and bit-identical floats. Object
+    graphs may hold cycles; one too deep to compare counts as different."""
+    try:
+        return _same(a, b, set())
+    except RecursionError:
+        return False
+
+
+def _same(a, b, seen):
     if type(a) is not type(b):
         return False
     if type(a) is float:
         return struct.pack("d", a) == struct.pack("d", b)
+    if type(a) in (list, array.array) or type(a).__module__ != "builtins":
+        # A pair already being compared further up: cycles compare equal there.
+        key = id(a), id(b)
+        if key in seen:
+            return True
+        seen.add(key)
     if type(a) in (tuple, list):
-        return len(a) == len(b) and all(map(same, a, b))
+        return len(a) == len(b) and all(_same(x, y, seen) for x, y in zip(a, b))
     if type(a) is array.array:
         return a.typecode == b.typecode and a.tobytes() == b.tobytes()
     if type(a).__module__ != "builtins":
@@ -157,7 +171,7 @@ def same(a, b):
             # __init__ sets some): compare what they hold.
             fields_a, fields_b = getattr(a, "__dict__", None), getattr(b, "__dict__", None)
         if fields_a is not None and fields_b is not None:
-            return fields_a.keys() == fields_b.keys() and all(same(fields_a[k], fields_b[k]) for k in fields_a)
+            return fields_a.keys() == fields_b.keys() and all(_same(fields_a[k], fields_b[k], seen) for k in fields_a)
     return a == b
 
 
@@ -3139,12 +3153,14 @@ class Lifted:
             if changed:
                 self._build()
 
-    def _load(self, decorate, cache=False):
+    def _load(self, decorate, cache=False, build=True):
         """Run the generated module and compile each function with ``decorate``.
 
         With ``cache``, the module is written to a file named after a hash of its
         source, constants and the runtime, so Numba can keep the machine code on disk
         and a later run loads it instead of compiling. A changed value gives a new file.
+        ``build`` is False for a second copy of the same module (the GPU's device
+        functions), which keeps the verdicts saved for the main build.
         """
         scope = {name: value for name, value in self._library.items() if name != "_named"}
         scope.update(self._unit.constants.values())
@@ -3152,7 +3168,8 @@ class Lifted:
             scope[alias] = self._library["_named"](family, name)
         scope["_rc_Fallback"] = _Fallback
         path = self._module_file() if cache else None
-        self._verdicts, self._verdict_file = {}, None
+        if build:
+            self._verdicts, self._verdict_file = {}, None
         if path is not None:
             self._verdict_file = path.with_suffix(".verdicts.json")
             try:
@@ -3438,7 +3455,7 @@ class Lifted:
         if backend == "gpu":
             from numba import cuda
 
-            scope.update(_rc_root=self._load(cuda.jit(device=True))[self._root], grid=cuda.grid)
+            scope.update(_rc_root=self._load(cuda.jit(device=True), build=False)[self._root], grid=cuda.grid)
             decorate = cuda.jit
         else:
             decorate = njit(parallel=backend == "parallel")

@@ -23,8 +23,15 @@ def main(argv=None):
     profile.add_argument("--no-compile", action="store_true", help="only profile the script")
     profile.add_argument("--include", type=Path, action="append", default=[], metavar="PATH",
                          help="also time functions in this file or folder (repeatable)")
+    profile.add_argument("--types", action="append", default=[], metavar="SOURCE=TYPE[,TYPE]",
+                         help="number types an input can select, e.g. args.exact=int,float; "
+                              "those variants are checked and built too (repeatable)")
     profile.add_argument("script", type=Path)
     profile.add_argument("script_args", nargs=argparse.REMAINDER)
+    deps = commands.add_parser("map", help="show a script's call graph, regions and what depends on its inputs")
+    deps.add_argument("--plan", type=Path, help="a JSON report from recompyler profile, for calls and times")
+    deps.add_argument("--json", type=Path, help="also save the map as JSON")
+    deps.add_argument("script", type=Path)
     run = commands.add_parser("run", help="run a script with the compiled versions a profile recommended")
     run.add_argument("--plan", type=Path, required=True, help="a JSON report from recompyler profile")
     run.add_argument("--json", type=Path, help="also save the call counts as JSON")
@@ -53,8 +60,22 @@ def main(argv=None):
         forwarded = args.script_args[1:] if args.script_args[:1] == ["--"] else args.script_args
         report = run_script(script, forwarded, args.plan.resolve(), args.force)
         print_run(report)
+    elif args.command == "map":
+        from .depmap import main_map
+
+        script = args.script.resolve()
+        if not script.is_file():
+            parser.error(f"script does not exist: {script}")
+        main_map(script, args.plan, args.json)
+        return 0
     elif args.command == "profile":
         from .profiler import profile_script, print_profile
+        from .variants import parse, print_variants
+
+        try:
+            declared = parse(args.types)
+        except ValueError as exc:
+            parser.error(str(exc))
 
         script = args.script.resolve()
         if not script.is_file():
@@ -65,7 +86,7 @@ def main(argv=None):
         if forwarded[:1] == ["--"]:
             forwarded = forwarded[1:]
         report = profile_script(script, forwarded, args.limit, args.samples, not args.no_compile,
-                                [path.resolve() for path in args.include])
+                                [path.resolve() for path in args.include], declared)
         if compact:
             from .report import compact_profile
 
@@ -73,6 +94,7 @@ def main(argv=None):
             print(json.dumps(report, separators=(",", ":"), allow_nan=False), file=sys.stderr)
         else:
             print_profile(report)
+            print_variants(report.get("declared"), sys.stderr)
     else:
         from .benchmark import benchmark, print_benchmark
 
