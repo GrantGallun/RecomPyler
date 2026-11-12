@@ -232,9 +232,15 @@ def restore(entry, seed):
                 namespace = program.__dict__.setdefault("str_constants", {})
                 namespace[name] = name
             elif location[0] == "function":
-                namespace = refs.resolve(location[1]).__globals__
+                function = refs.resolve(location[1])
+                if type(function) is not FunctionType:
+                    raise Unsupported("an AOT global namespace is no longer a plain function")
+                namespace = function.__globals__
             elif location[0] == "module":
-                namespace = vars(refs.resolve(location[1]))
+                module = refs.resolve(location[1])
+                if type(module) is not ModuleType:
+                    raise Unsupported("an AOT global namespace is no longer a plain module")
+                namespace = vars(module)
             else:
                 raise Unsupported("invalid AOT global binding")
             index_key = ("str", name) if location[0] == "strings" else (id(namespace), name)

@@ -242,6 +242,29 @@ def test_seed_fingerprint_includes_exception_and_cell_metadata():
     assert _fingerprint(target) != original
 
 
+@pytest.mark.parametrize("namespace_kind", ["function", "module"])
+def test_seed_namespace_rejection_does_not_run_hooks(namespace_kind):
+    from recompyler import heap
+    from recompyler._region_seed import capture, restore
+    from recompyler.lift import Unsupported
+    calls = []
+    class Poison:
+        def __getattribute__(self, name):
+            calls.append(name)
+            return object.__getattribute__(self, name)
+    def entry():
+        return 1
+    seed = capture(heap._Program(entry))
+    seed["globals"] = [[[namespace_kind, ["_seed_namespace_poison"]], "missing", "i"]]
+    entry.__globals__["_seed_namespace_poison"] = Poison()
+    try:
+        with pytest.raises(Unsupported):
+            restore(entry, seed)
+        assert calls == []
+    finally:
+        del entry.__globals__["_seed_namespace_poison"]
+
+
 def test_nullable_seed_does_not_reuse_different_native_signature(tmp_path):
     (tmp_path / "nullable.py").write_text('''class Node:
     pass
