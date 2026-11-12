@@ -372,6 +372,18 @@ def _dummy(kind):
     return ["-1"]
 
 
+def _zero_parts(kind, codes, path=()):
+    """Numeric tuple leaves, with paths independent of their machine widths."""
+    if isinstance(kind, TupT) and not kind.nullable:
+        at = 0
+        for index, item in enumerate(kind.items):
+            width = _width(item)
+            yield from _zero_parts(item, codes[at:at + width], path + (index,))
+            at += width
+    elif kind in (INT, FLOAT, MIXED):
+        yield path, kind, (kind, *codes)
+
+
 _LITERAL = re.compile(r"True|False|-?\d+(\.\d+)?")
 
 
@@ -478,6 +490,8 @@ class _Program:
         self.functions, self.order, self.changed = {}, [], False
         # Int-or-float as plain floats (floats_unseen), and whether any arithmetic is.
         self.fast_mixed = self.saw_mixed = False
+        self.zero_vars, self.zero_returns = {}, {}
+        self.zero_collect = self.zero_optimized = False
         # Class -> {attribute: type}, in slot order; and the attributes code assigns
         # outside the constructor, which have to be written back.
         self.fields, self.written = {}, set()
@@ -860,12 +874,15 @@ class _Program:
         from source digest to an exported function of a built module), code that
         hashes to a built entry is used from the module and Numba is not loaded."""
         self.fast_mixed = self.saw_mixed = False
+        self.zero_vars, self.zero_returns = {}, {}
+        self.zero_collect = self.zero_optimized = False
         self.settle()
         if self.saw_mixed and self.floats_unseen():
             # Generate again with int-or-float arithmetic as plain floats; the types
             # stay as they are.
             self.fast_mixed = True
             self.settle()
+        self.prove_zero_int_results()
         try:
             merged = _merge_cycles(self)
         except Unsupported:
@@ -896,6 +913,56 @@ class _Program:
             exec(compile(_plain(self.source), f"<recompyler region:{self.entry_fn.__name__}>", "exec"), module.__dict__)
         self.module = module
         self.run = module.__dict__[self.entry.name]
+
+    def prove_zero_int_results(self):
+        """Certify zero-only integer cases without changing any numeric kind/flag.
+
+        Start with candidate certificates, then drop them on every unknown or
+        nonzero producer. Retained recursive certificates hold by induction on
+        finite successful call trees. Never emit optimized code during analysis.
+        """
+        if not self.saw_mixed or self.fast_mixed or any(info.generator or info.coroutine for info in self.order):
+            return
+        order = tuple(self.order)
+        self.zero_vars = {info: {name: {path for path, _, _ in _zero_parts(kind, _dummy(kind))}
+                                     if name not in info.params else set()
+                                for name, kind in info.vars.items()} for info in order}
+        self.zero_returns = {info: {path for path, _, _ in _zero_parts(info.ret, _dummy(info.ret))}
+                             for info in order}
+        count = sum(len(paths) for variables in self.zero_vars.values() for paths in variables.values())
+        count += sum(map(len, self.zero_returns.values()))
+        self.zero_collect = True
+        stable = False
+        for _ in range(count + 1):
+            self.changed = self.zero_changed = False
+            for info in order:
+                _Gen(self, info).run()
+            if self.changed or tuple(self.order) != order:
+                break
+            if not self.zero_changed:
+                stable = True
+                break
+        self.zero_collect = False
+        if stable:
+            self.zero_optimized, self.zero_invalid = True, False
+            self.changed = False
+            sources = [_Gen(self, info).run() for info in order]
+            if not self.changed and not self.zero_invalid and tuple(self.order) == order:
+                for info, source in zip(order, sources):
+                    info.source = source
+                return
+        # Optional proof failure must not remove ordinary compiler eligibility.
+        self.zero_vars, self.zero_returns = {}, {}
+        self.zero_optimized = False
+        self.settle()
+
+    def meet_zero(self, candidates, facts):
+        if candidates - facts:
+            if self.zero_collect:
+                candidates.intersection_update(facts)
+                self.zero_changed = True
+            elif self.zero_optimized:
+                self.zero_invalid = True
 
     def check_math(self):
         """Require the existing exact-math check for every emitted operation."""
@@ -3417,6 +3484,12 @@ class _Gen(_ContainerGen):
         # Enclosing finally blocks (statements, loop depth at the try), and loop depth.
         self.finals, self.loop_depth = [], 0
         self.math_used = set()
+        # Mutable local reads use all-definitions certificates, never whichever
+        # assignment happened to be visited last. Only immutable temps use codes.
+        self.zero_codes, self.zero_locals = set(), {}
+        for name, kind in info.vars.items():
+            for path, _, key in _zero_parts(kind, self.var_codes(name, kind)):
+                self.zero_locals[key] = name, path
         # Per enclosing loop, the flag a break sets when the loop has an else block.
         self.loop_flags = []
 
@@ -3460,10 +3533,11 @@ class _Gen(_ContainerGen):
 
     def peek(self, node):
         """The type of an expression, without keeping the code it would emit."""
-        saved = len(self.lines), self.depth, self.counter
+        saved = len(self.lines), self.depth, self.counter, self.zero_codes.copy()
         kind, _ = self.expr(node)
         del self.lines[saved[0]:]
         self.depth, self.counter = saved[1], saved[2]
+        self.zero_codes = saved[3]
         return kind
 
     def unsupported(self, what, node):
@@ -3475,7 +3549,36 @@ class _Gen(_ContainerGen):
         width = _width(kind)
         return [f"v_{name}"] if width == 1 else [f"v_{name}_{index}" for index in range(width)]
 
+    def zero_facts(self, kind, codes):
+        facts = set()
+        variables = self.program.zero_vars.get(self.info, {})
+        for path, leaf, key in _zero_parts(kind, codes):
+            local = self.zero_locals.get(key)
+            if (leaf == FLOAT or key == (INT, "0") or
+                    (local is not None and local[1] in variables.get(local[0], ())) or
+                    (local is None and key in self.zero_codes)):
+                facts.add(path)
+        return facts
+
+    def remember_zero(self, kind, codes, facts):
+        for path, _, key in _zero_parts(kind, codes):
+            if key not in self.zero_locals:
+                if path in facts:
+                    self.zero_codes.add(key)
+                else:
+                    self.zero_codes.discard(key)
+        return kind, codes
+
+    def copy_codes(self, kind, codes):
+        copied = [self.temp(code) for code in codes]
+        return self.remember_zero(kind, copied, self.zero_facts(kind, codes))[1]
+
     def coerce(self, kind, codes, target):
+        facts = self.zero_facts(kind, codes)
+        out = self._coerce(kind, codes, target)
+        return self.remember_zero(target, out, facts)[1]
+
+    def _coerce(self, kind, codes, target):
         """The codes for a value of ``kind`` stored where ``target`` is expected."""
         if kind == BOTTOM or target == BOTTOM:
             return _dummy(target)
@@ -3506,6 +3609,8 @@ class _Gen(_ContainerGen):
 
     def assign(self, name, kind, codes):
         joined = self.program.widen(self.info.vars, name, kind)
+        candidates = self.program.zero_vars.get(self.info, {}).get(name, set())
+        self.program.meet_zero(candidates, self.zero_facts(kind, codes))
         for target, code in zip(self.var_codes(name, joined), self.coerce(kind, codes, joined)):
             self.emit(f"{target} = {code}")
         if name in self.info.flagged:
@@ -3533,7 +3638,8 @@ class _Gen(_ContainerGen):
                 raise Unsupported("an int constant too large to mix with floats")
             return f"{int(code)}.0", "True"
         code = self.temp(code)
-        self.fail(f"{code} > {EXACT} or {code} < -{EXACT}")
+        if not self.program.zero_optimized or () not in self.zero_facts(kind, codes):
+            self.fail(f"{code} > {EXACT} or {code} < -{EXACT}")
         return f"float({code})", "True"
 
     def as_float(self, kind, codes, exact=False):
@@ -3601,10 +3707,11 @@ class _Gen(_ContainerGen):
         whole = lk in (INT, BOOL) and rk in (INT, BOOL)
         if op in _ARITHMETIC:
             sign, helper = _ARITHMETIC[op]
+            zero = () in self.zero_facts(lk, lc) and () in self.zero_facts(rk, rc)
             if whole:
                 value = self.temp(f"{helper}(st, {self.as_int(lk, lc)}, {self.as_int(rk, rc)})")
                 self.check()
-                return INT, [value]
+                return self.remember_zero(INT, [value], {()} if zero else set())
             if MIXED not in (lk, rk):
                 return FLOAT, [f"({self.as_float(lk, lc)} {sign} {self.as_float(rk, rc)})"]
             (av, at), (bv, bt) = self.as_mixed(lk, lc), self.as_mixed(rk, rc)
@@ -3619,6 +3726,9 @@ class _Gen(_ContainerGen):
                 self.fail(f"math.fabs({value}) >= {EXACT}.0")
                 return MIXED, [value, "True"]
             value, flag = self.temp(f"{av} {sign} {bv}"), self.temp(f"{at} and {bt}")
+            if self.program.zero_optimized and zero:
+                # The integer branch is 0+0, 0-0 or 0*0, already canonical +0.
+                return self.remember_zero(MIXED, [value, flag], {()})
             # Two ints: the float result is the int result while it stays exact, and
             # an int zero is never negative.
             self.emit(f"if {flag}:")
@@ -3627,7 +3737,7 @@ class _Gen(_ContainerGen):
             self.emit(f"        top[3] = {self.where()}")
             self.emit("        " + self.bail())
             self.emit(f"    {value} += 0.0")
-            return MIXED, [value, flag]
+            return self.remember_zero(MIXED, [value, flag], {()} if zero else set())
         if op is ast.Div:
             # int / int is the correctly rounded quotient of the ints themselves.
             both_exact = FLOAT not in (lk, rk)
@@ -4079,7 +4189,7 @@ class _Gen(_ContainerGen):
     def expr_Tuple(self, node):
         items = [self.expr(item) for item in node.elts]
         # Held in temporaries, so ``a, b = b, a`` reads both before it writes either.
-        codes = [self.temp(code) for _, item_codes in items for code in item_codes]
+        codes = [code for kind, item_codes in items for code in self.copy_codes(kind, item_codes)]
         return TupT(kind for kind, _ in items), codes
 
     def expr_IfExp(self, node):
@@ -4456,7 +4566,7 @@ class _Gen(_ContainerGen):
             self.check()
         if callee.recursive:
             self.emit("top[1] -= 1")
-        return kind, codes
+        return self.remember_zero(kind, codes, self.program.zero_returns.get(callee, set()))
 
     def construct(self, cls, node):
         fields = self.program.register(cls)
@@ -5192,6 +5302,7 @@ class _Gen(_ContainerGen):
 
     def do_Return(self, node):
         kind, codes = (NONE, ["-1"]) if node.value is None else self.expr(node.value)
+        self.program.meet_zero(self.program.zero_returns.get(self.info, set()), self.zero_facts(kind, codes))
         joined = self.program.widen(self.info.__dict__, "ret", kind)
         out = [] if joined in (NONE, BOTTOM) else self.coerce(kind, codes, joined)
         self.returned.append(tuple(out))
@@ -5573,7 +5684,7 @@ class _Gen(_ContainerGen):
     def do_Assign(self, node):
         value = self.expr(node.value)
         if len(node.targets) > 1:
-            value = value[0], [self.temp(code) for code in value[1]]
+            value = value[0], self.copy_codes(*value)
         for target in node.targets:
             self.bind(target, value, node)
 
