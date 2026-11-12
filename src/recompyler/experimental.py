@@ -25,6 +25,9 @@ _PROOF = 1
 _MAX_TRIPS = 1024
 _OPS = {ast.Add: "add", ast.Sub: "sub", ast.Mult: "mul"}
 _FULL = (heap.INT_MIN, heap.INT_MAX)
+# A real default may itself be inspect.Parameter.empty. Keep default presence
+# distinct from Signature's missing-default marker until arguments are bound.
+_PRESENT = object()
 
 # LLVM instructions have empty flags: modulo arithmetic, with no nsw/nuw promise.
 # The complete implementation is included in both generated source and identity.
@@ -134,10 +137,15 @@ def _binding_signature(fn):
         kind = inspect.Parameter.POSITIONAL_ONLY if index < code.co_posonlyargcount else inspect.Parameter.POSITIONAL_OR_KEYWORD
         default_index = index - code.co_argcount + default_count
         default = tuple.__getitem__(defaults, default_index) if default_index >= 0 else inspect.Parameter.empty
+        if default_index >= 0 and default is inspect.Parameter.empty:
+            default = _PRESENT
         parameters.append(inspect.Parameter(name, kind, default=default))
     for name in code.co_varnames[code.co_argcount:code.co_argcount+code.co_kwonlyargcount]:
+        default = dict.get(kwdefaults, name, inspect.Parameter.empty)
+        if dict.__contains__(kwdefaults, name) and default is inspect.Parameter.empty:
+            default = _PRESENT
         parameters.append(inspect.Parameter(name, inspect.Parameter.KEYWORD_ONLY,
-                                            default=dict.get(kwdefaults, name, inspect.Parameter.empty)))
+                                            default=default))
     return inspect.Signature(parameters)
 
 
@@ -376,6 +384,10 @@ class NumericRegion(heap.Region):
 
     def _make_program(self):
         program = heap._Program(self.original, numeric_policy=self.policy)
+        origin = hashlib.sha256(marshal.dumps(self.original.__code__)
+                                + ast.dump(program.entry.node, include_attributes=True).encode()).hexdigest()
+        if self.original.__code__ is not self.policy.code or origin != json.loads(self.policy.metadata)["origin"]:
+            raise UnsupportedNumericRegion("experimental source no longer matches the certified origin")
         program.guard("code", self.original, self.policy.code)
         class SignedLiterals(ast.NodeTransformer):
             def visit_UnaryOp(self, node):
@@ -407,12 +419,13 @@ class NumericRegion(heap.Region):
         try:
             bound = _binding_signature(self.original).bind(*args, **(kwargs or {}))
         except TypeError:
-            if self.mode == "unchecked-int64":
-                # Invalid binding raises before the original body can execute.
-                self.original(*args, **(kwargs or {}))
             return self._reject("arguments do not bind")
+        provided = frozenset(bound.arguments)
         bound.apply_defaults()
         values = bound.arguments
+        for name in values.keys() - provided:
+            if values[name] is _PRESENT:
+                values[name] = inspect.Parameter.empty
         for name, interval in self.contract.items():
             value = values[name]
             if type(value) is not int or not heap.INT_MIN <= value <= heap.INT_MAX:

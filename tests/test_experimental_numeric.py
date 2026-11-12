@@ -34,6 +34,22 @@ def binding(x, /, y=2, *, z=3):
     return x * y + z
 
 
+def real_empty_default(x=inspect.Parameter.empty):
+    return x
+
+
+def trailing_empty_defaults(x=1, y=inspect.Parameter.empty, *, z=inspect.Parameter.empty):
+    return x * y + z
+
+
+def keyword_empty_default(x=1, *, y=inspect.Parameter.empty):
+    return y
+
+
+def proved_source(x):
+    return x * 1
+
+
 def fibonacci(n):
     a, b = 0, 1
     for i in range(n):
@@ -125,6 +141,37 @@ class NumericTestCase(unittest.TestCase):
 
 
 class ContractTests(NumericTestCase):
+    def test_real_empty_defaults_remain_present_in_python_binding(self):
+        contract = self.contract(x=(-10, 10), y=(-10, 10), z=(-10, 10))
+        for mode in ("checked", "unchecked-int64"):
+            with self.subTest(mode=mode):
+                region = self.api.lift_numeric(trailing_empty_defaults, mode=mode, contract=contract)
+                self.assertIs(region.original, trailing_empty_defaults)
+
+    def test_unchecked_binding_failure_never_calls_original_body(self):
+        region = self.api.lift_numeric(real_empty_default, mode="unchecked-int64",
+                                       contract=self.contract(x=(-10, 10)))
+        original_calls = []
+        def observe(frame, event, arg):
+            if event == "call" and frame.f_code is real_empty_default.__code__:
+                original_calls.append(event)
+        previous = sys.getprofile()
+        sys.setprofile(observe)
+        try:
+            with self.assertRaises(self.api.NumericContractError):
+                region()
+        finally:
+            sys.setprofile(previous)
+        self.assertEqual(original_calls, [])
+        self.assertEqual(region.fallback_calls, 0)
+
+    def test_unchecked_invalid_arguments_raise_contract_error_without_python_replay(self):
+        region = self.api.lift_numeric(real_empty_default, mode="unchecked-int64",
+                                       contract=self.contract(x=(-10, 10)))
+        with self.assertRaises(self.api.NumericContractError):
+            region(1, unknown=2)
+        self.assertEqual(region.fallback_calls, 0)
+
     def test_contract_canonicalizes_and_is_immutable(self):
         left = self.contract(y=(-3, 4), x=(0, 2))
         right = self.contract(x=(0, 2), y=(-3, 4))
@@ -195,6 +242,18 @@ class ContractTests(NumericTestCase):
 
 
 class ProofTests(NumericTestCase):
+    def test_reparsed_ast_must_match_the_certified_origin(self):
+        from unittest.mock import patch
+        region = self.api.lift_numeric(proved_source, mode="checked",
+                                       contract=self.contract(x=(2**60, 2**60)))
+        original_getsource = inspect.getsource
+        def changed_source(fn):
+            source = original_getsource(fn)
+            return source.replace("x * 1", "x * 9") if fn is proved_source else source
+        with patch.object(heap.inspect, "getsource", side_effect=changed_source):
+            with self.assertRaises(self.api.UnsupportedNumericRegion):
+                source_program(region)
+
     def test_signed_minimum_literal_uses_valid_machine_constant(self):
         region = self.api.lift_numeric(minimum_literal, mode="checked", contract=self.contract(x=(0, 0)))
         program = source_program(region)
@@ -280,6 +339,73 @@ class ProofTests(NumericTestCase):
 
 
 class NativeTests(NumericTestCase):
+    def test_current_keyword_empty_defaults_and_explicit_placeholder_are_not_missing(self):
+        contract = self.contract(x=(-10, 10), y=(-10, 10))
+        checked = self.api.lift_numeric(keyword_empty_default, mode="checked", contract=contract)
+        unchecked = self.api.lift_numeric(keyword_empty_default, mode="unchecked-int64", contract=contract)
+        original_defaults = keyword_empty_default.__kwdefaults__
+        try:
+            self.assertIs(checked(), inspect.Parameter.empty)
+            with self.assertRaises(self.api.NumericContractError):
+                unchecked()
+            original_defaults["y"] = 4
+            self.assertEqual(checked(), 4)
+            self.assertEqual(unchecked(), 4)
+            keyword_empty_default.__kwdefaults__ = {"y": inspect.Parameter.empty}
+            self.assertIs(checked(), inspect.Parameter.empty)
+            with self.assertRaises(self.api.NumericContractError):
+                unchecked()
+            self.assertIs(checked(y=self.api._PRESENT), self.api._PRESENT)
+            with self.assertRaises(self.api.NumericContractError):
+                unchecked(y=self.api._PRESENT)
+            self.assertEqual(checked.contract_native_calls, 1)
+            self.assertEqual(unchecked.contract_native_calls, 1)
+            self.assertEqual(unchecked.fallback_calls, 0)
+        finally:
+            keyword_empty_default.__kwdefaults__ = original_defaults
+            original_defaults["y"] = inspect.Parameter.empty
+
+    def test_real_empty_defaults_explicit_values_compile_and_current_defaults_replay(self):
+        contract = self.contract(x=(-10, 10), y=(-10, 10), z=(-10, 10))
+        for mode in ("checked", "unchecked-int64"):
+            with self.subTest(mode=mode):
+                region = self.api.lift_numeric(trailing_empty_defaults, mode=mode, contract=contract)
+                self.assertEqual(region(3, 4, z=1), 13)
+                self.assertEqual(region.contract_native_calls, 1)
+                self.assertEqual(region.fallback_calls, 0)
+        checked = self.api.lift_numeric(real_empty_default, mode="checked", contract=self.contract(x=(-10, 10)))
+        unchecked = self.api.lift_numeric(real_empty_default, mode="unchecked-int64", contract=self.contract(x=(-10, 10)))
+        original_defaults = real_empty_default.__defaults__
+        try:
+            self.assertIs(checked(), inspect.Parameter.empty)
+            real_empty_default.__defaults__ = (3,)
+            self.assertEqual(checked(), 3)
+            self.assertEqual(unchecked(), 3)
+            real_empty_default.__defaults__ = (inspect.Parameter.empty,)
+            self.assertIs(checked(), inspect.Parameter.empty)
+            with self.assertRaises(self.api.NumericContractError):
+                unchecked()
+        finally:
+            real_empty_default.__defaults__ = original_defaults
+
+    def test_changed_same_span_ast_cannot_use_old_numeric_certificate(self):
+        from unittest.mock import patch
+        contract = self.contract(x=(2**60, 2**60))
+        checked = self.api.lift_numeric(proved_source, mode="checked", contract=contract)
+        unchecked = self.api.lift_numeric(proved_source, mode="unchecked-int64", contract=contract)
+        original_getsource = inspect.getsource
+        def changed_source(fn):
+            source = original_getsource(fn)
+            return source.replace("x * 1", "x * 9") if fn is proved_source else source
+        with patch.object(heap.inspect, "getsource", side_effect=changed_source):
+            self.assertEqual(checked(2**60), 2**60)
+            self.assertEqual(checked.fallback_calls, 1)
+            self.assertEqual(checked.jit_calls, 0)
+            with self.assertRaises(self.api.NumericContractError):
+                unchecked(2**60)
+        self.assertEqual(unchecked.fallback_calls, 0)
+        self.assertEqual(unchecked.jit_calls, 0)
+
     def test_checked_native_and_outside_contract_python_replay(self):
         region = self.api.lift_numeric(mul_add, mode="checked", contract=self.contract(
             x=(-20, 20), y=(-20, 20), z=(-20, 20)))
