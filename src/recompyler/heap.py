@@ -1666,27 +1666,34 @@ def _borrow_heap_context(program, merged):
     sources = [info.source for info in program.order] + merged
     trees = [ast.parse(source).body[0] for source in sources]
     names = {tree.name: tree.name + "_borrowed" for tree in trees}
-    context = ["_heap_ctx"]
+    raw = ["_heap_F", "_heap_I", "_heap_top", "_heap_st", "_heap_len"]
+    # Preserve SSA pointers through helpers selected for AOT always-inlining.
+    # _plain deliberately keeps wider helper calls for JIT/profiling; recursive,
+    # large and ordinary entry bodies still use the compact pointer interface.
+    contexts = {tree.name: ["_heap_ctx"] + (raw if source.startswith(_INLINED + "\ndef ") else [])
+                for source, tree in zip(sources, trees)}
 
     class Calls(ast.NodeTransformer):
         def visit_Call(self, node):
             self.generic_visit(node)
             if isinstance(node.func, ast.Name) and node.func.id in names:
+                context = contexts[node.func.id]
                 node.func.id = names[node.func.id]
                 node.args[:4] = [ast.Name(id=name, ctx=ast.Load()) for name in context]
             return node
 
-    views = ast.parse("_heap_F, _heap_I, _heap_top, _heap_st, _heap_len = _heap_context_unpack(_heap_ctx)\n"
-                      "F = carray(_heap_F, _heap_len)\n"
+    unpack = ast.parse("_heap_F, _heap_I, _heap_top, _heap_st, _heap_len = _heap_context_unpack(_heap_ctx)\n").body
+    views = ast.parse("F = carray(_heap_F, _heap_len)\n"
                       "I = carray(_heap_I, _heap_len)\n"
                       "top = carray(_heap_top, 4)\n"
                       "st = carray(_heap_st, 1)\n").body
     out = []
     for source, tree in zip(sources, trees):
+        context = contexts[tree.name]
         tree = Calls().visit(tree)
         tree.name = names[tree.name]
         tree.args.args[:4] = [ast.arg(arg=name) for name in context]
-        tree.body[:0] = copy.deepcopy(views)
+        tree.body[:0] = copy.deepcopy((unpack if len(context) == 1 else []) + views)
         # Keep decorator spelling: _plain and the disk-cache adapter deliberately
         # rewrite these exact decorator strings before compiling the source.
         decorator = source.split("\ndef ", 1)[0]
@@ -1695,6 +1702,7 @@ def _borrow_heap_context(program, merged):
     for info, source in zip(program.order, out):
         info.source = source
     params = _params(program.entry)
+    entry_context = contexts[program.entry.name]
     out.append(f'''{_DECORATOR}
 def {program.entry.name}(F, I, top, st{''.join(', ' + name for name in params)}):
     if (F.ndim != 1 or I.ndim != 1 or top.ndim != 1 or st.ndim != 1
@@ -1702,8 +1710,13 @@ def {program.entry.name}(F, I, top, st{''.join(', ' + name for name in params)})
             or F.strides[0] != 8 or I.strides[0] != 8
             or top.strides[0] != 8 or st.strides[0] != 1):
         raise ValueError("invalid heap context")
-    _heap_ctx = _heap_context_pack(_heap_data(F), _heap_data(I), _heap_data(top), _heap_data(st), np.int64(len(F)))
-    return {names[program.entry.name]}(_heap_ctx{''.join(', ' + name for name in params)})
+    _heap_F = _heap_data(F)
+    _heap_I = _heap_data(I)
+    _heap_top = _heap_data(top)
+    _heap_st = _heap_data(st)
+    _heap_len = np.int64(len(F))
+    _heap_ctx = _heap_context_pack(_heap_F, _heap_I, _heap_top, _heap_st, _heap_len)
+    return {names[program.entry.name]}({', '.join(entry_context)}{''.join(', ' + name for name in params)})
 ''')
     return out
 

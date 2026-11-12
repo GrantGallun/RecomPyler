@@ -131,18 +131,25 @@ def test_internal_calls_bypass_public_array_adapter_and_compile_stably(function,
     assert len(constructors) == 1
     borrowed = {node.name: node for node in functions if node.name.endswith("_borrowed")}
     assert borrowed
+    raw = ["_heap_F", "_heap_I", "_heap_top", "_heap_st", "_heap_len"]
+    inlined = {name for name, node in borrowed.items() for decorator in node.decorator_list
+               if isinstance(decorator, ast.Call) and any(keyword.arg == "inline"
+                  and isinstance(keyword.value, ast.Constant) and keyword.value.value == "always"
+                  for keyword in decorator.keywords)}
     if function is even_walk:
         assert any(name.startswith("s0_") for name in borrowed)
     for node in borrowed.values():
-        assert node.args.args[0].arg == "_heap_ctx"
-        assert not {"_heap_F", "_heap_I", "_heap_top", "_heap_st", "_heap_len"}.intersection(
-            arg.arg for arg in node.args.args)
+        context = ["_heap_ctx"] + (raw if node.name in inlined else [])
+        assert [arg.arg for arg in node.args.args[:len(context)]] == context
+        if node.name not in inlined:
+            assert not set(raw).intersection(arg.arg for arg in node.args.args)
         for call in (item for item in ast.walk(node) if isinstance(item, ast.Call)
                      and isinstance(item.func, ast.Name)):
             assert call.func.id != program.entry.name
             assert call.func.id != "_heap_context_pack"
             if call.func.id in borrowed:
-                assert isinstance(call.args[0], ast.Name) and call.args[0].id == "_heap_ctx"
+                context = ["_heap_ctx"] + (raw if call.func.id in inlined else [])
+                assert [arg.id for arg in call.args[:len(context)]] == context
 
 
 def test_nonrecursive_region_keeps_existing_array_bodies():
