@@ -82,6 +82,8 @@ class IntIntervals(Mapping):
     def __init__(self, **bounds):
         values = []
         for name, interval in bounds.items():
+            if type(name) is not str:
+                raise TypeError("interval names must be exact Python strings")
             if not name.isidentifier() or keyword.iskeyword(name):
                 raise ValueError("interval names must be Python parameter names")
             if type(interval) not in (tuple, list) or len(interval) != 2:
@@ -497,8 +499,8 @@ def lift_numeric(fn, *, mode="strict", contract=None):
         return heap.lift_region(fn)
     if mode not in ("checked", "unchecked-int64"):
         raise ValueError("mode must be strict, checked or unchecked-int64")
-    if not isinstance(contract, IntIntervals):
-        raise ValueError("an explicit IntIntervals contract is required")
+    if type(contract) is not IntIntervals:
+        raise ValueError("an exact IntIntervals contract is required")
     return NumericRegion(fn, _policy(fn, mode, contract))
 
 

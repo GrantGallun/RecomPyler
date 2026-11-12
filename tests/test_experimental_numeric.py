@@ -50,6 +50,10 @@ def proved_source(x):
     return x * 1
 
 
+def proved_product(x):
+    return x * x
+
+
 def positional_defaults(x, y=2, z=3):
     return x * y + z
 
@@ -149,6 +153,44 @@ class NumericTestCase(unittest.TestCase):
 
 
 class ContractTests(NumericTestCase):
+    def test_interval_names_require_exact_strings_before_identifier_hooks(self):
+        calls = []
+        class HookedName(str):
+            def isidentifier(self):
+                calls.append("isidentifier")
+                return True
+        with self.assertRaises(TypeError):
+            self.api.IntIntervals(**{HookedName("x"): (0, 1)})
+        self.assertEqual(calls, [])
+
+    def test_contract_subclass_cannot_supply_different_proof_and_guard_bounds(self):
+        class DivergentIntervals(self.api.IntIntervals):
+            def __getitem__(self, name):
+                return (-1, 1)
+            def __iter__(self):
+                return iter(("x",))
+        contract = DivergentIntervals(x=(-2**32, 2**32))
+        try:
+            region = self.api.lift_numeric(proved_product, mode="checked", contract=contract)
+        except ValueError:
+            return
+        self.assertEqual(region(2**32), 2**64)
+
+    def test_only_exact_immutable_interval_configuration_is_accepted(self):
+        calls = []
+        class DivergentIntervals(self.api.IntIntervals):
+            def __getitem__(self, name):
+                calls.append("getitem")
+                return (-1, 1)
+            def __iter__(self):
+                calls.append("iter")
+                return iter(("x",))
+        for mode in ("checked", "unchecked-int64"):
+            with self.subTest(mode=mode), self.assertRaises(ValueError):
+                self.api.lift_numeric(proved_product, mode=mode,
+                                      contract=DivergentIntervals(x=(-2**32, 2**32)))
+        self.assertEqual(calls, [])
+
     def test_real_empty_defaults_remain_present_in_python_binding(self):
         contract = self.contract(x=(-10, 10), y=(-10, 10), z=(-10, 10))
         for mode in ("checked", "unchecked-int64"):

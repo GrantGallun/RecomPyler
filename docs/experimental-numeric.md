@@ -15,6 +15,9 @@ wrapping = lift_numeric(mul_add, mode="unchecked-int64", contract=contract)
 ```
 
 `IntIntervals` is an immutable mapping of inclusive exact-Python-int bounds.
+Explicit numeric modes require an exact `IntIntervals` instance; subclasses with
+custom mapping behavior are rejected so proof and runtime guards share identical
+immutable bounds. Parameter names must be exact Python strings.
 Every parameter must be named exactly once. Invalid configuration raises
 `TypeError` or `ValueError`; bounds must be ordered and fit signed int64.
 
