@@ -1,12 +1,9 @@
 """Run a script with the compiled versions a saved profile recommended."""
 
-import ast
 import builtins
-import functools
 import json
 from pathlib import Path
 import sys
-import tokenize
 import types
 
 USE = "__recompyler_use__"
@@ -38,6 +35,11 @@ def recommended(plan, force=False):
     recommended functions save, unless ``force``.
     """
     data = json.loads(Path(plan).read_text(encoding="utf-8"))
+    return _recommended(data, force)
+
+
+def _recommended(data, force=False):
+    """The selections from one already-read plan snapshot."""
     if not force and not data.get("plan", {}).get("worth_running", False):
         return set()
     rows = data.get("functions") or data.get("hotspots") or []
@@ -52,6 +54,10 @@ def recommended(plan, force=False):
 def regional(plan):
     """The (function name, line) pairs the profile verified as whole regions."""
     data = json.loads(Path(plan).read_text(encoding="utf-8"))
+    return _regional(data)
+
+
+def _regional(data):
     return {(row["function"], row["line"]) for row in data.get("functions") or []
             if row.get("candidate", {}).get("engine") == "region"}
 
@@ -70,22 +76,26 @@ def batch_pays(data, ratios, picks):
     return saving > plan.get("startup_s", 0.0)
 
 
-class _Mark(ast.NodeTransformer):
-    """Decorate the chosen definitions, wherever they are, with the swap-in hook."""
+def _Mark(picks):
+    """Make a definition marker only when a run needs source rewriting."""
+    import ast
 
-    def __init__(self, picks):
-        self.picks, self.found = picks, set()
+    class Mark(ast.NodeTransformer):
+        def __init__(self, picks):
+            self.picks, self.found = picks, set()
 
-    def visit_FunctionDef(self, node):
-        self.generic_visit(node)
-        key = node.name, node.lineno
-        if key in self.picks and not node.decorator_list:
-            self.found.add(key)
-            node.decorator_list = [ast.copy_location(ast.Name(id=USE, ctx=ast.Load()), node)]
-        return node
+        def visit_FunctionDef(self, node):
+            self.generic_visit(node)
+            key = node.name, node.lineno
+            if key in self.picks and not node.decorator_list:
+                self.found.add(key)
+                node.decorator_list = [ast.copy_location(ast.Name(id=USE, ctx=ast.Load()), node)]
+            return node
 
-    # A coroutine function is swapped in the same way; its stand-in returns a coroutine.
-    visit_AsyncFunctionDef = visit_FunctionDef
+        # A coroutine is swapped in the same way; its stand-in returns a coroutine.
+        visit_AsyncFunctionDef = visit_FunctionDef
+
+    return Mark(picks)
 
 
 def run_script(script, script_args, plan, force=False):
@@ -95,8 +105,8 @@ def run_script(script, script_args, plan, force=False):
     call, when the helpers it uses exist; if it cannot be, Python runs it as before.
     Returns the per-function call counts.
     """
-    picks = recommended(plan, force)
     data = json.loads(Path(plan).read_text(encoding="utf-8"))
+    picks = _recommended(data, force)
     if not picks and not _batch_candidates(data):
         return _run_plain(script, script_args)
     from .batch import Batches, Sites, plan_ratios
@@ -105,10 +115,14 @@ def run_script(script, script_args, plan, force=False):
     if not picks and not force and not batch_pays(data, ratios, picks):
         return _run_plain(script, script_args)
 
+    import ast
+    import functools
+    import tokenize
+
     section = data.get("plan", {}).get("aot")
     built = {(item["function"], item["line"]): item for item in section["functions"]} if section else {}
-    regions = regional(plan)
-    region_section = json.loads(Path(plan).read_text(encoding="utf-8")).get("plan", {}).get("aot_regions")
+    regions = _regional(data)
+    region_section = data.get("plan", {}).get("aot_regions")
     region_exports = {(item["function"], item["line"]): item["exports"]
                       for item in region_section["functions"]} if region_section else {}
     region_seeds = {(item["function"], item["line"]): item.get("seeds", {})
@@ -281,9 +295,7 @@ def _batch_candidates(data):
 def _run_plain(script, script_args):
     """run_script when the plan uses nothing: the script runs as ``python script`` would
     run it, compiled straight from its source with no rewriting and no hooks."""
-    with tokenize.open(script) as handle:
-        source = handle.read()
-    code = compile(source, str(script), "exec")
+    code = compile(script.read_bytes(), str(script), "exec")
     module = types.ModuleType("__main__")
     module.__dict__.update({"__file__": str(script), "__builtins__": builtins})
     saved = sys.modules.get("__main__"), sys.argv, sys.path[:]
