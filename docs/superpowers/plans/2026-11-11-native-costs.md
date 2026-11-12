@@ -21,9 +21,9 @@
 
 ## Tasks
 
-- [ ] Freeze small experiment protocol and source/contract matrix after read-only root-cause analysis.
-- [ ] Prepare and test variant generation; compare complete state observations and real native modes.
-- [ ] Run serialized fresh C/current/variant timing and separate attribution/assembly checks.
-- [ ] Derive bounded zero-or-float proof design, including recursive fixed-point and invalidation cases.
-- [ ] Implement the selected bounded zero-or-float integer-case rule after failing tests, independently review it, and measure fresh current/C/native assembly; preserve runtime type flags and reject unknown/nonzero integer facts.
-- [ ] Independently review conclusions, archive exact evidence and integrate the report/tools or validated production change.
+- [x] Freeze small experiment protocol and source/contract matrix after read-only root-cause analysis.
+- [x] Prepare and test variant generation; compare complete state observations and real native modes.
+- [x] Run serialized fresh C/current/variant timing and separate attribution/assembly checks.
+- [x] Derive bounded zero-or-float proof design, including recursive fixed-point and invalidation cases.
+- [x] Implement the selected bounded zero-or-float integer-case rule after failing tests, independently review it, and measure fresh current/C/native assembly; preserve runtime type flags and reject unknown/nonzero integer facts.
+- [x] Independently review conclusions, archive exact evidence and integrate the report/tools or validated production change.
