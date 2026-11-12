@@ -26,8 +26,11 @@
 - [x] Reproduce inherited list augmented-assignment RHS-resize defect with native/Python comparisons; capture base/index once and reindex at the setter, preserving transactional effects and exceptions. Validate/commit the correctness repair separately.
 - [x] Implement the reviewed physical-list-address proof only at enumerated checked sites. Add failing symbol-bound native code-generation assertions plus semantic edge controls before the bounded compiler change; retain signed tuple payloads and logical checks.
 - [x] Run required focused/native reuse and full-suite checks on combined reviewed source. Freeze/commit and integrate product.
-- [ ] Apply the evidenced two-site ListT/ArrT len/truth header-consistency refinement in a new clone from411. Verify fail-first native CSE controls, mutation/alias behavior, fresh AOT and a new full suite; preserve the first411native experiment.
+- [x] Apply the evidenced two-site ListT/ArrT len/truth header-consistency refinement in a new clone from411. Verify fail-first native CSE controls, mutation/alias behavior, fresh AOT and a new full suite; preserve the first411native experiment.
+- [x] Repair confirmed cached-contract guard bypasses for containers, object classes and NumPy formats in Python/C loaders; rebuild and capability-guard the native support binary; preserve old-binary fallback and matching native aliases/cycles.
 - [ ] Run separate matched current/final full-population comparisons, with targeted actual AOT/C inspection and justified kernel measurements; retain failures and costs.
 - [ ] Independently verify claims/raw artifacts, archive exact evidence, commit report and safely update only original local integration ref.
 
 Parent `WAVE8-PLAN.md` is the live ledger for paths, source hashes, test evidence, CPU ownership, completed process counts and remaining work. No speed or coverage improvement is assumed in advance.
+
+Paused at the user's request after final source `a9b59be` passed572tests+52subtests with all58inputs unchanged. The final new-source native/C and paired held-out performance runs have not started. Read `docs/studies/2026-11-12-savepoint.md` before any later explicit resume; no automatic overnight work is queued.
