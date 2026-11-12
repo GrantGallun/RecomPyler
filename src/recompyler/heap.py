@@ -5453,6 +5453,14 @@ class _Gen(_ContainerGen):
             return
         if not isinstance(node.value, ast.Call):
             self.unsupported("an expression statement", node)
+        func = node.value.func
+        if (isinstance(func, ast.Name) and func.id == "print" and "print" not in self.info.locals
+                and "print" not in self.namespace and self.builtins.get("print") is builtins.print):
+            # Observable output cannot run speculatively. Exit before even its
+            # arguments: rollback and Python replay perform every effect once.
+            # Local/global callables named print still follow ordinary dispatch.
+            self.fail("True")
+            return
         self.expr(node.value)
 
     def do_Return(self, node):
