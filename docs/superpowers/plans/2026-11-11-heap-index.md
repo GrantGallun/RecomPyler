@@ -32,33 +32,33 @@
 
 **Files:** `src/recompyler/heap.py`, focused `tests/` additions as justified by existing conventions.
 
-- [ ] Inspect all transformed access sites; record the invariant and scope.
-- [ ] Write and run a failing structural regression and behavioral edge cases.
-- [ ] Implement narrowly at physical accesses; run focused cases and complete compiler suite.
-- [ ] Independently review safety and quality; commit the tested source.
+- [x] Inspect all transformed access sites; record the invariant and scope.
+- [x] Write and run a failing structural regression and behavioral edge cases.
+- [x] Implement narrowly at physical accesses; run focused cases and complete compiler suite.
+- [x] Independently review safety and quality; commit the tested source.
 
 ### 2. Repository development tools (combined_review_wave2)
 
 **Files:** a small repository `tools/` CLI, documentation and isolated tool tests, following existing layout.
 
-- [ ] Add lossless differ, assembly inspection and C source/build provenance commands.
-- [ ] Add explicit-path phase attribution and named regression case invocation.
-- [ ] Test real CLI behavior and error cases; document portable example commands.
-- [ ] Independently review and commit the tools.
+- [x] Add lossless differ, assembly inspection and C source/build provenance commands.
+- [x] Add explicit-path phase attribution and named regression case invocation.
+- [x] Test real CLI behavior and error cases; document portable example commands.
+- [x] Independently review and commit the tools.
 
 ### 3. Current-version and C comparison (study_wave2 + root)
 
 **Files:** new external `wave5-study/` frozen harness/evidence and committed `docs/studies/` report.
 
-- [ ] Freeze current baseline and protocol before timing; retain exact source/native dependency hashes.
-- [ ] Integrate and freeze candidate after correctness and review; align actual source bytes.
-- [ ] Inspect baseline and candidate actual AOT assembly and unchanged C assembly.
-- [ ] Run paired workloads, verify checks and native modes, compare all samples and phase attribution.
-- [ ] Report gains/regressions with timing boundaries and remaining C gap; archive compact evidence.
+- [x] Freeze current baseline and protocol before timing; retain exact source/native dependency hashes.
+- [x] Integrate and freeze candidate after correctness and review; align actual source bytes.
+- [x] Inspect baseline and candidate actual AOT assembly and unchanged C assembly.
+- [x] Run paired workloads, verify checks and native modes, compare all samples and phase attribution.
+- [x] Report gains/regressions with timing boundaries and remaining C gap; archive compact evidence.
 
 ### 4. Final integration (root)
 
-- [ ] Obtain whole-branch review and address actionable findings.
-- [ ] Verify clean integration, source/evidence hashes and final recorded test results.
-- [ ] Safely update only the original repository's local integration ref; assert user checkout/index unchanged.
-- [ ] Deliver measured outcome and reusable tool/report links, with no unsupported optimality claims.
+- [x] Obtain whole-branch review and address actionable findings.
+- [x] Verify clean integration, source/evidence hashes and final recorded test results.
+- [x] Safely update only the original repository's local integration ref; assert user checkout/index unchanged.
+- [x] Deliver measured outcome and reusable tool/report links, with no unsupported optimality claims.
