@@ -68,7 +68,10 @@ def mixed_augmented_effect(state, number):
 
 @pytest.fixture(params=[False, True], ids=["python-loader", "native-loader"])
 def loader(request, monkeypatch):
+    if request.param:
+        assert heap._native is not None, "native-loader cases require the support extension"
     monkeypatch.setattr(heap, "NATIVE", request.param)
+    return request.param
 
 
 @pytest.mark.parametrize("function,expected", [(mixed_read, 30), (mixed_write, 17), (mixed_augment, 47)])
@@ -120,3 +123,19 @@ def test_mixed_augmented_index_keeps_original_index_after_rhs_append(loader):
     assert region(state, -1) == 23
     assert state.values is alias and alias == [10, 20, 23]
     assert (region.compiled_calls, region.fallback_calls) == (1, 0), region.problem
+
+
+def test_selected_loader_uses_actual_native_pack_when_requested(loader, monkeypatch):
+    assert heap._native is not None
+    original, calls = heap._native.load, []
+
+    def observed(*args):
+        calls.append(args[1])
+        return original(*args)
+
+    monkeypatch.setattr(heap._native, "load", observed)
+    state = State([10, 20, 30])
+    region = heap.lift_region(mixed_read)
+    assert region(state, -1, True) == 30
+    assert (region.compiled_calls, region.fallback_calls) == (1, 0), region.problem
+    assert any(value is state for value in calls) is loader

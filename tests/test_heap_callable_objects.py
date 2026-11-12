@@ -87,6 +87,8 @@ def replacement_call(self, amount, *, scale=2):
 
 @pytest.fixture(params=[False, True], ids=["python-loader", "native-loader"])
 def loader(request, monkeypatch):
+    if request.param:
+        assert heap._native is not None, "native-loader cases require the support extension"
     monkeypatch.setattr(heap, "NATIVE", request.param)
 
 
