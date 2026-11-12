@@ -382,3 +382,155 @@ print(json.dumps(dict(effects=effects,value=out,calls=mixed.CALLS[0],aot=r.aot_c
 ''', native)
     assert result == dict(effects=[], value=20, calls=2, aot=1, jit=0,
                           compiled=1, fallback=1, numba=False)
+
+
+@pytest.fixture(scope="module")
+def startup_native_artifact(tmp_path_factory):
+    folder = tmp_path_factory.mktemp("startup-dependencies")
+    (folder / "startup.py").write_text('''class Node:
+    def __init__(self, value):
+        self.value = value + 1
+class State:
+    def __init__(self):
+        self.root = None
+        self.calls = 0
+STATE = State()
+def make_node(value, *, sentinel=None):
+    return Node(value)
+def step(value):
+    STATE.calls += 1
+    if STATE.root is None:
+        STATE.root = make_node(value)
+    return STATE.root
+''')
+    section = process(folder, '''import json,startup
+from recompyler import heap
+startup.STATE.root=startup.Node(100)
+r=heap.lift_region(startup.step)
+assert r(7) is startup.STATE.root
+assert r.compiled_calls==1,r.problem
+print(json.dumps(heap.build_regions([(('step',11),startup.step,r)],'.')))
+''')
+    (folder / "artifact.json").write_text(json.dumps(section))
+    return folder
+
+
+@pytest.mark.parametrize("native", [True, False])
+@pytest.mark.parametrize("after_success", [True, False])
+@pytest.mark.parametrize("dependency", ["constructor", "helper"])
+def test_startup_dependencies_guard_actual_code(startup_native_artifact, native, after_success, dependency):
+    result = process(startup_native_artifact, '''import json,sys,startup
+from recompyler import heap,aot
+from recompyler.runner import _AotOnlyExports
+heap.NATIVE=sys.argv[1]=='True'
+s=json.load(open('artifact.json'));e=s['functions'][0];m=aot.load(s)
+r=heap.lift_region(startup.step,_AotOnlyExports({d:getattr(m,n) for d,n in e['exports'].items()}),seeds=e['seeds'])
+after=sys.argv[2]=='True'
+if after:
+    first=r(7)
+    assert first.value==8 and r.aot_calls==1,r.problem
+    startup.STATE.root=None
+def altered_init(self,value):
+    self.value=value+9
+def altered_helper(value):
+    return Node(value+9)
+target=startup.Node.__init__ if sys.argv[3]=='constructor' else startup.make_node
+replacement=altered_init if sys.argv[3]=='constructor' else altered_helper
+old=target.__code__
+target.__code__=old.replace(co_code=replacement.__code__.co_code,
+                          co_consts=replacement.__code__.co_consts,
+                          co_stacksize=replacement.__code__.co_stacksize)
+assert target.__code__.co_filename==old.co_filename and target.__code__.co_firstlineno==old.co_firstlineno
+out=r(7)
+print(json.dumps(dict(value=out.value,identity=out is startup.STATE.root,calls=startup.STATE.calls,
+    aot=r.aot_calls,jit=r.jit_calls,compiled=r.compiled_calls,fallback=r.fallback_calls,
+    numba='numba' in sys.modules)))
+''', native, after_success, dependency)
+    assert result == dict(value=16 if dependency == "constructor" else 17, identity=True,
+                          calls=2 if after_success else 1, aot=int(after_success), jit=0,
+                          compiled=int(after_success), fallback=1, numba=False)
+
+
+@pytest.mark.parametrize("native", [True, False])
+def test_startup_dependency_missing_none_default_is_guarded(startup_native_artifact, native):
+    result = process(startup_native_artifact, '''import json,sys,startup
+from recompyler import heap,aot
+from recompyler.runner import _AotOnlyExports
+heap.NATIVE=sys.argv[1]=='True'
+s=json.load(open('artifact.json'));e=s['functions'][0];m=aot.load(s)
+r=heap.lift_region(startup.step,_AotOnlyExports({d:getattr(m,n) for d,n in e['exports'].items()}),seeds=e['seeds'])
+assert r(7).value==8 and r.aot_calls==1,r.problem
+startup.STATE.root=None
+del startup.make_node.__kwdefaults__['sentinel']
+try:
+    r(7)
+except TypeError:
+    raised=True
+else:
+    raised=False
+print(json.dumps(dict(raised=raised,calls=startup.STATE.calls,empty=startup.STATE.root is None,
+                     aot=r.aot_calls,jit=r.jit_calls,fallback=r.fallback_calls,numba='numba' in sys.modules)))
+''', native)
+    assert result == dict(raised=True, calls=2, empty=True, aot=1, jit=0, fallback=1, numba=False)
+
+
+@pytest.mark.parametrize("kind", ["mapping", "key"])
+def test_dependency_defaults_reject_custom_hooks(kind):
+    from recompyler._region_seed import _fingerprint
+    from recompyler.lift import Unsupported
+    calls = []
+    class Mapping(dict):
+        def items(self):
+            calls.append("items")
+            return super().items()
+        def __iter__(self):
+            calls.append("iter")
+            return super().__iter__()
+        def __bool__(self):
+            calls.append("bool")
+            return True
+    class Key(str):
+        def __lt__(self, other):
+            calls.append("compare")
+            return super().__lt__(other)
+    def target(*, option=None):
+        return option
+    target.__kwdefaults__ = Mapping(option=None) if kind == "mapping" else {Key("z"): None, Key("a"): None}
+    with pytest.raises(Unsupported):
+        _fingerprint(target)
+    assert calls == []
+
+
+def test_new_startup_math_must_pass_existing_build_validation(tmp_path):
+    (tmp_path / "startup_math.py").write_text('''import math
+class Node:
+    def __init__(self, value):
+        self.value = value
+class State:
+    def __init__(self):
+        self.root = None
+STATE = State()
+def run(value):
+    if STATE.root is None:
+        STATE.root = Node(math.sin(value))
+    return STATE.root.value
+''')
+    result = process(tmp_path, '''import json,startup_math
+from recompyler import heap,_pycc
+startup_math.STATE.root=startup_math.Node(2.0)
+r=heap.lift_region(startup_math.run)
+assert r(1.0)==2.0 and r.compiled_calls==1,r.problem
+assert not any('sin' in getattr(info,'math_used',()) for info in r.latest.order)
+heap._math_agrees=lambda:set()
+exports=[]
+class NoBuild:
+    def __init__(self,*args): pass
+    def export(self,name,signature):
+        exports.append(name)
+        return lambda fn:fn
+    def compile(self): pass
+_pycc.CC=NoBuild
+section=heap.build_regions([(('run',9),startup_math.run,r)],'.')
+print(json.dumps(dict(exports=len(exports),seeds=len(section['functions'][0]['seeds']))))
+''')
+    assert result == dict(exports=1, seeds=1)

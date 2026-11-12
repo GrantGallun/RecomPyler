@@ -880,10 +880,7 @@ class _Program:
             self.module, self.run, self.cached, self.ahead_of_time = None, built, True, True
             return
         self.ahead_of_time = False
-        used = {name for info in self.order for name in getattr(info, "math_used", ())}
-        differs = sorted(used.intersection(TRANSCENDENTAL) - _math_agrees())
-        if differs:
-            raise Unsupported(f"math.{differs[0]} gives different results when compiled on this machine")
+        self.check_math()
         _start_numba()
         # The module must be registered: Numba names functions from unregistered
         # modules afresh on each compile, and recursive calls then fail to link. The
@@ -899,6 +896,13 @@ class _Program:
             exec(compile(_plain(self.source), f"<recompyler region:{self.entry_fn.__name__}>", "exec"), module.__dict__)
         self.module = module
         self.run = module.__dict__[self.entry.name]
+
+    def check_math(self):
+        """Require the existing exact-math check for every emitted operation."""
+        used = {name for info in self.order for name in getattr(info, "math_used", ())}
+        differs = sorted(used.intersection(TRANSCENDENTAL) - _math_agrees())
+        if differs:
+            raise Unsupported(f"math.{differs[0]} gives different results when compiled on this machine")
 
     def extra_runtime(self):
         """Helpers the generated code needs beyond _RUNTIME: the Mersenne Twister
@@ -1040,6 +1044,14 @@ class _Program:
             elif kind == "const":
                 current = guard[1].get(guard[2])
                 if type(current) is not type(guard[3]) or current != guard[3] or repr(current) != repr(guard[3]):
+                    return False
+            elif kind == "kwdefaults":
+                current, saved, items = guard[1].__kwdefaults__, guard[2], guard[3]
+                if (current is not saved or type(current) is not dict or len(current) != len(items)
+                        or any(type(name) is not str for name in current)):
+                    return False
+                if any(
+                        name not in current or current[name] is not value for name, value in items):
                     return False
         return True
 
@@ -6789,7 +6801,7 @@ def build_regions(entries, folder):
             source_exports = {program.source: export}
             for widen_objects in (False, True):
                 try:
-                    from ._region_seed import capture, restore
+                    from ._region_seed import capture, restore, seal
 
                     seed = capture(program, widen_objects=widen_objects)
                     normalized = restore(fn, seed)
@@ -6799,6 +6811,12 @@ def build_regions(entries, folder):
                         def get(self, digest, default=None):
                             return True
                     normalized.compile(SourceOnly())
+                    seed = seal(seed, normalized)
+                    sealed = restore(fn, seed)
+                    sealed.compile(SourceOnly())
+                    if sealed.source != normalized.source:
+                        continue
+                    normalized = sealed
                     # Nullable startup edges can reveal a new return branch. The
                     # verified native signature is reusable only with the same ABI.
                     if (_machine_types(normalized.entry.ret) != _machine_types(program.entry.ret)
@@ -6806,6 +6824,10 @@ def build_regions(entries, folder):
                             or (program.entry.constant is not None
                                 and normalized.entry.constant != program.entry.constant)):
                         continue
+                    if normalized.source != program.source:
+                        # A startup branch may contain math absent from the warm
+                        # verified program. Validate it here, never on an AOT hit.
+                        normalized.check_math()
                 except Unsupported:
                     continue
                 # Strict and widened seeds each bind their own type metadata.

@@ -38,12 +38,16 @@ def _fingerprint(fn):
     code = fn.__code__
     if code.co_freevars and code.co_freevars != ("__class__",):
         raise Unsupported("an AOT seed cannot bind a closure")
+    kwdefaults = fn.__kwdefaults__
+    if kwdefaults is not None and (type(kwdefaults) is not dict
+                                   or any(type(key) is not str for key in kwdefaults)):
+        raise Unsupported("an AOT seed requires a plain keyword-default dictionary")
     parts = (code.co_code.hex(), _literal(code.co_consts), code.co_names,
              code.co_varnames, code.co_freevars, code.co_cellvars,
              getattr(code, "co_exceptiontable", b"").hex(), code.co_flags, code.co_argcount,
              code.co_posonlyargcount, code.co_kwonlyargcount,
              _literal(fn.__defaults__),
-             sorted((key, _literal(value)) for key, value in (fn.__kwdefaults__ or {}).items()))
+             sorted((key, _literal(value)) for key, value in (kwdefaults or {}).items()))
     return hashlib.sha256(repr(parts).encode()).hexdigest()
 
 
@@ -168,6 +172,98 @@ def capture(program, widen_objects=True):
                 globals=globals_, cells=cells)
 
 
+def _constructor(cls):
+    """Look up a constructor without invoking a descriptor or metaclass hook."""
+    return next(vars(base)["__init__"] for base in cls.__mro__ if "__init__" in vars(base))
+
+
+def seal(seed, program):
+    """Bind dependencies discovered by normalized inference, without changing types.
+
+    Startup branches can discover code absent from the original specialization.
+    Its real code object/defaults must be checked even if inspect finds the same
+    source text after a code-object replacement. Guard values also include
+    constructors used only to validate fields and helpers inlined during emission.
+    """
+    refs = Bindings(program.entry_fn)
+    functions = {info.fn for info in program.functions.values()}
+    classes = set(program.class_fields)
+    for guard in program.guards.values():
+        if guard[0] in ("code", "attr", "own", "item"):
+            functions.update(value for value in guard[1:] if type(value) is FunctionType)
+            classes.update(value for value in guard[1:] if type(value) is type)
+    for fn in functions:
+        if fn.__code__.co_freevars == ("__class__",):
+            value = fn.__closure__[0].cell_contents
+            if type(value) is not type:
+                raise Unsupported("an AOT __class__ cell no longer holds a plain class")
+            classes.add(value)
+    classes = {base for cls in classes for base in cls.__mro__ if base is not object}
+    class_rows = []
+    for cls in classes:
+        if type(cls) is not type:
+            raise Unsupported("an AOT dependency is not a plain class")
+        init = _constructor(cls)
+        if init is object.__init__:
+            init_ref = None
+        elif type(init) is FunctionType:
+            functions.add(init)
+            init_ref = refs.ref(init)
+        else:
+            raise Unsupported("an AOT constructor is not a plain function")
+        class_rows.append([refs.ref(cls), [refs.ref(base) for base in cls.__mro__ if base is not object], init_ref])
+    function_rows = []
+    for fn in functions:
+        class_cell = None
+        if fn.__code__.co_freevars == ("__class__",):
+            value = fn.__closure__[0].cell_contents
+            if type(value) is not type:
+                raise Unsupported("an AOT __class__ cell no longer holds a plain class")
+            class_cell = refs.ref(value)
+        function_rows.append([refs.ref(fn), _fingerprint(fn), class_cell])
+    # Set iteration is never part of persisted metadata or its compatibility hash.
+    order = lambda row: json.dumps(row[0], separators=(",", ":"))
+    return dict(seed, dependencies=dict(functions=sorted(function_rows, key=order),
+                                        classes=sorted(class_rows, key=order)))
+
+
+def _check_dependencies(program, refs, dependencies):
+    from . import heap as h
+
+    for path, mro, init_ref in dependencies["classes"]:
+        cls = refs.resolve(path)
+        if type(cls) is not type:
+            raise Unsupported("an AOT class dependency changed")
+        bases = [refs.resolve(base) for base in mro]
+        if any(type(base) is not type for base in bases) or tuple(bases) != tuple(
+                base for base in cls.__mro__ if base is not object):
+            raise Unsupported("an AOT dependency inheritance graph changed")
+        problem = h._object_problem(cls)
+        if problem:
+            raise Unsupported(problem)
+        init = _constructor(cls)
+        expected = object.__init__ if init_ref is None else refs.resolve(init_ref)
+        if init is not expected or (init is not object.__init__ and type(init) is not FunctionType):
+            raise Unsupported("an AOT constructor binding changed")
+        program.guard("attr", cls, "__mro__", cls.__mro__)
+        program.guard("attr", cls, "__init__", init)
+    for path, fingerprint, class_cell in dependencies["functions"]:
+        fn = refs.resolve(path)
+        if type(fn) is not FunctionType or _fingerprint(fn) != fingerprint:
+            raise Unsupported("an AOT dependency's code or defaults changed")
+        program.guard("code", fn, fn.__code__)
+        program.guard("attr", fn, "__defaults__", fn.__defaults__)
+        program.guard("attr", fn, "__kwdefaults__", fn.__kwdefaults__)
+        if fn.__kwdefaults__ is not None:
+            program.guard("kwdefaults", fn, fn.__kwdefaults__, tuple(fn.__kwdefaults__.items()))
+        if class_cell is not None:
+            cls = refs.resolve(class_cell)
+            if type(cls) is not type or fn.__code__.co_freevars != ("__class__",) or (
+                    fn.__closure__[0].cell_contents is not cls):
+                raise Unsupported("an AOT defining-class cell changed")
+            program.guard("attr", fn.__closure__[0], "cell_contents", cls)
+
+
 def restore(entry, seed):
     """Construct inference state, validating live definitions before using its types."""
     from . import heap as h
@@ -176,6 +272,8 @@ def restore(entry, seed):
         if type(seed) is not dict or seed["version"] != VERSION:
             raise Unsupported("unknown AOT seed version")
         refs, program = Bindings(entry), h._Program(entry)
+        if "dependencies" in seed:
+            _check_dependencies(program, refs, seed["dependencies"])
         cells = [h._Cell() for _ in seed["cells"]]
         def cls(path):
             value = refs.resolve(path)
