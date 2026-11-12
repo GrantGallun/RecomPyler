@@ -22,10 +22,10 @@
 ## Tasks
 
 - [x] Prepare/review initial current-vs-CPython full49workload protocol, mechanics and manifests; complete serialized fresh profiles/timings/audits.
-- [ ] Implement startup cleanup in isolated `wave8-runtime-fix`: fail-first unused-import/one-plan-read/encoding/state tests; minimal runner changes; focused regressions and independent review.
-- [ ] Reproduce inherited list augmented-assignment RHS-resize defect with native/Python comparisons; capture base/index once and reindex at the setter, preserving transactional effects and exceptions. Validate/commit the correctness repair separately.
-- [ ] Implement the reviewed physical-list-address proof only at enumerated checked sites. Add failing symbol-bound native code-generation assertions plus semantic edge controls before the bounded compiler change; retain signed tuple payloads and logical checks.
-- [ ] Run required focused/native reuse and full-suite checks on combined reviewed source. Freeze/commit and integrate product.
+- [x] Implement startup cleanup in isolated `wave8-runtime-fix`: fail-first unused-import/one-plan-read/encoding/state tests; minimal runner changes; focused regressions and independent review.
+- [x] Reproduce inherited list augmented-assignment RHS-resize defect with native/Python comparisons; capture base/index once and reindex at the setter, preserving transactional effects and exceptions. Validate/commit the correctness repair separately.
+- [x] Implement the reviewed physical-list-address proof only at enumerated checked sites. Add failing symbol-bound native code-generation assertions plus semantic edge controls before the bounded compiler change; retain signed tuple payloads and logical checks.
+- [x] Run required focused/native reuse and full-suite checks on combined reviewed source. Freeze/commit and integrate product.
 - [ ] Run separate matched current/final full-population comparisons, with targeted actual AOT/C inspection and justified kernel measurements; retain failures and costs.
 - [ ] Independently verify claims/raw artifacts, archive exact evidence, commit report and safely update only original local integration ref.
 
