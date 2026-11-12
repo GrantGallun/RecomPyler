@@ -21,7 +21,7 @@
 
 ## Tasks
 
-- [ ] Prepare/review initial current-vs-CPython full49workload protocol, mechanics and manifests; complete serialized fresh profiles/timings/audits.
+- [x] Prepare/review initial current-vs-CPython full49workload protocol, mechanics and manifests; complete serialized fresh profiles/timings/audits.
 - [ ] Implement startup cleanup in isolated `wave8-runtime-fix`: fail-first unused-import/one-plan-read/encoding/state tests; minimal runner changes; focused regressions and independent review.
 - [ ] Reproduce inherited list augmented-assignment RHS-resize defect with native/Python comparisons; capture base/index once and reindex at the setter, preserving transactional effects and exceptions. Validate/commit the correctness repair separately.
 - [ ] Implement the reviewed physical-list-address proof only at enumerated checked sites. Add failing symbol-bound native code-generation assertions plus semantic edge controls before the bounded compiler change; retain signed tuple payloads and logical checks.
