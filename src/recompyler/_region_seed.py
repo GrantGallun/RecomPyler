@@ -94,7 +94,12 @@ class Bindings:
         raise Unsupported("an AOT seed binding is not reachable from the entry globals")
 
 
-def capture(program):
+def capture(program, widen_objects=True):
+    """Describe inferred types, optionally retaining empty object edges at startup.
+
+    Strict seeds preserve verified specializations whose native signature cannot
+    represent the wider startup variant. Both are independently guarded on reuse.
+    """
     from . import heap as h
 
     refs = Bindings(program.entry_fn)
@@ -113,7 +118,7 @@ def capture(program):
         if isinstance(value, h.ObjT):
             # Mutable graph edges may be empty at startup. Retain the None case
             # when regenerating so profile-time occupancy cannot fold it away.
-            return ["object", refs.ref(value.cls), True,
+            return ["object", refs.ref(value.cls), value.nullable or widen_objects,
                     [refs.ref(cls) for cls in sorted(value.classes, key=program.tag)]]
         if isinstance(value, h.ListT):
             return ["array" if isinstance(value, h.ArrT) else "list", cell(value.cell)]

@@ -6786,33 +6786,37 @@ def build_regions(entries, folder):
             export = f"r{len(exports)}"
             exports.append((export, overloads[0].signature, _inlined_entry(program)))
             digests[program.digest] = export
-            try:
-                from ._region_seed import capture, restore
+            source_exports = {program.source: export}
+            for widen_objects in (False, True):
+                try:
+                    from ._region_seed import capture, restore
 
-                seed = capture(program)
-                normalized = restore(fn, seed)
-                class SourceOnly(dict):
-                    def __bool__(self):
-                        return True
-                    def get(self, digest, default=None):
-                        return True
-                normalized.compile(SourceOnly())
-                # Nullable startup edges can reveal a new return branch. The
-                # verified native signature is reusable only with the same ABI.
-                if (_machine_types(normalized.entry.ret) != _machine_types(program.entry.ret)
-                        or _param_kinds(normalized.entry) != _param_kinds(program.entry)
-                        or (program.entry.constant is not None
-                            and normalized.entry.constant != program.entry.constant)):
+                    seed = capture(program, widen_objects=widen_objects)
+                    normalized = restore(fn, seed)
+                    class SourceOnly(dict):
+                        def __bool__(self):
+                            return True
+                        def get(self, digest, default=None):
+                            return True
+                    normalized.compile(SourceOnly())
+                    # Nullable startup edges can reveal a new return branch. The
+                    # verified native signature is reusable only with the same ABI.
+                    if (_machine_types(normalized.entry.ret) != _machine_types(program.entry.ret)
+                            or _param_kinds(normalized.entry) != _param_kinds(program.entry)
+                            or (program.entry.constant is not None
+                                and normalized.entry.constant != program.entry.constant)):
+                        continue
+                except Unsupported:
                     continue
-            except Unsupported:
-                continue
-            if normalized.source == program.source:
-                seeded_export = export
-            else:
-                seeded_export = f"r{len(exports)}"
-                exports.append((seeded_export, overloads[0].signature, _inlined_entry(normalized)))
-            digests[normalized.digest] = seeded_export
-            seeds[normalized.digest] = seed
+                # Strict and widened seeds each bind their own type metadata.
+                # Byte-identical generated code may share the same native export.
+                seeded_export = source_exports.get(normalized.source)
+                if seeded_export is None:
+                    seeded_export = f"r{len(exports)}"
+                    exports.append((seeded_export, overloads[0].signature, _inlined_entry(normalized)))
+                    source_exports[normalized.source] = seeded_export
+                digests[normalized.digest] = seeded_export
+                seeds[normalized.digest] = seed
         if digests:
             planned.append({"function": name, "line": line, "qualname": fn.__qualname__,
                             "exports": digests, "seeds": seeds})

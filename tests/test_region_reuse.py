@@ -279,9 +279,12 @@ r=heap.lift_region(nullable.maybe)
 assert r(nullable.Node())==3
 s=heap.build_regions([(('maybe',3),nullable.maybe,r)],'.')
 assert s
-print(json.dumps(s['functions'][0].get('seeds',{})))
+entry=s['functions'][0]
+seeds=entry['seeds']
+print(json.dumps(dict(seed_count=len(seeds),export_count=len(set(entry['exports'].values())),
+                     nullable=next(iter(seeds.values()))['functions'][0]['vars'][0][1][2])))
 ''')
-    assert result == {}
+    assert result == dict(seed_count=1, export_count=1, nullable=False)
 
 
 def test_replaced_binding_has_no_preflight_hooks(native_artifact):
@@ -304,3 +307,78 @@ print(json.dumps(dict(effects=effects,calls=work.STATE.calls,value=out.value,
                      compiled=region.compiled_calls,fallback=region.fallback_calls)))
 ''')
     assert result == dict(effects=[], calls=1, value=12, compiled=0, fallback=1)
+
+
+@pytest.fixture(scope="module")
+def mixed_native_artifact(tmp_path_factory):
+    folder = tmp_path_factory.mktemp("mixed-native-reuse")
+    (folder / "mixed.py").write_text('''class Node:
+    def __init__(self, value):
+        self.value = value
+CALLS = [0]
+def helper(node):
+    node.value += 1
+    return node.value
+def choose(node):
+    CALLS[0] += 1
+    if node is None:
+        return 1.5
+    else:
+        return helper(node)
+''')
+    section = process(folder, '''import json,mixed
+from recompyler import heap
+r=heap.lift_region(mixed.choose)
+assert r(mixed.Node(3))==4
+assert r(None)==1.5
+assert r.compiled_calls==2 and len(r.programs)==2,r.problem
+print(json.dumps(heap.build_regions([(('choose',8),mixed.choose,r)],'.')))
+''')
+    (folder / "artifact.json").write_text(json.dumps(section))
+    return folder
+
+
+@pytest.mark.parametrize("native", [True, False])
+@pytest.mark.parametrize("none_first", [True, False])
+def test_mixed_signatures_reuse_strict_native_export(mixed_native_artifact, native, none_first):
+    result = process(mixed_native_artifact, '''import json,sys,mixed
+from recompyler import heap,aot
+from recompyler.runner import _AotOnlyExports
+heap.NATIVE=sys.argv[1]=='True'
+s=json.load(open('artifact.json'));e=s['functions'][0];m=aot.load(s)
+r=heap.lift_region(mixed.choose,_AotOnlyExports({d:getattr(m,n) for d,n in e['exports'].items()}),seeds=e['seeds'])
+node=mixed.Node(10)
+args=[None,node] if sys.argv[2]=='True' else [node,None]
+values=[r(arg) for arg in args]
+print(json.dumps(dict(values=values,value=node.value,calls=mixed.CALLS[0],aot=r.aot_calls,jit=r.jit_calls,
+                     compiled=r.compiled_calls,fallback=r.fallback_calls,numba='numba' in sys.modules)))
+''', native, none_first)
+    assert result == dict(values=[1.5, 11] if none_first else [11, 1.5], value=11, calls=2,
+                          aot=2, jit=0, compiled=2, fallback=0, numba=False)
+
+
+@pytest.mark.parametrize("native", [True, False])
+def test_unrelated_seed_does_not_authorize_poisoned_branch(mixed_native_artifact, native):
+    result = process(mixed_native_artifact, '''import json,sys,mixed
+from recompyler import heap,aot
+from recompyler.runner import _AotOnlyExports
+heap.NATIVE=sys.argv[1]=='True'
+s=json.load(open('artifact.json'));e=s['functions'][0];m=aot.load(s)
+effects=[]
+class Replacement:
+    def __getattribute__(self,name):
+        effects.append(name)
+        return object.__getattribute__(self,name)
+    def __call__(self,node):
+        node.value+=10
+        return node.value
+mixed.helper=Replacement()
+r=heap.lift_region(mixed.choose,_AotOnlyExports({d:getattr(m,n) for d,n in e['exports'].items()}),seeds=e['seeds'])
+assert r(None)==1.5
+node=mixed.Node(10)
+out=r(node)
+print(json.dumps(dict(effects=effects,value=out,calls=mixed.CALLS[0],aot=r.aot_calls,jit=r.jit_calls,
+                     compiled=r.compiled_calls,fallback=r.fallback_calls,numba='numba' in sys.modules)))
+''', native)
+    assert result == dict(effects=[], value=20, calls=2, aot=1, jit=0,
+                          compiled=1, fallback=1, numba=False)
