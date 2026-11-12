@@ -485,8 +485,11 @@ class _Function:
 class _Program:
     """A region compiled for one set of argument types."""
 
-    def __init__(self, entry):
+    def __init__(self, entry, numeric_policy=None):
         self.entry_fn = entry
+        # Explicit experimental policies are immutable and local to this program.
+        # Ordinary regions never select one from a machine/type signature.
+        self.numeric_policy = numeric_policy
         self.functions, self.order, self.changed = {}, [], False
         # Int-or-float as plain floats (floats_unseen), and whether any arithmetic is.
         self.fast_mixed = self.saw_mixed = False
@@ -893,6 +896,8 @@ class _Program:
         helpers = "".join(source for _, source in sorted(self.__dict__.get("helpers", {}).items()))
         self.source = (_RUNTIME + (_BORROWED_HEAP if compact else "") + self.extra_runtime() + helpers
                        + "\n\n".join(bodies) + "\n")
+        if self.numeric_policy is not None:
+            self.source = self.numeric_policy.source + self.source
         self.digest = _source_digest(self.source + ("\n# inference seed: " + self.seed_identity
                                                     if hasattr(self, "seed_identity") else ""))
         built = (ahead_of_time or {}).get(self.digest)
@@ -3829,6 +3834,10 @@ class _Gen(_ContainerGen):
             sign, helper = _ARITHMETIC[op]
             zero = () in self.zero_facts(lk, lc) and () in self.zero_facts(rk, rc)
             if whole:
+                if lk == rk == INT and self.program.numeric_policy is not None:
+                    value = self.program.numeric_policy.lower(self, op, lc[0], rc[0], node)
+                    if value is not None:
+                        return self.remember_zero(INT, [value], {()} if zero else set())
                 value = self.temp(f"{helper}(st, {self.as_int(lk, lc)}, {self.as_int(rk, rc)})")
                 self.check()
                 return self.remember_zero(INT, [value], {()} if zero else set())
@@ -6711,7 +6720,10 @@ def _signature(program, kinds):
     """Text that is equal for calls whose arguments have the same types throughout."""
     classes = sorted((cls.__module__, cls.__qualname__, [(name, _describe(kind)) for name, kind in fields.items()])
                      for cls, fields in program.fields.items())
-    return repr(([_describe(kind) for kind in kinds], classes))
+    signature = repr(([_describe(kind) for kind in kinds], classes))
+    if program.numeric_policy is not None:
+        signature += ":numeric:" + program.numeric_policy.identity
+    return signature
 
 
 class Region:
@@ -6744,7 +6756,7 @@ class Region:
     def program_for(self, args):
         """The program compiled for these argument types, or None."""
         try:
-            candidate = _Program(self.original)
+            candidate = self._make_program()
             seen = {}
             kinds = [_seed(candidate, value, seen) for value in args]
         except Unsupported as exc:
@@ -6787,6 +6799,10 @@ class Region:
             candidate = None
         self.programs[key] = candidate
         return candidate
+
+    def _make_program(self):
+        """A fresh strict program; explicit experimental wrappers override this."""
+        return _Program(self.original)
 
     def load(self, program, args):
         entry = program.entry
@@ -6844,23 +6860,24 @@ class Region:
                     loader.blocks.append((handle + 2, points))
         return slots
 
-    def attempt(self, args, kwargs=None):
+    def attempt(self, args, kwargs=None, *, _bound_entry=False):
         """(True, result) from compiled code, or (False, None)."""
 
         import numpy as np
 
         code = self.original.__code__
-        if kwargs or code.co_kwonlyargcount or code.co_flags & _VARARGS:
-            args = _bind_entry(self.original, args, kwargs or {})
-            if args is None:
-                return False, None
-        else:
-            entry_params = code.co_argcount
-            defaults = self.original.__defaults__ or ()
-            if not 0 <= entry_params - len(args) <= len(defaults):
-                return False, None
-            if len(args) < entry_params:
-                args = args + defaults[len(defaults) - (entry_params - len(args)):]
+        if not _bound_entry:
+            if kwargs or code.co_kwonlyargcount or code.co_flags & _VARARGS:
+                args = _bind_entry(self.original, args, kwargs or {})
+                if args is None:
+                    return False, None
+            else:
+                entry_params = code.co_argcount
+                defaults = self.original.__defaults__ or ()
+                if not 0 <= entry_params - len(args) <= len(defaults):
+                    return False, None
+                if len(args) < entry_params:
+                    args = args + defaults[len(defaults) - (entry_params - len(args)):]
         generator = self.original.__code__.co_flags & _GENERATOR_FLAGS
         if generator:
             # A generator compiles as a function that appends what it yields to a
@@ -7071,11 +7088,13 @@ def build_regions(entries, folder):
     compiled with exactly one signature is exported, keyed by its source digest.
     Returns the plan section, or None if nothing was built.
     """
-    from ._pycc import CC
-
     planned, exports = [], []
     export_numbers = itertools.count()
     for (name, line), fn, region in entries:
+        if getattr(region, "experimental_numeric", False):
+            # Experimental policy manifests have their own explicit builder/loader.
+            # Type-only strict inference seeds cannot encode range/wrap contracts.
+            continue
         digests, seeds, legacy = {}, {}, {}
         function_exports, complete_strict_coverage = set(), True
         for program in region.programs.values():
@@ -7149,6 +7168,7 @@ def build_regions(entries, folder):
                             "not all verified signatures have guarded strict seeds"})
     if not planned:
         return None
+    from ._pycc import CC
     identity = hashlib.sha256(repr([sorted(item["exports"].items()) for item in planned]).encode()
                               + repr([str(signature) for _, signature, _ in exports]).encode()).hexdigest()[:24]
     module = f"rcaotr_{identity}"
