@@ -1,0 +1,23 @@
+# Held-out runtime overhead and repeated native address work
+
+User intent: rerun the full held-out population against CPython on the latest compiler, measure successful native deployment, and fix the largest evidenced slowdowns. Compare actual native assembly with C to identify reusable redundant-work patterns while preserving Python behavior. Direct execution and agent collaboration are authorized by the ongoing request.
+
+Current baseline is integration93986c89a5b512ef82a33af1f101bf6f796ae61f/producta033ca14. Initial study uses a separate exact-byte clean clone; the user's dirty checkout and all historical evidence remain untouched. Full-population denominators and workload configuration are unchanged. The parent WAVE8-PLAN.md records measurement phases, ownership and CPU gating.
+
+The earlier broad held-out population executed no selected native work. All38plans had no recommendation or accepted batch site. That does not establish the new outcome; fresh profiles and actual-mode audits must measure it. Native assembly costs and unselected startup costs require separate attribution.
+
+## Bounded runtime change
+
+The runner currently parses the same saved plan twice on an unselected run and four times on a selected run. It imports AST/tokenization/decorator support even when no rewrite will occur. Use one parsed plan snapshot per run, private data-based selection helpers and compatible public path-based recommended/regional helpers. Delay rewrite-only imports until that path is used. Compile original source bytes on the plain path, letting Python handle encoding cookies, BOM and newline decoding. Retain main-module/argv/path restoration, SystemExit handling, report shape, default selection, force/batch rules and AOT budget safeguards. No global plan cache.
+
+Alternative approaches considered: CLI exec handoff would change process/report behavior; globally caching plans would introduce invalidation/state concerns; lowering selection thresholds would deploy known slower tiny methods. The coordinator chooses the bounded per-run cleanup because it removes demonstrably unnecessary work without changing eligibility or the Python program. Its time contribution is not assumed to explain all historical overhead.
+
+Meaningful controls: fresh process denying unused imports, exactly one plan read for both plain and selected paths, public helper compatibility, encoded-source output/filename/line behavior, SystemExit and global-state restoration, rejected batch sites, ordinary/region counters and AOT-only/force behavior. Malformed encoding follows Python's compiler error surface; do not promise the prior tokenizer's exact error wording.
+
+## Native-address investigation
+
+Retained raytrace and current Barnes code contain repeated signed normalization for list header/data physical addresses. This may extend the existing object-field nonnegative-index proof. Logical Python index normalization and bounds checks must stay. A proposed new rule must prove nonnegative physical storage addresses under the actual Region loader/allocation invariants and handle resizing, both loaders, tuple/null sentinels, aliases, rollback and negative user indices. Do not treat every handle or nullable placeholder as positive. The exact implementation is contingent on code/proof review and fail-first native code-generation tests; no FFT loop/status rewrite is authorized by this design alone.
+
+## Evidence required
+
+Fail-first regressions, focused native/CLI checks, full suite on frozen product, fresh-process reuse and independent review precede final comparison. Initial full current/CPython measurements and a separate matched current/fixed cohort retain all raw failures, outputs, modes, profile costs and source/runtime/input/bytecode hashes. Native/C static counts are scoped to actual selected artifacts; they never substitute for runtime or cycle measurements. Final claims separate default coverage, process time, warm native time and cold preparation.
