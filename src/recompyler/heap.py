@@ -3888,11 +3888,11 @@ class _Gen(_ContainerGen):
         return codes[0]
 
     def physical_index(self, where, nonnegative):
-        """Mark a proved object slot, not a Python index or a handle value.
+        """Mark a proved physical slot, not a Python index or a handle value.
 
-        Callers opt in only after handle() and attr_check(): the loader or a
-        checked allocation supplies a present object with this complete layout.
-        Its handle plus field/flag offset fits the finite (MAX_SLOTS) arena.
+        Object fields opt in after handle() and attr_check(); list headers come
+        from validated loaders or checked allocation, and index() proves item
+        positions. These addresses fit the finite (MAX_SLOTS) arena.
         Cast the final signed expression, never operands: NumPy can then omit
         negative-index wrapping without changing offset arithmetic or sentinels.
         """
@@ -4008,12 +4008,13 @@ class _Gen(_ContainerGen):
             return "0"
         if pk not in (INT, BOOL):
             self.unsupported(f"a list index that is {_describe(pk)}", node)
-        size = self.temp(f"I[{bc[0]}]")
+        size = self.temp(f"I[{self.physical_index(bc[0], True)}]")
         at = self.temp(self.as_int(pk, pc))
         self.emit(f"if {at} < 0:")
         self.emit(f"    {at} += {size}")
         self.fail(f"{at} < 0 or {at} >= {size}")
-        return self.temp(f"I[{bc[0]} + 2] + {at}")
+        data = self.physical_index(f"{bc[0]} + 2", True)
+        return self.temp(f"I[{data}] + {at}")
 
     def check_item(self, kind, node):
         if kind in (NPFQ, NPIQ, NPBQ):
@@ -4165,7 +4166,7 @@ class _Gen(_ContainerGen):
             return kind, [made]
         where = self.index((kind, codes), self.expr(node.slice), node)
         self.check_item(kind.elem, node)
-        return kind.elem, [self.temp(code) for code in self.slot(kind.elem, where)]
+        return kind.elem, [self.temp(code) for code in self.slot(kind.elem, where, nonnegative=True)]
 
     def expr_UnaryOp(self, node):
         if isinstance(node.op, ast.Not):
@@ -5801,7 +5802,7 @@ class _Gen(_ContainerGen):
             if not isinstance(base[0], ListT) or isinstance(target.slice, ast.Slice):
                 self.unsupported("this item assignment", node)
             where = self.index(base, self.expr(target.slice), node)
-            self.set_item(base[0], where, value, node)
+            self.set_item(base[0], where, value, node, nonnegative=True)
         else:
             self.unsupported("this assignment target", node)
 
@@ -5821,7 +5822,8 @@ class _Gen(_ContainerGen):
         offset = self.program.layout(base_kind.cls)[0][target.attr]
         self.store(joined, f"{base} + {offset}", self.coerce(kind, codes, joined), nonnegative=True)
 
-    def set_item(self, list_kind, where, value, node):
+    def set_item(self, list_kind, where, value, node, *, nonnegative=False):
+        """Store an item; only index() results may certify a nonnegative address."""
         kind, codes = value
         cell = _find(list_kind.cell)
         if isinstance(list_kind, ArrT):
@@ -5831,12 +5833,12 @@ class _Gen(_ContainerGen):
             # array('B') raises OverflowError outside 0..255.
             self.fail(f"{item} < 0 or {item} > 255")
             cell.mutated = True
-            self.store(INT, where, [item])
+            self.store(INT, where, [item], nonnegative=nonnegative)
             return
         self.program.widen_cell(cell, kind)
         cell.mutated = True
         self.check_item(cell.elem, node)
-        self.store(cell.elem, where, self.coerce(kind, codes, cell.elem))
+        self.store(cell.elem, where, self.coerce(kind, codes, cell.elem), nonnegative=nonnegative)
 
     def do_AugAssign(self, node):
         target, op = node.target, type(node.op)
@@ -5872,10 +5874,20 @@ class _Gen(_ContainerGen):
                 return self.dict_augassign(base, target, node)
             if not isinstance(base[0], ListT):
                 self.unsupported("this in-place operator", node)
-            where = self.index(base, self.expr(target.slice), node)
+            # Python retains the original base and logical index, in that order.
+            # The index expression and RHS may rebind the source or resize an alias.
+            base = base[0], self.copy_codes(*base)
+            position = self.expr(target.slice)
+            position = position[0], self.copy_codes(*position)
+            where = self.index(base, position, node)
             self.check_item(base[0].elem, node)
-            current = base[0].elem, [self.temp(code) for code in self.slot(base[0].elem, where)]
-            self.set_item(base[0], where, self.binop(op, current, self.expr(node.value), node), node)
+            current = base[0].elem, [self.temp(code) for code in self.slot(base[0].elem, where, nonnegative=True)]
+            result = self.binop(op, current, self.expr(node.value), node)
+            result = result[0], self.copy_codes(*result)
+            # Re-normalize negative indices and reload a possibly relocated block
+            # only after RHS evaluation and arithmetic, immediately before setting.
+            where = self.index(base, position, node)
+            self.set_item(base[0], where, result, node, nonnegative=True)
         else:
             self.unsupported("this in-place operator", node)
 
