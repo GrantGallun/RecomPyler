@@ -3850,7 +3850,7 @@ class _Gen(_ContainerGen):
                 return self.object_truth(kind, codes, hook, node)
             return f"({codes[0]} >= 0)" if kind.nullable else "True"
         if isinstance(kind, ListT):
-            return self.temp(f"I[{codes[0]}] != 0")
+            return self.temp(f"I[{self.physical_index(codes[0], True)}] != 0")
         if isinstance(kind, _HANDLES):
             return self.container_truth(kind, codes)
         if isinstance(kind, OptT):
@@ -4708,7 +4708,7 @@ class _Gen(_ContainerGen):
         if made is not None:
             return made
         if name == "len" and len(args) == 1 and isinstance(args[0][0], ListT):
-            return INT, [self.temp(f"I[{args[0][1][0]}]")]
+            return INT, [self.temp(f"I[{self.physical_index(args[0][1][0], True)}]")]
         if name == "len" and len(args) == 1 and isinstance(args[0][0], ObjT):
             kind, codes = args[0]
             receiver = self.temp(self.handle(kind, codes, node))
@@ -5957,7 +5957,8 @@ class _Loader:
         self.program = program
         # With the heap arrays given and _heap built, objects and lists are copied
         # straight into the arrays by C code.
-        self.native = _native is not None and F is not None
+        self.native = (_native is not None and F is not None
+                       and getattr(_native, "LOAD_CONTRACTS_VERSION", 0) == 1)
         self.F, self.I = F, I
         self.float_at, self.float_values, self.int_at, self.int_values = [], [], [], []
         # (first slot, int64 array) copied in whole: the items of byte arrays.
@@ -5966,6 +5967,9 @@ class _Loader:
         self.top = len(program.global_objects)
         # id(value) -> handle; and every object and list loaded, kept alive, in order.
         self.handles, self.objects, self.lists = {}, [], []
+        # Repeated mutable identities retain their complete type/mutation
+        # contracts, including when C-loaded objects contain list aliases.
+        self.contracts = {}
         # str -> handle (equal strings share one block); dicts and sets loaded.
         self.strings, self.dicts = {}, []
 
@@ -6049,7 +6053,7 @@ class _Loader:
         if self.native and type(kind) in (ObjT, ListT) and self.program.c_ok(kind):
             try:
                 handle, self.top = _native.load(self.program.c_kind(kind), value, self.F, self.I, self.top,
-                                                self.handles, self.objects, self.lists)
+                                                self.handles, self.objects, self.lists, self.contracts)
             except _native.Mismatch:
                 raise _Mismatch from None
             except _native.Grow:
@@ -6087,18 +6091,23 @@ class _Loader:
                 self.blocks.append((handle + 2, np.frombuffer(value.encode("utf-32-le", "surrogatepass"),
                                                               dtype=np.uint32).astype(np.int64)))
             return handle
-        known = self.handles.get(id(value))
-        if known is not None:
-            return known
         is_dict = isinstance(kind, DictT)
         if type(value) is not (dict if is_dict else set):
             raise _Mismatch
+        contract = ((DictT, _find(kind.kcell), _find(kind.vcell)) if is_dict else
+                    (SetT, _find(kind.cell)))
+        known = self.handles.get(id(value))
+        if known is not None:
+            if self.contracts.get(id(value)) != contract:
+                raise _Mismatch
+            return known
         key = kind.key if is_dict else kind.elem
         count = len(value)
         if count and (key == BOTTOM or _key_tag(key) is None or (is_dict and kind.value == BOTTOM)):
             raise _Mismatch
         stride = 3 + (_slots(kind.value) if is_dict else 0)
         handle = self.handles[id(value)] = self.top
+        self.contracts[id(value)] = contract
         entries = handle + 9
         cap = max(count, 1)
         self.top = entries + cap * stride
@@ -6122,12 +6131,12 @@ class _Loader:
         return handle
 
     def instance(self, kind, value):
-        known = self.handles.get(id(value))
-        if known is not None:
-            return known
         cls = type(value)
         if cls not in kind.classes:
             raise _Mismatch
+        known = self.handles.get(id(value))
+        if known is not None:
+            return known
         plan = self.program.load_plan(cls)
         names, size, steps, tag = plan
         attributes = getattr(value, "__dict__", None)
@@ -6184,9 +6193,6 @@ class _Loader:
 
     def ndarray(self, kind, value):
         """An array: a block with its address, shape and strides (recompyler._nd)."""
-        known = self.handles.get(id(value))
-        if known is not None:
-            return known
         if (not _is_ndarray(value) or value.dtype.name != kind.dtype or value.ndim != kind.ndim
                 or bool(value.flags.writeable) != kind.writable or not value.dtype.isnative):
             raise _Mismatch
@@ -6198,6 +6204,9 @@ class _Loader:
         size = value.itemsize
         if any(stride % size for stride in value.strides):
             raise _Mismatch
+        known = self.handles.get(id(value))
+        if known is not None:
+            return known
         handle = self.handles[id(value)] = self.top
         self.top += 2 + 2 * kind.ndim
         self.__dict__.setdefault("arrays", []).append((value, handle))
@@ -6227,8 +6236,15 @@ class _Loader:
 
         if type(value) is not array.array or value.typecode != "B":
             raise _Mismatch
+        root = _find(kind.cell)
+        known = self.handles.get(id(value))
+        if known is not None:
+            if self.contracts.get(id(value)) is not root:
+                raise _Mismatch
+            return known
         count = len(value)
         handle = self.handles[id(value)] = self.top
+        self.contracts[id(value)] = root
         data = handle + 3
         self.top = data + count
         self.lists.append((value, handle, kind))
@@ -6239,17 +6255,21 @@ class _Loader:
         return handle
 
     def list(self, kind, value):
-        known = self.handles.get(id(value))
-        if known is not None:
-            return known
         if isinstance(kind, ArrT):
             return self.array(kind, value)
         if type(value) is not list:
             raise _Mismatch
+        root = _find(kind.cell)
+        known = self.handles.get(id(value))
+        if known is not None:
+            if self.contracts.get(id(value)) is not root:
+                raise _Mismatch
+            return known
         elem, count = kind.elem, len(value)
         if count and (elem in (BOTTOM, MIXED) or isinstance(elem, OptT)):
             raise _Mismatch
         handle = self.handles[id(value)] = self.top
+        self.contracts[id(value)] = root
         data = handle + 3
         self.top = data + count
         self.lists.append((value, handle, kind))

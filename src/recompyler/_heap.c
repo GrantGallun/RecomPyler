@@ -8,7 +8,7 @@
  *   0 float, 1 int-or-float ("mixed"), 2 int, 3 bool, 4 None, 9 anything else (no fit)
  *   [10, {cls: [size, names, offsets, kinds, tag]}, nullable]   an object of one of
  *                                                        the classes (tag -1: none)
- *   [11, item kind, ListT]                               a list
+ *   [11, item kind, ListT, canonical cell]               a list
  *
  * A value that does not fit raises Mismatch, and the call is handed back to Python;
  * a heap too small for the arguments raises Grow, and the caller retries with more.
@@ -29,7 +29,7 @@ typedef struct {
     double *F;
     long long *I;
     Py_ssize_t cap, top;
-    PyObject *handles, *objects, *lists;
+    PyObject *handles, *objects, *lists, *contracts;
 } State;
 
 static int mismatch(void) {
@@ -106,15 +106,14 @@ static int remember(State *s, PyObject *key, PyObject *value, long long handle, 
 
 static int load_instance(State *s, PyObject *kind, PyObject *value, long long *out) {
     PyObject *cls = (PyObject *)Py_TYPE(value), *key;
+    PyObject *plan = PyDict_GetItemWithError(PyList_GET_ITEM(kind, 1), cls);
+    if (plan == NULL) {
+        return PyErr_Occurred() ? -1 : mismatch();
+    }
     int found = known(s, value, &key, out);
     if (found != 0) {
         Py_XDECREF(key);
         return found < 0 ? -1 : 0;
-    }
-    PyObject *plan = PyDict_GetItemWithError(PyList_GET_ITEM(kind, 1), cls);
-    if (plan == NULL) {
-        Py_DECREF(key);
-        return PyErr_Occurred() ? -1 : mismatch();
     }
     long long tag = PyLong_AsLongLong(PyList_GET_ITEM(plan, 4));
     Py_ssize_t size = PyLong_AsSsize_t(PyList_GET_ITEM(plan, 0));
@@ -166,15 +165,24 @@ static int load_instance(State *s, PyObject *kind, PyObject *value, long long *o
 }
 
 static int load_list(State *s, PyObject *kind, PyObject *value, long long *out) {
+    if (!PyList_CheckExact(value) || PyList_GET_SIZE(kind) < 4)
+        return mismatch();
+    PyObject *root = PyList_GET_ITEM(kind, 3);
     PyObject *key;
     int found = known(s, value, &key, out);
     if (found != 0) {
+        int failed = found < 0;
+        if (!failed) {
+            PyObject *contract = PyDict_GetItemWithError(s->contracts, key);
+            if (contract == NULL && PyErr_Occurred())
+                failed = 1;
+            else if (contract != root) {
+                mismatch();
+                failed = 1;
+            }
+        }
         Py_XDECREF(key);
-        return found < 0 ? -1 : 0;
-    }
-    if (!PyList_CheckExact(value)) {
-        Py_DECREF(key);
-        return mismatch();
+        return failed ? -1 : 0;
     }
     PyObject *item_kind = PyList_GET_ITEM(kind, 1);
     Py_ssize_t count = PyList_GET_SIZE(value);
@@ -190,6 +198,8 @@ static int load_list(State *s, PyObject *kind, PyObject *value, long long *out) 
     }
     s->top = data + count;
     int failed = remember(s, key, value, handle, PyList_GET_ITEM(kind, 2), s->lists) < 0;
+    if (!failed)
+        failed = PyDict_SetItem(s->contracts, key, root) < 0;
     Py_DECREF(key);
     if (failed)
         return -1;
@@ -273,20 +283,34 @@ static int heap_views(PyObject *F, PyObject *I, Py_buffer *fb, Py_buffer *ib) {
     return 0;
 }
 
-/* load(kind, value, F, I, top, handles, objects, lists) -> (handle, top) */
+/* load(kind, value, F, I, top, handles, objects, lists[, contracts]) -> (handle, top) */
 static PyObject *load(PyObject *self, PyObject *const *args, Py_ssize_t nargs) {
-    if (nargs != 8) {
-        PyErr_SetString(PyExc_TypeError, "load takes 8 arguments");
+    if (nargs != 8 && nargs != 9) {
+        PyErr_SetString(PyExc_TypeError, "load takes 8 or 9 arguments");
+        return NULL;
+    }
+    /* Legacy private callers get an isolated map: an already-known list whose
+       contract is unavailable is rejected, never accepted without validation. */
+    PyObject *owned_contracts = nargs == 8 ? PyDict_New() : NULL;
+    PyObject *contracts = nargs == 8 ? owned_contracts : args[8];
+    if (contracts == NULL)
+        return NULL;
+    if (!PyDict_Check(contracts)) {
+        Py_XDECREF(owned_contracts);
+        PyErr_SetString(PyExc_TypeError, "list contracts must be a dict");
         return NULL;
     }
     Py_buffer fb, ib;
-    if (heap_views(args[2], args[3], &fb, &ib) < 0)
+    if (heap_views(args[2], args[3], &fb, &ib) < 0) {
+        Py_XDECREF(owned_contracts);
         return NULL;
-    State s = {(double *)fb.buf, (long long *)ib.buf, fb.len / 8, PyLong_AsSsize_t(args[4]), args[5], args[6], args[7]};
+    }
+    State s = {(double *)fb.buf, (long long *)ib.buf, fb.len / 8, PyLong_AsSsize_t(args[4]), args[5], args[6], args[7], contracts};
     long long handle = 0;
     int failed = s.top < 0 || load_value(&s, args[0], args[1], &handle) < 0;
     PyBuffer_Release(&fb);
     PyBuffer_Release(&ib);
+    Py_XDECREF(owned_contracts);
     if (failed)
         return NULL;
     return Py_BuildValue("Ln", handle, s.top);
@@ -420,6 +444,8 @@ static int exec_module(PyObject *module) {
     if (Mismatch == NULL || Grow == NULL)
         return -1;
     if (PyModule_AddObjectRef(module, "Mismatch", Mismatch) < 0 || PyModule_AddObjectRef(module, "Grow", Grow) < 0)
+        return -1;
+    if (PyModule_AddIntConstant(module, "LOAD_CONTRACTS_VERSION", 1) < 0)
         return -1;
     return 0;
 }
