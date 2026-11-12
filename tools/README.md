@@ -51,6 +51,8 @@ The output is an **instrumented diagnostic**, not a benchmark or an uninstrument
 - Native entry count and actual AOT/JIT mode for every entry, including failed entries and retries.
 - Successful AOT/JIT counter deltas and attempt success, separately from native entries. The runner's full report supplies actual compiled/fallback counts; Python fallback execution happens outside the attempt timer.
 
+Recursive calls within the same phase and active attempt are timed only at the outermost call, so recursive tuple/optional result conversion is not counted repeatedly.
+
 `stdout.bin`/`stderr.bin` retain the real target output; `checks` extracts lines beginning `check ` without judging their correctness. Script, plan, compiler source and optional artifact hashes are captured. Planned AOT artifact candidates and actually loaded native modules are recorded separately, so an available artifact does not imply execution. All method patches are restored on success or exception, and instrumentation runs in a child process. This adapter uses private compiler APIs and reports incompatible or unsupported APIs explicitly.
 
 Do not add component totals across nested target attempts as if they were disjoint; outer attempt time includes inner calls. Native time includes the Python-to-native entry wrapper overhead. Timers, extra Python frames, and output/module hashing can perturb the run, including recursion depth; use ordinary uninstrumented runs for performance comparisons.

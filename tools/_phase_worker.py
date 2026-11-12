@@ -46,15 +46,24 @@ def observe(config, heap, runner, key, cleanup):
 
     def timed(cls, method, label):
         original = getattr(cls, method)
+        depths = {}
         @functools.wraps(original)
         def measured(*args, **kwargs):
             if not active:
                 return original(*args, **kwargs)
-            record, started = active[-1], clock()
+            record = active[-1]
+            identity = id(record)
+            depth = depths.get(identity, 0)
+            started = clock() if depth == 0 else None
+            depths[identity] = depth + 1
             try:
                 return original(*args, **kwargs)
             finally:
-                record[label] += clock() - started
+                if depth == 0:
+                    depths.pop(identity)
+                    record[label] += clock() - started
+                else:
+                    depths[identity] = depth
         patch(cls, method, measured)
 
     timed(heap.Region, "load", "load_ns")

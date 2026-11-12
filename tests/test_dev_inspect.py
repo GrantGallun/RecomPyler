@@ -273,3 +273,25 @@ def test_phase_jit_counts_and_plan_artifact_hashes_are_explicit(tmp_path):
     assert attempt["native_modes"] == ["jit"] and attempt["jit_calls"] == 1 and attempt["aot_calls"] == 0
     assert report["planned_artifacts"][0]["candidates"][0]["sha256"] == hashlib.sha256(artifact.read_bytes()).hexdigest()
     assert report["planned_artifacts"][0]["loaded"] is None
+
+
+def test_recursive_result_conversion_is_timed_once_per_attempt(tmp_path):
+    repo, script, plan = fixture_repo(tmp_path)
+    heap = repo / "src/recompyler/heap.py"
+    heap.write_text(heap.read_text().replace("    def result(self): return 42", "    def result(self, depth=5):\n        return self.result(depth - 1) if depth else 42"))
+    config = dict(repo=str(repo), script=str(script), plan=str(plan), function="target", line=None, force=False, script_args=[])
+    probe = f'''
+import itertools, json, sys
+sys.path.insert(0, {str(CLI.parent)!r})
+import _phase_worker as worker
+ticks = itertools.count(0, 10)
+worker.time.perf_counter_ns = lambda: next(ticks)
+report = worker.instrument({config!r})
+attempt = report['attempts'][0]
+assert attempt['result_ns'] == 10, attempt
+assert attempt['other_attempt_ns'] >= 0, attempt
+assert attempt['ok'] and attempt['aot_calls'] == 1
+print(json.dumps(attempt))
+'''
+    done = subprocess.run([sys.executable, "-c", probe], capture_output=True)
+    assert done.returncode == 0, done.stderr
