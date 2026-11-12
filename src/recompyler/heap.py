@@ -493,6 +493,7 @@ class _Program:
         self.functions, self.order, self.changed = {}, [], False
         # Int-or-float as plain floats (floats_unseen), and whether any arithmetic is.
         self.fast_mixed = self.saw_mixed = False
+        self.mixed_kind_used = False
         self.zero_vars, self.zero_returns = {}, {}
         self.zero_collect = self.zero_optimized = False
         # Class -> {attribute: type}, in slot order; and the attributes code assigns
@@ -877,6 +878,7 @@ class _Program:
         from source digest to an exported function of a built module), code that
         hashes to a built entry is used from the module and Numba is not loaded."""
         self.fast_mixed = self.saw_mixed = False
+        self.mixed_kind_used = False
         self.zero_vars, self.zero_returns = {}, {}
         self.zero_collect = self.zero_optimized = False
         self.settle()
@@ -1018,6 +1020,10 @@ class _Program:
         the region nothing does either: // % and bitwise operators need ints, every
         compiled math function takes one argument and keeps or ignores the sign of a
         zero, and dividing by either zero raises."""
+        # An integer-tagged mixed value may index a list, while an equal float
+        # must raise. Its kind is observable inside the region itself.
+        if self.mixed_kind_used:
+            return False
         done, written = set(), self.written_set()
 
         def plain(kind, seen):
@@ -4063,6 +4069,13 @@ class _Gen(_ContainerGen):
             # cannot settle until it is.
             self.program.changed = True
             return "0"
+        if pk == MIXED:
+            self.program.mixed_kind_used = True
+            # Mixing integers with floats already requires exact integer payloads.
+            # Retain the kind and representation checks before conversion even
+            # when the indexed value is the only thing that reaches Python.
+            self.fail(f"not {pc[1]} or not (-{EXACT}.0 <= {pc[0]} <= {EXACT}.0)")
+            pk, pc = INT, [self.temp(f"np.int64({pc[0]})")]
         if pk not in (INT, BOOL):
             self.unsupported(f"a list index that is {_describe(pk)}", node)
         size = self.temp(f"I[{self.physical_index(bc[0], True)}]")
@@ -4470,8 +4483,6 @@ class _Gen(_ContainerGen):
 
     def call_expr(self, node):
         func = node.func
-        if node.keywords and not (isinstance(func, ast.Attribute) or isinstance(func, ast.Name)):
-            self.unsupported("a keyword argument", node)
         if isinstance(func, ast.Attribute):
             if self.is_super(func.value):
                 return self.super_call(func.attr, node)
@@ -4512,10 +4523,19 @@ class _Gen(_ContainerGen):
             if not isinstance(base[0], ObjT):
                 self.unsupported(f"method '{func.attr}' of {_describe(base[0])}", node)
             receiver = self.temp(self.handle(base[0], base[1], node))
+            fields = self.program.fields[self.program.family(base[0].cls)]
+            if func.attr in fields:
+                # A stored callable is an attribute value, rather than a method
+                # of its holder. Read it once before evaluating call arguments.
+                self.attr_check(base[0], receiver, func.attr)
+                offset = self.program.layout(base[0].cls)[0][func.attr]
+                kind = fields[func.attr]
+                codes = [self.temp(code) for code in self.slot(kind, f"{receiver} + {offset}", nonnegative=True)]
+                return self.object_call((kind, codes), node)
             args = self.call_args(node.args)
             return self.method_call(base[0], receiver, func.attr, args, node, self.call_keywords(node))
         if not isinstance(func, ast.Name) or func.id in self.info.locals:
-            self.unsupported("a call of something that is not a named function, class or method", node)
+            return self.object_call(self.expr(func), node)
         name = func.id
         if name in self.cells() and isinstance(self.cell_view(name).get(name), (type, FunctionType)):
             # A function or class held by a closure cell.
@@ -4550,6 +4570,20 @@ class _Gen(_ContainerGen):
             self.program.guard("builtin", self.namespace, name, self.builtins, getattr(builtins, name))
             return self.builtin(name, node)
         self.unsupported(f"a call of '{name}'", node)
+
+    def object_call(self, base, node):
+        if base[0] == BOTTOM:
+            raise _Pending
+        if base[0] == NONE:
+            self.fail("True")
+            return BOTTOM, ["0"]
+        if not isinstance(base[0], ObjT):
+            self.unsupported("a call of something that is not a named function, class or callable object", node)
+        # Call syntax looks up __call__ on the class, ignoring an instance
+        # field of that name. Freeze the receiver before argument effects.
+        receiver = self.temp(self.handle(base[0], base[1], node))
+        args = self.call_args(node.args)
+        return self.method_call(base[0], receiver, "__call__", args, node, self.call_keywords(node))
 
     def class_named(self, node):
         """The class a bare name refers to, or None."""
@@ -5428,6 +5462,14 @@ class _Gen(_ContainerGen):
             return
         if not isinstance(node.value, ast.Call):
             self.unsupported("an expression statement", node)
+        func = node.value.func
+        if (isinstance(func, ast.Name) and func.id == "print" and "print" not in self.info.locals
+                and "print" not in self.namespace and self.builtins.get("print") is builtins.print):
+            # Observable output cannot run speculatively. Exit before even its
+            # arguments: rollback and Python replay perform every effect once.
+            # Local/global callables named print still follow ordinary dispatch.
+            self.fail("True")
+            return
         self.expr(node.value)
 
     def do_Return(self, node):
