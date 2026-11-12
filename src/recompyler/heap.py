@@ -5872,10 +5872,20 @@ class _Gen(_ContainerGen):
                 return self.dict_augassign(base, target, node)
             if not isinstance(base[0], ListT):
                 self.unsupported("this in-place operator", node)
-            where = self.index(base, self.expr(target.slice), node)
+            # Python retains the original base and logical index, in that order.
+            # The index expression and RHS may rebind the source or resize an alias.
+            base = base[0], self.copy_codes(*base)
+            position = self.expr(target.slice)
+            position = position[0], self.copy_codes(*position)
+            where = self.index(base, position, node)
             self.check_item(base[0].elem, node)
             current = base[0].elem, [self.temp(code) for code in self.slot(base[0].elem, where)]
-            self.set_item(base[0], where, self.binop(op, current, self.expr(node.value), node), node)
+            result = self.binop(op, current, self.expr(node.value), node)
+            result = result[0], self.copy_codes(*result)
+            # Re-normalize negative indices and reload a possibly relocated block
+            # only after RHS evaluation and arithmetic, immediately before setting.
+            where = self.index(base, position, node)
+            self.set_item(base[0], where, result, node)
         else:
             self.unsupported("this in-place operator", node)
 
