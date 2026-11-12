@@ -1658,15 +1658,15 @@ def _merge_cycles(program):
 def _borrow_heap_context(program, merged):
     """Compact generated calls, keeping the four-array public entry unchanged.
 
-    The caller owns all storage throughout the synchronous native attempt. Local
-    carray views borrow those addresses and keep ordinary signed-index semantics.
+    One adapter-owned stack record carries the borrowed context throughout the
+    synchronous native attempt. Local carray views keep ordinary signed indexing.
     In particular, F and I can alias: neither pointer has a noalias contract.
     Growth is still a status exit followed by a new Python-side attempt.
     """
     sources = [info.source for info in program.order] + merged
     trees = [ast.parse(source).body[0] for source in sources]
     names = {tree.name: tree.name + "_borrowed" for tree in trees}
-    context = ["_heap_F", "_heap_I", "_heap_top", "_heap_st", "_heap_len"]
+    context = ["_heap_ctx"]
 
     class Calls(ast.NodeTransformer):
         def visit_Call(self, node):
@@ -1676,7 +1676,8 @@ def _borrow_heap_context(program, merged):
                 node.args[:4] = [ast.Name(id=name, ctx=ast.Load()) for name in context]
             return node
 
-    views = ast.parse("F = carray(_heap_F, _heap_len)\n"
+    views = ast.parse("_heap_F, _heap_I, _heap_top, _heap_st, _heap_len = _heap_context_unpack(_heap_ctx)\n"
+                      "F = carray(_heap_F, _heap_len)\n"
                       "I = carray(_heap_I, _heap_len)\n"
                       "top = carray(_heap_top, 4)\n"
                       "st = carray(_heap_st, 1)\n").body
@@ -1701,7 +1702,8 @@ def {program.entry.name}(F, I, top, st{''.join(', ' + name for name in params)})
             or F.strides[0] != 8 or I.strides[0] != 8
             or top.strides[0] != 8 or st.strides[0] != 1):
         raise ValueError("invalid heap context")
-    return {names[program.entry.name]}(_heap_data(F), _heap_data(I), _heap_data(top), _heap_data(st), len(F){''.join(', ' + name for name in params)})
+    _heap_ctx = _heap_context_pack(_heap_data(F), _heap_data(I), _heap_data(top), _heap_data(st), np.int64(len(F)))
+    return {names[program.entry.name]}(_heap_ctx{''.join(', ' + name for name in params)})
 ''')
     return out
 
@@ -1710,6 +1712,7 @@ def {program.entry.name}(F, I, top, st{''.join(', ' + name for name in params)})
 # It is executed only on compilation, after the Numba-free AOT digest lookup.
 _BORROWED_HEAP = '''
 from numba import carray, types as _heap_types
+from numba.core import cgutils as _heap_cgutils
 from numba.extending import intrinsic as _heap_intrinsic
 
 @_heap_intrinsic
@@ -1718,6 +1721,38 @@ def _heap_data(typingctx, array):
     def codegen(context, builder, sig, args):
         view = context.make_array(sig.args[0])(context, builder, value=args[0])
         return view.data
+    return signature, codegen
+
+@_heap_intrinsic
+def _heap_context_pack(typingctx, heap_F, heap_I, heap_top, heap_st, heap_len):
+    fields = (heap_F, heap_I, heap_top, heap_st, heap_len)
+    if not all(isinstance(field, _heap_types.CPointer) for field in fields[:4]) or heap_len != _heap_types.int64:
+        return
+    record = _heap_types.Tuple(fields)
+    signature = _heap_types.CPointer(record)(*fields)
+    def codegen(context, builder, sig, args):
+        # This intrinsic emits into the public adapter's frame, which remains
+        # live until every synchronous borrowed call has returned. The pointer
+        # never becomes a returned user value or part of retained native state.
+        model = context.data_model_manager[record]
+        value = context.make_tuple(builder, record, args)
+        return _heap_cgutils.alloca_once_value(builder, model.as_data(builder, value))
+    return signature, codegen
+
+@_heap_intrinsic
+def _heap_context_unpack(typingctx, pointer):
+    if not isinstance(pointer, _heap_types.CPointer) or not isinstance(pointer.dtype, _heap_types.BaseTuple):
+        return
+    record = pointer.dtype
+    if (len(record) != 5 or not all(isinstance(field, _heap_types.CPointer) for field in record.types[:4])
+            or record.types[4] != _heap_types.int64):
+        return
+    signature = record(pointer)
+    def codegen(context, builder, sig, args):
+        # The immutable descriptor retains each actual pointer type. Its arena
+        # pointees can alias and mutate; no disjointness/readonly promise is made.
+        model = context.data_model_manager[sig.return_type]
+        return model.from_data(builder, builder.load(args[0]))
     return signature, codegen
 
 '''
