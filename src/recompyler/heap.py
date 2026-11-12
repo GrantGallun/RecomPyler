@@ -872,7 +872,8 @@ class _Program:
             merged = None
         helpers = "".join(source for _, source in sorted(self.__dict__.get("helpers", {}).items()))
         self.source = _RUNTIME + self.extra_runtime() + helpers + "\n\n".join([info.source for info in self.order] + (merged or [])) + "\n"
-        self.digest = _source_digest(self.source)
+        self.digest = _source_digest(self.source + ("\n# inference seed: " + self.seed_identity
+                                                    if hasattr(self, "seed_identity") else ""))
         built = (ahead_of_time or {}).get(self.digest)
         if built is not None:
             # Built from this exact code, after the checks below passed at build time.
@@ -3773,7 +3774,8 @@ class _Gen(_ContainerGen):
     def attr_check(self, kind, base, attr):
         """Where only some of the classes an object may be have ``attr``, check its
         tag: Python would raise AttributeError for the others."""
-        having = [cls for cls in kind.classes if attr in self.program.class_fields[cls]]
+        having = sorted((cls for cls in kind.classes if attr in self.program.class_fields[cls]),
+                        key=self.program.tag)
         if len(having) < len(kind.classes):
             self.fail("not (" + " or ".join(f"I[{base}] == {self.program.tag(cls)}" for cls in having) + ")")
 
@@ -4543,7 +4545,7 @@ class _Gen(_ContainerGen):
             return BOOL, ["False"]
         if not isinstance(kind, ObjT):
             self.unsupported(f"isinstance() of {_describe(kind)}", node)
-        matching = [cls for cls in kind.classes if issubclass(cls, wanted)]
+        matching = sorted((cls for cls in kind.classes if issubclass(cls, wanted)), key=self.program.tag)
         if not matching:
             return BOOL, ["False"]
         handle = self.temp(codes[0])
@@ -6416,12 +6418,13 @@ def _signature(program, kinds):
 class Region:
     """A compiled stand-in for ``original`` that falls back whenever it cannot be sure."""
 
-    def __init__(self, fn, ahead_of_time=None):
+    def __init__(self, fn, ahead_of_time=None, seeds=None):
         if not isinstance(fn, FunctionType):
             raise Unsupported("only plain Python functions can be lifted")
         self.original = fn
         # Source digest -> function exported by an ahead-of-time module.
         self.ahead_of_time = ahead_of_time or {}
+        self.seeds = seeds if type(seeds) is dict else {}
         self.programs, self.latest = {}, None
         self.compiled_calls = self.fallback_calls = 0
         self.problem = None
@@ -6452,6 +6455,29 @@ class Region:
             return self.programs[key]
         if len(self.programs) >= MAX_SIGNATURES:
             return None
+        if self.seeds:
+            from ._region_seed import restore, ExactExport
+
+            # Seeds provide types, never values. The loader checks the actual call
+            # graph, then the ordinary per-call guards protect live definitions.
+            for digest, seed in self.seeds.items():
+                if digest not in self.ahead_of_time:
+                    continue
+                try:
+                    seeded = restore(self.original, seed)
+                    seeded.compile(ExactExport({digest: self.ahead_of_time[digest]}))
+                    if seeded.digest != digest:
+                        continue
+                    self.load(seeded, args)
+                except (Unsupported, _Mismatch, KeyError, IndexError, TypeError, ValueError, AttributeError,
+                        RecursionError):
+                    continue
+                self.programs[key] = seeded
+                return seeded
+            if not getattr(self.ahead_of_time, "allow_jit", True):
+                self.problem = "no saved AOT inference seed matches the live program"
+                self.programs[key] = None
+                return None
         try:
             for name, kind in zip(candidate.entry.params, kinds):
                 candidate.widen(candidate.entry.vars, name, kind)
@@ -6703,13 +6729,13 @@ async def _replay(values):
         yield value
 
 
-def lift_region(fn, ahead_of_time=None):
+def lift_region(fn, ahead_of_time=None, seeds=None):
 
     """Compile ``fn`` and everything it reaches as one region. Compilation happens on
     the first call, when the argument types are known; a region that cannot be
     compiled runs as plain Python, and ``problem`` says why. ``ahead_of_time`` maps
     source digests to functions of a module built by ``build_regions``."""
-    return Region(_unwrap(fn), ahead_of_time)
+    return Region(_unwrap(fn), ahead_of_time, seeds)
 
 
 def _inlined_entry(program):
@@ -6725,7 +6751,7 @@ def _source_digest(source):
     """A hash of a region's generated code (constants included) and of the code that
     generates and runs it, computed without loading Numba."""
     digest = hashlib.sha256(source.encode())
-    for name in ("heap.py", "lift.py"):
+    for name in ("heap.py", "lift.py", "_region_seed.py"):
         digest.update(hashlib.sha256((Path(__file__).parent / name).read_bytes()).digest())
     digest.update(sys.version.encode())
     return digest.hexdigest()
@@ -6743,7 +6769,7 @@ def build_regions(entries, folder):
 
     planned, exports = [], []
     for (name, line), fn, region in entries:
-        digests = {}
+        digests, seeds = {}, {}
         for program in region.programs.values():
             if program is None or program.broken or getattr(program, "ahead_of_time", False):
                 continue
@@ -6753,8 +6779,36 @@ def build_regions(entries, folder):
             export = f"r{len(exports)}"
             exports.append((export, overloads[0].signature, _inlined_entry(program)))
             digests[program.digest] = export
+            try:
+                from ._region_seed import capture, restore
+
+                seed = capture(program)
+                normalized = restore(fn, seed)
+                class SourceOnly(dict):
+                    def __bool__(self):
+                        return True
+                    def get(self, digest, default=None):
+                        return True
+                normalized.compile(SourceOnly())
+                # Nullable startup edges can reveal a new return branch. The
+                # verified native signature is reusable only with the same ABI.
+                if (_machine_types(normalized.entry.ret) != _machine_types(program.entry.ret)
+                        or _param_kinds(normalized.entry) != _param_kinds(program.entry)
+                        or (program.entry.constant is not None
+                            and normalized.entry.constant != program.entry.constant)):
+                    continue
+            except Unsupported:
+                continue
+            if normalized.source == program.source:
+                seeded_export = export
+            else:
+                seeded_export = f"r{len(exports)}"
+                exports.append((seeded_export, overloads[0].signature, _inlined_entry(normalized)))
+            digests[normalized.digest] = seeded_export
+            seeds[normalized.digest] = seed
         if digests:
-            planned.append({"function": name, "line": line, "qualname": fn.__qualname__, "exports": digests})
+            planned.append({"function": name, "line": line, "qualname": fn.__qualname__,
+                            "exports": digests, "seeds": seeds})
     if not planned:
         return None
     identity = hashlib.sha256(repr([sorted(item["exports"].items()) for item in planned]).encode()

@@ -19,6 +19,7 @@ class _AotOnlyExports(dict):
     ``exports or {}`` default. A missing digest is an ordinary unsupported
     specialization, which Region caches and sends back to Python before execution.
     """
+    allow_jit = False
     def __bool__(self):
         return True
 
@@ -110,6 +111,8 @@ def run_script(script, script_args, plan, force=False):
     region_section = json.loads(Path(plan).read_text(encoding="utf-8")).get("plan", {}).get("aot_regions")
     region_exports = {(item["function"], item["line"]): item["exports"]
                       for item in region_section["functions"]} if region_section else {}
+    region_seeds = {(item["function"], item["line"]): item.get("seeds", {})
+                    for item in region_section["functions"]} if region_section else {}
     covered = {key for key in picks if (region_exports.get(key) if key in regions
                                        else built.get(key, {}).get("exports"))}
     # run_plan budgets AOT startup when every recommendation has an export.
@@ -173,7 +176,8 @@ def run_script(script, script_args, plan, force=False):
                         built_ahead = {digest: getattr(extension["regions"], name)
                                        for digest, name in exports.items()}
                 state["aot_loaded"] = bool(built_ahead)
-                state["lifted"] = lift_region(fn, _AotOnlyExports(built_ahead) if aot_only else built_ahead)
+                state["lifted"] = lift_region(fn, _AotOnlyExports(built_ahead) if aot_only else built_ahead,
+                                              **({"seeds": region_seeds[key]} if region_seeds.get(key) else {}))
                 return
             from .lift import lift
 

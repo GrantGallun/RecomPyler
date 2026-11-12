@@ -1,0 +1,269 @@
+"""Native region artifacts must survive a fresh process without replaying values."""
+import json
+import os
+from pathlib import Path
+import subprocess
+import sys
+
+import pytest
+
+
+SOURCE = '''class Node:
+    def __init__(self, value, next):
+        self.value = value
+        self.next = next
+    def score(self):
+        return self.value
+class Left(Node):
+    def score(self):
+        return self.value + 1
+class Right(Node):
+    def score(self):
+        return self.value + 2
+class Other(Node):
+    pass
+class State:
+    def __init__(self):
+        self.root = None
+        self.calls = 0
+STATE = State()
+OFFSET = 3
+def helper(value=2):
+    return value + OFFSET
+def step(value):
+    STATE.calls += 1
+    if STATE.root is None:
+        STATE.root = Left(value, Right(value + 1, None))
+    STATE.root.value += helper()
+    return STATE.root
+'''
+
+
+def process(folder, code, *args, seed="11"):
+    env = dict(os.environ, PYTHONPATH=str(Path(__file__).resolve().parents[1] / "src"),
+               PYTHONHASHSEED=seed, RECOMPYLER_CACHE=str(folder / "cache"),
+               NUMBA_CACHE_DIR=str(folder / "numba"), PYTHONWARNINGS="ignore")
+    run = subprocess.run([sys.executable, "-c", code, *map(str, args)], cwd=folder,
+                         env=env, capture_output=True, text=True, timeout=240)
+    assert run.returncode == 0, run.stderr[-6000:]
+    return json.loads(run.stdout.splitlines()[-1])
+
+
+@pytest.fixture(scope="module")
+def native_artifact(tmp_path_factory):
+    folder = tmp_path_factory.mktemp("native-reuse")
+    (folder / "work.py").write_text(SOURCE, encoding="utf-8")
+    section = process(folder, '''import json, work
+from recompyler import heap
+work.STATE.root = work.Right(100, work.Left(200, None))
+region = heap.lift_region(work.step)
+region(7)
+assert region.compiled_calls == 1, region.problem
+print(json.dumps(heap.build_regions([(('step', 1), work.step, region)], '.')))
+''')
+    (folder / "artifact.json").write_text(json.dumps(section))
+    return folder
+
+
+@pytest.mark.parametrize("native,seed", [(True, "17"), (False, "29")])
+def test_native_reuse_empty_globals(native_artifact, native, seed):
+    result = process(native_artifact, '''import json, sys, work
+from recompyler import heap, aot
+from recompyler.runner import _AotOnlyExports
+heap.NATIVE = sys.argv[1] == 'True'
+section = json.load(open('artifact.json'))
+entry = section['functions'][0]
+module = aot.load(section)
+exports = _AotOnlyExports({d: getattr(module, e) for d,e in entry['exports'].items()})
+region = heap.lift_region(work.step, exports, **({'seeds': entry['seeds']} if 'seeds' in entry else {}))
+alias = work.STATE
+first = region(7)
+second = region(9)
+print(json.dumps(dict(compiled=region.compiled_calls, fallback=region.fallback_calls,
+    numba='numba' in sys.modules, value=second.value, child=second.next.value,
+    identity=first is second is alias.root, calls=alias.calls, problem=region.problem)))
+''', native, seed=seed)
+    assert result == dict(compiled=2, fallback=0, numba=False, value=17, child=8,
+                          identity=True, calls=2, problem=None)
+
+
+@pytest.mark.parametrize("change", ["constant", "helper", "defaults", "constructor"])
+def test_native_reuse_guard_miss_once(native_artifact, change):
+    result = process(native_artifact, '''import json, sys, work
+from recompyler import heap, aot
+from recompyler.runner import _AotOnlyExports
+section = json.load(open('artifact.json')); entry=section['functions'][0]
+module = aot.load(section)
+exports = _AotOnlyExports({d:getattr(module,e) for d,e in entry['exports'].items()})
+if sys.argv[1] == 'constant': work.OFFSET=4
+if sys.argv[1] == 'helper': work.helper.__code__=(lambda value=2: value+10).__code__
+if sys.argv[1] == 'defaults': work.helper.__defaults__=(3,)
+if sys.argv[1] == 'constructor': work.Left.__init__=lambda self,value,next: work.Node.__init__(self,value+1,next)
+region=heap.lift_region(work.step,exports,**({'seeds': entry['seeds']} if 'seeds' in entry else {}))
+value=region(7)
+print(json.dumps(dict(compiled=region.compiled_calls,fallback=region.fallback_calls,
+    calls=work.STATE.calls,numba='numba' in sys.modules,value=value.value)))
+''', change)
+    assert result["compiled"] == 0
+    assert result["fallback"] == result["calls"] == 1
+    assert result["numba"] is False
+    assert result["value"] == {"constant":13,"helper":19,"defaults":13,"constructor":13}[change]
+
+
+@pytest.mark.parametrize("change", ["constant", "helper", "defaults", "constructor", "mro", "unseen", "field"])
+def test_reuse_guards_after_success(native_artifact, change):
+    result = process(native_artifact, '''import json, sys, work
+from recompyler import heap, aot
+from recompyler.runner import _AotOnlyExports
+section=json.load(open('artifact.json')); entry=section['functions'][0]; module=aot.load(section)
+region=heap.lift_region(work.step,_AotOnlyExports({d:getattr(module,e) for d,e in entry['exports'].items()}),
+                        seeds=entry.get('seeds'))
+first=region(7)
+assert region.compiled_calls==1, region.problem
+if sys.argv[1]=='constant': work.OFFSET=4
+if sys.argv[1]=='helper': work.helper.__code__=(lambda value=2:value+10).__code__
+if sys.argv[1]=='defaults': work.helper.__defaults__=(3,)
+if sys.argv[1]=='constructor': work.Left.__init__=lambda self,value,next: work.Node.__init__(self,value+1,next)
+if sys.argv[1]=='mro': work.Left.__bases__=(work.Other,)
+if sys.argv[1]=='unseen': work.STATE.root=work.Other(12,first.next)
+if sys.argv[1]=='field': first.value=12.5
+alias=work.STATE.root
+second=region(9)
+print(json.dumps(dict(compiled=region.compiled_calls,fallback=region.fallback_calls,
+    calls=work.STATE.calls,numba='numba' in sys.modules,identity=second is alias,value=second.value)))
+''', change)
+    assert result == dict(compiled=1, fallback=1, calls=2, numba=False, identity=True,
+                          value={"constant":18, "helper":24, "defaults":18, "constructor":17,
+                                 "mro":17, "unseen":17, "field":17.5}[change])
+
+
+@pytest.mark.parametrize("native", [True, False])
+def test_native_reuse_shared_cycle(native_artifact, native):
+    result = process(native_artifact, '''import json, sys, work
+from recompyler import heap, aot
+from recompyler.runner import _AotOnlyExports
+heap.NATIVE=sys.argv[1]=='True'
+section=json.load(open('artifact.json')); entry=section['functions'][0]; module=aot.load(section)
+region=heap.lift_region(work.step,_AotOnlyExports({d:getattr(module,e) for d,e in entry['exports'].items()}),
+                        seeds=entry.get('seeds'))
+root=work.Left(8,None);root.next=root;work.STATE.root=root
+aliases=[root,root.next]
+out=region(10)
+print(json.dumps(dict(compiled=region.compiled_calls,fallback=region.fallback_calls,value=out.value,
+    alias=out is root is aliases[0] is aliases[1] is root.next,numba='numba' in sys.modules)))
+''', native)
+    assert result == dict(compiled=1, fallback=0, value=13, alias=True, numba=False)
+
+
+@pytest.mark.parametrize("change", ["version", "malformed", "missing", "types", "families"])
+def test_seed_incompatibility_fails_closed(native_artifact, change):
+    result = process(native_artifact, '''import json, sys, work
+from recompyler import heap, aot
+from recompyler.runner import _AotOnlyExports
+section=json.load(open('artifact.json')); entry=section['functions'][0]; module=aot.load(section)
+seeds=entry.get('seeds',{})
+for digest,seed in list(seeds.items()):
+    if sys.argv[1]=='version': seed['version']=-1
+    if sys.argv[1]=='malformed': seeds[digest]={'version':1}
+    if sys.argv[1]=='types': seed['cells']=[['invalid',False]]
+    if sys.argv[1]=='families': seed['families']=[]
+if sys.argv[1]=='missing': seeds=None
+region=heap.lift_region(work.step,_AotOnlyExports({d:getattr(module,e) for d,e in entry['exports'].items()}),seeds=seeds)
+out=region(7)
+print(json.dumps(dict(compiled=region.compiled_calls,fallback=region.fallback_calls,value=out.value,
+    calls=work.STATE.calls,numba='numba' in sys.modules)))
+''', change)
+    assert result == dict(compiled=0, fallback=1, value=12, calls=1, numba=False)
+
+
+def test_source_and_seed_stable_across_processes(tmp_path):
+    (tmp_path / "kinds.py").write_text('''class Base:
+    def __init__(self):
+        self.n = 1
+class Left(Base):
+    def __init__(self):
+        self.n = 1
+        self.extra = 2
+class Leaf(Left):
+    pass
+class Right(Base):
+    pass
+def subset(nodes):
+    total = 0
+    for node in nodes:
+        if isinstance(node, Left):
+            total += node.n
+        total += node.extra
+    return total
+''')
+    code = '''import json, kinds
+from recompyler import heap
+from recompyler._region_seed import capture, identity
+class SourceOnly(dict):
+    def __bool__(self): return True
+    def get(self,key,default=None): return True
+r=heap.lift_region(kinds.subset,SourceOnly())
+p=r.program_for(([kinds.Left(),kinds.Leaf(),kinds.Right()],))
+assert p is not None,r.problem
+print(json.dumps([p.digest,identity(capture(p))]))
+'''
+    results = [process(tmp_path, code, seed=str(seed)) for seed in (2, 7, 23, 53)]
+    assert all(result == results[0] for result in results)
+
+
+def test_seed_binding_rejection_does_not_run_hooks():
+    from recompyler._region_seed import Bindings
+    calls = []
+    class Poison:
+        def __getattribute__(self, name):
+            calls.append(name)
+            return object.__getattribute__(self, name)
+    def entry():
+        pass
+    entry.__globals__["_seed_poison_test"] = Poison()
+    try:
+        assert Bindings(entry).resolve(["_seed_poison_test"]) is entry.__globals__["_seed_poison_test"]
+        assert calls == []
+    finally:
+        del entry.__globals__["_seed_poison_test"]
+
+
+def test_nullable_seed_does_not_reuse_different_native_signature(tmp_path):
+    (tmp_path / "nullable.py").write_text('''class Node:
+    pass
+def maybe(node):
+    if node is None:
+        return 1.5
+    return 3
+''')
+    result = process(tmp_path, '''import json,nullable
+from recompyler import heap
+r=heap.lift_region(nullable.maybe)
+assert r(nullable.Node())==3
+s=heap.build_regions([(('maybe',3),nullable.maybe,r)],'.')
+assert s
+print(json.dumps(s['functions'][0].get('seeds',{})))
+''')
+    assert result == {}
+
+
+def test_replaced_binding_has_no_preflight_hooks(native_artifact):
+    result = process(native_artifact, '''import json,work
+from recompyler import heap,aot
+from recompyler.runner import _AotOnlyExports
+section=json.load(open('artifact.json'));entry=section['functions'][0];module=aot.load(section)
+effects=[]
+class Replacement:
+    def __getattribute__(self,name):
+        effects.append(name)
+        return object.__getattribute__(self,name)
+    def __call__(self):
+        return 5
+work.helper=Replacement()
+region=heap.lift_region(work.step,_AotOnlyExports({d:getattr(module,e) for d,e in entry['exports'].items()}),
+                        seeds=entry['seeds'])
+out=region(7)
+print(json.dumps(dict(effects=effects,calls=work.STATE.calls,value=out.value,
+                     compiled=region.compiled_calls,fallback=region.fallback_calls)))
+''')
+    assert result == dict(effects=[], calls=1, value=12, compiled=0, fallback=1)

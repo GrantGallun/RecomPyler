@@ -1,0 +1,246 @@
+"""Versioned, non-executable inference seeds for region AOT deployment.
+
+Only types, shared inference cells and binding descriptions are saved. Values are
+always loaded from the live graph. Replaying a seed regenerates Python guards and
+code; it does not authorize an export until the exact source/seed digest matches.
+Unresolvable bindings (including local classes and closures) decline deployment.
+"""
+import hashlib
+import json
+from types import FunctionType, ModuleType
+
+from .lift import Unsupported
+
+VERSION = 1
+
+
+class ExactExport(dict):
+    """A failed seed reconstruction must never compile a speculative JIT variant."""
+    def get(self, digest, default=None):
+        if digest not in self:
+            raise Unsupported("the regenerated AOT seed does not match its export")
+        return self[digest]
+
+
+def identity(seed):
+    return hashlib.sha256(json.dumps(seed, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
+
+
+def _literal(value):
+    if value is None or type(value) in (bool, int, float, str, bytes):
+        return (type(value).__name__, repr(value))
+    if type(value) is tuple:
+        return ("tuple", tuple(_literal(item) for item in value))
+    raise Unsupported("an AOT seed requires plain immutable constants/defaults")
+
+
+def _fingerprint(fn):
+    code = fn.__code__
+    if code.co_freevars and code.co_freevars != ("__class__",):
+        raise Unsupported("an AOT seed cannot bind a closure")
+    parts = (code.co_code.hex(), _literal(code.co_consts), code.co_names,
+             code.co_varnames, code.co_freevars, code.co_flags, code.co_argcount,
+             code.co_posonlyargcount, code.co_kwonlyargcount,
+             _literal(fn.__defaults__),
+             sorted((key, _literal(value)) for key, value in (fn.__kwdefaults__ or {}).items()))
+    return hashlib.sha256(repr(parts).encode()).hexdigest()
+
+
+class Bindings:
+    def __init__(self, entry):
+        self.entry = entry
+
+    def resolve(self, path):
+        if path == ["$entry"]:
+            return self.entry
+        if not isinstance(path, list) or not path or not all(type(part) is str for part in path):
+            raise Unsupported("invalid AOT binding")
+        space = self.entry.__globals__
+        value = None
+        for index, part in enumerate(path):
+            value = space.get(part)
+            if index + 1 < len(path):
+                if type(value) not in (type, ModuleType):
+                    raise Unsupported("AOT binding is no longer a plain class/module")
+                space = vars(value)
+        # Arbitrary replacement objects must not get an attribute lookup merely
+        # to reject a stale binding. Function dictionaries cannot run user hooks.
+        if type(value) is FunctionType:
+            original = value.__dict__.get("__recompyler_original__", value)
+            if type(original) is not FunctionType:
+                raise Unsupported("invalid wrapped AOT function")
+            return original
+        return value
+
+    def ref(self, value):
+        if value is self.entry:
+            return ["$entry"]
+        qualname = getattr(value, "__qualname__", "")
+        if "<locals>" in qualname:
+            raise Unsupported("an AOT seed cannot bind a local definition")
+        paths = [[name] for name, item in self.entry.__globals__.items() if item is value]
+        if qualname:
+            parts = qualname.split(".")
+            paths.append(parts)
+            paths.extend([name] + parts for name, item in self.entry.__globals__.items()
+                         if type(item) is ModuleType and item.__name__ == getattr(value, "__module__", None))
+        for path in sorted(paths, key=lambda path: (len(path), path)):
+            try:
+                if self.resolve(path) is value:
+                    return path
+            except Unsupported:
+                pass
+        raise Unsupported("an AOT seed binding is not reachable from the entry globals")
+
+
+def capture(program):
+    from . import heap as h
+
+    refs = Bindings(program.entry_fn)
+    cells, cell_ids = [], {}
+    def cell(value):
+        root = h._find(value)
+        key = id(root)
+        if key not in cell_ids:
+            cell_ids[key] = len(cells)
+            cells.append(None)
+            cells[cell_ids[key]] = [kind(root.elem), root.mutated]
+        return cell_ids[key]
+    def kind(value):
+        if type(value) is str:
+            return value
+        if isinstance(value, h.ObjT):
+            # Mutable graph edges may be empty at startup. Retain the None case
+            # when regenerating so profile-time occupancy cannot fold it away.
+            return ["object", refs.ref(value.cls), True,
+                    [refs.ref(cls) for cls in sorted(value.classes, key=program.tag)]]
+        if isinstance(value, h.ListT):
+            return ["array" if isinstance(value, h.ArrT) else "list", cell(value.cell)]
+        if isinstance(value, h.TupT):
+            return ["tuple", [kind(item) for item in value.items], value.nullable]
+        if isinstance(value, h.OptT):
+            return ["optional", kind(value.base)]
+        if isinstance(value, h.StrT):
+            return ["string", value.nullable]
+        if isinstance(value, h.DictT):
+            return ["dict", cell(value.kcell), cell(value.vcell), value.nullable]
+        if isinstance(value, h.SetT):
+            return ["set", cell(value.cell), value.nullable]
+        if isinstance(value, h.NdT):
+            return ["ndarray", value.dtype, value.ndim, value.writable]
+        if isinstance(value, h.RngT):
+            return ["random"]
+        raise Unsupported("unsupported AOT seed type")
+    classes = []
+    for cls, names in program.class_fields.items():
+        classes.append([refs.ref(cls), sorted(names),
+                        [refs.ref(base) for base in cls.__mro__ if base is not object]])
+    families = [[refs.ref(root), [refs.ref(cls) for cls in members],
+                 [[name, kind(value)] for name, value in program.fields[root].items()]]
+                for root, members in program.members.items()]
+    functions = []
+    for slot, info in program.functions.items():
+        functions.append(dict(ref=refs.ref(info.fn), owner=refs.ref(info.owner) if info.owner else None,
+                              key=slot[1], sink=info.sink, fingerprint=_fingerprint(info.fn),
+                              vars=[[name, kind(value)] for name, value in info.vars.items()], ret=kind(info.ret)))
+    globals_ = []
+    for namespace, name, value in program.global_objects:
+        if namespace is program.__dict__.get("str_constants"):
+            location = ["strings"]
+        else:
+            owner = next((info.fn for info in program.functions.values() if info.fn.__globals__ is namespace), None)
+            if owner is not None:
+                location = ["function", refs.ref(owner)]
+            else:
+                module = next((item for item in program.entry_fn.__globals__.values()
+                               if type(item) is ModuleType and vars(item) is namespace), None)
+                if module is None:
+                    raise Unsupported("an AOT seed cannot rebind this global namespace")
+                location = ["module", refs.ref(module)]
+        globals_.append([location, name, kind(value)])
+    return dict(version=VERSION, classes=classes, families=families, functions=functions,
+                globals=globals_, cells=cells)
+
+
+def restore(entry, seed):
+    """Construct inference state, validating live definitions before using its types."""
+    from . import heap as h
+
+    try:
+        if type(seed) is not dict or seed["version"] != VERSION:
+            raise Unsupported("unknown AOT seed version")
+        refs, program = Bindings(entry), h._Program(entry)
+        cells = [h._Cell() for _ in seed["cells"]]
+        def cls(path):
+            value = refs.resolve(path)
+            if type(value) is not type:
+                raise Unsupported("an AOT class binding changed")
+            return value
+        def kind(value):
+            if type(value) is str:
+                if value not in (h.INT,h.FLOAT,h.BOOL,h.NONE,h.MIXED,h.BOTTOM,*h._NP_BASE):
+                    raise Unsupported("invalid AOT scalar type")
+                return value
+            tag, *parts = value
+            if tag == "object": return h.ObjT(cls(parts[0]), parts[1], [cls(p) for p in parts[2]])
+            if tag == "list": return h.ListT(cells[parts[0]])
+            if tag == "array": return h.ArrT(cells[parts[0]])
+            if tag == "tuple": return h.TupT([kind(p) for p in parts[0]], parts[1])
+            if tag == "optional": return h.OptT(kind(parts[0]))
+            if tag == "string": return h.StrT(parts[0])
+            if tag == "dict": return h.DictT(cells[parts[0]], cells[parts[1]], parts[2])
+            if tag == "set": return h.SetT(cells[parts[0]], parts[1])
+            if tag == "ndarray": return h.NdT(*parts)
+            if tag == "random": return h.RngT()
+            raise Unsupported("invalid AOT type")
+        for path, names, mro in seed["classes"]:
+            klass = cls(path)
+            if tuple(cls(p) for p in mro) != tuple(base for base in klass.__mro__ if base is not object):
+                raise Unsupported("an AOT class inheritance graph changed")
+            # register must run normally: never bypass constructor/object checks.
+            program.register(klass)
+            if sorted(program.class_fields[klass]) != names:
+                raise Unsupported("an AOT constructor layout changed")
+            program.guard("attr", klass, "__mro__", klass.__mro__)
+        program.fields, program.members, program.alias = {}, {}, {}
+        for path, members, fields in seed["families"]:
+            root = cls(path)
+            program.members[root] = [cls(p) for p in members]
+            program.fields[root] = {name: kind(value) for name, value in fields}
+            for member in program.members[root]:
+                own = h._root(member)
+                if own is not root:
+                    program.alias[own] = root
+        all_members = [member for members in program.members.values() for member in members]
+        if len(all_members) != len(set(all_members)) or set(all_members) != set(program.class_fields):
+            raise Unsupported("incomplete or overlapping AOT class families")
+        for target, (value, mutated) in zip(cells, seed["cells"]):
+            target.elem, target.mutated = kind(value), mutated
+        def key(value):
+            return tuple(key(p) for p in value) if isinstance(value, list) else value
+        for row in seed["functions"]:
+            fn = refs.resolve(row["ref"])
+            if type(fn) is not FunctionType or _fingerprint(fn) != row["fingerprint"]:
+                raise Unsupported("an AOT function or its defaults changed")
+            info = program.function(fn, cls(row["owner"]) if row["owner"] else None,
+                                    key(row["key"]), row["sink"])
+            info.vars = {name: kind(value) for name, value in row["vars"]}
+            info.ret = kind(row["ret"])
+        for location, name, value in seed["globals"]:
+            if location[0] == "strings":
+                namespace = program.__dict__.setdefault("str_constants", {})
+                namespace[name] = name
+            elif location[0] == "function":
+                namespace = refs.resolve(location[1]).__globals__
+            elif location[0] == "module":
+                namespace = vars(refs.resolve(location[1]))
+            else:
+                raise Unsupported("invalid AOT global binding")
+            index_key = ("str", name) if location[0] == "strings" else (id(namespace), name)
+            program.global_index[index_key] = len(program.global_objects)
+            program.global_objects.append((namespace, name, kind(value)))
+            program.guard("item", namespace, name, namespace.get(name))
+        program.seed_identity = identity(seed)
+        return program
+    except (KeyError, IndexError, TypeError, ValueError, AttributeError) as exc:
+        raise Unsupported("invalid or incompatible AOT inference seed") from exc
