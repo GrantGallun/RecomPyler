@@ -84,6 +84,21 @@ selection. `contract_native_calls`, `guard_misses`, `representation_rejections`,
 meaning: only completed native execution increments JIT/AOT counters. Direct
 `attempt` calls perform the same entry guards.
 
+Ordinary positional calls without keyword-only parameters bind directly from the
+captured parameter order and current defaults. Keyword calls and keyword-only
+functions use the general binder. Both paths retain the same policy guards:
+
+| Wrapper guard | Checked | Unchecked-int64 |
+| --- | --- | --- |
+| Exact Python `int` type | Required | Required |
+| Tight interval | Required; miss replays Python | Documentary |
+| Separate int64 representation comparison | Implied by the validated tight interval | Required |
+| Separate 1024-trip loop cap | Implied by the guarded stop interval or validated literal | Required |
+
+The native scalar loader's representation check and all other native checks
+remain in place. Checked huge integers, negative or out-of-contract loop stops,
+and changed defaults still follow the original Python call when guards miss.
+
 ## Explicit saved native artifacts
 
 ```python

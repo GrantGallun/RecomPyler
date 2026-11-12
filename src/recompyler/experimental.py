@@ -359,6 +359,12 @@ class NumericRegion(heap.Region):
     def __init__(self, fn, policy, ahead_of_time=None):
         super().__init__(fn, ahead_of_time)
         self._policy = policy
+        code = policy.code
+        self._parameter_names = code.co_varnames[:code.co_argcount+code.co_kwonlyargcount]
+        positions = {name: index for index, name in enumerate(self._parameter_names)}
+        self._contract_guards = tuple((positions[name], name, interval) for name, interval in policy.contract._items)
+        self._loop_guards = tuple((positions[name] if name is not None else None, literal)
+                                  for name, literal in policy.loop_stops)
         self.contract_native_calls = self.guard_misses = self.representation_rejections = 0
         self.loop_limit_rejections = self.native_failures = 0
 
@@ -412,42 +418,60 @@ class NumericRegion(heap.Region):
         raise NumericContractError(reason)
 
     def attempt(self, args, kwargs=None):
-        if (self.original.__code__ is not self.policy.code
+        policy = self._policy
+        if (self.original.__code__ is not policy.code
                 or "__signature__" in vars(self.original) or "__wrapped__" in vars(self.original)):
             return self._reject("experimental function code/binding metadata changed")
-        # Re-read defaults each call, including in-place __kwdefaults__ edits.
-        try:
-            bound = _binding_signature(self.original).bind(*args, **(kwargs or {}))
-        except TypeError:
-            return self._reject("arguments do not bind")
-        provided = frozenset(bound.arguments)
-        bound.apply_defaults()
-        values = bound.arguments
-        for name in values.keys() - provided:
-            if values[name] is _PRESENT:
-                values[name] = inspect.Parameter.empty
-        for name, interval in self.contract.items():
-            value = values[name]
-            if type(value) is not int or not heap.INT_MIN <= value <= heap.INT_MAX:
+        code = policy.code
+        if (type(args) is tuple and not code.co_kwonlyargcount
+                and (kwargs is None or (type(kwargs) is dict and not kwargs))):
+            # Fixed positional binding needs only arity and the current trailing
+            # defaults. Tuple base operations bypass possible default-subclass hooks.
+            defaults = self.original.__defaults__
+            default_count = 0 if defaults is None else tuple.__len__(defaults)
+            missing = code.co_argcount - tuple.__len__(args)
+            if missing < 0 or missing > default_count:
+                return self._reject("arguments do not bind")
+            passed = args if not missing else args + tuple.__getitem__(defaults, slice(default_count-missing, default_count))
+        else:
+            # Keep general binding, including live keyword-only defaults, separate.
+            try:
+                bound = _binding_signature(self.original).bind(*args, **(kwargs or {}))
+            except TypeError:
+                return self._reject("arguments do not bind")
+            provided = frozenset(bound.arguments)
+            bound.apply_defaults()
+            values = bound.arguments
+            for name in values.keys() - provided:
+                if values[name] is _PRESENT:
+                    values[name] = inspect.Parameter.empty
+            passed = tuple(values[name] for name in self._parameter_names)
+        mode = policy.mode
+        for position, name, interval in self._contract_guards:
+            value = passed[position]
+            if mode == "checked":
+                # The validated tight interval already lies within signed int64.
+                if type(value) is not int or not interval[0] <= value <= interval[1]:
+                    return self._reject(f"{name} is outside the checked exact-int interval")
+            elif type(value) is not int or not heap.INT_MIN <= value <= heap.INT_MAX:
                 return self._reject(f"{name} must be an exact Python int representable in signed int64")
-            if self.mode == "checked" and not interval[0] <= value <= interval[1]:
-                return self._reject(f"{name} is outside the checked interval")
-        for name, literal in self.policy.loop_stops:
-            value = values[name] if name is not None else literal
-            if max(0, value) > _MAX_TRIPS:
-                return self._reject(f"loop exceeds the {_MAX_TRIPS}-trip operational limit", "loop")
-        code = self.policy.code
-        passed = tuple(values[name] for name in code.co_varnames[:code.co_argcount+code.co_kwonlyargcount])
+        if mode == "unchecked-int64":
+            # Checked stop intervals/literals already imply this cap. Unchecked
+            # tight bounds are documentary and need the independent runtime guard.
+            for position, literal in self._loop_guards:
+                value = passed[position] if position is not None else literal
+                if max(0, value) > _MAX_TRIPS:
+                    return self._reject(f"loop exceeds the {_MAX_TRIPS}-trip operational limit", "loop")
         try:
             ok, value = super().attempt(passed, _bound_entry=True)
         except Exception as exc:
-            if self.mode == "unchecked-int64":
+            if mode == "unchecked-int64":
                 self.native_failures += 1
                 raise NumericContractError("unchecked native execution is unavailable") from exc
             raise
         if ok:
             self.contract_native_calls += 1
-        elif self.mode == "unchecked-int64":
+        elif mode == "unchecked-int64":
             self.native_failures += 1
             raise NumericContractError("unchecked native execution is unavailable: " + (self.problem or "guard/status failure"))
         return ok, value

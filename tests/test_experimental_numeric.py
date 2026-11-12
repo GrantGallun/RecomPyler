@@ -50,6 +50,14 @@ def proved_source(x):
     return x * 1
 
 
+def positional_defaults(x, y=2, z=3):
+    return x * y + z
+
+
+def positional_only(x, /, y=2):
+    return x + y
+
+
 def fibonacci(n):
     a, b = 0, 1
     for i in range(n):
@@ -619,6 +627,106 @@ print(json.dumps({"aot":region.aot_calls,"rejected":region.representation_reject
             result = subprocess.run([sys.executable, "-c", child, str(manifest)], env=environment,
                                     text=True, capture_output=True, check=True)
             self.assertEqual(json.loads(result.stdout), {"aot": 1, "rejected": 1, "numba": False})
+
+
+class FastBindingTests(NumericTestCase):
+    def test_positional_guard_misses_and_arity_checks_do_not_construct_signatures(self):
+        from unittest.mock import patch
+        contract = self.contract(x=(-2, 2), y=(-2, 2), z=(-2, 2))
+        for mode in ("checked", "unchecked-int64"):
+            region = self.api.lift_numeric(mul_add, mode=mode, contract=contract)
+            cases = (((), None), ((1, 2, 3, 4), {}), ((True, 1, 1), None), ((2**80, 1, 1), {}))
+            with self.subTest(mode=mode), patch.object(self.api.inspect, "Signature", wraps=inspect.Signature) as construction:
+                for args, kwargs in cases:
+                    if mode == "checked":
+                        self.assertEqual(region.attempt(args, kwargs), (False, None))
+                    else:
+                        with self.assertRaises(self.api.NumericContractError):
+                            region.attempt(args, kwargs)
+                construction.assert_not_called()
+            self.assertEqual(region.contract_native_calls, 0)
+            self.assertEqual(region.fallback_calls, 0)
+
+    def test_actual_native_positional_calls_do_not_construct_signatures(self):
+        from unittest.mock import patch
+        contract = self.contract(x=(-20, 20), y=(-20, 20), z=(-20, 20))
+        for mode in ("checked", "unchecked-int64"):
+            region = self.api.lift_numeric(mul_add, mode=mode, contract=contract)
+            self.assertEqual(region(3, -4, 5), -7)
+            with self.subTest(mode=mode), patch.object(self.api.inspect, "Signature", wraps=inspect.Signature) as construction:
+                self.assertEqual(region(4, 2, 1), 9)
+                self.assertEqual(region.attempt((1, 2, 3), {}), (True, 5))
+                construction.assert_not_called()
+            self.assertEqual(region.contract_native_calls, 3)
+            self.assertEqual(region.jit_calls, 3)
+            self.assertEqual(region.fallback_calls, 0)
+
+    def test_positional_binding_reads_live_and_oversized_defaults_without_subclass_hooks(self):
+        from unittest.mock import patch
+        class HookedDefaults(tuple):
+            def __len__(self):
+                raise AssertionError("default tuple length hook ran")
+            def __getitem__(self, index):
+                raise AssertionError("default tuple indexing hook ran")
+            def __iter__(self):
+                raise AssertionError("default tuple iteration hook ran")
+            def __bool__(self):
+                raise AssertionError("default tuple truth hook ran")
+        contract = self.contract(x=(-100, 100), y=(-100, 100), z=(-100, 100))
+        original = positional_defaults.__defaults__
+        try:
+            for mode in ("checked", "unchecked-int64"):
+                positional_defaults.__defaults__ = (2, 3)
+                region = self.api.lift_numeric(positional_defaults, mode=mode, contract=contract)
+                self.assertEqual(region(4), 11)
+                positional_defaults.__defaults__ = HookedDefaults((100, 6, 7, 8))
+                with self.subTest(mode=mode), patch.object(self.api.inspect, "Signature", wraps=inspect.Signature) as construction:
+                    self.assertEqual(region(), 50)
+                    self.assertEqual(region(1), 15)
+                    self.assertEqual(region(1, 2), 10)
+                    construction.assert_not_called()
+                self.assertEqual(region.contract_native_calls, 4)
+        finally:
+            positional_defaults.__defaults__ = original
+
+    def test_positional_only_calls_bind_natively_and_keep_python_keyword_errors(self):
+        from unittest.mock import patch
+        checked = self.api.lift_numeric(positional_only, mode="checked", contract=self.contract(x=(-10, 10), y=(-10, 10)))
+        self.assertEqual(checked(3), 5)
+        with patch.object(self.api.inspect, "Signature", wraps=inspect.Signature) as construction:
+            self.assertEqual(checked(3, 4), 7)
+            construction.assert_not_called()
+        with self.assertRaises(TypeError):
+            checked(x=3)
+        self.assertEqual(checked.contract_native_calls, 2)
+        self.assertEqual(checked.fallback_calls, 1)
+
+    def test_keyword_keyword_only_and_other_attempt_containers_keep_signature_binding(self):
+        from unittest.mock import patch
+        checked = self.api.lift_numeric(mul_add, mode="checked", contract=self.contract(x=(-10, 10), y=(-10, 10), z=(-10, 10)))
+        self.assertEqual(checked(1, 2, 3), 5)
+        with patch.object(self.api, "_binding_signature", wraps=self.api._binding_signature) as binding_calls:
+            self.assertEqual(checked(x=1, y=2, z=3), 5)
+            self.assertEqual(checked.attempt([1, 2, 3]), (True, 5))
+            self.assertEqual(binding_calls.call_count, 2)
+        keyword_only = self.api.lift_numeric(binding, mode="checked", contract=self.contract(x=(-10, 10), y=(-10, 10), z=(-10, 10)))
+        self.assertEqual(keyword_only(2), 7)
+        with patch.object(self.api, "_binding_signature", wraps=self.api._binding_signature) as binding_calls:
+            self.assertEqual(keyword_only(2, z=5), 9)
+            self.assertEqual(binding_calls.call_count, 1)
+
+    def test_checked_loop_misses_replay_and_unchecked_operational_cap_stays(self):
+        contract = self.contract(n=(0, 80))
+        checked = self.api.lift_numeric(fibonacci, mode="checked", contract=contract)
+        unchecked = self.api.lift_numeric(fibonacci, mode="unchecked-int64", contract=contract)
+        for n in (-1, 1025):
+            self.assertEqual(checked(n), fibonacci(n))
+        self.assertEqual(checked.guard_misses, 2)
+        self.assertEqual(checked.contract_native_calls, 0)
+        self.assertEqual(unchecked(-1), 0)
+        with self.assertRaises(self.api.NumericContractError):
+            unchecked(1025)
+        self.assertEqual(unchecked.loop_limit_rejections, 1)
 
 
 if __name__ == "__main__":
