@@ -887,8 +887,12 @@ class _Program:
             merged = _merge_cycles(self)
         except Unsupported:
             merged = None
+        compact = any(info.recursive for info in self.order)
+        bodies = (_borrow_heap_context(self, merged or []) if compact else
+                  [info.source for info in self.order] + (merged or []))
         helpers = "".join(source for _, source in sorted(self.__dict__.get("helpers", {}).items()))
-        self.source = _RUNTIME + self.extra_runtime() + helpers + "\n\n".join([info.source for info in self.order] + (merged or [])) + "\n"
+        self.source = (_RUNTIME + (_BORROWED_HEAP if compact else "") + self.extra_runtime() + helpers
+                       + "\n\n".join(bodies) + "\n")
         self.digest = _source_digest(self.source + ("\n# inference seed: " + self.seed_identity
                                                     if hasattr(self, "seed_identity") else ""))
         built = (ahead_of_time or {}).get(self.digest)
@@ -1649,6 +1653,74 @@ def _merge_cycles(program):
     for info, source in wrappers.items():
         info.source = source
     return out
+
+
+def _borrow_heap_context(program, merged):
+    """Compact generated calls, keeping the four-array public entry unchanged.
+
+    The caller owns all storage throughout the synchronous native attempt. Local
+    carray views borrow those addresses and keep ordinary signed-index semantics.
+    In particular, F and I can alias: neither pointer has a noalias contract.
+    Growth is still a status exit followed by a new Python-side attempt.
+    """
+    sources = [info.source for info in program.order] + merged
+    trees = [ast.parse(source).body[0] for source in sources]
+    names = {tree.name: tree.name + "_borrowed" for tree in trees}
+    context = ["_heap_F", "_heap_I", "_heap_top", "_heap_st", "_heap_len"]
+
+    class Calls(ast.NodeTransformer):
+        def visit_Call(self, node):
+            self.generic_visit(node)
+            if isinstance(node.func, ast.Name) and node.func.id in names:
+                node.func.id = names[node.func.id]
+                node.args[:4] = [ast.Name(id=name, ctx=ast.Load()) for name in context]
+            return node
+
+    views = ast.parse("F = carray(_heap_F, _heap_len)\n"
+                      "I = carray(_heap_I, _heap_len)\n"
+                      "top = carray(_heap_top, 4)\n"
+                      "st = carray(_heap_st, 1)\n").body
+    out = []
+    for source, tree in zip(sources, trees):
+        tree = Calls().visit(tree)
+        tree.name = names[tree.name]
+        tree.args.args[:4] = [ast.arg(arg=name) for name in context]
+        tree.body[:0] = copy.deepcopy(views)
+        # Keep decorator spelling: _plain and the disk-cache adapter deliberately
+        # rewrite these exact decorator strings before compiling the source.
+        decorator = source.split("\ndef ", 1)[0]
+        tree.decorator_list = []
+        out.append(decorator + "\n" + ast.unparse(ast.fix_missing_locations(tree)) + "\n")
+    for info, source in zip(program.order, out):
+        info.source = source
+    params = _params(program.entry)
+    out.append(f'''{_DECORATOR}
+def {program.entry.name}(F, I, top, st{''.join(', ' + name for name in params)}):
+    if (F.ndim != 1 or I.ndim != 1 or top.ndim != 1 or st.ndim != 1
+            or len(F) != len(I) or len(top) != 4 or len(st) != 1
+            or F.strides[0] != 8 or I.strides[0] != 8
+            or top.strides[0] != 8 or st.strides[0] != 1):
+        raise ValueError("invalid heap context")
+    return {names[program.entry.name]}(_heap_data(F), _heap_data(I), _heap_data(top), _heap_data(st), len(F){''.join(', ' + name for name in params)})
+''')
+    return out
+
+
+# The intrinsic's implementation is part of generated source/cache identity.
+# It is executed only on compilation, after the Numba-free AOT digest lookup.
+_BORROWED_HEAP = '''
+from numba import carray, types as _heap_types
+from numba.extending import intrinsic as _heap_intrinsic
+
+@_heap_intrinsic
+def _heap_data(typingctx, array):
+    signature = _heap_types.CPointer(array.dtype)(array)
+    def codegen(context, builder, sig, args):
+        view = context.make_array(sig.args[0])(context, builder, value=args[0])
+        return view.data
+    return signature, codegen
+
+'''
 
 
 _MACHINE = {"i": "np.int64", "f": "np.float64", "b": "np.bool_"}
