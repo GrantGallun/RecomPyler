@@ -485,11 +485,15 @@ class _Function:
 class _Program:
     """A region compiled for one set of argument types."""
 
-    def __init__(self, entry):
+    def __init__(self, entry, numeric_policy=None):
         self.entry_fn = entry
+        # Explicit experimental policies are immutable and local to this program.
+        # Ordinary regions never select one from a machine/type signature.
+        self.numeric_policy = numeric_policy
         self.functions, self.order, self.changed = {}, [], False
         # Int-or-float as plain floats (floats_unseen), and whether any arithmetic is.
         self.fast_mixed = self.saw_mixed = False
+        self.mixed_kind_used = False
         self.zero_vars, self.zero_returns = {}, {}
         self.zero_collect = self.zero_optimized = False
         # Class -> {attribute: type}, in slot order; and the attributes code assigns
@@ -874,6 +878,7 @@ class _Program:
         from source digest to an exported function of a built module), code that
         hashes to a built entry is used from the module and Numba is not loaded."""
         self.fast_mixed = self.saw_mixed = False
+        self.mixed_kind_used = False
         self.zero_vars, self.zero_returns = {}, {}
         self.zero_collect = self.zero_optimized = False
         self.settle()
@@ -893,6 +898,8 @@ class _Program:
         helpers = "".join(source for _, source in sorted(self.__dict__.get("helpers", {}).items()))
         self.source = (_RUNTIME + (_BORROWED_HEAP if compact else "") + self.extra_runtime() + helpers
                        + "\n\n".join(bodies) + "\n")
+        if self.numeric_policy is not None:
+            self.source = self.numeric_policy.source + self.source
         self.digest = _source_digest(self.source + ("\n# inference seed: " + self.seed_identity
                                                     if hasattr(self, "seed_identity") else ""))
         built = (ahead_of_time or {}).get(self.digest)
@@ -1013,6 +1020,10 @@ class _Program:
         the region nothing does either: // % and bitwise operators need ints, every
         compiled math function takes one argument and keeps or ignores the sign of a
         zero, and dividing by either zero raises."""
+        # An integer-tagged mixed value may index a list, while an equal float
+        # must raise. Its kind is observable inside the region itself.
+        if self.mixed_kind_used:
+            return False
         done, written = set(), self.written_set()
 
         def plain(kind, seen):
@@ -3829,6 +3840,10 @@ class _Gen(_ContainerGen):
             sign, helper = _ARITHMETIC[op]
             zero = () in self.zero_facts(lk, lc) and () in self.zero_facts(rk, rc)
             if whole:
+                if lk == rk == INT and self.program.numeric_policy is not None:
+                    value = self.program.numeric_policy.lower(self, op, lc[0], rc[0], node)
+                    if value is not None:
+                        return self.remember_zero(INT, [value], {()} if zero else set())
                 value = self.temp(f"{helper}(st, {self.as_int(lk, lc)}, {self.as_int(rk, rc)})")
                 self.check()
                 return self.remember_zero(INT, [value], {()} if zero else set())
@@ -4054,6 +4069,13 @@ class _Gen(_ContainerGen):
             # cannot settle until it is.
             self.program.changed = True
             return "0"
+        if pk == MIXED:
+            self.program.mixed_kind_used = True
+            # Mixing integers with floats already requires exact integer payloads.
+            # Retain the kind and representation checks before conversion even
+            # when the indexed value is the only thing that reaches Python.
+            self.fail(f"not {pc[1]} or not (-{EXACT}.0 <= {pc[0]} <= {EXACT}.0)")
+            pk, pc = INT, [self.temp(f"np.int64({pc[0]})")]
         if pk not in (INT, BOOL):
             self.unsupported(f"a list index that is {_describe(pk)}", node)
         size = self.temp(f"I[{self.physical_index(bc[0], True)}]")
@@ -4461,8 +4483,6 @@ class _Gen(_ContainerGen):
 
     def call_expr(self, node):
         func = node.func
-        if node.keywords and not (isinstance(func, ast.Attribute) or isinstance(func, ast.Name)):
-            self.unsupported("a keyword argument", node)
         if isinstance(func, ast.Attribute):
             if self.is_super(func.value):
                 return self.super_call(func.attr, node)
@@ -4503,10 +4523,19 @@ class _Gen(_ContainerGen):
             if not isinstance(base[0], ObjT):
                 self.unsupported(f"method '{func.attr}' of {_describe(base[0])}", node)
             receiver = self.temp(self.handle(base[0], base[1], node))
+            fields = self.program.fields[self.program.family(base[0].cls)]
+            if func.attr in fields:
+                # A stored callable is an attribute value, rather than a method
+                # of its holder. Read it once before evaluating call arguments.
+                self.attr_check(base[0], receiver, func.attr)
+                offset = self.program.layout(base[0].cls)[0][func.attr]
+                kind = fields[func.attr]
+                codes = [self.temp(code) for code in self.slot(kind, f"{receiver} + {offset}", nonnegative=True)]
+                return self.object_call((kind, codes), node)
             args = self.call_args(node.args)
             return self.method_call(base[0], receiver, func.attr, args, node, self.call_keywords(node))
         if not isinstance(func, ast.Name) or func.id in self.info.locals:
-            self.unsupported("a call of something that is not a named function, class or method", node)
+            return self.object_call(self.expr(func), node)
         name = func.id
         if name in self.cells() and isinstance(self.cell_view(name).get(name), (type, FunctionType)):
             # A function or class held by a closure cell.
@@ -4541,6 +4570,20 @@ class _Gen(_ContainerGen):
             self.program.guard("builtin", self.namespace, name, self.builtins, getattr(builtins, name))
             return self.builtin(name, node)
         self.unsupported(f"a call of '{name}'", node)
+
+    def object_call(self, base, node):
+        if base[0] == BOTTOM:
+            raise _Pending
+        if base[0] == NONE:
+            self.fail("True")
+            return BOTTOM, ["0"]
+        if not isinstance(base[0], ObjT):
+            self.unsupported("a call of something that is not a named function, class or callable object", node)
+        # Call syntax looks up __call__ on the class, ignoring an instance
+        # field of that name. Freeze the receiver before argument effects.
+        receiver = self.temp(self.handle(base[0], base[1], node))
+        args = self.call_args(node.args)
+        return self.method_call(base[0], receiver, "__call__", args, node, self.call_keywords(node))
 
     def class_named(self, node):
         """The class a bare name refers to, or None."""
@@ -5419,6 +5462,14 @@ class _Gen(_ContainerGen):
             return
         if not isinstance(node.value, ast.Call):
             self.unsupported("an expression statement", node)
+        func = node.value.func
+        if (isinstance(func, ast.Name) and func.id == "print" and "print" not in self.info.locals
+                and "print" not in self.namespace and self.builtins.get("print") is builtins.print):
+            # Observable output cannot run speculatively. Exit before even its
+            # arguments: rollback and Python replay perform every effect once.
+            # Local/global callables named print still follow ordinary dispatch.
+            self.fail("True")
+            return
         self.expr(node.value)
 
     def do_Return(self, node):
@@ -6711,7 +6762,10 @@ def _signature(program, kinds):
     """Text that is equal for calls whose arguments have the same types throughout."""
     classes = sorted((cls.__module__, cls.__qualname__, [(name, _describe(kind)) for name, kind in fields.items()])
                      for cls, fields in program.fields.items())
-    return repr(([_describe(kind) for kind in kinds], classes))
+    signature = repr(([_describe(kind) for kind in kinds], classes))
+    if program.numeric_policy is not None:
+        signature += ":numeric:" + program.numeric_policy.identity
+    return signature
 
 
 class Region:
@@ -6744,7 +6798,7 @@ class Region:
     def program_for(self, args):
         """The program compiled for these argument types, or None."""
         try:
-            candidate = _Program(self.original)
+            candidate = self._make_program()
             seen = {}
             kinds = [_seed(candidate, value, seen) for value in args]
         except Unsupported as exc:
@@ -6787,6 +6841,10 @@ class Region:
             candidate = None
         self.programs[key] = candidate
         return candidate
+
+    def _make_program(self):
+        """A fresh strict program; explicit experimental wrappers override this."""
+        return _Program(self.original)
 
     def load(self, program, args):
         entry = program.entry
@@ -6844,23 +6902,24 @@ class Region:
                     loader.blocks.append((handle + 2, points))
         return slots
 
-    def attempt(self, args, kwargs=None):
+    def attempt(self, args, kwargs=None, *, _bound_entry=False):
         """(True, result) from compiled code, or (False, None)."""
 
         import numpy as np
 
         code = self.original.__code__
-        if kwargs or code.co_kwonlyargcount or code.co_flags & _VARARGS:
-            args = _bind_entry(self.original, args, kwargs or {})
-            if args is None:
-                return False, None
-        else:
-            entry_params = code.co_argcount
-            defaults = self.original.__defaults__ or ()
-            if not 0 <= entry_params - len(args) <= len(defaults):
-                return False, None
-            if len(args) < entry_params:
-                args = args + defaults[len(defaults) - (entry_params - len(args)):]
+        if not _bound_entry:
+            if kwargs or code.co_kwonlyargcount or code.co_flags & _VARARGS:
+                args = _bind_entry(self.original, args, kwargs or {})
+                if args is None:
+                    return False, None
+            else:
+                entry_params = code.co_argcount
+                defaults = self.original.__defaults__ or ()
+                if not 0 <= entry_params - len(args) <= len(defaults):
+                    return False, None
+                if len(args) < entry_params:
+                    args = args + defaults[len(defaults) - (entry_params - len(args)):]
         generator = self.original.__code__.co_flags & _GENERATOR_FLAGS
         if generator:
             # A generator compiles as a function that appends what it yields to a
@@ -7071,11 +7130,13 @@ def build_regions(entries, folder):
     compiled with exactly one signature is exported, keyed by its source digest.
     Returns the plan section, or None if nothing was built.
     """
-    from ._pycc import CC
-
     planned, exports = [], []
     export_numbers = itertools.count()
     for (name, line), fn, region in entries:
+        if getattr(region, "experimental_numeric", False):
+            # Experimental policy manifests have their own explicit builder/loader.
+            # Type-only strict inference seeds cannot encode range/wrap contracts.
+            continue
         digests, seeds, legacy = {}, {}, {}
         function_exports, complete_strict_coverage = set(), True
         for program in region.programs.values():
@@ -7149,6 +7210,7 @@ def build_regions(entries, folder):
                             "not all verified signatures have guarded strict seeds"})
     if not planned:
         return None
+    from ._pycc import CC
     identity = hashlib.sha256(repr([sorted(item["exports"].items()) for item in planned]).encode()
                               + repr([str(signature) for _, signature, _ in exports]).encode()).hexdigest()[:24]
     module = f"rcaotr_{identity}"
