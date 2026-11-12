@@ -39,7 +39,8 @@ def _fingerprint(fn):
     if code.co_freevars and code.co_freevars != ("__class__",):
         raise Unsupported("an AOT seed cannot bind a closure")
     parts = (code.co_code.hex(), _literal(code.co_consts), code.co_names,
-             code.co_varnames, code.co_freevars, code.co_flags, code.co_argcount,
+             code.co_varnames, code.co_freevars, code.co_cellvars,
+             getattr(code, "co_exceptiontable", b"").hex(), code.co_flags, code.co_argcount,
              code.co_posonlyargcount, code.co_kwonlyargcount,
              _literal(fn.__defaults__),
              sorted((key, _literal(value)) for key, value in (fn.__kwdefaults__ or {}).items()))

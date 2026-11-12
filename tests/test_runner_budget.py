@@ -76,5 +76,7 @@ print(json.dumps({"numba": "numba" in sys.modules, "row": report["functions"][0]
     result = json.loads(output[1])
     assert result["numba"] is expects_numba, result
     assert result["row"]["compiled_calls"] == compiled, result
+    assert result["row"]["aot_calls"] == (2 if mode == "valid" else 0), result
+    assert result["row"]["jit_calls"] == (2 if mode in ("force", "jit_plan") else 0), result
     assert result["row"]["fallback_calls"] == 2 - compiled, result
     assert result["row"]["ahead_of_time"] is (mode == "valid"), result

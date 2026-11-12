@@ -224,7 +224,9 @@ def run_script(script, script_args, plan, force=False):
     report = []
     for name, state in used:
         lifted = state["lifted"]
+        aot_calls, jit_calls = _execution_counts(state)
         report.append({"function": name, "compiled_calls": lifted.compiled_calls if lifted else 0,
+                       "aot_calls": aot_calls, "jit_calls": jit_calls,
                        "fallback_calls": (lifted.fallback_calls if lifted else 0) + state["python_calls"],
                        "lifted": lifted is not None,
                        "ahead_of_time": _executed_ahead_of_time(state),
@@ -235,14 +237,26 @@ def run_script(script, script_args, plan, force=False):
             "exit_code": exit_code}
 
 
+def _execution_counts(state):
+    """Successful executions by their actual mode; unused programs count nothing."""
+    lifted = state["lifted"]
+    if lifted is None:
+        return 0, 0
+    if state["region"]:
+        return lifted.aot_calls, lifted.jit_calls
+    # Ordinary AotLifted has only native exports; ordinary Lifted only uses JIT.
+    return (lifted.compiled_calls, 0) if state["aot_loaded"] else (0, lifted.compiled_calls)
+
+
 def _executed_ahead_of_time(state):
     """Whether compiled calls ran with an exclusively AOT-prepared implementation.
 
     Export availability alone says nothing about a region's digest matches. With
-    no per-signature execution counters, conservatively require every prepared
-    region program to be a valid AOT program, as well as a compiled call. False
+    this conservative compatibility flag, require every prepared region program
+    to be a valid AOT program, as well as a compiled call. False
     can therefore mean mixed/unknown preparation, not necessarily JIT execution.
-    ``aot_loaded`` separately records that usable AOT exports were loaded.
+    ``aot_loaded`` records loaded exports; ``aot_calls``/``jit_calls`` give exact
+    successful execution counts, independent of unused prepared signatures.
     """
     lifted = state["lifted"]
     if lifted is None or not lifted.compiled_calls:

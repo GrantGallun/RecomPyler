@@ -33,6 +33,7 @@ def test_region_aot_report_checks_actual_programs(tmp_path, monkeypatch, program
             assert built == {"saved-digest": exports.kernel}
             self.original = original
             self.compiled_calls = self.fallback_calls = 0
+            self.aot_calls = self.jit_calls = 0
             self.programs = {str(index): None if mode is None else SimpleNamespace(
                 ahead_of_time=mode, broken=False) for index, mode in enumerate(program_modes)}
 
@@ -40,6 +41,10 @@ def test_region_aot_report_checks_actual_programs(tmp_path, monkeypatch, program
             if fallback:
                 self.fallback_calls += 1
             else:
+                if program_modes[self.compiled_calls % len(program_modes)] is False:
+                    self.jit_calls += 1
+                else:
+                    self.aot_calls += 1
                 self.compiled_calls += 1
             return self.original(*args)
 
@@ -49,6 +54,9 @@ def test_region_aot_report_checks_actual_programs(tmp_path, monkeypatch, program
     assert row["aot_loaded"] is bool(calls)
     assert row["compiled_calls"] == (0 if fallback else calls)
     assert row["fallback_calls"] == (calls if fallback else 0)
+    expected_jit = 0 if fallback else sum(mode is False for mode in program_modes[:calls])
+    assert row["jit_calls"] == expected_jit
+    assert row["aot_calls"] == (0 if fallback else calls - expected_jit)
 
 
 @pytest.mark.parametrize("calls,fallback,expected", [(1, False, True), (1, True, False), (0, False, False)])
@@ -79,3 +87,5 @@ def test_ordinary_aot_report_requires_executed_compiled_call(tmp_path, monkeypat
     row = runner.run_script(script, [], plan)["functions"][0]
     assert row["ahead_of_time"] is expected
     assert row["aot_loaded"] is bool(calls)
+    assert row["aot_calls"] == (calls if not fallback else 0)
+    assert row["jit_calls"] == 0

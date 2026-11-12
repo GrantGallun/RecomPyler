@@ -6427,6 +6427,7 @@ class Region:
         self.seeds = seeds if type(seeds) is dict else {}
         self.programs, self.latest = {}, None
         self.compiled_calls = self.fallback_calls = 0
+        self.aot_calls = self.jit_calls = 0
         self.problem = None
         # (function, source line) of the check that last sent a call back to Python.
         self.gave_up = None
@@ -6660,6 +6661,12 @@ class Region:
 
             for rng, handle in loader.rngs:
                 store(rng, I, handle)
+        # Count the program that actually completed, including generator consumers
+        # and resumed coroutines. Preparation, bailout and retries count nothing.
+        if program.ahead_of_time:
+            self.aot_calls += 1
+        else:
+            self.jit_calls += 1
         return True, (collected if generator else value)
 
     def __call__(self, *args, **kwargs):

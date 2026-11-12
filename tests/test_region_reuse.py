@@ -80,10 +80,11 @@ alias = work.STATE
 first = region(7)
 second = region(9)
 print(json.dumps(dict(compiled=region.compiled_calls, fallback=region.fallback_calls,
+    aot=region.aot_calls, jit=region.jit_calls,
     numba='numba' in sys.modules, value=second.value, child=second.next.value,
     identity=first is second is alias.root, calls=alias.calls, problem=region.problem)))
 ''', native, seed=seed)
-    assert result == dict(compiled=2, fallback=0, numba=False, value=17, child=8,
+    assert result == dict(compiled=2, fallback=0, aot=2, jit=0, numba=False, value=17, child=8,
                           identity=True, calls=2, problem=None)
 
 
@@ -226,6 +227,19 @@ def test_seed_binding_rejection_does_not_run_hooks():
         assert calls == []
     finally:
         del entry.__globals__["_seed_poison_test"]
+
+
+def test_seed_fingerprint_includes_exception_and_cell_metadata():
+    from recompyler._region_seed import _fingerprint
+    def target():
+        return 3
+    code = target.__code__
+    original = _fingerprint(target)
+    if hasattr(code, "co_exceptiontable"):
+        target.__code__ = code.replace(co_exceptiontable=b"\x80")
+        assert _fingerprint(target) != original
+    target.__code__ = code.replace(co_cellvars=("unused",))
+    assert _fingerprint(target) != original
 
 
 def test_nullable_seed_does_not_reuse_different_native_signature(tmp_path):
