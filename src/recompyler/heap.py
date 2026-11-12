@@ -3705,38 +3705,57 @@ class _Gen(_ContainerGen):
             self.fail(f"{codes[0]} < 0")
         return codes[0]
 
-    def slot(self, kind, where):
+    def physical_index(self, where, nonnegative):
+        """Mark a proved object slot, not a Python index or a handle value.
+
+        Callers opt in only after handle() and attr_check(): the loader or a
+        checked allocation supplies a present object with this complete layout.
+        Its handle plus field/flag offset fits the finite (MAX_SLOTS) arena.
+        Cast the final signed expression, never operands: NumPy can then omit
+        negative-index wrapping without changing offset arithmetic or sentinels.
+        """
+        return f"np.uint64({where})" if nonnegative else where
+
+    def slot(self, kind, where, *, nonnegative=False):
         """Codes that read the value of ``kind`` stored at slot expression ``where``."""
+        at = self.physical_index(where, nonnegative)
         if _is_np(kind):
-            base = self.slot(_NP_BASE[kind], where)
-            return base if kind in (NPF, NPI, NPB) else base + [f"(I[{where} + 1] != 0)"]
+            base = self.slot(_NP_BASE[kind], where, nonnegative=nonnegative)
+            flag = self.physical_index(f"{where} + 1", nonnegative)
+            return base if kind in (NPF, NPI, NPB) else base + [f"(I[{flag}] != 0)"]
         if kind == FLOAT:
-            return [f"F[{where}]"]
+            return [f"F[{at}]"]
         if kind == MIXED:
             if self.program.fast_mixed:
-                return [f"F[{where}]", "True"]
-            return [f"F[{where}]", f"(I[{where} + 1] != 0)"]
+                return [f"F[{at}]", "True"]
+            flag = self.physical_index(f"{where} + 1", nonnegative)
+            return [f"F[{at}]", f"(I[{flag}] != 0)"]
         if isinstance(kind, OptT):
-            return self.slot(kind.base, where) + [f"(I[{where} + {_slots(kind.base)}] != 0)"]
+            flag = self.physical_index(f"{where} + {_slots(kind.base)}", nonnegative)
+            return self.slot(kind.base, where, nonnegative=nonnegative) + [f"(I[{flag}] != 0)"]
         if kind == BOOL:
-            return [f"(I[{where}] != 0)"]
+            return [f"(I[{at}] != 0)"]
         if isinstance(kind, TupT):
-            handle, out, at = f"I[{where}]", [], 0
+            handle, out, offset = f"I[{at}]", [], 0
             for item in kind.items:
                 if kind.nullable and isinstance(item, TupT):
                     raise Unsupported("a tuple that may be None holding a tuple")
-                out += self.slot(item, f"{handle} + {at}")
-                at += _slots(item)
+                # A missing tuple has handle -1. Its speculative payload is
+                # ignored by the presence flag, but must keep signed indexing.
+                out += self.slot(item, f"{handle} + {offset}")
+                offset += _slots(item)
             return out + ([f"({handle} >= 0)"] if kind.nullable else [])
         if kind in (NONE, BOTTOM):
             return ["-1"] if kind == NONE else ["0"]
-        return [f"I[{where}]"]
+        return [f"I[{at}]"]
 
-    def store(self, kind, where, codes):
+    def store(self, kind, where, codes, *, nonnegative=False):
+        at = self.physical_index(where, nonnegative)
         if _is_np(kind):
-            self.store(_NP_BASE[kind], where, codes[:1])
+            self.store(_NP_BASE[kind], where, codes[:1], nonnegative=nonnegative)
             if kind in (NPFQ, NPIQ, NPBQ):
-                self.emit(f"I[{where} + 1] = {codes[1]}")
+                flag = self.physical_index(f"{where} + 1", nonnegative)
+                self.emit(f"I[{flag}] = {codes[1]}")
             return
         if isinstance(kind, TupT):
             # A new block for the tuple's items; the slot holds its handle.
@@ -3746,30 +3765,32 @@ class _Gen(_ContainerGen):
                 self.depth += 1
             block = self.temp(f"alloc(I, top, st, {size})")
             self.check()
-            at = position = 0
+            offset = position = 0
             for item in kind.items:
                 width = _width(item)
-                self.store(item, f"{block} + {at}", codes[position:position + width])
-                at += _slots(item)
+                self.store(item, f"{block} + {offset}", codes[position:position + width])
+                offset += _slots(item)
                 position += width
-            self.emit(f"I[{where}] = {block}")
+            self.emit(f"I[{at}] = {block}")
             if kind.nullable:
                 self.depth -= 1
                 self.emit("else:")
-                self.emit(f"    I[{where}] = -1")
+                self.emit(f"    I[{at}] = -1")
         elif kind == FLOAT:
-            self.emit(f"F[{where}] = {codes[0]}")
+            self.emit(f"F[{at}] = {codes[0]}")
         elif isinstance(kind, OptT):
-            self.store(kind.base, where, codes[:-1])
-            self.emit(f"I[{where} + {_slots(kind.base)}] = {codes[-1]}")
+            self.store(kind.base, where, codes[:-1], nonnegative=nonnegative)
+            flag = self.physical_index(f"{where} + {_slots(kind.base)}", nonnegative)
+            self.emit(f"I[{flag}] = {codes[-1]}")
         elif kind == MIXED:
-            self.emit(f"F[{where}] = {codes[0]}")
+            self.emit(f"F[{at}] = {codes[0]}")
             # With int-or-float as plain floats no flag is read again: nothing that
             # holds one is written back (floats_unseen).
             if not self.program.fast_mixed:
-                self.emit(f"I[{where} + 1] = {codes[1]}")
+                flag = self.physical_index(f"{where} + 1", nonnegative)
+                self.emit(f"I[{flag}] = {codes[1]}")
         else:
-            self.emit(f"I[{where}] = {codes[0]}")
+            self.emit(f"I[{at}] = {codes[0]}")
 
     def field(self, kind, node, attr):
         if kind == BOTTOM:
@@ -3789,7 +3810,9 @@ class _Gen(_ContainerGen):
         having = sorted((cls for cls in kind.classes if attr in self.program.class_fields[cls]),
                         key=self.program.tag)
         if len(having) < len(kind.classes):
-            self.fail("not (" + " or ".join(f"I[{base}] == {self.program.tag(cls)}" for cls in having) + ")")
+            # All callers have already checked the receiver with handle().
+            at = self.physical_index(base, True)
+            self.fail("not (" + " or ".join(f"I[{at}] == {self.program.tag(cls)}" for cls in having) + ")")
 
     def index(self, base, position, node):
         """A checked position in a list: a temp holding the item's slot."""
@@ -3908,7 +3931,7 @@ class _Gen(_ContainerGen):
         base = self.handle(kind, codes, node)
         self.attr_check(kind, base, node.attr)
         found = fields[node.attr]
-        return found, [self.temp(code) for code in self.slot(found, f"{base} + {offset}")]
+        return found, [self.temp(code) for code in self.slot(found, f"{base} + {offset}", nonnegative=True)]
 
     def expr_Subscript(self, node):
         kind, codes = self.expr(node.value)
@@ -5613,7 +5636,7 @@ class _Gen(_ContainerGen):
             self.program.written.add((self.program.family(base_kind.cls), target.attr))
         # The layout may have moved if this store widened an attribute.
         offset = self.program.layout(base_kind.cls)[0][target.attr]
-        self.store(joined, f"{base} + {offset}", self.coerce(kind, codes, joined))
+        self.store(joined, f"{base} + {offset}", self.coerce(kind, codes, joined), nonnegative=True)
 
     def set_item(self, list_kind, where, value, node):
         kind, codes = value
@@ -5650,7 +5673,7 @@ class _Gen(_ContainerGen):
             base = self.temp(self.handle(base_kind, base_codes, target))
             self.attr_check(base_kind, base, target.attr)
             found = fields[target.attr]
-            current = found, [self.temp(code) for code in self.slot(found, f"{base} + {offset}")]
+            current = found, [self.temp(code) for code in self.slot(found, f"{base} + {offset}", nonnegative=True)]
             result = self.binop(op, current, self.expr(node.value), node)
             self.set_attribute(target, ObjT(base_kind.cls, False, base_kind.classes), [base], result)
         elif isinstance(target, ast.Subscript) and not isinstance(target.slice, ast.Slice):
