@@ -5556,11 +5556,12 @@ class _Gen(_ContainerGen):
         held, position = self.temp(codes[0]), self.temp("0")
         self.emit("while True:")
         self.depth += 1
-        self.emit(f"if {position} >= I[{held}]:")
+        self.emit(f"if {position} >= I[{self.physical_index(held, True)}]:")
         self.emit("    break")
         elem = kind.elem
         self.check_item(elem, node)
-        item = [self.temp(code) for code in self.slot(elem, f"I[{held} + 2] + {position}")]
+        data = self.physical_index(f"{held} + 2", True)
+        item = [self.temp(code) for code in self.slot(elem, f"I[{data}] + {position}", nonnegative=True)]
         self.emit(f"{position} += 1")
         self.bind(node.target, (elem, item), node)
         self.body(node.body)
