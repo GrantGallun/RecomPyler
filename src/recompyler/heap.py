@@ -4474,8 +4474,6 @@ class _Gen(_ContainerGen):
 
     def call_expr(self, node):
         func = node.func
-        if node.keywords and not (isinstance(func, ast.Attribute) or isinstance(func, ast.Name)):
-            self.unsupported("a keyword argument", node)
         if isinstance(func, ast.Attribute):
             if self.is_super(func.value):
                 return self.super_call(func.attr, node)
@@ -4516,10 +4514,19 @@ class _Gen(_ContainerGen):
             if not isinstance(base[0], ObjT):
                 self.unsupported(f"method '{func.attr}' of {_describe(base[0])}", node)
             receiver = self.temp(self.handle(base[0], base[1], node))
+            fields = self.program.fields[self.program.family(base[0].cls)]
+            if func.attr in fields:
+                # A stored callable is an attribute value, rather than a method
+                # of its holder. Read it once before evaluating call arguments.
+                self.attr_check(base[0], receiver, func.attr)
+                offset = self.program.layout(base[0].cls)[0][func.attr]
+                kind = fields[func.attr]
+                codes = [self.temp(code) for code in self.slot(kind, f"{receiver} + {offset}", nonnegative=True)]
+                return self.object_call((kind, codes), node)
             args = self.call_args(node.args)
             return self.method_call(base[0], receiver, func.attr, args, node, self.call_keywords(node))
         if not isinstance(func, ast.Name) or func.id in self.info.locals:
-            self.unsupported("a call of something that is not a named function, class or method", node)
+            return self.object_call(self.expr(func), node)
         name = func.id
         if name in self.cells() and isinstance(self.cell_view(name).get(name), (type, FunctionType)):
             # A function or class held by a closure cell.
@@ -4554,6 +4561,20 @@ class _Gen(_ContainerGen):
             self.program.guard("builtin", self.namespace, name, self.builtins, getattr(builtins, name))
             return self.builtin(name, node)
         self.unsupported(f"a call of '{name}'", node)
+
+    def object_call(self, base, node):
+        if base[0] == BOTTOM:
+            raise _Pending
+        if base[0] == NONE:
+            self.fail("True")
+            return BOTTOM, ["0"]
+        if not isinstance(base[0], ObjT):
+            self.unsupported("a call of something that is not a named function, class or callable object", node)
+        # Call syntax looks up __call__ on the class, ignoring an instance
+        # field of that name. Freeze the receiver before argument effects.
+        receiver = self.temp(self.handle(base[0], base[1], node))
+        args = self.call_args(node.args)
+        return self.method_call(base[0], receiver, "__call__", args, node, self.call_keywords(node))
 
     def class_named(self, node):
         """The class a bare name refers to, or None."""
