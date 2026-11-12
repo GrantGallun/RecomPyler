@@ -6787,17 +6787,21 @@ def build_regions(entries, folder):
     from ._pycc import CC
 
     planned, exports = [], []
+    export_numbers = itertools.count()
     for (name, line), fn, region in entries:
-        digests, seeds = {}, {}
+        digests, seeds, legacy = {}, {}, {}
+        function_exports, complete_strict_coverage = set(), True
         for program in region.programs.values():
             if program is None or program.broken or getattr(program, "ahead_of_time", False):
                 continue
             overloads = list(getattr(program.run, "overloads", {}).values())
             if len(overloads) != 1:
                 continue
-            export = f"r{len(exports)}"
+            export = f"r{next(export_numbers)}"
             exports.append((export, overloads[0].signature, _inlined_entry(program)))
-            digests[program.digest] = export
+            digests[program.digest] = legacy[program.digest] = export
+            function_exports.add(export)
+            strict_covered = False
             source_exports = {program.source: export}
             for widen_objects in (False, True):
                 try:
@@ -6834,14 +6838,28 @@ def build_regions(entries, folder):
                 # Byte-identical generated code may share the same native export.
                 seeded_export = source_exports.get(normalized.source)
                 if seeded_export is None:
-                    seeded_export = f"r{len(exports)}"
+                    seeded_export = f"r{next(export_numbers)}"
                     exports.append((seeded_export, overloads[0].signature, _inlined_entry(normalized)))
+                    function_exports.add(seeded_export)
                     source_exports[normalized.source] = seeded_export
                 digests[normalized.digest] = seeded_export
                 seeds[normalized.digest] = seed
+                if not widen_objects:
+                    strict_covered = True
+            complete_strict_coverage = complete_strict_coverage and strict_covered
         if digests:
+            if not complete_strict_coverage:
+                # Partial seeds must not hide another signature's valid legacy
+                # export. Select baseline exact regeneration for this function
+                # as a whole, rather than escaping after a guarded seed rejects.
+                kept = set(legacy.values())
+                exports = [row for row in exports if row[0] not in function_exports or row[0] in kept]
+                digests, seeds = legacy, {}
             planned.append({"function": name, "line": line, "qualname": fn.__qualname__,
-                            "exports": digests, "seeds": seeds})
+                            "exports": digests, "seeds": seeds,
+                            "seed_policy": "guarded" if complete_strict_coverage else "legacy-only",
+                            "seed_policy_reason": None if complete_strict_coverage else
+                            "not all verified signatures have guarded strict seeds"})
     if not planned:
         return None
     identity = hashlib.sha256(repr([sorted(item["exports"].items()) for item in planned]).encode()

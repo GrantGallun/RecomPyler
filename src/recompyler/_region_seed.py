@@ -306,18 +306,42 @@ def restore(entry, seed):
             if sorted(program.class_fields[klass]) != names:
                 raise Unsupported("an AOT constructor layout changed")
             program.guard("attr", klass, "__mro__", klass.__mro__)
-        program.fields, program.members, program.alias = {}, {}, {}
+        families, roots, ownership, all_members = [], set(), {}, []
         for path, members, fields in seed["families"]:
             root = cls(path)
-            program.members[root] = [cls(p) for p in members]
-            program.fields[root] = {name: kind(value) for name, value in fields}
-            for member in program.members[root]:
-                own = h._root(member)
-                if own is not root:
-                    program.alias[own] = root
-        all_members = [member for members in program.members.values() for member in members]
+            concrete = [cls(p) for p in members]
+            own_roots = {h._root(member) for member in concrete}
+            # A canonical root may be abstract, but it must own some concrete
+            # member of this family. It cannot be another family's alias.
+            if root in roots or h._root(root) is not root or root not in own_roots:
+                raise Unsupported("invalid AOT canonical family root")
+            roots.add(root)
+            for own in own_roots:
+                if own in ownership and ownership[own] is not root:
+                    raise Unsupported("an AOT own-root belongs to multiple families")
+                ownership[own] = root
+            families.append((root, concrete, fields))
+            all_members.extend(concrete)
         if len(all_members) != len(set(all_members)) or set(all_members) != set(program.class_fields):
             raise Unsupported("incomplete or overlapping AOT class families")
+        aliases = {own: root for own, root in ownership.items() if own is not root}
+        for own in aliases:
+            seen, current = set(), own
+            while current in aliases:
+                if current in seen:
+                    raise Unsupported("cyclic AOT family aliases")
+                seen.add(current)
+                current = aliases[current]
+            if current not in roots:
+                raise Unsupported("an AOT alias has no canonical family")
+        if roots.intersection(aliases):
+            raise Unsupported("an AOT canonical family is also an alias")
+        # Publish the complete topology only after validating it. In particular,
+        # no replay operation may enter canon() with malformed cyclic aliases.
+        program.fields = {root: {name: kind(value) for name, value in fields}
+                          for root, _, fields in families}
+        program.members = {root: members for root, members, _ in families}
+        program.alias = aliases
         for target, (value, mutated) in zip(cells, seed["cells"]):
             target.elem, target.mutated = kind(value), mutated
         def key(value):

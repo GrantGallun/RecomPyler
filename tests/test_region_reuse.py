@@ -39,12 +39,12 @@ def step(value):
 '''
 
 
-def process(folder, code, *args, seed="11"):
+def process(folder, code, *args, seed="11", timeout=240):
     env = dict(os.environ, PYTHONPATH=str(Path(__file__).resolve().parents[1] / "src"),
                PYTHONHASHSEED=seed, RECOMPYLER_CACHE=str(folder / "cache"),
                NUMBA_CACHE_DIR=str(folder / "numba"), PYTHONWARNINGS="ignore")
     run = subprocess.run([sys.executable, "-c", code, *map(str, args)], cwd=folder,
-                         env=env, capture_output=True, text=True, timeout=240)
+                         env=env, capture_output=True, text=True, timeout=timeout)
     assert run.returncode == 0, run.stderr[-6000:]
     return json.loads(run.stdout.splitlines()[-1])
 
@@ -534,3 +534,145 @@ section=heap.build_regions([(('run',9),startup_math.run,r)],'.')
 print(json.dumps(dict(exports=len(exports),seeds=len(section['functions'][0]['seeds']))))
 ''')
     assert result == dict(exports=1, seeds=1)
+
+
+FAMILY_SOURCE = '''class BaseA:
+    pass
+class A(BaseA):
+    def __init__(self, value):
+        self.x = value
+class C(A):
+    pass
+class BaseB:
+    pass
+class B(BaseB):
+    def __init__(self, value):
+        self.x = value
+        self.y = value
+CALLS = [0]
+def read(a, b, c):
+    CALLS[0] += 1
+    return a.x + b.y + c.x
+def merged(values):
+    total = 0
+    for value in values:
+        total += value.x
+    return total
+'''
+
+
+@pytest.mark.parametrize("malformation", ["cycle", "conflicting_own_root"])
+def test_invalid_family_topology_rejects_before_replay(tmp_path, malformation):
+    (tmp_path / "families.py").write_text(FAMILY_SOURCE)
+    result = process(tmp_path, '''import json,sys,families as f
+from recompyler import heap
+from recompyler._region_seed import capture,seal,restore
+from recompyler.runner import _AotOnlyExports
+from recompyler.lift import Unsupported
+class SourceOnly(dict):
+    def __bool__(self): return True
+    def get(self,*args): return lambda *args:None
+args=(f.A(1),f.B(2),f.C(3))
+p=heap.lift_region(f.read,SourceOnly()).program_for(args)
+s=json.loads(json.dumps(seal(capture(p,widen_objects=False),p)))
+rows={row[0][-1]:row for row in s['families']}
+if sys.argv[1]=='cycle':
+    rows['BaseA'][0],rows['BaseB'][0]=rows['BaseB'][0],rows['BaseA'][0]
+else:
+    rows['BaseA'][1].remove(['C'])
+    rows['BaseB'][1].append(['C'])
+try:
+    restore(f.read,s)
+except Unsupported:
+    rejected=True
+else:
+    rejected=False
+r=heap.lift_region(f.read,_AotOnlyExports({'missing-digest':object()}),seeds={'missing-digest':s})
+out=r(*args)
+print(json.dumps(dict(rejected=rejected,out=out,calls=f.CALLS[0],fallback=r.fallback_calls,
+                     compiled=r.compiled_calls,numba='numba' in sys.modules)))
+''', malformation, timeout=5)
+    assert result == dict(rejected=True, out=6, calls=1, fallback=1, compiled=0, numba=False)
+
+
+def test_valid_abstract_and_merged_family_roots_restore(tmp_path):
+    (tmp_path / "families.py").write_text(FAMILY_SOURCE)
+    result = process(tmp_path, '''import json,families as f
+from recompyler import heap
+from recompyler._region_seed import capture,seal,restore
+class SourceOnly(dict):
+    def __bool__(self): return True
+    def get(self,*args): return lambda *args:None
+out=[]
+for fn,args in [(f.read,(f.A(1),f.B(2),f.C(3))),(f.merged,([f.A(1),f.B(2)],))]:
+    r=heap.lift_region(fn,SourceOnly());p=r.program_for(args)
+    q=restore(fn,json.loads(json.dumps(seal(capture(p,widen_objects=False),p))))
+    q.compile(SourceOnly());r.load(q,args)
+    out.append(dict(source=q.source==p.source,abstract=all(root not in q.class_fields for root in q.members),
+                    merged=q.family(f.A) is q.family(f.B)))
+print(json.dumps(out))
+''')
+    assert result == [dict(source=True, abstract=True, merged=False),
+                      dict(source=True, abstract=True, merged=True)]
+
+
+@pytest.fixture(scope="module", params=["generator", "mutable_default"])
+def partial_native_artifact(tmp_path_factory, request):
+    folder = tmp_path_factory.mktemp("partial-native")
+    helper = ("def helper(node, unused=0):\n    node.value += 1\n    return sum(i for i in [node.value])\n"
+              if request.param == "generator" else
+              "def helper(node, unused=[]):\n    node.value += 1\n    return node.value\n")
+    (folder / "partial.py").write_text('''class Node:
+    def __init__(self, value):
+        self.value = value
+class Plain:
+    def __init__(self, value):
+        self.value = value
+CALLS = [0]
+''' + helper + '''def choose(node):
+    CALLS[0] += 1
+    if node is None:
+        return 1.5
+    elif isinstance(node, Node):
+        return helper(node, 0)
+    else:
+        node.value += 1.0
+        return node.value
+def other(value):
+    return value + 2
+''')
+    section = process(folder, '''import json,partial as p
+from recompyler import heap
+r=heap.lift_region(p.choose)
+assert r(p.Plain(2.0))==3.0
+assert r(p.Node(3))==4 and r(None)==1.5
+assert r.compiled_calls==3,r.problem
+other=heap.lift_region(p.other)
+assert other(3)==5 and other.compiled_calls==1,other.problem
+print(json.dumps(heap.build_regions([(('choose',1),p.choose,r),(('other',1),p.other,other)],'.')))
+''')
+    (folder / "artifact.json").write_text(json.dumps(section))
+    return folder
+
+
+@pytest.mark.parametrize("native", [True, False])
+@pytest.mark.parametrize("none_first", [True, False])
+def test_partial_seeding_preserves_legacy_native_coverage(partial_native_artifact, native, none_first):
+    result = process(partial_native_artifact, '''import json,sys,partial as p
+from recompyler import heap,aot
+from recompyler.runner import _AotOnlyExports
+heap.NATIVE=sys.argv[1]=='True'
+s=json.load(open('artifact.json'));e,other=s['functions'];m=aot.load(s)
+assert set(e['exports'].values()).isdisjoint(other['exports'].values())
+r=heap.lift_region(p.choose,_AotOnlyExports({d:getattr(m,n) for d,n in e['exports'].items()}),seeds=e['seeds'])
+node=p.Node(10)
+values=[r(arg) for arg in ([None,node] if sys.argv[2]=='True' else [node,None])]
+second=heap.lift_region(p.other,_AotOnlyExports({d:getattr(m,n) for d,n in other['exports'].items()}),seeds=other['seeds'])
+assert second(10)==12 and second.aot_calls==1 and second.fallback_calls==0,second.problem
+print(json.dumps(dict(values=values,value=node.value,calls=p.CALLS[0],aot=r.aot_calls,jit=r.jit_calls,
+    fallback=r.fallback_calls,numba='numba' in sys.modules,seeds=len(e['seeds']),
+    policy=e.get('seed_policy'),other_policy=other.get('seed_policy'))))
+''', native, none_first)
+    assert result == dict(values=[1.5,11] if none_first else [11,1.5], value=11, calls=2,
+                          aot=2, jit=0, fallback=0, numba=False, seeds=0,
+                          policy="legacy-only", other_policy="guarded")
