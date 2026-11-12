@@ -490,6 +490,7 @@ class _Program:
         self.functions, self.order, self.changed = {}, [], False
         # Int-or-float as plain floats (floats_unseen), and whether any arithmetic is.
         self.fast_mixed = self.saw_mixed = False
+        self.mixed_kind_used = False
         self.zero_vars, self.zero_returns = {}, {}
         self.zero_collect = self.zero_optimized = False
         # Class -> {attribute: type}, in slot order; and the attributes code assigns
@@ -874,6 +875,7 @@ class _Program:
         from source digest to an exported function of a built module), code that
         hashes to a built entry is used from the module and Numba is not loaded."""
         self.fast_mixed = self.saw_mixed = False
+        self.mixed_kind_used = False
         self.zero_vars, self.zero_returns = {}, {}
         self.zero_collect = self.zero_optimized = False
         self.settle()
@@ -1013,6 +1015,10 @@ class _Program:
         the region nothing does either: // % and bitwise operators need ints, every
         compiled math function takes one argument and keeps or ignores the sign of a
         zero, and dividing by either zero raises."""
+        # An integer-tagged mixed value may index a list, while an equal float
+        # must raise. Its kind is observable inside the region itself.
+        if self.mixed_kind_used:
+            return False
         done, written = set(), self.written_set()
 
         def plain(kind, seen):
@@ -4054,6 +4060,13 @@ class _Gen(_ContainerGen):
             # cannot settle until it is.
             self.program.changed = True
             return "0"
+        if pk == MIXED:
+            self.program.mixed_kind_used = True
+            # Mixing integers with floats already requires exact integer payloads.
+            # Retain the kind and representation checks before conversion even
+            # when the indexed value is the only thing that reaches Python.
+            self.fail(f"not {pc[1]} or not (-{EXACT}.0 <= {pc[0]} <= {EXACT}.0)")
+            pk, pc = INT, [self.temp(f"np.int64({pc[0]})")]
         if pk not in (INT, BOOL):
             self.unsupported(f"a list index that is {_describe(pk)}", node)
         size = self.temp(f"I[{self.physical_index(bc[0], True)}]")
