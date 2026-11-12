@@ -32,6 +32,18 @@ class State:
         self.optional = None
 
 
+class PointerPayload:
+    def __init__(self):
+        self.value = 1.5
+        self.items = [7]
+
+
+def recursive_pointer_payload(state, depth):
+    if depth <= 0:
+        return state.value + state.items[0]
+    return recursive_pointer_payload(state, depth - 1)
+
+
 def even_walk(state, depth, amount=1.0):
     state.calls += 1
     state.value += amount
@@ -114,19 +126,30 @@ def test_internal_calls_bypass_public_array_adapter_and_compile_stably(function,
     functions = [node for node in ast.parse(program.source).body if isinstance(node, ast.FunctionDef)]
     public = next(node for node in functions if node.name == program.entry.name)
     assert [arg.arg for arg in public.args.args[:4]] == ["F", "I", "top", "st"]
+    constructors = [call for call in ast.walk(public) if isinstance(call, ast.Call)
+                    and isinstance(call.func, ast.Name) and call.func.id == "_heap_context_pack"]
+    assert len(constructors) == 1
     borrowed = {node.name: node for node in functions if node.name.endswith("_borrowed")}
     assert borrowed
+    raw = ["_heap_F", "_heap_I", "_heap_top", "_heap_st", "_heap_len"]
+    inlined = {name for name, node in borrowed.items() for decorator in node.decorator_list
+               if isinstance(decorator, ast.Call) and any(keyword.arg == "inline"
+                  and isinstance(keyword.value, ast.Constant) and keyword.value.value == "always"
+                  for keyword in decorator.keywords)}
     if function is even_walk:
         assert any(name.startswith("s0_") for name in borrowed)
     for node in borrowed.values():
-        assert [arg.arg for arg in node.args.args[:5]] == [
-            "_heap_F", "_heap_I", "_heap_top", "_heap_st", "_heap_len"]
+        context = ["_heap_ctx"] + (raw if node.name in inlined else [])
+        assert [arg.arg for arg in node.args.args[:len(context)]] == context
+        if node.name not in inlined:
+            assert not set(raw).intersection(arg.arg for arg in node.args.args)
         for call in (item for item in ast.walk(node) if isinstance(item, ast.Call)
                      and isinstance(item.func, ast.Name)):
             assert call.func.id != program.entry.name
+            assert call.func.id != "_heap_context_pack"
             if call.func.id in borrowed:
-                assert [arg.id for arg in call.args[:5]] == [
-                    "_heap_F", "_heap_I", "_heap_top", "_heap_st", "_heap_len"]
+                context = ["_heap_ctx"] + (raw if call.func.id in inlined else [])
+                assert [arg.id for arg in call.args[:len(context)]] == context
 
 
 def test_nonrecursive_region_keeps_existing_array_bodies():
@@ -137,7 +160,7 @@ def test_nonrecursive_region_keeps_existing_array_bodies():
     assert [arg.arg for arg in entry.args.args[:4]] == ["F", "I", "top", "st"]
 
 
-def test_recursive_native_context_borrows_five_scalars(monkeypatch):
+def test_recursive_native_context_borrows_one_pointer(monkeypatch):
     monkeypatch.setattr(heap, "_cached_module", lambda source: None)
     region = heap.lift_region(recursive_sum)
     assert region(4, 1.25) == 10.0
@@ -151,21 +174,82 @@ def test_recursive_native_context_borrows_five_scalars(monkeypatch):
         body = getattr(program.module, info.name + "_borrowed", None)
         assert body is not None
         for signature in body.signatures:
-            assert sum(isinstance(kind, types.CPointer) for kind in signature) == 4
-            assert signature[4] == types.int64
-            assert len(signature) == 7  # four pointers, length, and two semantic scalars
+            context_fields = types.Tuple((types.CPointer(types.float64), types.CPointer(types.int64),
+                                          types.CPointer(types.int64), types.CPointer(types.uint8), types.int64))
+            assert signature[0] == types.CPointer(context_fields)
+            assert sum(isinstance(kind, types.CPointer) for kind in signature) == 1
+            assert len(signature) == 3  # one context pointer and two semantic scalars
             llvm = body.inspect_llvm(signature)
             symbol = body.overloads[signature].fndesc.llvm_func_name
             native = next(block.split("\n}", 1)[0] for block in llvm.split("define ")[1:]
                           if "@" + symbol + "(" in block.splitlines()[0])
             assert not re.search(r"call[^\n]*@NRT_(?:incref|decref|MemInfo_alloc)", native)
-            for name in ("_heap_F", "_heap_I"):
-                parameter = re.search(r"[^,\n]*%arg\." + name + r"(?:\.\d+)?(?=,|\))", native)
-                assert parameter is not None and "noalias" not in parameter.group()
+            declaration = native.splitlines()[0]
+            assert re.search(r"ptr[^,\n]*%arg\._heap_ctx(?:\.\d+)?(?=,|\))", declaration)
+            assert not re.search(r"%arg\._heap_(?:F|I|top|st|len)(?:\.\d+)?(?=,|\))", declaration)
+            # Float and integer arena views overlap. No scoped disjointness
+            # promises may be invented while reconstructing their local views.
+            assert "!noalias" not in native and "!alias.scope" not in native
             if info.recursive:
                 assert re.search(r"\bcall\b[^\n]*@" + re.escape(symbol) + r"\(", native)
                 checked_recursive = True
     assert checked_recursive
+
+
+def test_context_intrinsics_participate_in_generated_source_identity(monkeypatch):
+    first = generated(recursive_sum, 4, 1.25)
+    monkeypatch.setattr(heap, "_BORROWED_HEAP", heap._BORROWED_HEAP + "\n# context identity check\n")
+    second = generated(recursive_sum, 4, 1.25)
+    assert first.source != second.source
+    assert first.digest != second.digest
+
+
+@pytest.mark.parametrize("slot,dtype", [(2, np.uint64), (3, np.int8)])
+def test_public_adapter_preserves_existing_state_pointer_dtypes(monkeypatch, slot, dtype):
+    monkeypatch.setattr(heap, "_cached_module", lambda source: None)
+    region = heap.lift_region(recursive_sum)
+    assert region(2, 1.0) == 3.0
+    arrays = list(region.arrays())
+    arrays[slot] = arrays[slot].astype(dtype)
+    # These buffers meet the pre-existing shape/stride checks. The internal
+    # descriptor must retain their actual pointer types rather than reinterpret
+    # their contents using a canonical F/I/top/status schema.
+    assert region.latest.run(*arrays, 2, 1.0) == 3.0
+
+
+@pytest.mark.parametrize("slot,dtype", [(0, np.int64), (1, np.uint64)])
+def test_public_adapter_preserves_arena_pointer_payload_types(monkeypatch, slot, dtype):
+    monkeypatch.setattr(heap, "_cached_module", lambda source: None)
+    region = heap.lift_region(recursive_pointer_payload)
+    assert region(PointerPayload(), 2) == 8.5
+    assert region.compiled_calls == 1, region.problem
+    program = region.latest
+    offsets, _ = program.layout(PointerPayload)
+    handle, list_handle, data_handle = 4, 16, 20
+    F = np.zeros(64, dtype=np.float64)
+    I = np.zeros(64, dtype=np.int64)
+    F[handle + offsets["value"]] = 1.5
+    I[handle + offsets["items"]] = list_handle
+    I[list_handle:list_handle + 3] = (1, 1, data_handle)
+    I[data_handle] = 7 if slot == 0 else -(2 ** 63) + 3
+    top = np.array([data_handle + 1, 0, 100, -1], dtype=np.int64)
+    st = np.zeros(1, dtype=np.uint8)
+    arrays = [F, I, top, st]
+    # Settle a FLOAT field and INT list item, then exercise actual arena reads.
+    # These expectations follow the old typed carray views, rather than viewing
+    # every F pointer as double or every I pointer as signed int64.
+    canonical = 1.5 + float(I[data_handle])
+    assert program.run(*arrays, handle, 2) == canonical
+    arrays[slot] = arrays[slot].astype(dtype)
+    if slot == 0:
+        arrays[0][handle + offsets["value"]] = 5
+        expected = 12.0  # int64 F item 5 plus integer list item 7
+    else:
+        expected = 1.5 + float(2 ** 63 + 3)  # uint64 I item, not its negative signed interpretation
+    actual = program.run(*arrays, handle, 2)
+    assert actual == expected
+    assert type(actual) is float
+    assert st[0] == 0 and top[1] == 0
 
 
 @pytest.mark.parametrize("bad", ["arena-length", "top-length", "status-length", "arena-stride",
