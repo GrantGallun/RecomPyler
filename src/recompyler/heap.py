@@ -3850,7 +3850,7 @@ class _Gen(_ContainerGen):
                 return self.object_truth(kind, codes, hook, node)
             return f"({codes[0]} >= 0)" if kind.nullable else "True"
         if isinstance(kind, ListT):
-            return self.temp(f"I[{codes[0]}] != 0")
+            return self.temp(f"I[{self.physical_index(codes[0], True)}] != 0")
         if isinstance(kind, _HANDLES):
             return self.container_truth(kind, codes)
         if isinstance(kind, OptT):
@@ -4708,7 +4708,7 @@ class _Gen(_ContainerGen):
         if made is not None:
             return made
         if name == "len" and len(args) == 1 and isinstance(args[0][0], ListT):
-            return INT, [self.temp(f"I[{args[0][1][0]}]")]
+            return INT, [self.temp(f"I[{self.physical_index(args[0][1][0], True)}]")]
         if name == "len" and len(args) == 1 and isinstance(args[0][0], ObjT):
             kind, codes = args[0]
             receiver = self.temp(self.handle(kind, codes, node))
