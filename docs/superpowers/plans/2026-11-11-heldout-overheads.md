@@ -26,6 +26,7 @@
 - [x] Reproduce inherited list augmented-assignment RHS-resize defect with native/Python comparisons; capture base/index once and reindex at the setter, preserving transactional effects and exceptions. Validate/commit the correctness repair separately.
 - [x] Implement the reviewed physical-list-address proof only at enumerated checked sites. Add failing symbol-bound native code-generation assertions plus semantic edge controls before the bounded compiler change; retain signed tuple payloads and logical checks.
 - [x] Run required focused/native reuse and full-suite checks on combined reviewed source. Freeze/commit and integrate product.
+- [ ] Apply the evidenced two-site ListT/ArrT len/truth header-consistency refinement in a new clone from411. Verify fail-first native CSE controls, mutation/alias behavior, fresh AOT and a new full suite; preserve the first411native experiment.
 - [ ] Run separate matched current/final full-population comparisons, with targeted actual AOT/C inspection and justified kernel measurements; retain failures and costs.
 - [ ] Independently verify claims/raw artifacts, archive exact evidence, commit report and safely update only original local integration ref.
 

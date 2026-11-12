@@ -22,6 +22,14 @@ The proof review exposed an inherited list augmented-assignment defect: a physic
 
 Required native controls include both loaders, int/float/object/tuple/nullable-tuple slots, byte-array overflow, negative/extreme/out-of-range indices, empty lists, alias growth/retry/cap exhaustion, positive and negative RHS resize, shrink-to-invalid exactly-once fallback and fresh AOT reuse. No FFT loop/status rewrite is included.
 
+## Refinement from the first actual-AOT experiment
+
+The first implementation at4116246 passed522tests+52subtests and its separate40-process native/C study. That study showed overlapping small kernel changes. Actual Barnes force code shrank341to339instruction lines: signed `len(list)` header addressing and unsigned checked indexing prevented LLVM from combining their loads and bounds reasoning. Ray rendering shrank1037to999lines; its whole-process time did not improve in that cohort. Preserve this measured source and all evidence.
+
+Apply the identical validated-header proof at just two additional code-generation sites: `_Gen.truth`'s existing ListT branch and `builtin_plain`'s existing ListT `len` branch. ArrT inherits ListT. Emit the same header read through `physical_index(handle, True)` at its existing evaluation point. Add no caching, alias claims or motion across calls/mutations. Logical truth/length values and all other kinds remain unchanged. Strings, dictionaries, sets, NdT and runtime list helpers stay outside this extension.
+
+Use a new exact-byte clone from411, fail-first native fixtures for length/truth followed by dynamic indexing, and both-loader controls for empty/negative/extreme/byte-array inputs and mutations between condition and access. Revalidate fresh AOT and the full suite on new frozen source. The prepared411paired manifest has no executed measurements and remains explicitly unused; the refined candidate receives new native/full-paired output directories and fresh comparisons. Never alter a completed measured source or retarget its manifest.
+
 ## Evidence required
 
 Fail-first regressions, focused native/CLI checks, full suite on frozen product, fresh-process reuse and independent review precede final comparison. Initial full current/CPython measurements and a separate matched current/fixed cohort retain all raw failures, outputs, modes, profile costs and source/runtime/input/bytecode hashes. Native/C static counts are scoped to actual selected artifacts; they never substitute for runtime or cycle measurements. Final claims separate default coverage, process time, warm native time and cold preparation.
