@@ -40,7 +40,7 @@ assert wrapping(2**40, 2**40, 1) == 1          # explicit modulo arithmetic
 The intrinsic LLVM operations carry no `nsw`/`nuw` promise. Unchecked mode does
 not silently replay Python when a native guard, compilation or execution fails:
 it raises `NumericContractError`, because replay would change its arithmetic.
-Invalid Python argument binding still raises Python `TypeError` before any body
+Invalid Python argument binding raises `NumericContractError` before any body
 can run. All indexing, capacity, loader and other memory-safety checks remain;
 this pilot does not admit heap/array operations at all.
 
