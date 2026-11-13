@@ -1177,6 +1177,19 @@ class _Rewriter:
             return name not in local_names and name not in self.namespace and self.builtins.get(name) is BUILTINS[name]
 
         self.arrays, self.array_aliases = _fixed_lists(node, params, builtin) if unit.local_arrays else (set(), {})
+        # Only an unconditional earlier initialization can supply a reusable
+        # buffer. _fixed_lists already proves that its identity never escapes.
+        self.array_initializations = {}
+        # A for-iterator can retain the old allocation after the name is rebound.
+        # Its hidden reference is live even though the list never escapes.
+        iterated = {loop.iter.id for loop in ast.walk(node)
+                    if isinstance(loop, ast.For) and isinstance(loop.iter, ast.Name)}
+        for statement in node.body:
+            if (isinstance(statement, ast.Assign) and len(statement.targets) == 1
+                    and isinstance(statement.targets[0], ast.Name)
+                    and statement.targets[0].id in self.arrays
+                    and statement.targets[0].id not in iterated):
+                self.array_initializations.setdefault(statement.targets[0].id, statement.lineno)
         # Lists made as ``[None] * n`` and filled with new objects of one class.
         self.fills, self.fill_class = _object_fills(node, self.params), {}
         for name in ("list", "range", "len"):
@@ -1286,15 +1299,23 @@ class _Rewriter:
 
     def create_array(self, name, value):
         """The NumPy form of a fixed-length local list's creation."""
+        initialized = self.array_initializations.get(name)
+        reuse = initialized is not None and value.lineno > initialized
+        buffer = ast.Name(id=self.local(name), ctx=ast.Load())
         if isinstance(value, ast.Call):
             bounds = [self.visit(item) for item in value.args[0].args]
             start, stop, step = ([ast.Constant(value=0), *bounds, ast.Constant(value=1)] if len(bounds) == 1
                                  else [*bounds, ast.Constant(value=1)] if len(bounds) == 2 else bounds)
-            return _call("_rc_arange", start, stop, step)
+            return (_call("_rc_arange_reuse", buffer, start, stop, step) if reuse
+                    else _call("_rc_arange", start, stop, step))
         if isinstance(value, ast.BinOp):
             repeated, count = ((value.left, value.right) if isinstance(value.left, ast.List)
                                else (value.right, value.left))
-            return _call("_rc_full", self.visit(count), ast.Constant(value=repeated.elts[0].value))
+            args = (self.visit(count), ast.Constant(value=repeated.elts[0].value))
+            return _call("_rc_full_reuse", buffer, *args) if reuse else _call("_rc_full", *args)
+        if reuse:
+            return _call("_rc_copy_reuse", ast.Name(id=self.local(name), ctx=ast.Load()),
+                         self.visit(value.value))
         return _call("_rc_copy", self.visit(value.value))
 
     def fill_info(self, name):
@@ -1344,8 +1365,16 @@ class _Rewriter:
                 and node.targets[0].id in self.array_aliases):
             return ast.Pass()
         if len(node.targets) == 1 and isinstance(node.targets[0], ast.Name) and node.targets[0].id in self.arrays:
-            return ast.Assign(targets=[self.store(node.targets[0])],
-                              value=self.create_array(node.targets[0].id, node.value))
+            value = self.create_array(node.targets[0].id, node.value)
+            if isinstance(value, ast.Call) and value.func.id == "_rc_copy_reuse":
+                target, source = value.args[1:]
+                # Keep the existing owner bound on the borrowing fast path.
+                # Only a fresh-copy slow path needs NRT ownership replacement.
+                return ast.If(test=_call("_rc_copy_fits", target, source),
+                              body=[ast.Expr(value=_call("_rc_copy_into", target, source))],
+                              orelse=[ast.Assign(targets=[self.store(node.targets[0])],
+                                                 value=_call("_rc_copy", source))])
+            return ast.Assign(targets=[self.store(node.targets[0])], value=value)
         if self.method_alias(node):
             return ast.Pass()
         if len(node.targets) == 1 and isinstance(node.targets[0], ast.Name) and node.targets[0].id in self.promoted:
@@ -2430,7 +2459,7 @@ def _runtime():
         if np.uint64(position) >= np.uint64(size):
             st[0] = 1
         else:
-            target[position] = value
+            target[np.uint64(position)] = value
 
     def getitem_or(default):
         def getitem(st, target, index):
@@ -2439,7 +2468,7 @@ def _runtime():
             if np.uint64(position) >= np.uint64(size):
                 st[0] = 1
                 return default
-            return target[position]
+            return target[np.uint64(position)]
 
         return getitem
 
@@ -2757,7 +2786,7 @@ def _runtime():
         if j < 0 or j >= size:
             st[0] = 1
             return
-        value = target[j]
+        value = target[np.uint64(j)]
         shorter = size - 1
         if i < 0:
             i += shorter
@@ -2767,16 +2796,58 @@ def _runtime():
             i = shorter
         if i < j:
             for k in range(j, i, -1):
-                target[k] = target[k - 1]
+                target[np.uint64(k)] = target[np.uint64(k - 1)]
         else:
             for k in range(j, i):
-                target[k] = target[k + 1]
-        target[i] = value
+                target[np.uint64(k)] = target[np.uint64(k + 1)]
+        target[np.uint64(i)] = value
 
     register("_rc_arange", lambda st, a, b, c: arange if integer(a) and integer(b) and integer(c) else None)
     register("_rc_full", lambda st, n, value: full if integer(n) and number(value) else None)
+
+    def full_reuse(st, target, n, value):
+        count = max(np.int64(n), 0)
+        if len(target) != count:
+            return np.full(count, value)
+        for index in range(count):
+            target[np.uint64(index)] = value
+        return target
+
+    register("_rc_full_reuse", lambda st, target, n, value: full_reuse
+             if (isinstance(target, types.Array) and target.ndim == 1
+                 and kind(target.dtype) == kind(value) and integer(n)) else None)
+
+    checked_arange = library["_rc_arange"]
+
+    def arange_reuse(st, target, a, b, c):
+        # This guarded extent cannot overflow signed int64. Other ranges keep
+        # the existing allocator and its checked zero-step behavior.
+        if c == 1 and 0 <= a <= b and len(target) == b - a:
+            for index in range(b - a):
+                target[np.uint64(index)] = a + index
+            return target
+        return checked_arange(st, a, b, c)
+
+    register("_rc_arange_reuse", lambda st, target, a, b, c: arange_reuse
+             if (isinstance(target, types.Array) and target.ndim == 1
+                 and target.dtype == types.int64 and all(map(integer, (a, b, c)))) else None)
     register("_rc_copy", lambda st, source: (lambda st, source: source.copy())
              if isinstance(source, types.Array) else None)
+
+    def copy_into(st, target, source):
+        for index in range(len(source)):
+            target[np.uint64(index)] = source[np.uint64(index)]
+
+    def same_copy_kind(target, source):
+        return (isinstance(target, types.Array) and isinstance(source, types.Array)
+                and target.ndim == source.ndim == 1 and target.dtype == source.dtype)
+
+    register("_rc_copy_fits", lambda st, target, source:
+             (lambda st, target, source: len(target) == len(source)) if same_copy_kind(target, source)
+             else (lambda st, target, source: False), inline="always")
+    register("_rc_copy_into", lambda st, target, source: copy_into
+             if same_copy_kind(target, source) else None, inline="always")
+
     register("_rc_rotate", lambda st, target, i, j: rotate if isinstance(target, types.Array)
              and integer(i) and integer(j) else None)
 
@@ -2797,9 +2868,9 @@ def _runtime():
             return
         i, j = 0, start
         while i < j:
-            value = target[i]
-            target[i] = target[j]
-            target[j] = value
+            value = target[np.uint64(i)]
+            target[np.uint64(i)] = target[np.uint64(j)]
+            target[np.uint64(j)] = value
             i += 1
             j -= 1
 
