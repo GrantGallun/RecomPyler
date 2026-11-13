@@ -1,0 +1,157 @@
+# RecomPyler optimization rules catalogue
+
+Shared by every run. One row per rule. A rule is a rewrite the compiler may
+apply to generated code, and it always has the same four parts:
+
+- **Fact**: what must be true for the rewrite to preserve Python behaviour.
+- **Source of the fact**: proven from the code (costs nothing at run time),
+  or guarded once at region entry (the checked version runs if it fails).
+- **Emitted form**: the cheaper representation or operation.
+- **Evidence**: the measured bound (unsound hack or hand-written ceiling)
+  and, once built, the achieved gain and how many sites it fires on across
+  the 49 workloads.
+
+Rules of the catalogue:
+
+1. Nothing enters "built" without a measured gain and a reach count.
+2. A rule with a bound but no sound implementation is "open", never
+   "rejected because Python requires it". Rejection needs a measured reason.
+3. Memory safety facts are proven or guarded, never deferred to rollback.
+4. Strict Python results are the default. A rule that changes results for
+   some valid input is listed under "opt-in" with its bound.
+5. Every run that builds, bounds or rejects a rule updates its row in its
+   own copy and reports the change in its RESULT checkpoint; the
+   orchestrator merges accepted changes here.
+
+Status values: `built` (in an accepted source), `open` (bound measured,
+not built or built below bound), `candidate` (known technique, no bound
+yet), `rejected` (measured no gain, with the evidence), `opt-in`.
+
+## 1. Facts (the shared analysis layer)
+
+| Fact | Meaning | Have today | Missing |
+|---|---|---|---|
+| F1 range | Interval of an integer value relative to constants and stable lengths | Shared guarded affine/geometric and dependent-stride analysis; stable extents and permutation content (wave15) | Carry-dependent bitreverse j/k; arbitrary joins/products and shrinking geometric loops |
+| F2 non-escape | An object or list is never observed outside the region or by identity | Shared Facts API wraps fixed local lists and explicitly constructor-only heap checks | Lifetime escape/alias analysis across calls and recursive groups for instances |
+| F3 dead-before-rebind | The old value of a name is unused when the site executes again | Shared Facts API; dominating initial owner, iterator exclusion, captured-method rebind decline | General iterator/alias-aware liveness |
+| F4 kind stability | A value is always int or always float on every path | Profile tags; MIXED with exactness checks; `floats_unseen` | Use-based proof that fixing the kind is bit-identical; entry guard on the determining inputs |
+| F5 effect summary | What a callee may read, write, raise or observe | Census classifier (report only): 57 hold / 1,703 unknown without types | Typed, interprocedural, usable by the compiler |
+| F6 sole owner | No other reference to an object exists at entry | Census: 0 hold, 201 fail, 59 unknown | Entry guard design (reference count or allocation-site proof) |
+| F7 stable layout | A Python object's class, field set and container storage do not change during the region | Loader validates types per call by copying | In-place guard and invalidation (wave 13 IN-PLACE-DESIGN.md) |
+| F8 distinct elements / loop independence | Iterations do not interfere | Census: 2 hold, 233 fail | Needed only for batching and vector rules |
+| F9 failure-free | The region cannot raise or take a fallback exit | None | Follows from F1 + F4 + F5 for numeric regions |
+
+## 2. Rules from RecomPyler's own measurements
+
+Bounds are from wave13-depth ladders (ms saved on the kernel; conditional on
+ladder order) unless noted.
+
+| Id | Rule | Fact | Emitted form | Bound | Achieved | Reach | Status |
+|---|---|---|---|---|---|---|---|
+| R1 | Unsigned physical index | F1 (local) | Unsigned compare, no wrap handling after normalization | FFT 0.75 ms | FFT 0.49 ms (17.7%) | lift backend | built (wave15 step0 4d5ef903; reproduced) |
+| R2 | Dead local list buffer reuse | F2, F3 | Copy into existing buffer, no allocation | fannkuch 7.4 ms | 5.4 ms | 1 site in 49 workloads | built (wave15 step0 4d5ef903; reproduced) |
+| R3 | Borrowed copy without owner rebind | F2, F3 | Void copy helper | fannkuch 2.4 ms owner work | about 2% (unresolved) | same site | open |
+| R4 | Local owner liveness: release once per exit | F2 | No reference counting inside hot loops | fannkuch 1.89 ms | - | - | open |
+| R5 | Raw arithmetic under range proof | F1 | Plain bounded arithmetic under shared entry guards | FFT 0.4354 ms; multiply alone 18.6% (overlapping) | R5+R6 FFT 0.6919 ms / 33.02%; fannkuch 3.3132 ms / 18.55% | 44 AST sites, 5 functions, 2 of fixed 49 workloads; 1 site constant-folded already | built wave15; combined gain, not separately attributed (flag form remains rejected) |
+| R6 | Logical bounds and negative-index removal | F1 | Raw indexing / prefix reversal / rotation under shared guards | FFT 0.2634 ms; part of fannkuch 3.6375 ms | R5+R6 FFT 0.6919 ms (99.0% numeric+bounds sum); fannkuch 3.3132 ms (91.1% checked-control rung) | 30 sites, 4 functions, 2 of fixed 49 workloads | built wave15; checked fallback retained |
+| R7 | Fixed numeric kind for MIXED values | F4 | Untagged float or int | raytrace 0.89 ms (30% of gap) | - | - | open |
+| R8 | Scalar replacement of non-escaping instances | F2 | Fields in SSA, no arena write | raytrace 0.74 ms on modelled temporaries | - | - | open |
+| R9 | In-place access to Python objects | F7 (+F6 for writes) | No copy in or out | FFT 0.58 ms, raytrace 1.13 ms, Barnes about 12.5 ms | - | - | open (design written) |
+| R10 | Status in SSA / removal when failure-free | F9 | No status cell traffic | FFT 0.08 ms (7%) | - | - | open, low priority |
+| R11 | Direct typed internal calls | F9 | Drop status and helper arguments | FFT 0.09 ms | - | - | open, low priority |
+| R12 | No-overlap metadata on F/I views | - | noalias | under noise on 3 of 4 kernels | - | - | rejected (also unsound: F and I views do alias) |
+| R13 | Forced inlining of helpers | - | - | none measured | - | - | rejected |
+| R14 | Counted outer loop induction | F1 | - | none measured on FFT | - | - | rejected |
+| R15 | Checked integer modes (wave 10) | - | Unchecked ints | about 3% | - | - | opt-in, low value |
+| R16 | Recursive context packing (wave 9) | - | 2 stack arguments instead of 6 | - | 8.1% Barnes | heap backend | built, integrated |
+| R17 | Larger regions rooted at hot callers | F5 | One native entry for the loop that holds the time | wave 14: 44 of 52 verified regions too small to win; 8 large ones lose only to boundary | - | - | open (coverage track) |
+| R18 | Pipeline: host target, strict-FP SLP, grouped calls | - | - | FFT 0.21 ms, raytrace 0.19 ms (6% to 12% of gap) | - | - | candidate |
+
+## 3. Known techniques from other systems
+
+From a literature survey on 2026-11-13 (a Sonnet worker, web only). "Read"
+means the worker opened the source; "lead" means it comes from a search
+snippet or background knowledge and must be checked before relying on it.
+Each technique is mapped to our facts and to an existing rule or a new
+candidate row (K-numbers). No K row has a bound yet.
+
+### 3a. Techniques that map onto rules we already have
+
+| Published technique | System | Our rule | What to borrow | Source status |
+|---|---|---|---|---|
+| Allocation removal by partial evaluation ("virtuals"); materialize where the object escapes | PyPy | R8 | Materialize at the escape point instead of rejecting the whole object | lead (PEPM'11, DOI 10.1145/1929501.1929508) |
+| Partial escape analysis: scalar-replace on non-escaping branches only | Graal | R8 | Control-flow-sensitive form; avoids all-or-nothing escape | lead (Stadler et al., CGO'14) |
+| Allocation sinking with stores recreated at side exits | LuaJIT | R8 | Rebuild the object from a snapshot on the fallback path | lead |
+| `intbounds`: integer ranges from earlier guards and constants | PyPy | R5, R6, F1 | Ranges learned from guards already executed, not only from loop bounds | read (rpython.readthedocs.io/en/latest/jit/optimizer.html) |
+| ABCD demand-driven bounds-check elimination on SSA | research | R6, F1 | Inequality-graph proof of `i < len`; reported about 45% of dynamic checks removed | lead (Bodik et al., PLDI'00) |
+| Scalar-evolution bounds-check elimination | LuaJIT | R6 | Induction-variable form | read (names only) |
+| `boundscheck=False`, `wraparound=False`, `cdivision=True`, `initializedcheck=False` | Cython | R1, R6, K7 | The exact list of per-access checks a Python compiler pays; `cdivision` reported up to 35% | read (cython.readthedocs.io, compilation page) |
+| List strategies (int / float / object) and V8 elements kinds | PyPy, V8 | R7, F4 | Kind chosen per container, one-way transition on violation | read (V8 blog); PyPy int/float strategies are a lead |
+| NRT reference-count pruning (per-block, diamond, fanout patterns) | Numba | R3, R4 | Know which patterns Numba already removes so R4 targets what is left | read (numba-runtime developer docs) |
+| Ownership analysis: one owner, the rest borrow | Lobster | R4, F6 | Functions specialized by ownership; author reports about 95% of count operations removed | read (aardappel.github.io/lobster/memory_management.html) |
+| Reuse analysis / in-place update when unique | Koka (Perceus) | R2, F6 | Generalizes buffer reuse from "dead local" to "unique reference" | lead (paper unreadable to the worker) |
+| Shadow frames; virtualizable frames | Cinder, PyPy | R9 | Materialize host-visible state only on demand | read |
+| mapdict / hidden classes: shared shape, values in a flat list | PyPy, V8 | R9, F7 | The layout guard is one shape identity check | read |
+| Loop peeling: optimize the loop with facts from one peeled iteration | PyPy | F1, F4, K1 | A way to obtain "holds after first iteration" facts cheaply | read |
+| Inlining, then re-running simplification | Cinder | R17 | Larger regions first, then local rules | read |
+| Type stability and function barriers | Julia | F4, R17 | Split a region at the point where a kind becomes stable | read |
+
+### 3b. New candidate rows
+
+| Id | Candidate rule | Fact | Where it comes from | Why it may matter here | Status |
+|---|---|---|---|---|---|
+| K1 | Loop versioning: fast loop under a pre-loop guard, checked loop otherwise | F1, F9 | LLVM, PyPy peeling | The general mechanism behind R5/R6 when the proof needs a run-time bound | candidate |
+| K2 | Heap load/store forwarding across calls with known effects | F5 | PyPy `heap` pass | Was the suspected cause of the remark counts; R12 measured little, so low prior | candidate, low |
+| K3 | Elidable (pure) call folding and CSE | F5 | PyPy `pure` pass | Repeated pure calls in library code | candidate |
+| K4 | Globals and builtins as guarded constants with invalidation | F7 | CPython tier 2, Cinder, PyPy quasi-immutables | Removes the "non-numeric global" decline (22 held-out rows) | candidate |
+| K5 | Guarded devirtualization of method calls by class shape | F7 | V8, HotSpot, PyPy method cache | Method-heavy held-out programs (richards, deltablue, go) | candidate |
+| K6 | Dict specializations: shape-keyed and homogeneous-key dicts, constant-key perfect hashing | F4, F7 | PyPy dict strategies | Dicts are 14% of held-out argument occurrences | candidate |
+| K7 | Division and modulo without sign fix-up or zero check | F1 | Cython `cdivision` | Cheap once ranges exist | candidate |
+| K8 | Comprehension and generator fusion into the consuming loop | F2, F5 | stream fusion, Pythran | Generators hold about 9% of held-out Python time | candidate |
+| K9 | Expression-template style fusion of elementwise list expressions | F2 | Pythran | Removes temporary lists | candidate |
+| K10 | Array-of-objects to struct-of-arrays for homogeneous instance lists | F2, F4, F7 | classic; no Python compiler found doing it | Barnes and raytrace scenes; also enables vectorization | candidate, novel |
+| K11 | Vectorization enabling: unit stride, no early exit, known trip count | F1, F9 | LLVM, Numba | FFT wrapper vectorized only under the exit hack | candidate |
+| K12 | Deoptimization with resume-in-place instead of rerun-from-start | - | all JITs | Lets guards sit mid-region; removes rollback constraints on R5/R6 | candidate, large |
+| K13 | Tagged or narrowed integers where range allows 32 bits | F1 | LuaJIT narrowing, V8 Smi | Hand-written fannkuch matched C with 64-bit, so low prior | candidate, low |
+| K14 | Strings: interning, known-length, byte-kind specialization | F4 | PyPy | Strings and bytes are the largest uncompiled value kinds on held-out | candidate (coverage) |
+| K15 | Cross-call unboxing: pass raw values between compiled functions | F4 | noted as absent in CPython tier 2 and Cinder | We already do this inside a region; extend across region entries | candidate |
+
+### 3c. Reported "Python matches C" cases
+
+All are on restricted or annotated Python, and all figures are the
+authors' own:
+
+- Codon: "typically on par with C/C++" through whole-program typing,
+  monomorphization and library inlining; disallows some dynamism.
+- LPython: 2.2x to 6.0x faster than C++ on a Dijkstra benchmark, 1.7x to
+  4.2x slower on Floyd-Warshall.
+- Pythran: "as efficient as annotated Cython", no figures.
+- Numba: equals vectorized NumPy on a loop; no direct C ratio in its docs.
+- mypyc and Static Python report ratios to CPython only.
+
+None of them takes unannotated, unrestricted Python.
+
+### 3d. Not found in any system (the worker's assessment, unverified as a claim of absence)
+
+- A compiler that profiles its own generated representation choices and
+  recompiles them (per-site numeric kind, container element kind).
+  Existing mechanisms (V8 elements kinds, PyPy strategies) react at run
+  time; none is a measured ahead-of-time choice.
+- Automatic array-of-objects to struct-of-arrays for Python objects (K10).
+- Profile-guided escape analysis for an ahead-of-time compiler.
+- Interprocedural range proofs from profile-observed bounds, checked once
+  at entry with interpreter fallback (this is K1 with our guard model).
+- Unique-reference reuse for Python lists and dicts.
+
+## 4. Discovery procedure (how a row gets here)
+
+1. For a compiled region far from C: write the hand-written typed version
+   through the same pipeline (the ceiling).
+2. Build the ladder from generated source to hand-written source, timing
+   each representation change in one cohort with output checks.
+3. Each rung over about 6% is matched to a rule here, or becomes a new row
+   with its fact.
+4. Build the fact if missing, then the rule, with fail-first tests,
+   independent review, the full suite and a paired measurement.
+5. Record achieved against bound and the reach count. Investigate any rule
+   that reaches less than half its bound before moving on.

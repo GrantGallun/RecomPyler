@@ -38,6 +38,8 @@ import textwrap
 from time import perf_counter
 from types import FunctionType
 
+from . import facts as _facts
+
 INT_MIN, INT_MAX = -(2**63), 2**63 - 1
 MAX_SEQUENCE = 32
 MAX_SHAPES = 16
@@ -107,6 +109,7 @@ def _runtime_key():
     import numpy
 
     digest = hashlib.sha256(Path(__file__).read_bytes())
+    digest.update(Path(_facts.__file__).read_bytes())
     digest.update(f"{numba.__version__}|{numpy.__version__}|{sys.version}|{platform.machine()}".encode())
     return digest.hexdigest()
 
@@ -1032,6 +1035,11 @@ def _fixed_lists(node, params, builtin):
                   if name not in params and len(values) == stores.get(name)
                   and all(_list_creation(value, builtin) for value in values)}
 
+    # A captured bound method retains its original owner across rebinding.
+    # Alias lowering below names the current array, so admit only bases that
+    # are initialized once; other cases keep ordinary method/rebind checks.
+    candidates.difference_update(base for base, _ in aliases.values() if stores.get(base) != 1)
+
     def method(func):
         if isinstance(func, ast.Attribute) and isinstance(func.value, ast.Name):
             return func.value.id, func.attr
@@ -1159,7 +1167,8 @@ def _object_fills(node, params):
 class _Rewriter:
     """Copy one function body into the checked subset, raising on anything else."""
 
-    def __init__(self, unit, function, local_names, node, params):
+    def __init__(self, unit, function, local_names, node, params, proof=None, facts=None):
+        self.proof, self.facts = proof, facts or _facts.Facts()
         self.unit, self.namespace, self.locals = unit, function.__globals__, local_names
         self.builtins = function.__builtins__
         self.renames = []
@@ -1176,7 +1185,9 @@ class _Rewriter:
         def builtin(name):
             return name not in local_names and name not in self.namespace and self.builtins.get(name) is BUILTINS[name]
 
-        self.arrays, self.array_aliases = _fixed_lists(node, params, builtin) if unit.local_arrays else (set(), {})
+        self.arrays, self.array_aliases = self.facts.query('F2', 'fixed-lists',
+            lambda: _facts.Fact.proven(_fixed_lists(node, params, builtin) if unit.local_arrays else (set(), {}))).value
+        self.builtin = builtin
         # Only an unconditional earlier initialization can supply a reusable
         # buffer. _fixed_lists already proves that its identity never escapes.
         self.array_initializations = {}
@@ -1190,6 +1201,8 @@ class _Rewriter:
                     and statement.targets[0].id in self.arrays
                     and statement.targets[0].id not in iterated):
                 self.array_initializations.setdefault(statement.targets[0].id, statement.lineno)
+        self.array_initializations = self.facts.query('F3', 'dead-before-rebind',
+            lambda: _facts.Fact.proven(self.array_initializations)).value
         # Lists made as ``[None] * n`` and filled with new objects of one class.
         self.fills, self.fill_class = _object_fills(node, self.params), {}
         for name in ("list", "range", "len"):
@@ -1399,13 +1412,16 @@ class _Rewriter:
                     # ``a[i:j] = a[k:l:-1]`` within one list, done without building
                     # the intermediate list when it is a reversal in place. The source
                     # bounds come first, as Python evaluates them first.
+                    if self.proof is not None and id(node) in self.proof.slice_sites:
+                        return ast.Expr(value=_call("_rc_proven_flip", self.visit(target.value), self.visit(source.slice.lower)))
                     parts = [ast.Constant(value=None) if part is None else self.visit(part)
                              for item in (source.slice, target.slice) for part in (item.lower, item.upper, item.step)]
                     return ast.Expr(value=_call("_rc_moveslice", self.visit(target.value), *parts))
                 # Numba would convert the elements of a list of another type.
                 store = ast.Subscript(value=self.visit(target.value), slice=self.visit(target.slice), ctx=ast.Store())
                 return ast.Assign(targets=[store], value=_call("_rc_samelist", self.visit(target.value), value))
-            return ast.Expr(value=_call("_rc_setitem", self.visit(target.value), self.visit(target.slice), value))
+            helper = "_rc_proven_setitem" if self.proof is not None and id(target) in self.proof.index_sites else "_rc_setitem"
+            return ast.Expr(value=_call(helper, self.visit(target.value), self.visit(target.slice), value))
         if len(node.targets) == 1:
             return self.unpack(node.targets[0], value)
         return ast.Assign(targets=[self.store(target) for target in node.targets], value=value)
@@ -1431,7 +1447,8 @@ class _Rewriter:
         value = self.operation(node, type(node.op), IN_PLACE, current, node.value)
         if isinstance(target, ast.Subscript):
             self.unit.writes = True
-            return ast.Expr(value=_call("_rc_setitem", self.visit(target.value), self.visit(target.slice), value))
+            helper = "_rc_proven_setitem" if self.proof is not None and id(target) in self.proof.index_sites else "_rc_setitem"
+            return ast.Expr(value=_call(helper, self.visit(target.value), self.visit(target.slice), value))
         return ast.Assign(targets=[self.store(target)], value=value)
 
     def plain_base(self, target):
@@ -1450,7 +1467,8 @@ class _Rewriter:
                 inner = call.args[1]
                 where = self.visit(inner.args[0]) if inner.args else ast.Constant(value=-1)
                 self.unit.writes = True
-                return ast.Expr(value=_call("_rc_rotate", ast.Name(id=self.local(base), ctx=ast.Load()),
+                helper = "_rc_proven_rotate" if self.proof is not None and id(call) in self.proof.rotate_sites else "_rc_rotate"
+                return ast.Expr(value=_call(helper, ast.Name(id=self.local(base), ctx=ast.Load()),
                                             self.visit(call.args[0]), where))
         if isinstance(call, ast.Call):
             return ast.Expr(value=self.visit(call))
@@ -1572,6 +1590,8 @@ class _Rewriter:
         return _call(self.unit.named("getattr", node.attr), self.visit(base))
 
     def operation(self, node, op, table, left, right_node):
+        if self.proof is not None and id(node) in self.proof.operation_sites:
+            return ast.BinOp(left=left, op=op(), right=self.visit(right_node))
         if op is ast.Pow:
             if isinstance(right_node, ast.Constant) and type(right_node.value) is int and right_node.value == 2:
                 return _call("_rc_sq", left)
@@ -1589,6 +1609,8 @@ class _Rewriter:
 
     def visit_UnaryOp(self, node):
         operand = self.visit(node.operand)
+        if self.proof is not None and id(node) in self.proof.operation_sites:
+            return ast.UnaryOp(op=node.op, operand=operand)
         if isinstance(node.op, ast.Not):
             return ast.UnaryOp(op=ast.Not(), operand=operand)
         if isinstance(node.op, ast.USub) and isinstance(operand, ast.Constant) and type(operand.value) is not bool:
@@ -1613,6 +1635,8 @@ class _Rewriter:
 
     def visit_Subscript(self, node):
         value, index = self.visit(node.value), self.visit(node.slice)
+        if self.proof is not None and id(node) in self.proof.index_sites:
+            return _call("_rc_proven_getitem", value, index)
         # A slice of a list is a new list. Slices of array arguments, which would be
         # views, are rejected after type inference.
         if isinstance(index, ast.Slice):
@@ -1651,6 +1675,10 @@ class _Rewriter:
         if node.keywords or any(isinstance(arg, ast.Starred) for arg in node.args):
             raise Unsupported(f"keyword or starred argument at line {node.lineno}")
         func, args = node.func, [self.visit(arg) for arg in node.args]
+        if self.proof is not None and id(node) in self.proof.operation_sites and isinstance(func, ast.Attribute) and func.attr == "sin" and self.local(func.value.id) is None:
+            self.unit.guard(self.namespace, func.value.id)
+            self.unit.math_guards.add("sin")
+            return _call("_rc_proven_sin", *args)
         if isinstance(func, ast.Name) and func.id in self.methods:
             base, method = self.methods[func.id]
             return self.list_method(node, ast.Name(id=self.local(base), ctx=ast.Load()), method, args)
@@ -1761,6 +1789,7 @@ class _Unit:
         self.uses_pow = False
         # Whether fixed-length local lists become NumPy arrays.
         self.local_arrays = True
+        self.rule_reports = []
 
     def named(self, family, name):
         """The module-level name for the overload of one attribute, method or class."""
@@ -1902,7 +1931,30 @@ class _Unit:
         if keep is not None:
             node.body = node.body[:keep]
         self.building.add(key)
-        body = _Rewriter(self, fn, local_names, node, params).body(node.body) + list(tail)
+        checked = _Rewriter(self, fn, local_names, node, params)
+        proof = _facts.FunctionFacts(node, params, checked.builtin, checked.arrays,
+                                     checked.array_aliases, fn.__globals__)
+        body = checked.body(node.body) + list(tail)
+        self.rule_reports.append(proof.report())
+        if proof.index_sites or proof.operation_sites or proof.slice_sites or proof.rotate_sites:
+            fast = _Rewriter(self, fn, local_names, node, params, proof, checked.facts).body(node.body) + list(tail)
+            guards = []
+            for guard_key, guard in sorted(proof.guards.items()):
+                mode, name, *parts = guard
+                value = ast.Name(id=name, ctx=ast.Load())
+                if mode == 'int':
+                    guards.append(_call('_rc_int_domain', value, *[ast.Constant(x) for x in parts]))
+                elif mode == 'even':
+                    guards.append(_call('_rc_even_extent', value))
+                elif mode == 'power':
+                    guards.append(_call('_rc_power_extent', value, ast.Constant(parts[0])))
+                elif mode in ('extent', 'array'):
+                    count = parts[0]
+                    bound = (_call('_rc_len', value) if count is None or count.startswith('len:')
+                             else ast.Name(id=count, ctx=ast.Load()))
+                    guards.append(_call('_rc_array_extent', value, bound))
+            test = ast.BoolOp(op=ast.And(), values=guards) if len(guards)>1 else guards[0] if guards else ast.Constant(True)
+            body = [ast.If(test=test, body=fast, orelse=body)]
         self.building.discard(key)
         mangled = self.functions[key] = self.fresh(label)
         arguments = ast.arguments(posonlyargs=[], args=[ast.arg(arg=name) for name in (STATUS, *params)],
@@ -2549,6 +2601,55 @@ def _runtime():
              if isinstance(target, types.List) and isinstance(value, types.List)
              and kind(target.dtype) == kind(value.dtype) else None)
     register("_rc_getitem", pick_getitem)
+
+    def int_domain(st, value, low, high):
+        return low <= value <= high
+    register('_rc_int_domain', lambda st, value, low, high: int_domain if kind(value)=='i'
+             else (lambda st, value, low, high: False), inline='always')
+    def even_extent(st, value):
+        return value % 2 == 0
+    register('_rc_even_extent', lambda st, value: even_extent if kind(value)=='i'
+             else (lambda st, value: False), inline='always')
+    def power_extent(st, value, divisor):
+        n = value // divisor
+        return 0 < value <= MAX_ARRAY and value % divisor == 0 and n > 0 and (n & (n-1)) == 0
+    register('_rc_power_extent', lambda st, value, divisor: power_extent if kind(value)=='i' and integer(divisor)
+             else (lambda st, value, divisor: False), inline='always')
+    def array_extent(st, target, count):
+        return 0 <= count <= len(target) <= MAX_ARRAY
+    register('_rc_array_extent', lambda st, target, count: array_extent
+             if isinstance(target, types.Array) and target.ndim==1 and kind(target.dtype) in ('i','f','b') and kind(count)=='i'
+             else (lambda st, target, count: False), inline='always')
+    def proven_read(st, target, index):
+        return target[np.uint64(index)]
+    def proven_write(st, target, index, value):
+        target[np.uint64(index)] = value
+    register('_rc_proven_getitem', lambda st, target, index: proven_read
+             if isinstance(target,types.Array) and target.ndim==1 and integer(index) else pick_getitem(st,target,index), inline='always')
+    checked_store = library['_rc_setitem']
+    register('_rc_proven_setitem', lambda st, target, index, value: proven_write
+             if isinstance(target,types.Array) and target.ndim==1 and kind(index)=='i' and kind(target.dtype)==kind(value)
+             else (lambda st,target,index,value: checked_store(st,target,index,value)), inline='always')
+    def proven_sin(st, value):
+        return math.sin(value)
+    register('_rc_proven_sin', lambda st, value: proven_sin if kind(value)=='f' else None, inline='always')
+    def proven_flip(st, target, end):
+        for k in range((end+1)//2):
+            other = end-k
+            value=target[np.uint64(k)]
+            target[np.uint64(k)]=target[np.uint64(other)]
+            target[np.uint64(other)]=value
+    register('_rc_proven_flip', lambda st,target,end: proven_flip
+             if isinstance(target,types.Array) and target.ndim==1 and integer(end) else None, inline='always')
+    def proven_rotate(st, target, i, j):
+        value=target[np.uint64(j)]
+        if i<j:
+            for k in range(j,i,-1):target[np.uint64(k)]=target[np.uint64(k-1)]
+        else:
+            for k in range(j,i):target[np.uint64(k)]=target[np.uint64(k+1)]
+        target[np.uint64(i)]=value
+    register('_rc_proven_rotate', lambda st,target,i,j: proven_rotate
+             if isinstance(target,types.Array) and target.ndim==1 and integer(i) and integer(j) else None, inline='always')
     _install_column_rows()
 
     constant_reads = {}

@@ -44,6 +44,7 @@ import textwrap
 import types as pytypes
 from types import FunctionType, MethodType
 
+from . import facts as _facts
 from . import flow as _flow
 from .lift import (INT_MAX, INT_MIN, MATH, MATH_CONSTANTS, TRANSCENDENTAL, Unsupported, _check_flow, _init_fields,
                    _cache_dir, _local_names, _math_agrees, _record_problem, _runtime_key, _start_numba, _unwrap,
@@ -510,6 +511,15 @@ class _Program:
         self.broken = False
         self.entry = self.function(entry, sink=bool(entry.__code__.co_flags & _GENERATOR_FLAGS))
 
+    @property
+    def facts(self):
+        # Analysis metadata is cold. Keep it on the entry analysis record,
+        # preserving the execution-program instance layout on the warm path.
+        answer = self.entry.__dict__.get('_facts')
+        if answer is None:
+            answer = self.entry._facts = _facts.Facts()
+        return answer
+
     def guard(self, *parts):
         """Something the compiled code assumes, checked before every call."""
         self.guards[tuple(part if isinstance(part, str) else id(part) for part in parts)] = parts
@@ -631,6 +641,8 @@ class _Program:
             if not isinstance(init, FunctionType):
                 raise Unsupported(f"'{cls.__name__}.__init__' is not a plain function")
             names = sorted(_init_assigned(cls, init))
+            self.facts.known("F2", ("constructor-only", cls, init), not _ESCAPES.get((cls, init), False),
+                             "constructor publishes the object; lifetime escape is separate")
             self.guard("attr", cls, "__init__", init)
         self.class_fields[cls] = frozenset(names)
         family = self.fields.setdefault(root, {})
@@ -877,6 +889,7 @@ class _Program:
         """Generate the region's code and compile it. With ``ahead_of_time`` (a map
         from source digest to an exported function of a built module), code that
         hashes to a built entry is used from the module and Numba is not loaded."""
+        self.facts.answers.clear()
         self.fast_mixed = self.saw_mixed = False
         self.mixed_kind_used = False
         self.zero_vars, self.zero_returns = {}, {}
@@ -1010,6 +1023,11 @@ class _Program:
         raise Unsupported("the types in this region did not settle")
 
     def floats_unseen(self):
+        return self.facts.query("F4", "float-observability",
+            lambda: _facts.Fact.proven(True) if self._floats_unseen()
+            else _facts.Fact.unknown("numeric kind is observed")).state == "proven"
+
+    def _floats_unseen(self):
         """True if nothing the region hands back to Python can be a float or an
         int-or-float: its result, the attributes and lists it writes back, and what
         they hold.
