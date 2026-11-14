@@ -19,11 +19,12 @@ Installed interpreter: `3.14.4 (tags/v3.14.4:23116f9, Apr  7 2026, 14:10:54) [MS
 | methods | 32 | 170 | 0 | 0 |
 | operators | 30 | 114 | 0 | 0 |
 | patterns | 0 | 10 | 0 | 0 |
+| range_values | 8 | 2 | 0 | 0 |
 | review | 3 | 9 | 0 | 0 |
 | statements | 21 | 34 | 0 | 0 |
 | stdlib | 3 | 30 | 0 | 0 |
 | unary | 17 | 27 | 0 | 0 |
-| **Total** | 243 | 773 | 0 | 0 |
+| **Total** | 251 | 775 | 0 | 0 |
 
 Native requires an observed successful native counter increment and matching value/type, exception/chaining, argument poststate, alias relationships, fixture events, stdout and stderr. Declined requires identical Python behavior with an observed decline/guard; hidden compiler failures remain crashes. The full source, input, reference, compiled outcome, reason and raw receipt path of each row are in [matrix.json](matrix.json).
 
@@ -1047,6 +1048,16 @@ Native requires an observed successful native counter increment and matching val
 | review.identity.negative_zero_and | declined | as a region: and/or whose result is used as a value, on values that are not bool at line 2 of 'construct' | unknown |
 | review.identity.int_or | declined | as a region: and/or whose result is used as a value, on values that are not bool at line 2 of 'construct' | unknown |
 | review.identity.float_right | declined | as a region: and/or whose result is used as a value, on values that are not bool at line 2 of 'construct' | unknown |
+| range_value.assigned | native |  | unknown |
+| range_value.repeated | native |  | unknown |
+| range_value.argument | native |  | unknown |
+| range_value.internal_argument | native |  | unknown |
+| range_value.internal_return | native |  | unknown |
+| range_value.length | native |  | unknown |
+| range_value.index | native |  | unknown |
+| range_value.contains | native |  | unknown |
+| range_value.zero_step_unused | declined | Dict at line 2; runtime guard at ('construct', 4) | unknown |
+| range_value.huge | declined | Dict at line 2 | unknown |
 
 ## Weight limits
 

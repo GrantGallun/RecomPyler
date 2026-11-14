@@ -1,0 +1,5 @@
+# Preserve source-sealed evidence bytes rather than applying checkout newline conversion.
+lift-evidence/** -text
+matrix/range-s49-kernel-control-*/** -text
+tests/test_range_values*.py -text
+matrix/range_cases.py -text

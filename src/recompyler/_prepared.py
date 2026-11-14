@@ -513,6 +513,7 @@ def capture(program, *, seed=None, export, plan_key, build_key, variant=None):
         if type(v) is h.DictT: return ['dict', cell(v.kcell), cell(v.vcell), v.nullable]
         if type(v) is h.SetT: return ['set', cell(v.cell), v.nullable]
         if type(v) is h.NdT: return ['ndarray', v.dtype, v.ndim, v.writable]
+        if type(v) is h.RangeT: return ['range']
         if type(v) is h.RngT: return ['random']
         raise PreparedMiss('kind')
     infos = _runtime_infos(program)
@@ -621,7 +622,7 @@ def validate_core(core):
             require(len(p)==3 and type(p[2]) is bool); index(p[0],e['cells']); index(p[1],e['cells'])
         elif t == 'set': require(len(p)==2 and type(p[1]) is bool); index(p[0],e['cells'])
         elif t == 'ndarray': require(len(p)==3 and p[0] in ('float64','int64','bool') and type(p[1]) is int and 0 < p[1] <= 32 and type(p[2]) is bool)
-        elif t == 'random': require(not p)
+        elif t in ('range', 'random'): require(not p)
         else: raise PreparedMiss('kind')
     for c in e['cells']:
         require(type(c) is dict and set(c)=={'elem','mutated'} and type(c['mutated']) is bool); kind(c['elem'])
@@ -795,6 +796,7 @@ def _restore(core, entry, run):
         if t=='dict': return h.DictT(cells[p[0]],cells[p[1]],p[2])
         if t=='set': return h.SetT(cells[p[0]],p[1])
         if t=='ndarray': return h.NdT(*p)
+        if t=='range': return h.RangeT()
         if t=='random': return h.RngT()
         raise PreparedMiss('kind')
     for c,row in zip(cells,e['cells']): c.elem,c.mutated=kind(row['elem']),row['mutated']

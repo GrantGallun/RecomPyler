@@ -216,6 +216,15 @@ def _is_ndarray(value):
     return kind.__name__ == "ndarray" and kind.__module__ == "numpy"
 
 
+class RangeT:
+    """An internal range value: signed int64 start, stop and step, never a handle."""
+
+    def __eq__(self, other):
+        return type(other) is RangeT
+
+    __hash__ = None
+
+
 class RngT:
     """A random.Random generator: the handle of its block of state in the heap
     (recompyler._rng). Its methods run compiled; nothing else may be done with it."""
@@ -314,6 +323,8 @@ def _describe(kind, seen=None):
         return "(" + ", ".join(_describe(item, seen) for item in kind.items) + ")" + ("-or-None" if kind.nullable else "")
     if isinstance(kind, ArrT):
         return "array('B')"
+    if isinstance(kind, RangeT):
+        return "range"
     if isinstance(kind, RngT):
         return "random.Random"
     if isinstance(kind, _HANDLES):
@@ -340,6 +351,8 @@ def _describe_handle(kind, seen):
 
 def _width(kind):
     """Machine values that hold a value of ``kind`` in generated code."""
+    if isinstance(kind, RangeT):
+        return 3
     if kind == MIXED or kind in (NPFQ, NPIQ, NPBQ):
         return 2
     if isinstance(kind, OptT):
@@ -351,6 +364,8 @@ def _width(kind):
 
 def _slots(kind):
     """Heap slots that hold a value of ``kind``; a tuple is a handle to its block."""
+    if isinstance(kind, RangeT):
+        raise Unsupported("a range stored in the heap")
     if isinstance(kind, OptT):
         return _slots(kind.base) + 1
     return 2 if kind == MIXED or kind in (NPFQ, NPIQ, NPBQ) else 1
@@ -358,6 +373,8 @@ def _slots(kind):
 
 def _dummy(kind):
     """Values of the right machine types for a result that will be thrown away."""
+    if isinstance(kind, RangeT):
+        return ["0", "0", "1"]
     if kind in (FLOAT, NPF):
         return ["0.0"]
     if kind in (BOOL, NPB):
@@ -585,6 +602,8 @@ class _Program:
         elif isinstance(a, ListT) and isinstance(b, ListT) and type(a) is type(b):
             self.unify(a.cell, b.cell)
             return a
+        elif isinstance(a, RangeT) and isinstance(b, RangeT):
+            return a
         elif isinstance(a, RngT) and isinstance(b, RngT):
             return a
         elif isinstance(a, NdT) and a == b:
@@ -629,6 +648,8 @@ class _Program:
         first.elem, first.mutated = joined, first.mutated or second.mutated
 
     def widen_cell(self, cell, kind):
+        if isinstance(kind, RangeT):
+            raise Unsupported("a range in a container")
         cell = _find(cell)
         joined = self.join(cell.elem, kind)
         if not _same(joined, cell.elem):
@@ -776,7 +797,7 @@ class _Program:
             if item and kind == MIXED:
                 return 9
             return _C_CODES.get(kind, 9)
-        if isinstance(kind, (TupT, ArrT, RngT, NdT) + _HANDLES):
+        if isinstance(kind, (TupT, ArrT, RangeT, RngT, NdT) + _HANDLES):
             raise _NoNative
         cache = self.__dict__.setdefault("_c_kinds", {})
         if isinstance(kind, ObjT):
@@ -804,7 +825,7 @@ class _Program:
     def _c_ok(self, kind, seen):
         if isinstance(kind, str):
             return kind not in _NP_BASE
-        if isinstance(kind, (TupT, ArrT, OptT, RngT, NdT) + _HANDLES):
+        if isinstance(kind, (TupT, ArrT, OptT, RangeT, RngT, NdT) + _HANDLES):
             return False
         if isinstance(kind, ListT):
             root = _find(kind.cell)
@@ -1088,6 +1109,30 @@ class _Program:
             if self.mark_recursive():
                 self.changed = True
             if not self.changed:
+                if getattr(self, "range_values_used", False) or any(isinstance(kind, RangeT) for info in self.order for kind in (*info.vars.values(), info.ret)):
+                    if isinstance(self.entry.ret, RangeT):
+                        raise Unsupported("a range escaping the public region")
+                    # RangeT has no owner. Nonnumeric result ownership needs the
+                    # shared provenance layer; retain only inert handle shapes.
+                    def supported(kind, seen, allow_range=True):
+                        if isinstance(kind, str):
+                            return kind in NUMBERS or kind in (NONE, BOTTOM)
+                        if isinstance(kind, RangeT):
+                            return allow_range
+                        if isinstance(kind, OptT):
+                            return supported(kind.base, seen, False)
+                        if type(kind) is ListT:
+                            root = _find(kind.cell)
+                            if id(root) in seen:
+                                return True
+                            seen.add(id(root))
+                            return supported(root.elem, seen, False)
+                        if type(kind) is DictT:
+                            return all(supported(k, seen, False) for k in _contained(kind, seen))
+                        return False
+                    if self.global_objects or any(not supported(kind, set()) for info in self.order
+                                                  for kind in (*info.vars.values(), info.ret)):
+                        raise Unsupported("range region needs shared nonnumeric provenance")
                 return
         raise Unsupported("the types in this region did not settle")
 
@@ -1118,7 +1163,7 @@ class _Program:
                 return kind not in (FLOAT, MIXED, NPF, NPFQ)
             if isinstance(kind, OptT):
                 return False
-            if isinstance(kind, (RngT, NdT)):
+            if isinstance(kind, (RangeT, RngT, NdT)):
                 return True
             if isinstance(kind, TupT):
                 return all(plain(item, seen) for item in kind.items)
@@ -1912,6 +1957,8 @@ _MACHINE = {"i": "np.int64", "f": "np.float64", "b": "np.bool_"}
 
 def _machine_types(kind):
     """'i', 'f' or 'b' for each machine value that stands for a value of ``kind``."""
+    if isinstance(kind, RangeT):
+        return ["i", "i", "i"]
     if kind in (FLOAT, NPF):
         return ["f"]
     if kind in (BOOL, NPB):
@@ -2846,6 +2893,8 @@ class _ContainerGen:
 
     def box(self, kind, codes):
         """One slot for a key: an int or bool itself, a tuple as a new block."""
+        if isinstance(kind, RangeT):
+            raise Unsupported("a range boxed into the heap")
         if kind == BOOL:
             return f"(1 if {codes[0]} else 0)"
         if isinstance(kind, TupT):
@@ -4097,6 +4146,8 @@ class _Gen(_ContainerGen):
 
     def slot(self, kind, where, *, nonnegative=False):
         """Codes that read the value of ``kind`` stored at slot expression ``where``."""
+        if isinstance(kind, RangeT):
+            raise Unsupported("a range stored in the heap")
         at = self.physical_index(where, nonnegative)
         if _is_np(kind):
             base = self.slot(_NP_BASE[kind], where, nonnegative=nonnegative)
@@ -4131,6 +4182,8 @@ class _Gen(_ContainerGen):
         return [f"I[{at}]"]
 
     def store(self, kind, where, codes, *, nonnegative=False):
+        if isinstance(kind, RangeT):
+            raise Unsupported("a range stored in the heap")
         at = self.physical_index(where, nonnegative)
         if _is_np(kind):
             self.store(_NP_BASE[kind], where, codes[:1], nonnegative=nonnegative)
@@ -4324,6 +4377,23 @@ class _Gen(_ContainerGen):
 
     def expr_Subscript(self, node):
         kind, codes = self.expr(node.value)
+        if isinstance(kind, RangeT):
+            held = self.copy_codes(kind, codes)
+            if isinstance(node.slice, ast.Slice):
+                self.unsupported("a range slice", node)
+            index_kind, index_codes = self.expr(node.slice)
+            if index_kind not in (INT, BOOL):
+                self.unsupported("a range index other than int or bool", node)
+            index = self.temp(self.as_int(index_kind, index_codes))
+            count = self.range_length(held)
+            self.emit(f"if {index} < 0:")
+            self.emit(f"    {index} += {count}")
+            self.fail(f"{index} < 0 or {index} >= {count}")
+            offset = self.temp(f"mul_i(st, {index}, {held[2]})")
+            self.check()
+            value = self.temp(f"add_i(st, {held[0]}, {offset})")
+            self.check()
+            return INT, [value]
         if isinstance(kind, NdT):
             self.program.arrays_used = True
             return self.nd_read(kind, codes, node.slice, node)
@@ -4435,7 +4505,7 @@ class _Gen(_ContainerGen):
         (ik, ic), (ck, cc) = values[item], values[count]
         if ck not in (INT, BOOL, BOTTOM):
             self.unsupported(f"a list repeated {_describe(ck)} times", node)
-        if isinstance(ik, (ListT, TupT)) or ik == MIXED:
+        if isinstance(ik, (ListT, TupT, RangeT)) or ik == MIXED:
             self.unsupported(f"a repeated list of {_describe(ik)}", node)
         # A new list starts with its own item type; that is not a change to anything.
         made = ListT()
@@ -4467,6 +4537,8 @@ class _Gen(_ContainerGen):
 
     def expr_Tuple(self, node):
         items = [self.expr(item) for item in node.elts]
+        if any(isinstance(kind, RangeT) for kind, _ in items):
+            self.unsupported("a range in a tuple", node)
         # Held in temporaries, so ``a, b = b, a`` reads both before it writes either.
         codes = [code for kind, item_codes in items for code in self.copy_codes(kind, item_codes)]
         return TupT(kind for kind, _ in items), codes
@@ -4528,6 +4600,19 @@ class _Gen(_ContainerGen):
         (lk, lc), (rk, rc) = left, right
         if BOTTOM in (lk, rk):
             return "False"
+        if op in (ast.In, ast.NotIn) and isinstance(rk, RangeT):
+            if lk not in (INT, BOOL):
+                self.unsupported("range membership other than int or bool", node)
+            value = self.temp(self.as_int(lk, lc))
+            start, stop, step = rc
+            found = self.temp("False")
+            self.emit(f"if ({step} > 0 and {start} <= {value} < {stop}) or ({step} < 0 and {stop} < {value} <= {start}):")
+            self.depth += 1
+            diff = self.temp(f"sub_i(st, {value}, {start})")
+            self.check()
+            self.emit(f"{found} = {diff} % {step} == 0")
+            self.depth -= 1
+            return found if op is ast.In else f"(not {found})"
         if op in (ast.In, ast.NotIn) and isinstance(rk, ListT):
             found = self.contains_list_legacy(left, right, node)
             return found if op is ast.In else f"(not {found})"
@@ -4911,6 +4996,23 @@ class _Gen(_ContainerGen):
                   f"(math.isinf({result}) and not math.isinf({value}))")
         return FLOAT, [result]
 
+    def range_value(self, args, node, *, first_class=True):
+        if first_class and not getattr(self.program, "range_values_used", False):
+            self.program.range_values_used = self.program.changed = True
+        if not 1 <= len(args) <= 3 or any(kind not in (INT, BOOL) for kind, _ in args):
+            self.unsupported("range() needs one to three int/bool arguments", node)
+        bounds = [self.temp(f"np.int64({self.as_int(kind, codes)})") for kind, codes in args]
+        bounds = (["np.int64(0)"] + bounds + ["np.int64(1)"] if len(bounds) == 1 else
+                  bounds + ["np.int64(1)"] if len(bounds) == 2 else bounds)
+        self.fail(f"{bounds[2]} == 0 or {bounds[2]} == {INT_MIN}")
+        span = self.temp(f"sub_i(st, {bounds[1]}, {bounds[0]})")
+        self.check()
+        self.fail(f"{span} == {INT_MIN}")
+        return RangeT(), bounds
+
+    def range_length(self, codes):
+        return self.temp(f"len(range({', '.join(codes)}))")
+
     def builtin(self, name, node):
         if name == "isinstance" and len(node.args) == 2:
             return self.isinstance_test(node)
@@ -4918,7 +5020,9 @@ class _Gen(_ContainerGen):
             reduced = self.reduce(name, node)
             if reduced is not None:
                 return reduced
-        raw = [self.expr(arg) for arg in node.args]
+        # range arguments are eager even when later argument effects rebind one.
+        raw = [(kind, self.copy_codes(kind, codes)) for kind, codes in
+               (self.expr(arg) for arg in node.args)] if name == "range" else [self.expr(arg) for arg in node.args]
         if name == "len" and len(raw) == 1 and isinstance(raw[0][0], NdT):
             return INT, [self.nd_length(*raw[0], node)]
         if name in ("abs", "min", "max") and any(_is_np(kind) for kind, _ in raw):
@@ -4932,6 +5036,10 @@ class _Gen(_ContainerGen):
     def builtin_plain(self, name, args, node):
         if any(kind == BOTTOM for kind, _ in args):
             return BOTTOM, ["0"]
+        if name == "range":
+            return self.range_value(args, node)
+        if name == "len" and len(args) == 1 and isinstance(args[0][0], RangeT):
+            return INT, [self.range_length(args[0][1])]
         made = self.container_builtin(name, args, node)
         if made is not None:
             return made
@@ -5731,8 +5839,9 @@ class _Gen(_ContainerGen):
                 if kind not in (INT, BOOL, BOTTOM):
                     self.unsupported(f"range() of {_describe(kind)}", node)
                 bounds.append(self.temp(self.as_int(kind, codes) if kind != BOTTOM else "0"))
-            if len(bounds) == 3:
-                self.fail(f"{bounds[2]} == 0")
+            # Guard signed count arithmetic for direct loops too: a newly enabled
+            # range-valued region can contain an older direct loop.
+            _, bounds = self.range_value([(INT, [code]) for code in bounds], node, first_class=False)
             self.counter += 1
             step = f"t{self.counter}"
             self.emit(f"for {step} in range({', '.join(bounds)}):")
@@ -5746,6 +5855,18 @@ class _Gen(_ContainerGen):
         if self.container_loop(node, iterable):
             return
         kind, codes = self.expr(iterable)
+        if isinstance(kind, RangeT):
+            if name is None:
+                self.unsupported("unpacking a number from range()", node)
+            held = self.copy_codes(kind, codes)
+            self.counter += 1
+            step = f"t{self.counter}"
+            self.emit(f"for {step} in range({', '.join(held)}):")
+            self.depth += 1
+            self.assign(name, INT, [step])
+            self.body(node.body)
+            self.depth -= 1
+            return
         if isinstance(kind, NdT):
             self.program.arrays_used = True
             return self.nd_loop(node, kind, codes)
@@ -6532,6 +6653,14 @@ class _Loader:
 
     def argument(self, kind, value):
         """The machine values passed for one argument."""
+        if isinstance(kind, RangeT):
+            if type(value) is not range:
+                raise _Mismatch
+            bounds = [value.start, value.stop, value.step]
+            if (not all(INT_MIN <= x <= INT_MAX for x in bounds) or bounds[2] == INT_MIN
+                    or not -INT_MAX <= bounds[1] - bounds[0] <= INT_MAX):
+                raise _Mismatch
+            return bounds
         if isinstance(kind, OptT):
             if value is None:
                 return [{"f": 0.0, "i": 0, "b": False}[letter] for letter in _machine_types(kind)[:-1]] + [False]
@@ -6580,6 +6709,8 @@ class _Unloader:
         self.made.update({handle: value for value, handle, _ in loader.dicts})
 
     def value(self, kind, where):
+        if isinstance(kind, RangeT):
+            raise _Mismatch
         if _is_np(kind):
             number = self.value(_NP_BASE[kind], where)
             return _np_scalar(kind, number, kind in (NPF, NPI, NPB) or self.I.item(where + 1))
@@ -6609,6 +6740,8 @@ class _Unloader:
         return self.reference(kind, raw)
 
     def reference(self, kind, handle):
+        if isinstance(kind, RangeT):
+            raise _Mismatch
         known = self.made.get(handle)
         if known is not None:
             return known
@@ -6712,6 +6845,8 @@ class _Unloader:
         return [self.value(elem, data + position) for position in range(count)]
 
     def result(self, kind, codes):
+        if isinstance(kind, RangeT):
+            raise _Mismatch
         if kind in (NONE, BOTTOM):
             return None
         if _is_np(kind):
@@ -6824,7 +6959,7 @@ def _unchanged(old, new):
     return old == new and (kind is not float or math.copysign(1.0, old) == math.copysign(1.0, new))
 
 
-def _seed(program, value, seen):
+def _seed(program, value, seen, *, allow_range=False):
     """The type of an argument value, widening class attributes and lists as it goes."""
     kind = type(value)
     if value is None:
@@ -6840,6 +6975,10 @@ def _seed(program, value, seen):
     known = seen.get(id(value))
     if known is not None:
         return known
+    if kind is range:
+        if not allow_range:
+            raise Unsupported("a range in an aggregate or global")
+        return RangeT()
     if kind is list:
         made = seen[id(value)] = ListT()
         for item in value:
@@ -6983,7 +7122,7 @@ class Region:
         try:
             candidate = self._make_program()
             seen = {}
-            kinds = [_seed(candidate, value, seen) for value in args]
+            kinds = [_seed(candidate, value, seen, allow_range=True) for value in args]
         except Unsupported as exc:
             self.problem = str(exc)
             return None

@@ -158,6 +158,8 @@ def capture(program, widen_objects=True):
             return ["set", cell(value.cell), value.nullable]
         if isinstance(value, h.NdT):
             return ["ndarray", value.dtype, value.ndim, value.writable]
+        if isinstance(value, h.RangeT):
+            return ["range"]
         if isinstance(value, h.RngT):
             return ["random"]
         raise Unsupported("unsupported AOT seed type")
@@ -319,6 +321,7 @@ def restore(entry, seed):
             if tag == "dict": return h.DictT(cells[parts[0]], cells[parts[1]], parts[2])
             if tag == "set": return h.SetT(cells[parts[0]], parts[1])
             if tag == "ndarray": return h.NdT(*parts)
+            if tag == "range": return h.RangeT()
             if tag == "random": return h.RngT()
             raise Unsupported("invalid AOT type")
         for path, names, mro in seed["classes"]:

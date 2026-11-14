@@ -1,3 +1,149 @@
+# wave18-lift range values under S49
+
+The guarded range coverage slice is accepted after fail-first tests, independent review, exact CPython comparisons, fresh prepared-AOT reload, full matrix/held-out/union and the repeated four-kernel control. Commit identity is recorded in the root ledger; the range source seal remains the measurement identity. S49 exempts only exact int/float/complex identity; exact types and values remain required. Singleton and all other object identity remain binding, and numeric identity observers stay Python.
+
+The flat signed-int64 range representation supports assignment, reuse, exact-range arguments, direct internal parameters/results, iteration, len, int/bool indexing and int/bool membership. Bounds/count overflow, zero/INT_MIN step, unrepresentable domains, unsupported queries and every public range escape fall back to Python. Newly enabled regions conservatively refuse nonnumeric object-containing shapes pending the shared provenance consumer. No backend changes or general load/write-back changes were made.
+
+Frozen-source evidence: [design](lift-evidence/S49-RANGE-DESIGN.md), [independent final review](lift-evidence/review-range-final.md), [source seal](lift-evidence/range-s49-source-seal-v1.json). Focused/prepared-AOT gate: **109 passed**. Project union: **2576 passed, 2 xfailed, 131 subtests**. Full matrix: **251 native / 775 declined / 0 wrong / 0 crash**, up eight held-out-form rows; all original1016 verdicts are unchanged. Raw matrix and complete receipt are [retained](lift-evidence/range-s49-matrix-v1.complete.json). Bare-pytest union-v1 was excluded after duplicate fixture collection; union-v2 uses the established `pytest -q tests` scope. Incomplete attempts are never acceptance evidence.
+
+Whole functions: captured194, verified60, fully native**60/375 (16%)**, native with fallback**0/375 (0 sites)**, collector-deployed0 because no selection ran. Historical59 becomes60 through `richards_super.fn` line284; the frozen pre-range merged source also verifies this function, so **range caused zero whole-function gain**. Fresh and attribution receipts: [held-out](lift-evidence/range-s49-heldout-v1/complete.json), [pre-range Richards](lift-evidence/range-s49-richards-original-v1/complete.json). Of25functions first stopped by range,0became native:14now stop on C/library calls,3tuple(range),2list(range),2range slices,2generator for-else,1aggregate/global range and1range/list join. No fallback-time share or deployment gain is claimed.
+
+Kernel candidate/base median ratios on the repeated three-pair cohort are Barnes1.02773,fannkuch0.99005,scimark1.00540,raytrace1.01641. Both cohorts recorded test activity and show no detected material regression; differences below about6% remain unresolved. One repeat was completed underS47, with both receipts retained. There is no clean-timing or range speed claim. [Repeated control](matrix/range-s49-kernel-control-v2/complete.json).
+
+S50 unmodified selection, three alternating fresh-process pairs, whole-process wall including startup, specified20-loop shim: scimark Python7.454360s / RecomPyler4.408065s (1.6911x), spectral_norm1.593662s /1.369898s (1.1633x). Test activity was recorded during the cohort. These are observed contextual ratios, not a range-attributed improvement or a PyPy rerun. scimark executes2000AOT calls and spectral_norm104000AOT calls per process, with0JIT/0fallback; both deploy2functions. Source/shim/plan/artifact hashes, exact stdout-byte comparison and command receipts are in [S50 completion](lift-evidence/range-s49-s50-long-v1/complete.json) and [timing limits](lift-evidence/range-s49-s50-long-v1/timing.complete.json). The benchmarks' empty stdout is not an independent numerical correctness certificate; the separate exact correctness gates supply semantics evidence.
+
+## Current ten largest first-failure groups
+
+| Current reason family | Functions | Programs |
+|---|---:|---:|
+| as a region: a '<name>' object with attributes its __init__ does not set | 26 | 8 |
+| as a region: a call of '<name>' at line N of '<name>' | 21 | 11 |
+| as a region: '<name>' is not a plain method at line N of '<name>' | 18 | 2 |
+| as a region: '<name>' declares globals or defines functions inside itself | 7 | 5 |
+| as a region: '<name>' uses the new object before setting all its attributes | 6 | 3 |
+| as a region: a call of '<name>' that relies on a default that is _ZeroSentinel at line N of '<name>' | 6 | 2 |
+| as a region: '<name>' takes **kwargs | 5 | 3 |
+| as a region: name '<name>' used as a value at line N of '<name>' | 4 | 4 |
+| as a region: a list holds both ints and floats, or floats and None | 3 | 1 |
+| as a region: tuple() on range at line N of '<name>' | 3 | 2 |
+
+These are observed first failures, not completion predictions. S51 requires the all-blockers census before another capability; S54 then requests opaque managed references and safe interpreter fallback at individual constructs. Shared accepted provenance0b8ffc2d merges at the next range boundary. Its current source does not expose a product managed-call representation; precise lifetime/callback/replay interface requests are appended in root `provenance-cases/REQUESTS.md`. No private provenance or second managed representation is being built.
+
+The unaccepted local prototype remains preserved in `lift-evidence/parked-local-functions`; its old matrix and identity-certificate evidence is superseded. S49 numeric-only corpus cases are marked exempt, while every nonnumeric ownership counterexample remains binding. The prepared scalar-local design and red tests are preparation only; S51/S54 replace their fixed priority. This report is not DONE.
+
+## Every original in-scope row at this handoff
+
+All 102 original rows retain their initial verdicts (8 previously native, 94 declined); no superseded prototype conversion is counted. The following baseline table preserves each exact reason. The ten additional range witnesses are listed separately above.
+
+| Row | Blocker | Baseline verdict | Reason |
+|---|---|---|---|
+| statement.assert_error | exception paths and numeric kind changes | declined | Assert at line 2; runtime guard at ('construct', 10) |
+| statement.raise | exception paths and numeric kind changes | declined | runtime guard at ('construct', 10) |
+| statement.nonlocal | local functions and closures | declined | as a region: 'construct' declares globals or defines functions inside itself |
+| statement.del_item | list operations and aliasing | declined | as a region: del of an item of list[int] at line 3 of 'construct' |
+| statement.function_def | local functions and closures | declined | as a region: 'construct' declares globals or defines functions inside itself |
+| statement.annotated_assign | local annotation statements | declined | as a region: AnnAssign at line 2 of 'construct' |
+| statement.annotation_only | local annotation statements | declined | as a region: AnnAssign at line 2 of 'construct' |
+| statement.lambda | local functions and closures | declined | as a region: 'construct' declares globals or defines functions inside itself |
+| pattern.value | match statement recognition | declined | as a region: Match at line 2 of 'construct' |
+| pattern.singleton | match statement recognition | declined | as a region: Match at line 2 of 'construct' |
+| pattern.or | match statement recognition | declined | as a region: Match at line 2 of 'construct' |
+| pattern.wildcard | match statement recognition | declined | as a region: Match at line 2 of 'construct' |
+| pattern.guard | match statement recognition | declined | as a region: Match at line 2 of 'construct' |
+| operator.int.compare6 | identity provenance | declined | as a region: this comparison at line 2 of 'construct' |
+| operator.int.compare7 | identity provenance | declined | as a region: this comparison at line 2 of 'construct' |
+| operator.int.and | selected-value provenance | declined | as a region: and/or whose result is used as a value, on values that are not bool at line 2 of 'construct' |
+| operator.int.or | selected-value provenance | declined | as a region: and/or whose result is used as a value, on values that are not bool at line 2 of 'construct' |
+| operator.float.compare6 | identity provenance | declined | as a region: this comparison at line 2 of 'construct' |
+| operator.float.compare7 | identity provenance | declined | as a region: this comparison at line 2 of 'construct' |
+| operator.float.and | selected-value provenance | declined | as a region: and/or whose result is used as a value, on values that are not bool at line 2 of 'construct' |
+| operator.float.or | selected-value provenance | declined | as a region: and/or whose result is used as a value, on values that are not bool at line 2 of 'construct' |
+| operator.bool.binary3 | exception paths and numeric kind changes | declined | runtime guard at ('construct', 3) |
+| operator.bool.augmented3 | exception paths and numeric kind changes | declined | one value can be bool or float |
+| operator.bool.compare6 | identity provenance | declined | as a region: this comparison at line 2 of 'construct' |
+| operator.bool.compare7 | identity provenance | declined | as a region: this comparison at line 2 of 'construct' |
+| operator.complex.binary0 | complex scalar representation | declined | as a region: an argument of type complex |
+| operator.complex.augmented0 | complex scalar representation | declined | as a region: an argument of type complex |
+| operator.complex.binary1 | complex scalar representation | declined | as a region: an argument of type complex |
+| operator.complex.augmented1 | complex scalar representation | declined | as a region: an argument of type complex |
+| operator.complex.binary2 | complex scalar representation | declined | as a region: an argument of type complex |
+| operator.complex.augmented2 | complex scalar representation | declined | as a region: an argument of type complex |
+| operator.complex.binary3 | complex scalar representation | declined | as a region: an argument of type complex |
+| operator.complex.augmented3 | complex scalar representation | declined | as a region: an argument of type complex |
+| operator.complex.binary6 | complex scalar representation | declined | as a region: an argument of type complex |
+| operator.complex.augmented6 | complex scalar representation | declined | as a region: an argument of type complex |
+| operator.complex.compare0 | complex scalar representation | declined | as a region: an argument of type complex |
+| operator.complex.compare1 | complex scalar representation | declined | as a region: an argument of type complex |
+| operator.complex.compare6 | complex scalar representation | declined | as a region: an argument of type complex |
+| operator.complex.compare7 | complex scalar representation | declined | as a region: an argument of type complex |
+| operator.complex.unary0 | complex scalar representation | declined | as a region: an argument of type complex |
+| operator.complex.unary1 | complex scalar representation | declined | as a region: an argument of type complex |
+| operator.complex.unary3 | complex scalar representation | declined | as a region: an argument of type complex |
+| operator.complex.chain | complex scalar representation | declined | as a region: an argument of type complex |
+| operator.complex.and | complex scalar representation | declined | as a region: an argument of type complex |
+| operator.complex.or | complex scalar representation | declined | as a region: an argument of type complex |
+| operator.list.binary0 | list operations and aliasing | declined | as a region: arithmetic on list[int] at line 2 of 'construct' |
+| operator.list.augmented0 | list operations and aliasing | declined | as a region: arithmetic on list[int] at line 2 of 'construct' |
+| operator.list.compare0 | list operations and aliasing | declined | as a region: comparing lists at line 2 of 'construct' |
+| operator.list.compare1 | list operations and aliasing | declined | as a region: comparing lists at line 2 of 'construct' |
+| operator.list.compare2 | list operations and aliasing | declined | as a region: arithmetic on list[int] at line 2 of 'construct' |
+| operator.list.compare3 | list operations and aliasing | declined | as a region: arithmetic on list[int] at line 2 of 'construct' |
+| operator.list.compare4 | list operations and aliasing | declined | as a region: arithmetic on list[int] at line 2 of 'construct' |
+| operator.list.compare5 | list operations and aliasing | declined | as a region: arithmetic on list[int] at line 2 of 'construct' |
+| operator.list.chain | list operations and aliasing | declined | as a region: comparing lists at line 2 of 'construct' |
+| operator.list.and | selected-value provenance | declined | as a region: and/or whose result is used as a value, on values that are not bool at line 2 of 'construct' |
+| operator.list.or | selected-value provenance | declined | as a region: and/or whose result is used as a value, on values that are not bool at line 2 of 'construct' |
+| operator.tuple.compare6 | identity provenance | declined | as a region: this comparison at line 2 of 'construct' |
+| operator.tuple.compare7 | identity provenance | declined | as a region: this comparison at line 2 of 'construct' |
+| operator.tuple.chain | tuple operations | native |  |
+| operator.set.binary1 | set result ownership | declined | as a region: operator Sub on set[int] and set[int] at line 2 of 'construct' |
+| operator.set.augmented1 | set result ownership | declined | as a region: operator Sub on set[int] and set[int] at line 2 of 'construct' |
+| operator.set.binary9 | set result ownership | declined | as a region: operator BitAnd on set[int] and set[int] at line 2 of 'construct' |
+| operator.set.augmented9 | set result ownership | declined | as a region: operator BitAnd on set[int] and set[int] at line 2 of 'construct' |
+| operator.set.binary10 | set result ownership | declined | as a region: operator BitOr on set[int] and set[int] at line 2 of 'construct' |
+| operator.set.augmented10 | set result ownership | declined | as a region: operator BitOr on set[int] and set[int] at line 2 of 'construct' |
+| operator.set.binary11 | set result ownership | declined | as a region: operator BitXor on set[int] and set[int] at line 2 of 'construct' |
+| operator.set.augmented11 | set result ownership | declined | as a region: operator BitXor on set[int] and set[int] at line 2 of 'construct' |
+| operator.set.compare0 | set result ownership | native |  |
+| operator.set.compare1 | set result ownership | native |  |
+| operator.set.compare2 | set result ownership | native |  |
+| operator.set.compare3 | set result ownership | native |  |
+| operator.set.compare4 | set result ownership | native |  |
+| operator.set.compare5 | set result ownership | native |  |
+| operator.set.chain | set result ownership | native |  |
+| operator.set.and | selected-value provenance | declined | as a region: and/or whose result is used as a value, on values that are not bool at line 2 of 'construct' |
+| operator.set.or | selected-value provenance | declined | as a region: and/or whose result is used as a value, on values that are not bool at line 2 of 'construct' |
+| literal.int64 | integer power | declined | as a region: a power other than ** 2 at line 2 of 'construct' |
+| literal.complex | complex scalar representation | declined | as a region: constant 3j at line 2 of 'construct' |
+| literal.list_star | list operations and aliasing | declined | as a region: Starred at line 2 of 'construct' |
+| literal.tuple_star | tuple operations | declined | as a region: Starred at line 2 of 'construct' |
+| literal.set_star | set result ownership | declined | as a region: Starred at line 2 of 'construct' |
+| call.varargs | variadic binding and tuple reduction | declined | 'construct' has a closure, keyword-only arguments, *args or is a generator; sum() on (int, int, int) at line 2 of 'construct' |
+| call.closure | local functions and closures | declined | as a region: 'construct' declares globals or defines functions inside itself |
+| builtin.bool | builtin.bool | declined | as a region: bool() on int at line 2 of 'construct' |
+| builtin.complex | complex scalar representation | declined | as a region: complex() on int, int at line 2 of 'construct' |
+| builtin.divmod | builtin.divmod | declined | as a region: divmod() on int, int at line 2 of 'construct' |
+| builtin.filter | iterator builtin recognition | declined | as a region: filter() on None, list[int] at line 2 of 'construct' |
+| builtin.hash | builtin.hash | declined | as a region: hash() on (int, int) at line 2 of 'construct' |
+| builtin.isinstance | builtin.isinstance | declined | as a region: isinstance() with something other than one class at line 2 of 'construct' |
+| builtin.iter | iterator builtin recognition | declined | as a region: iter() on list[int] at line 2 of 'construct' |
+| builtin.map | callable values | declined | as a region: name 'abs' used as a value at line 2 of 'construct' |
+| builtin.next | iterator builtin recognition | declined | as a region: iter() on list[int] at line 2 of 'construct' |
+| builtin.pow | integer power | declined | as a region: pow() on int, int at line 2 of 'construct' |
+| builtin.round | builtin.round | declined | as a region: round() on float, int at line 2 of 'construct' |
+| builtin.sorted | builtin.sorted | declined | as a region: sorted() on list[int] at line 2 of 'construct' |
+| builtin.zip | iterator builtin recognition | declined | as a region: zip() on list[int], list[int] at line 2 of 'construct' |
+| stdlib.math.frexp | stdlib.math.frexp | declined | as a region: math.frexp at line 2 of 'construct' |
+| stdlib.math.gcd | stdlib.math.gcd | declined | as a region: math.gcd at line 2 of 'construct' |
+| statement.bare_except | exception paths and numeric kind changes | declined | as a region: a check at construct line 4 sent it back to Python |
+| boundary.divide_zero | exception paths and numeric kind changes | declined | runtime guard at ('construct', 3) |
+| review.mixed1.gt | mixed numeric exact comparison | declined | as a region: a check at construct line 3 sent it back to Python |
+| review.mixed1.le | mixed numeric exact comparison | declined | as a region: a check at construct line 3 sent it back to Python |
+
+---
+
+# Preserved wave17 and trunk reports
+
 | Matrix population | Native | Declined | Wrong | Crash |
 |---|---:|---:|---:|---:|
 | Original 1,000, base 7e3b688 | 221 | 655 | 4 | 120 |
