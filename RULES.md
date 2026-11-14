@@ -171,3 +171,10 @@ See matrix/ceilings/BYTES-BOUND.md for all input sizes,1614 behavior gates, exac
 | W17-UNICODE | Exact immutable str, pinned input owner, PEP393 kind/data/length, trusted helper context | Complete boxed CPython API or borrowed Unicode dedent scans through managed AOT | Three real SQLAlchemy docstrings CPython/boxedAOT/borrowedAOT us4.0322/6.6740/5.5732,3.0010/5.0336/4.5394,2.7574/4.8140/3.3658 |1 stdlib body/3 source operands;0 product-native rows; historical dedent envelope0.001078s not assigned to operands | open shared Unicode kind; standalone dedent specialization not deployed because measured slower |
 
 Unicode evidence: matrix/ceilings/UNICODE-BOUND.md,unicode-seal.json and independent review;2328behavior gates,6ownership groups,63exact timing routes. Shared bytes/str owner/selection/result-allocation design is in SPAN-DESIGN.md. S36 remaining-time criterion and unchanged profitability gate apply; no rejection of the general Unicode analysis/capability follows from this standalone control.
+
+
+## Wave17 Step 3 non-escaping sets
+
+| Id | Fact | Emitted form | Bound | Reach | Status |
+|---|---|---|---|---|---|
+| W17-SET | Positive typed uses never observe set order or owners; exact signed-int64 inert inputs; no Set-bearing escape/store/unknown call/traversal | Detached input Set and private native Set operations with scalar outputs |27 plain-Numba candidate set matches; coverage correctness gate per S38.1, no speed claim | 7 set-comparison rows plus1 tuple-chain row converted;243/1016 total native; observed59/375 whole functions unchanged | open optimization rule (no speed bound); coverage slice accepted under S38.1, managed escaping owner pending S38.4 parity |

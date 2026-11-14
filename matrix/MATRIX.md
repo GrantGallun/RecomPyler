@@ -11,7 +11,7 @@ Installed interpreter: `3.14.4 (tags/v3.14.4:23116f9, Apr  7 2026, 14:10:54) [MS
 | boundaries | 0 | 5 | 0 | 0 |
 | builtins | 15 | 133 | 0 | 0 |
 | calls | 7 | 8 | 0 | 0 |
-| comparisons | 48 | 74 | 0 | 0 |
+| comparisons | 56 | 66 | 0 | 0 |
 | comprehensions | 4 | 4 | 0 | 0 |
 | evaluation_order | 5 | 3 | 0 | 0 |
 | identity | 0 | 4 | 0 | 0 |
@@ -23,7 +23,7 @@ Installed interpreter: `3.14.4 (tags/v3.14.4:23116f9, Apr  7 2026, 14:10:54) [MS
 | statements | 21 | 34 | 0 | 0 |
 | stdlib | 3 | 30 | 0 | 0 |
 | unary | 17 | 27 | 0 | 0 |
-| **Total** | 235 | 781 | 0 | 0 |
+| **Total** | 243 | 773 | 0 | 0 |
 
 Native requires an observed successful native counter increment and matching value/type, exception/chaining, argument poststate, alias relationships, fixture events, stdout and stderr. Declined requires identical Python behavior with an observed decline/guard; hidden compiler failures remain crashes. The full source, input, reference, compiled outcome, reason and raw receipt path of each row are in [matrix.json](matrix.json).
 
@@ -437,7 +437,7 @@ Native requires an observed successful native counter increment and matching val
 | operator.tuple.unary1 | declined | arithmetic on (int, int) at line 2 of 'construct' | unknown |
 | operator.tuple.unary2 | declined | arithmetic on (int, int) at line 2 of 'construct' | unknown |
 | operator.tuple.unary3 | native |  | unknown |
-| operator.tuple.chain | declined | as a region: arithmetic on (int, int) at line 2 of 'construct' | unknown |
+| operator.tuple.chain | native |  | unknown |
 | operator.tuple.and | declined | as a region: and/or whose result is used as a value, on values that are not bool at line 2 of 'construct' | unknown |
 | operator.tuple.or | declined | as a region: and/or whose result is used as a value, on values that are not bool at line 2 of 'construct' | unknown |
 | operator.dict.binary0 | declined | operator Add on dict[int, int] and dict[int, int] at line 2 of 'construct' | unknown |
@@ -509,12 +509,12 @@ Native requires an observed successful native counter increment and matching val
 | operator.set.augmented11 | declined | as a region: operator BitXor on set[int] and set[int] at line 2 of 'construct' | unknown |
 | operator.set.binary12 | declined | operator MatMult at line 2; operator MatMult on set[int] and set[int] at line 2 of 'construct' | unknown |
 | operator.set.augmented12 | declined | operator MatMult at line 2; operator MatMult on set[int] and set[int] at line 2 of 'construct' | unknown |
-| operator.set.compare0 | declined | as a region: comparing set[int] with set[int] at line 2 of 'construct' | unknown |
-| operator.set.compare1 | declined | as a region: comparing set[int] with set[int] at line 2 of 'construct' | unknown |
-| operator.set.compare2 | declined | as a region: comparing set[int] with set[int] at line 2 of 'construct' | unknown |
-| operator.set.compare3 | declined | as a region: comparing set[int] with set[int] at line 2 of 'construct' | unknown |
-| operator.set.compare4 | declined | as a region: comparing set[int] with set[int] at line 2 of 'construct' | unknown |
-| operator.set.compare5 | declined | as a region: comparing set[int] with set[int] at line 2 of 'construct' | unknown |
+| operator.set.compare0 | native |  | unknown |
+| operator.set.compare1 | native |  | unknown |
+| operator.set.compare2 | native |  | unknown |
+| operator.set.compare3 | native |  | unknown |
+| operator.set.compare4 | native |  | unknown |
+| operator.set.compare5 | native |  | unknown |
 | operator.set.compare6 | native |  | unknown |
 | operator.set.compare7 | native |  | unknown |
 | operator.set.compare8 | declined | as a region: one value can be int or set[int] | unknown |
@@ -523,7 +523,7 @@ Native requires an observed successful native counter increment and matching val
 | operator.set.unary1 | declined | arithmetic on set[int] at line 2 of 'construct' | unknown |
 | operator.set.unary2 | declined | arithmetic on set[int] at line 2 of 'construct' | unknown |
 | operator.set.unary3 | native |  | unknown |
-| operator.set.chain | declined | as a region: comparing set[int] with set[int] at line 2 of 'construct' | unknown |
+| operator.set.chain | native |  | unknown |
 | operator.set.and | declined | as a region: and/or whose result is used as a value, on values that are not bool at line 2 of 'construct' | unknown |
 | operator.set.or | declined | as a region: and/or whose result is used as a value, on values that are not bool at line 2 of 'construct' | unknown |
 | operator.none.binary0 | declined | runtime guard at ('construct', 3) | unknown |
