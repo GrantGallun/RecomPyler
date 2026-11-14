@@ -145,7 +145,7 @@ def capture(program, widen_objects=True):
             return ["object", refs.ref(value.cls), value.nullable or widen_objects,
                     [refs.ref(cls) for cls in sorted(value.classes, key=program.tag)]]
         if isinstance(value, h.ListT):
-            return ["array" if isinstance(value, h.ArrT) else "list", cell(value.cell)]
+            return ["array", cell(value.cell), value.code] if isinstance(value, h.ArrT) else ["list", cell(value.cell)]
         if isinstance(value, h.TupT):
             return ["tuple", [kind(item) for item in value.items], value.nullable]
         if isinstance(value, h.OptT):
@@ -162,6 +162,8 @@ def capture(program, widen_objects=True):
             return ["range"]
         if isinstance(value, h.RngT):
             return ["random"]
+        if isinstance(value, h.FnT):
+            return ["callable", refs.ref(value.fn)]
         raise Unsupported("unsupported AOT seed type")
     classes = []
     for cls, names in program.class_fields.items():
@@ -314,7 +316,7 @@ def restore(entry, seed):
             tag, *parts = value
             if tag == "object": return h.ObjT(cls(parts[0]), parts[1], [cls(p) for p in parts[2]])
             if tag == "list": return h.ListT(cells[parts[0]])
-            if tag == "array": return h.ArrT(cells[parts[0]])
+            if tag == "array": return h.ArrT(cells[parts[0]], *([parts[1]] if len(parts) > 1 and parts[1] in h.ARRAY_CODES else []))
             if tag == "tuple": return h.TupT([kind(p) for p in parts[0]], parts[1])
             if tag == "optional": return h.OptT(kind(parts[0]))
             if tag == "string": return h.StrT(parts[0])
@@ -323,6 +325,11 @@ def restore(entry, seed):
             if tag == "ndarray": return h.NdT(*parts)
             if tag == "range": return h.RangeT()
             if tag == "random": return h.RngT()
+            if tag == "callable":
+                found = refs.resolve(parts[0])
+                if type(found) is not type and type(found) is not type(restore):
+                    raise Unsupported("an AOT function binding changed")
+                return h.FnT(found)
             raise Unsupported("invalid AOT type")
         for path, names, mro in seed["classes"]:
             klass = cls(path)
