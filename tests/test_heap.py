@@ -783,7 +783,7 @@ class RegionTests(unittest.TestCase):
                      "print(json.dumps(build_regions([(('grow', 1), trees.grow, region)], sys.argv[1])))")
             use = ("import sys, json; sys.path[:0] = [sys.argv[1], sys.argv[2]]; import trees; "
                    "from recompyler.heap import lift_region; from recompyler.aot import load; "
-                   "section = json.loads(sys.argv[3]); module = load(section); "
+                   "section = json.load(open(sys.argv[3])); module = load(section); "
                    "built = {d: getattr(module, e) for d, e in section['functions'][0]['exports'].items()}; "
                    "region = lift_region(trees.grow, built); root = trees.Node(5.0); "
                    "print(region(root, [2.0, 9.0, 1.0, 6.5]), root.left.key, root.right.left.key, "
@@ -793,7 +793,9 @@ class RegionTests(unittest.TestCase):
             self.assertEqual(made.returncode, 0, made.stderr[-2000:])
             section = made.stdout.strip().splitlines()[-1]
             self.assertIn("rcaotr_", section)
-            run = subprocess.run([sys.executable, "-c", use, tmp, src, section], capture_output=True, text=True,
+            section_path = folder / "section.json"
+            section_path.write_text(section, encoding="utf-8")
+            run = subprocess.run([sys.executable, "-c", use, tmp, src, str(section_path)], capture_output=True, text=True,
                                  env=env, timeout=300)
             self.assertEqual(run.returncode, 0, run.stderr[-2000:])
             self.assertEqual(run.stdout.split(), ["5.0", "2.0", "6.5", "0", "True", "False"])

@@ -40,6 +40,13 @@ from types import FunctionType
 
 from . import facts as _facts
 
+try:
+    from . import _heap as _guard_native
+except ImportError:
+    _guard_native = None
+_NATIVE_GUARDS = (_guard_native.check_lift_guards
+                  if _guard_native is not None and getattr(_guard_native, "GUARD_CHECKS_VERSION", 0) == 1 else None)
+
 INT_MIN, INT_MAX = -(2**63), 2**63 - 1
 MAX_SEQUENCE = 32
 MAX_SHAPES = 16
@@ -1369,6 +1376,8 @@ class _Rewriter:
             value = self.create_array(node.targets[0].id, node.value)
             if isinstance(value, ast.Call) and value.func.id == "_rc_copy_reuse":
                 target, source = value.args[1:]
+                if self.proof is not None and id(node) in self.proof.copy_sites:
+                    return ast.Expr(value=_call("_rc_copy_into", target, source))
                 # Keep the existing owner bound on the borrowing fast path.
                 # Only a fresh-copy slow path needs NRT ownership replacement.
                 return ast.If(test=_call("_rc_copy_fits", target, source),
@@ -1753,6 +1762,12 @@ class _Attribute:
         return getattr(self.owner, name, None)
 
 
+# Native holders preserve ordinary .get behavior while giving the optional
+# checker an immutable, header-defined owner representation.
+if _guard_native is not None and getattr(_guard_native, "GUARD_ATTRIBUTES_VERSION", 0) == 1:
+    _Attribute = _guard_native.GuardAttribute
+
+
 class _Unit:
     """The root function plus every helper and constant it reaches."""
 
@@ -1915,10 +1930,11 @@ class _Unit:
         self.building.add(key)
         checked = _Rewriter(self, fn, local_names, node, params)
         proof = _facts.FunctionFacts(node, params, checked.builtin, checked.arrays,
-                                     checked.array_aliases, fn.__globals__)
+                                     checked.array_aliases, fn.__globals__,
+                                     owner_initializations=checked.array_initializations)
         body = checked.body(node.body) + list(tail)
         self.rule_reports.append(proof.report())
-        if proof.index_sites or proof.operation_sites or proof.slice_sites or proof.rotate_sites:
+        if proof.index_sites or proof.operation_sites or proof.slice_sites or proof.rotate_sites or proof.copy_sites:
             fast = _Rewriter(self, fn, local_names, node, params, proof, checked.facts).body(node.body) + list(tail)
             guards = []
             for guard_key, guard in sorted(proof.guards.items()):
@@ -1962,6 +1978,10 @@ class _Unit:
                 [(name, MATH[name]) for name in self.math_guards])
         if self.records.infos and any(_has_finalizer(info.cls) or not _plain_allocation(info.cls) for info in self.records.infos.values()):
             return False
+        if _NATIVE_GUARDS is not None:
+            answer = _NATIVE_GUARDS(checks, math.__dict__)
+            if answer is not None:
+                return answer
         plain, builtin, maths = checks
         for namespace, name, value, code in plain:
             current = namespace.get(name)

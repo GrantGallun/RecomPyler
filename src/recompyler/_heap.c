@@ -13,9 +13,19 @@
  * A value that does not fit raises Mismatch, and the call is handed back to Python;
  * a heap too small for the arguments raises Grow, and the caller retries with more.
  */
+#ifndef _GNU_SOURCE
+#define _GNU_SOURCE
+#endif
 #define PY_SSIZE_T_CLEAN
 #include <Python.h>
 #include <math.h>
+#include <stdint.h>
+#include <structmember.h>
+#ifdef _WIN32
+#include <windows.h>
+#elif defined(__linux__) || defined(__APPLE__)
+#include <dlfcn.h>
+#endif
 
 static PyObject *Mismatch, *Grow;
 
@@ -432,20 +442,178 @@ static PyObject *write_back(PyObject *self, PyObject *const *args, Py_ssize_t na
     Py_RETURN_NONE;
 }
 
+/* Establish executable provenance without trusting writable Python names or
+ * third-party Closure offsets. Both public CPython accessors use the installed
+ * headers; no address escapes this helper or enters a saved plan. */
+static PyObject *binary_location(const void *address, int identity) {
+    uintptr_t base;
+#ifdef _WIN32
+    HMODULE module;
+    wchar_t path[32768];
+    if (!GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS |
+                            GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+                            (LPCWSTR)address, &module))
+        Py_RETURN_NONE;
+    DWORD length = GetModuleFileNameW(module, path, 32768);
+    if (!length || length >= 32768)
+        Py_RETURN_NONE;
+    base = (uintptr_t)module;
+    PyObject *filename = PyUnicode_FromWideChar(path, length);
+    if (filename == NULL) return NULL;
+    if (!identity) return filename;
+    return Py_BuildValue("(NK)", filename, (unsigned long long)((uintptr_t)address-base));
+#elif defined(__linux__) || defined(__APPLE__)
+    Dl_info info;
+    if (!dladdr(address, &info) || !info.dli_fname)
+        Py_RETURN_NONE;
+    base = (uintptr_t)info.dli_fbase;
+    PyObject *filename = PyUnicode_DecodeFSDefault(info.dli_fname);
+    if (filename == NULL) return NULL;
+    if (!identity) return filename;
+    return Py_BuildValue("(NK)", filename, (unsigned long long)((uintptr_t)address-base));
+#else
+    Py_RETURN_NONE;
+#endif
+}
+
+static PyObject *binary_origin(const void *address) {
+    return binary_location(address, 0);
+}
+
+/* Stable image-relative coordinates, never a process address. NULL is a valid
+ * absent getter/setter/closure; a non-NULL target outside an image is a miss. */
+static PyObject *binary_identity(const void *address) {
+    if (address == NULL) Py_RETURN_NONE;
+    PyObject *result = binary_location(address, 1);
+    if (result == Py_None) {
+        Py_DECREF(result);
+        PyErr_SetString(PyExc_ValueError, "native dependency has no binary image");
+        return NULL;
+    }
+    return result;
+}
+
+static PyObject *prepared_binding(PyObject *self, PyObject *value) {
+    PyObject *first = NULL, *second = NULL, *third = NULL, *result = NULL;
+    int flags = 0, offset = 0;
+    const char *kind = NULL;
+    if (Py_IS_TYPE(value, &PyCFunction_Type)) {
+        first = binary_identity((const void *)PyCFunction_GET_FUNCTION(value));
+        if (first == NULL) return NULL;
+        second = binary_identity((const void *)((PyCFunctionObject *)value)->vectorcall);
+        if (second == NULL) { Py_DECREF(first); return NULL; }
+        return Py_BuildValue("(sNNi)", "builtin", first, second, PyCFunction_GET_FLAGS(value));
+    }
+    if (Py_IS_TYPE(value, &PyMethodDescr_Type) || Py_IS_TYPE(value, &PyClassMethodDescr_Type)) {
+        PyMethodDescrObject *d = (PyMethodDescrObject *)value;
+        first = binary_identity((const void *)d->d_method->ml_meth);
+        if (first == NULL) return NULL;
+        second = binary_identity((const void *)d->vectorcall);
+        if (second == NULL) { Py_DECREF(first); return NULL; }
+        return Py_BuildValue("(sNNi)", "method", first, second, d->d_method->ml_flags);
+    }
+    if (Py_IS_TYPE(value, &PyMemberDescr_Type)) {
+        PyMemberDef *member = ((PyMemberDescrObject *)value)->d_member;
+        return Py_BuildValue("(sini)", "member", member->type, member->offset, member->flags);
+    }
+    if (Py_IS_TYPE(value, &PyGetSetDescr_Type)) {
+        PyGetSetDef *d = ((PyGetSetDescrObject *)value)->d_getset;
+        kind = "getset";
+        first = binary_identity((const void *)d->get);
+        if (first == NULL) return NULL;
+        second = binary_identity((const void *)d->set);
+        if (second == NULL) goto done;
+        third = binary_identity(d->closure);
+        if (third == NULL) goto done;
+    } else if (Py_IS_TYPE(value, &PyWrapperDescr_Type)) {
+        PyWrapperDescrObject *d = (PyWrapperDescrObject *)value;
+        kind = "wrapper"; flags = d->d_base->flags; offset = d->d_base->offset;
+        first = binary_identity(d->d_wrapped);
+        if (first == NULL) return NULL;
+        second = binary_identity((const void *)d->d_base->wrapper);
+        if (second == NULL) goto done;
+        third = binary_identity(d->d_base->function);
+        if (third == NULL) goto done;
+    } else {
+        PyErr_SetString(PyExc_TypeError, "unsupported exact native binding");
+        return NULL;
+    }
+    result = Py_BuildValue("(sOOOii)", kind, first, second, third, flags, offset);
+ done:
+    Py_XDECREF(first); Py_XDECREF(second); Py_XDECREF(third);
+    return result;
+}
+
+static PyObject *prepared_origin(PyObject *self, PyObject *value) {
+    if (!Py_IS_TYPE(value, &PyCFunction_Type)) {
+        PyErr_SetString(PyExc_TypeError, "prepared_origin requires an exact builtin");
+        return NULL;
+    }
+    PyObject *owner = PyCFunction_GET_SELF(value);
+    if (owner == NULL)
+        Py_RETURN_NONE;
+    PyObject *code = binary_origin((const void *)PyCFunction_GET_FUNCTION(value));
+    if (code == NULL)
+        return NULL;
+    PyObject *closure = binary_origin((const void *)Py_TYPE(owner));
+    if (closure == NULL) {
+        Py_DECREF(code);
+        return NULL;
+    }
+    PyObject *result = PyTuple_Pack(2, code, closure);
+    Py_DECREF(code);
+    Py_DECREF(closure);
+    return result;
+}
+
+/* Canonical type pointers cannot be replaced through the builtins dictionary. */
+static PyObject *prepared_builtin(PyObject *self, PyObject *value) {
+    PyTypeObject *known[] = {&PyBaseObject_Type, &PyType_Type, &PyRange_Type,
+        &PyLong_Type, &PyFloat_Type, &PyBool_Type, &PyComplex_Type, &PyList_Type,
+        &PyTuple_Type, &PyDict_Type, &PySet_Type, &PyFrozenSet_Type,
+        &PyUnicode_Type, &PyBytes_Type, &PyByteArray_Type, &PySlice_Type,
+        &PySuper_Type, &PyEnum_Type, &PyZip_Type, &PyReversed_Type};
+    for (size_t i = 0; i < sizeof(known) / sizeof(known[0]); i++) {
+        if (value == (PyObject *)known[i])
+            return PyUnicode_FromString(known[i]->tp_name);
+    }
+    Py_RETURN_NONE;
+}
+
+#include "_guards.h"
+
 static PyMethodDef methods[] = {
+    {"check_heap_guards", check_heap_guards, METH_O, "Check admitted live heap guards, or None for Python fallback."},
+    {"check_lift_guards", (PyCFunction)(void (*)(void))check_lift_guards, METH_FASTCALL, "Check admitted flat lift guards, or None for Python fallback."},
+    {"prepared_binding", prepared_binding, METH_O, "Return installed-header native code and descriptor identities."},
+    {"prepared_builtin", prepared_builtin, METH_O, "Return a canonical native builtin type name."},
+    {"prepared_origin", prepared_origin, METH_O, "Return native code and owner-type binary origins."},
     {"load", (PyCFunction)(void (*)(void))load, METH_FASTCALL, "Copy one argument into the heap."},
     {"write_back", (PyCFunction)(void (*)(void))write_back, METH_FASTCALL, "Store written attributes back."},
     {NULL, NULL, 0, NULL},
 };
 
 static int exec_module(PyObject *module) {
+    if (PyType_Ready(&GuardAttributeType)<0 ||
+            PyModule_AddObjectRef(module,"GuardAttribute",(PyObject *)&GuardAttributeType)<0 ||
+            PyModule_AddIntConstant(module,"GUARD_ATTRIBUTES_VERSION",1)<0) return -1;
     Mismatch = PyErr_NewException("recompyler._heap.Mismatch", NULL, NULL);
     Grow = PyErr_NewException("recompyler._heap.Grow", NULL, NULL);
     if (Mismatch == NULL || Grow == NULL)
         return -1;
     if (PyModule_AddObjectRef(module, "Mismatch", Mismatch) < 0 || PyModule_AddObjectRef(module, "Grow", Grow) < 0)
         return -1;
+#ifdef RECOMPYLER_GUARD_BUILD_SIGNATURE
+    if (PyModule_AddStringConstant(module, "GUARD_BUILD_SIGNATURE", RECOMPYLER_GUARD_BUILD_SIGNATURE) < 0)
+        return -1;
+#endif
+    if (PyModule_AddIntConstant(module, "GUARD_AUDIT_CAPABILITY", GUARD_AUDIT_CAPABILITY) < 0)
+        return -1;
+    if (PyModule_AddIntConstant(module, "GUARD_CHECKS_VERSION", 1) < 0)
+        return -1;
     if (PyModule_AddIntConstant(module, "LOAD_CONTRACTS_VERSION", 1) < 0)
+        return -1;
+    if (PyModule_AddIntConstant(module, "PREPARED_ORIGIN_VERSION", 1) < 0)
         return -1;
     return 0;
 }

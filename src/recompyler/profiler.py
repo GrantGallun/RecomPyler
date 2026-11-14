@@ -1022,21 +1022,31 @@ def profile_script(script, script_args, limit, sample_limit, try_compile, includ
                                          row["candidate"]["_lifted"], row["candidate"]["_rows"])
                                         for row, sampler in built])
     regions = [(row, sampler) for row, sampler in chosen if row["candidate"].get("engine") == "region"]
-    region_section = None
-    if regions:
-        region_section = build_regions_ahead_of_time([((row["function"], row["line"]), sampler.function,
-                                                       row["candidate"]["_region"]) for row, sampler in regions])
+    region_entries = [((row["function"], row["line"]), sampler.function,
+                       row["candidate"]["_region"]) for row, sampler in regions]
+    # The complete runner snapshot must be primitive before it is sealed. Keep
+    # compile-only objects in local build inputs, never in the saved plan key.
     for row in rows:
-        row["candidate"].pop("_lifted", None)
-        row["candidate"].pop("_rows", None)
-        row["candidate"].pop("_captured", None)
-        row["candidate"].pop("_region", None)
-    if chosen:
+        for private in ("_lifted", "_rows", "_captured", "_region"):
+            row["candidate"].pop(private, None)
+    frozen = False
+    def plan_factory(preview):
+        nonlocal frozen
+        if frozen:
+            raise RuntimeError("region plan factory must be called exactly once")
+        report["plan"] = run_plan([row["candidate"] for row, _ in chosen], section, preview)
+        frozen = True
+        return dict(report, mode="saved", force=False)
+    region_section = (build_regions_ahead_of_time(region_entries, plan_factory=plan_factory)
+                      if regions else None)
+    if chosen and (not frozen or region_section is None):
+        # A failed build changes coverage; retain the former conservative gate.
+        # Successful builds keep the exact snapshot already sealed by factory.
         report["plan"] = run_plan([row["candidate"] for row, _ in chosen], section, region_section)
     return report
 
 
-def build_regions_ahead_of_time(entries):
+def build_regions_ahead_of_time(entries, *, plan_factory=None):
     """build_ahead_of_time for regions (recompyler.heap.build_regions)."""
     from .lift import _cache_dir
 
@@ -1046,7 +1056,7 @@ def build_regions_ahead_of_time(entries):
     try:
         from .heap import build_regions
 
-        return build_regions(entries, folder)
+        return build_regions(entries, folder, **({"plan_factory": plan_factory} if plan_factory is not None else {}))
     except Exception as exc:
         print(f"recompyler: ahead-of-time build of regions skipped ({type(exc).__name__}: {str(exc)[:120]})",
               file=sys.stderr)

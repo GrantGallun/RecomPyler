@@ -189,7 +189,14 @@ def run_script(script, script_args, plan, force=False):
 
         def prepare():
             origin_entry = (region_entries if state["region"] else built).get(key)
-            if origin_entry and origin_entry.get("origin") and _origin_identity(fn) != origin_entry["origin"]:
+            current_origin = _origin_identity(fn) if origin_entry and origin_entry.get("origin") else None
+            expected_origin = origin_entry.get("origin") if origin_entry else None
+            if current_origin is not None and region_section and 'prepared' in region_section:
+                # Prepared definitions bind exact file/code/default/dependency keys.
+                # Module labels change when a profiled import runs as __main__.
+                current_origin = {k:v for k,v in current_origin.items() if k != 'module'}
+                expected_origin = {k:v for k,v in expected_origin.items() if k != 'module'}
+            if current_origin is not None and current_origin != expected_origin:
                 if aot_only:
                     state["failed"] = True
                 elif state["region"]:
@@ -218,18 +225,34 @@ def run_script(script, script_args, plan, force=False):
             if state["region"]:
                 from .heap import lift_region
 
-                exports, built_ahead = region_exports.get(key), {}
+                exports, built_ahead, prepared = region_exports.get(key), {}, None
                 if exports:
-                    from .aot import load
-
-                    if "regions" not in extension:
-                        extension["regions"] = load(region_section)
-                    if extension["regions"] is not None:
-                        built_ahead = {digest: getattr(extension["regions"], name)
-                                       for digest, name in exports.items()}
+                    if "prepared" in region_section:
+                        # Presence is authoritative: corrupt/null metadata must
+                        # never route a changed artifact through legacy load().
+                        from ._prepared import open_index, PreparedArtifactMismatch
+                        try:
+                            prepared = open_index(region_section, region_entries[key],
+                                plan_snapshot=dict(data, mode="saved", force=bool(force)),
+                                module=extension.get("regions"))
+                        except PreparedArtifactMismatch:
+                            prepared = None
+                        if prepared is not None:
+                            extension["regions"] = prepared.module
+                            built_ahead = prepared.exports
+                    else:
+                        from .aot import load
+                        if "regions" not in extension:
+                            extension["regions"] = load(region_section)
+                        if extension["regions"] is not None:
+                            built_ahead = {digest: getattr(extension["regions"], name)
+                                           for digest, name in exports.items()}
                 state["aot_loaded"] = bool(built_ahead)
-                state["lifted"] = lift_region(fn, _AotOnlyExports(built_ahead) if aot_only else built_ahead,
-                                              **({"seeds": region_seeds[key]} if region_seeds.get(key) else {}))
+                options = {"seeds": region_seeds[key]} if region_seeds.get(key) else {}
+                if prepared is not None:
+                    options["prepared"] = prepared
+                state["lifted"] = lift_region(fn, built_ahead if hasattr(built_ahead, 'resolve_program') else (_AotOnlyExports(built_ahead) if aot_only else built_ahead),
+                                              **options)
                 return
             from .lift import lift
 
@@ -248,6 +271,8 @@ def run_script(script, script_args, plan, force=False):
                     prepare()
                 except Exception:
                     state["failed"] = True
+                from ._runner_wrapper import record_lifted
+                record_lifted(fast)
             if state["lifted"] is None:
                 state["python_calls"] += 1
                 return fn(*args, **kwargs)
@@ -255,6 +280,8 @@ def run_script(script, script_args, plan, force=False):
 
         fast.__recompyler_original__ = fn
         fast.__recompyler_lifted__ = lambda: state["lifted"]
+        from ._runner_wrapper import register
+        register(fast, fn, prepare, state)
         used.append((fn.__qualname__, state))
         return fast
 

@@ -1,3 +1,5 @@
+> SUPERSEDED: S31 / CHECKPOINT18 reopened Step0. This is verified candidate evidence; acceptance requires matched frozen-coverage comparison, prepared-AOT cache if regressed, newly authorized depth commits, and final gates.
+
 # Accepted integration evidence
 
 Final-source gates complete; coordinator commits this step before Step1. Source variant: integration-cache.

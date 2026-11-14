@@ -47,6 +47,7 @@ from types import FunctionType, MethodType
 from . import facts as _facts
 from . import escape as _escape
 from . import scalar as _scalar
+from . import numeric_versions as _numeric_versions
 from . import flow as _flow
 from .lift import (INT_MAX, INT_MIN, MATH, MATH_CONSTANTS, TRANSCENDENTAL, Unsupported, _check_flow, _init_fields,
                    _cache_dir, _local_names, _math_agrees, _record_problem, _runtime_key, _start_numba, _unwrap,
@@ -913,7 +914,7 @@ class _Program:
         self.zero_vars, self.zero_returns = {}, {}
         self.zero_collect = self.zero_optimized = False
         self.settle()
-        if self.saw_mixed and self.floats_unseen():
+        if self.saw_mixed and self.floats_unseen() and not _numeric_versions.possible(self, sys.modules[__name__]):
             # Generate again with int-or-float arithmetic as plain floats; the types
             # stay as they are.
             self.fast_mixed = True
@@ -929,6 +930,7 @@ class _Program:
             self.facts.query('F2', ('lifetime-summary', info.name),
                 lambda info=info: _facts.Fact.proven(self.escape_analysis.summaries[info.name]))
         self.scalar_report = _scalar.ScalarReplacer(self, sys.modules[__name__], classes=('a','b','c')).run()
+        self.numeric_report = _numeric_versions.NumericVersions(self, sys.modules[__name__]).run()
         try:
             merged = _merge_cycles(self)
         except Unsupported:
@@ -945,7 +947,15 @@ class _Program:
         origins = [origin_identity(info.fn) for info in self.order]
         self.digest = _source_digest(self.source + "\n# origins: " + repr(origins) + ("\n# inference seed: " + self.seed_identity
                                                     if hasattr(self, "seed_identity") else ""))
-        built = (ahead_of_time or {}).get(self.digest)
+        if hasattr(ahead_of_time, 'resolve_program'):
+            try:
+                built = ahead_of_time.resolve_program(self)
+            except Exception as exc:
+                from ._prepared import PreparedMiss
+                if not isinstance(exc, PreparedMiss): raise
+                raise Unsupported(str(exc)) from exc
+        else:
+            built = (ahead_of_time or {}).get(self.digest)
         if built is not None:
             # Built from this exact code, after the checks below passed at build time.
             self.module, self.run, self.cached, self.ahead_of_time = None, built, True, True
@@ -1154,6 +1164,10 @@ class _Program:
         return changed
 
     def guards_hold(self):
+        if NATIVE and _native is not None and getattr(_native, "GUARD_CHECKS_VERSION", 0) == 1:
+            answer = _native.check_heap_guards(self.guards)
+            if answer is not None:
+                return answer
         for guard in self.guards.values():
             kind = guard[0]
             if kind == "code":
@@ -1926,7 +1940,7 @@ class _Rewrite(ast.NodeTransformer):
 @functools.cache
 def _heap_key():
     """Changes whenever this module or the lifter's runtime changes."""
-    return hashlib.sha256(Path(__file__).read_bytes() + Path(_escape.__file__).read_bytes() + Path(_scalar.__file__).read_bytes() + _runtime_key().encode()).hexdigest()
+    return hashlib.sha256(Path(__file__).read_bytes() + Path(_escape.__file__).read_bytes() + Path(_scalar.__file__).read_bytes() + Path(_numeric_versions.__file__).read_bytes() + _runtime_key().encode()).hexdigest()
 
 
 def _cached_module(source):
@@ -3678,6 +3692,7 @@ class _Gen(_ContainerGen):
         # assignment happened to be visited last. Only immutable temps use codes.
         self.zero_codes, self.zero_locals = set(), {}
         self.object_allocations = {}
+        self.numeric_tag_expressions, self.numeric_tags = set(), set()
         for name, kind in info.vars.items():
             for path, _, key in _zero_parts(kind, self.var_codes(name, kind)):
                 self.zero_locals[key] = name, path
@@ -3698,6 +3713,8 @@ class _Gen(_ContainerGen):
         self.counter += 1
         name = f"t{self.counter}"
         self.emit(f"{name} = {code}")
+        if code in self.numeric_tag_expressions:
+            self.numeric_tags.add(name)
         return name
 
     def result_codes(self):
@@ -3724,12 +3741,13 @@ class _Gen(_ContainerGen):
 
     def peek(self, node):
         """The type of an expression, without keeping the code it would emit."""
-        saved = len(self.lines), self.depth, self.counter, self.zero_codes.copy(), self.object_allocations.copy()
+        saved = len(self.lines), self.depth, self.counter, self.zero_codes.copy(), self.object_allocations.copy(), self.numeric_tag_expressions.copy(), self.numeric_tags.copy()
         kind, _ = self.expr(node)
         del self.lines[saved[0]:]
         self.depth, self.counter = saved[1], saved[2]
         self.zero_codes = saved[3]
         self.object_allocations = saved[4]
+        self.numeric_tag_expressions, self.numeric_tags = saved[5:]
         return kind
 
     def unsupported(self, what, node):
@@ -4035,7 +4053,9 @@ class _Gen(_ContainerGen):
             if self.program.fast_mixed:
                 return [f"F[{at}]", "True"]
             flag = self.physical_index(f"{where} + 1", nonnegative)
-            return [f"F[{at}]", f"(I[{flag}] != 0)"]
+            tag = f"(I[{flag}] != 0)"
+            self.numeric_tag_expressions.add(tag)
+            return [f"F[{at}]", tag]
         if isinstance(kind, OptT):
             flag = self.physical_index(f"{where} + {_slots(kind.base)}", nonnegative)
             return self.slot(kind.base, where, nonnegative=nonnegative) + [f"(I[{flag}] != 0)"]
@@ -6091,6 +6111,9 @@ class _Gen(_ContainerGen):
         self.lines[:0] = self.unbound_prologue()
         info.math_used = self.math_used
         info.object_allocations = self.object_allocations
+        info.numeric_tags = frozenset(self.numeric_tags)
+        info.numeric_param_tags = tuple(code for name in info.params
+            for code in _numeric_versions.mixed_tags(info.vars.get(name, BOTTOM), self.var_codes(name, info.vars.get(name, BOTTOM)), sys.modules[__name__]))
         params = [code for name in info.params for code in self.var_codes(name, info.vars.get(name, BOTTOM))]
         inline = not info.recursive and info is not program.entry and len(self.lines) <= INLINE_LINES
         header = f"{_INLINED if inline else _DECORATOR}\ndef {info.name}(F, I, top, st{''.join(', ' + p for p in params)}):"
@@ -6838,13 +6861,16 @@ def _signature(program, kinds):
 class Region:
     """A compiled stand-in for ``original`` that falls back whenever it cannot be sure."""
 
-    def __init__(self, fn, ahead_of_time=None, seeds=None):
+    def __init__(self, fn, ahead_of_time=None, seeds=None, prepared=None):
         if not isinstance(fn, FunctionType):
             raise Unsupported("only plain Python functions can be lifted")
         self.original = fn
         # Source digest -> function exported by an ahead-of-time module.
         self.ahead_of_time = ahead_of_time or {}
         self.seeds = seeds if type(seeds) is dict else {}
+        self.prepared = prepared
+        self.prepared_hits = self.prepared_misses = 0
+        self.prepared_reasons = []
         self.programs, self.latest = {}, None
         self.compiled_calls = self.fallback_calls = 0
         self.aot_calls = self.jit_calls = 0
@@ -6864,6 +6890,25 @@ class Region:
 
     def program_for(self, args):
         """The program compiled for these argument types, or None."""
+        if self.prepared is not None:
+            if len(self.programs) >= MAX_SIGNATURES:
+                return None
+            candidates = (self.prepared.iter_bind(self.original) if hasattr(self.prepared, "iter_bind")
+                          else self.prepared.bind(self.original))
+            for record_id, program in enumerate(candidates):
+                if program.broken or not program.guards_hold():
+                    continue
+                try:
+                    self.load(program, args)
+                except (_Mismatch, RecursionError):
+                    continue
+                if len(self.programs) < MAX_SIGNATURES:
+                    self.programs[('prepared', record_id)] = program
+                self.prepared_reasons = list(self.prepared.reasons)
+                self.prepared_hits += 1
+                return program
+            self.prepared_reasons = list(self.prepared.reasons)
+            self.prepared_misses += 1
         try:
             candidate = self._make_program()
             seen = {}
@@ -6886,7 +6931,16 @@ class Region:
                     continue
                 try:
                     seeded = restore(self.original, seed)
-                    seeded.compile(ExactExport({digest: self.ahead_of_time[digest]}))
+                    exact = ExactExport({digest: self.ahead_of_time[digest]})
+                    if hasattr(self.ahead_of_time, 'resolve_program'):
+                        verified = self.ahead_of_time
+                        class ExactVerified(dict):
+                            def resolve_program(self, program):
+                                if program.digest != digest:
+                                    raise Unsupported('no exact saved seed export')
+                                return verified.resolve_program(program)
+                        exact = ExactVerified(exact)
+                    seeded.compile(exact)
                     if seeded.digest != digest:
                         continue
                     self.load(seeded, args)
@@ -7221,13 +7275,13 @@ async def _replay(values):
         yield value
 
 
-def lift_region(fn, ahead_of_time=None, seeds=None):
+def lift_region(fn, ahead_of_time=None, seeds=None, prepared=None):
 
     """Compile ``fn`` and everything it reaches as one region. Compilation happens on
     the first call, when the argument types are known; a region that cannot be
     compiled runs as plain Python, and ``problem`` says why. ``ahead_of_time`` maps
     source digests to functions of a module built by ``build_regions``."""
-    return Region(_unwrap(fn), ahead_of_time, seeds)
+    return Region(_unwrap(fn), ahead_of_time, seeds, prepared)
 
 
 def _inlined_entry(program):
@@ -7243,13 +7297,13 @@ def _source_digest(source):
     """A hash of a region's generated code (constants included) and of the code that
     generates and runs it, computed without loading Numba."""
     digest = hashlib.sha256(source.encode())
-    for name in ("heap.py", "escape.py", "scalar.py", "lift.py", "_region_seed.py"):
+    for name in ("heap.py", "escape.py", "scalar.py", "numeric_versions.py", "lift.py", "_region_seed.py"):
         digest.update(hashlib.sha256((Path(__file__).parent / name).read_bytes()).digest())
     digest.update(sys.version.encode())
     return digest.hexdigest()
 
 
-def build_regions(entries, folder):
+def build_regions(entries, folder, *, plan_factory=None):
     """Compile the regions the profiler verified into one extension module, so a
     later run uses them without importing Numba.
 
@@ -7257,7 +7311,7 @@ def build_regions(entries, folder):
     compiled with exactly one signature is exported, keyed by its source digest.
     Returns the plan section, or None if nothing was built.
     """
-    planned, exports = [], []
+    planned, exports, pending = [], [], []
     export_numbers = itertools.count()
     for (name, line), fn, region in entries:
         if getattr(region, "experimental_numeric", False):
@@ -7276,6 +7330,7 @@ def build_regions(entries, folder):
             exports.append((export, overloads[0].signature, _inlined_entry(program)))
             digests[program.digest] = legacy[program.digest] = export
             function_exports.add(export)
+            pending.append((program, None, export, 'legacy'))
             strict_covered = False
             source_exports = {program.source: export}
             for widen_objects in (False, True):
@@ -7319,6 +7374,7 @@ def build_regions(entries, folder):
                     source_exports[normalized.source] = seeded_export
                 digests[normalized.digest] = seeded_export
                 seeds[normalized.digest] = seed
+                pending.append((normalized, seed, seeded_export, 'wide-seed' if widen_objects else 'strict-seed'))
                 if not widen_objects:
                     strict_covered = True
             complete_strict_coverage = complete_strict_coverage and strict_covered
@@ -7339,14 +7395,49 @@ def build_regions(entries, folder):
     if not planned:
         return None
     from ._pycc import CC
-    identity = hashlib.sha256(repr([sorted(item["exports"].items()) for item in planned]).encode()
-                              + repr([str(signature) for _, signature, _ in exports]).encode()).hexdigest()[:24]
+    from . import _prepared as pc
+    section = dict(functions=planned)
+    snapshot = (plan_factory(section) if plan_factory is not None else
+                dict(mode='standalone', functions=[], plan=dict(aot_regions=section)))
+    key = pc.plan_key(snapshot)
+    build_key = dict(compiler=pc.compiler_key(), runtime=pc.runtime_key())
+    cores, signatures, diagnostics = [], {}, []
+    for program, seed, export, variant in pending:
+        row = next((r for r in planned if r['qualname'] == program.entry_fn.__qualname__
+                    and r['exports'].get(program.digest) == export), None)
+        if row is None: continue
+        signatures[program.digest] = pc._signature(program)
+        try:
+            core = pc.capture(program, seed=seed, export=export, plan_key=key,
+                              build_key=build_key, variant=variant)
+            if pc.core_id(core) not in {pc.core_id(c) for c in cores}: cores.append(core)
+        except (pc.PreparedMiss, OSError, KeyError, IndexError, TypeError, ValueError, AttributeError, RecursionError) as exc:
+            diagnostics.append(dict(function=row['qualname'], variant=variant, reason=str(exc)))
+    for row in planned:
+        row['prepared'] = [pc.core_id(c) for c in cores if c['entry_id']['qualname']==row['qualname']
+                           and c['generated']['digest'] in row['exports']]
+    # Freeze mapping, ABI and record membership in the same native seal.
+    import json
+    signatures = json.loads(pc.canonical(signatures))
+    manifest = dict(functions=json.loads(pc.canonical(planned)), signatures=signatures)
+    prepared = pc.bundle(cores, manifest, build_key)
+    prepared['diagnostics'] = diagnostics
+    identity = prepared['bundle_seal'][:24]
     module = f"rcaotr_{identity}"
-    if not any(Path(folder).glob(f"{module}.*")):
-        cc = CC(module)
-        cc.output_dir = str(folder)
-        cc.verbose = False
-        for export, signature, function in exports:
-            cc.export(export, signature)(function)
-        cc.compile()
-    return {"module": module, "folder": str(folder), "functions": planned}
+    cc = CC(module)
+    cc.output_dir = str(folder)
+    cc.verbose = False
+    for export, signature, function in exports:
+        cc.export(export, signature)(function)
+    words = tuple(int(prepared['bundle_seal'][i:i+8], 16) for i in range(0, 64, 8))
+    namespace = {'__name__': __name__}
+    exec('def _prepared_seal():\n    return ' + repr(words), namespace)
+    cc.export('_prepared_seal', 'UniTuple(uint64, 8)()')(namespace['_prepared_seal'])
+    path = Path(folder) / cc.output_file
+    if path.exists():
+        raise Unsupported('refuse to reuse an existing prepared artifact build')
+    cc.compile()
+    prepared['artifact'] = dict(file=path.name, length=path.stat().st_size,
+                               sha256=hashlib.sha256(path.read_bytes()).hexdigest())
+    section.update(module=module, folder=str(folder), prepared=prepared)
+    return section
