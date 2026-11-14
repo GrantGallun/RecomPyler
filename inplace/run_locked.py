@@ -47,7 +47,7 @@ def main():
   if before['blockers']:print('WAIT competing workload '+json.dumps(before['blockers']),flush=True);time.sleep(30);continue
   try:L.mkdir()
   except FileExistsError:continue
-  (L/'owner.txt').write_text('wave16-inplace\npurpose: '+label+'\nstart: '+stamp()+'\nexpected duration: 20 minutes\n')
+  (L/'owner.txt').write_text('wave16-inplace\npurpose: '+label+'\nstart: '+stamp()+'\nexpected duration: '+os.environ.get('WAVE16_EXPECTED_DURATION','20 minutes')+'\n')
   after=audit();events[-1]['after_atomic_create']=after
   if after['blockers']:
    (L/'owner.txt').unlink();L.rmdir();print('WAIT post-acquisition workload',flush=True);time.sleep(30);continue

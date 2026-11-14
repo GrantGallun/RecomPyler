@@ -1,6 +1,6 @@
 # wave16-inplace status report
 
-**Run open under S41: Step4 first, then resume Steps2/3 from WIP53503698. This is a progress report, not DONE or acceptance of Steps2?4.**
+**Run open under S46: partial Step4a is committed; resume Steps2/3 from preserved WIP53503698, then build Step4b native entry. This is a progress report, not DONE or whole-Step4 acceptance.**
 
 The last complete ten-pair whole-call kernel comparison is checkpoint49, carried forward explicitly under S37.3. These are the recorded depth/control and integrated sources from that cohort, not a new Step2 result:
 
@@ -11,7 +11,7 @@ The last complete ten-pair whole-call kernel comparison is checkpoint49, carried
 | scimark | 1.38415 | 1.40535 | +1.532% |
 | raytrace | 2.83640 | 2.83450 | -0.067% |
 
-Source: [checkpoint49 paired analysis](inplace/step0-final-ten-v1/paired-analysis.json). Barnes +2.5% and FFT +1.5% remain the named Step4 lifetime/allocation guard targets. Fannkuch and raytrace paired changes were unresolved. No current direct-access whole-call or deployed-region result exists; the six-region current captured / verified / deployed counts and the 33-program twenty-iteration selection have not been remeasured. The historical selection baseline is 2/33 programs and is not relabelled as current deployment.
+Source: [checkpoint49 paired analysis](inplace/step0-final-ten-v1/paired-analysis.json). Barnes +2.5% and FFT +1.5% remain the named Step4 lifetime/allocation guard targets. Fannkuch and raytrace paired changes were unresolved. No live direct-access result exists yet. The complete partial-Step4a33-program normal20-loop selection reports2022captured/100verified/2deployed regions and2/33programs deploying, unchanged from2baseline;40savedAOT completions pass independent audits and exact behavior checks. This is current selection evidence, not final direct-access acceptance. See [complete receipt](inplace/s43-selection-full33-v1/complete.json) and [summary](inplace/S43-SELECTION.json).
 
 ## Recovery and accepted steps
 
@@ -55,7 +55,7 @@ S41.6 is answered: the unchanged monitor assertion passes alone three times on a
 
 S43 requests one remaining scalar/field component pass and a genuine C vectorcall entry if the floor is Python wrapper work. [The one pass](inplace/S43-BOUND.md) finds ordinary scalar2.295726us and field6.087000us in its own diagnostic context; scalar attempt1.957836us, helper1.709802us, dispatcher-call envelope0.378582us and guards-only0.128622us are separate descriptive envelopes. All128 observed calls in each case reconcile exact native status0/JIT/outer completions. Scope overhead is retained and cannot be added/subtracted from ordinary latency.
 
-The native public callable, raw JIT/AOT entry and independent C completion audit require more than about3hours of implementation. S43.5 therefore directs a commit of the reviewed current fixed-cost rules as **partial Step4a**, followed by unchanged33-program deployment selection before building **Step4b native entry**. This accepts the bounded current mechanisms; it does not accept the whole Step4 or waive its sub1us/kernel/deployment criteria. Field input conversion is explicitly Step2 underS43.4. The two-program selection smoke is underway; chaos completes with60captured/11verified/1deployed region and20AOT calls, and Richards remains pending. No full-cohort total is inferred from that partial row.
+The native public callable, raw JIT/AOT entry and independent C completion audit require more than about3hours of implementation. S43.5 therefore directs a commit of the reviewed current fixed-cost rules as **partial Step4a**, followed by unchanged33-program deployment selection before building **Step4b native entry**. This accepts the bounded current mechanisms; it does not accept the whole Step4 or waive its sub1us/kernel/deployment criteria. Field input conversion is explicitly Step2 underS43.4. Accepted partial Step4a commit is0ef65037. Both smoke rows complete, and the full33cohort finishes with2programs/2regions deploying: chaos and richards_super,20AOT each. S46 therefore reorders Steps2/3 beforeStep4b: even subtracting5us from all98verified-but-not-deployed complete calls predicts no extra region faster than Python. This subtraction is a model, not a measured direct-access gain; the ten named larger object-graph regions must receive a component bound and complete-call acceptance.
 
 ## Step2 foundation, still open
 
@@ -74,3 +74,9 @@ Step3 is open, not rejected. The typed undo journal needs slot identity and alia
 Step4 source inspection finds that `_Gen.call` reads `top[2]` only on checked recursive edges, while `Region.attempt` scans every Python frame on every call. A complete acyclic graph can therefore justify removing that scan; its source proof and regression cases still need implementation/review/timing under the chosen order. Other controls must follow actual emitted uses, not a blanket zeroing-removal assumption. The prepared runtime cache is already accepted startup work and does not prove that per-context Task.qpkt preparation has disappeared.
 
 For create_gc_cycles, native output allocation needs source-ordered observation/safepoints and an exact continuation after visible progress. Bulk graph reconstruction at the end changes allocation/GC observation and cannot be relabelled direct output. The detailed route and counterexamples are in `inplace/task2-preparation/future-step4.md`; no source-ordered allocation or continuation engine has been built. The 9 ms result bucket remains an explicit target, not an achieved saving.
+
+## S46 continuation and open counterexamples
+
+Merge wave17 accepted native-int-set90567278 before Step2 source edits, then run the union. Before Step2 DESIGN, split the ten S46 regions into load/native/write-back/other using existing evidence or one instrumented pass. Step2/3 acceptance adds allten complete-call times and one33-program selection against2regions/2programs; final ten-pair four-kernel recovery remains.
+
+[Reviewed native-entry preparation](inplace/S43-NATIVE-ENTRY-PLAN.md) is parked for afterSteps2/3. The fail-first identity file exposes12failures/3passes on4a, including returned numeric input/constant boxes and a mixed-origin branch; callable controls expose2expected missing-entry failures/12passes including raw adapter controls. They are preserved in inplace/step4b-preparation with the locked red receipts, excluded from passing-suite claims, and remain open correctness obligations for identity/token handling and final acceptance. No native C-entry product code has been written.
