@@ -301,34 +301,9 @@ def _audit(cres):
 
 
 def _shape(args):
-    owners = []
-    def walk(value, depth=0):
-        if depth > 16:
-            raise lift.Unsupported('flat tuple nesting')
-        kind = type(value)
-        if kind is tuple:
-            return '(' + ''.join(walk(v, depth + 1) for v in value) + ')'
-        if kind is list:
-            owners.append(value)
-            # One accessed item selects a trial kind; it does not certify the
-            # remainder, which is checked by every C read. Empty uses float.
-            if not value or type(value[0]) is float:
-                return 'F'
-            if type(value[0]) is int:
-                return 'I'
-            raise lift.Unsupported('flat list trial kind')
-        if kind is array:
-            if value.typecode != 'd':
-                raise lift.Unsupported('flat array format')
-            owners.append(value)
-            return 'D'
-        letter = {int: 'i', float: 'f', bool: 'b', type(None): 'n'}.get(kind)
-        if letter is None or kind is int and not lift.INT_MIN <= value <= lift.INT_MAX:
-            raise lift.Unsupported('flat exact scalar domain')
-        return letter
-    schema = walk(args).encode()
-    if len(owners) != 1 or len(schema) > 96:
-        raise lift.Unsupported('flat needs one borrowed occurrence')
+    schema = native.shape(args)
+    if schema is None:
+        raise lift.Unsupported('flat exact single-owner argument shape declined')
     return schema
 
 

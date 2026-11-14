@@ -151,6 +151,54 @@ static PyObject *audit(PyObject *self,PyObject *obj) {
     FlatCall *c=(FlatCall *)obj;
     return Py_BuildValue("{s:i,s:i,s:i,s:i,s:i,s:i,s:i,s:i}","open",c->opened,"close",c->closed,"native_entries",c->entries,"commits",c->commits,"rollbacks",c->rollbacks,"active",c->active,"failed",c->failed,"flag",c->flag);
 }
+/* Entry selection only: never walk numeric list payloads, call user protocols,
+   or hold a borrowed export after returning to Python. Final open revalidates. */
+typedef struct {char text[96];Py_ssize_t used;int owners;} ShapeScan;
+static int shape_put(ShapeScan *s,char ch) {
+    if (s->used>=(Py_ssize_t)sizeof(s->text)) return 0;
+    s->text[s->used++]=ch;return 1;
+}
+static int shape_walk(ShapeScan *s,PyObject *v,int depth) {
+    if (depth>16) return 0;
+    if (PyTuple_CheckExact(v)) {
+        if (!shape_put(s,'(')) return 0;
+        for (Py_ssize_t i=0;i<PyTuple_GET_SIZE(v);i++) {
+            int answer=shape_walk(s,PyTuple_GET_ITEM(v,i),depth+1);
+            if (answer<=0) return answer;
+        }
+        return shape_put(s,')');
+    }
+    if (PyList_CheckExact(v)) {
+        if (++s->owners>1) return 0;
+        if (!PyList_GET_SIZE(v) || PyFloat_CheckExact(PyList_GET_ITEM(v,0))) return shape_put(s,'F');
+        if (PyLong_CheckExact(PyList_GET_ITEM(v,0))) return shape_put(s,'I');
+        return 0;
+    }
+    if (Py_TYPE(v)==array_type) {
+        if (++s->owners>1) return 0;
+        Py_buffer view;
+        if (PyObject_GetBuffer(v,&view,PyBUF_FORMAT)!=0) return -1;
+        int good=view.itemsize==8 && view.format && strcmp(view.format,"d")==0;
+        PyBuffer_Release(&view);
+        return good ? shape_put(s,'D') : 0;
+    }
+    if (v==Py_None) return shape_put(s,'n');
+    if (PyBool_Check(v)) return shape_put(s,'b');
+    if (PyFloat_CheckExact(v)) return shape_put(s,'f');
+    if (PyLong_CheckExact(v)) {
+        int overflow=0;PyLong_AsLongLongAndOverflow(v,&overflow);
+        if (PyErr_Occurred()) return -1;
+        return overflow ? 0 : shape_put(s,'i');
+    }
+    return 0;
+}
+static PyObject *shape(PyObject *self,PyObject *args) {
+    if (!PyTuple_CheckExact(args)) Py_RETURN_NONE;
+    ShapeScan scan={0};int ok=shape_walk(&scan,args,0);
+    if (ok<0 || PyErr_Occurred()) return NULL;
+    if (!ok || scan.owners!=1) Py_RETURN_NONE;
+    return PyBytes_FromStringAndSize(scan.text,scan.used);
+}
 static PyObject *addresses(PyObject *self,PyObject *unused) {
     PyObject *d=PyDict_New();if (!d) return NULL;
 #define ADD(name) {PyObject *v=PyLong_FromVoidPtr((void *)&name);if (!v || PyDict_SetItemString(d,#name,v)<0) {Py_XDECREF(v);Py_DECREF(d);return NULL;}Py_DECREF(v);}
@@ -162,13 +210,20 @@ static PyMemberDef call_members[]={{"schema",Py_T_OBJECT_EX,offsetof(FlatCall,sc
 static PyTypeObject FlatCallType={PyVarObject_HEAD_INIT(NULL,0)
     .tp_name="recompyler._flat_native.Call",.tp_basicsize=sizeof(FlatCall),
     .tp_members=call_members,.tp_flags=Py_TPFLAGS_DEFAULT|Py_TPFLAGS_HAVE_GC,.tp_traverse=(traverseproc)call_traverse,.tp_clear=(inquiry)call_clear,.tp_dealloc=(destructor)call_dealloc};
-static PyMethodDef methods[]={{"make_call",make_call,METH_VARARGS,NULL},{"audit",audit,METH_O,NULL},{"addresses",addresses,METH_NOARGS,NULL},{NULL,NULL,0,NULL}};
+static PyMethodDef methods[]={{"make_call",make_call,METH_VARARGS,NULL},{"audit",audit,METH_O,NULL},{"shape",shape,METH_O,NULL},{"addresses",addresses,METH_NOARGS,NULL},{NULL,NULL,0,NULL}};
 static struct PyModuleDef mod={PyModuleDef_HEAD_INIT,"_flat_native",NULL,-1,methods};
 PyMODINIT_FUNC PyInit__flat_native(void) {
     if (!GUARD_AUDIT_CAPABILITY || PyType_Ready(&FlatCallType)<0 || PyType_Ready(&GuardAttributeType)<0) return NULL;
     PyObject *a=PyImport_ImportModule("array");if (!a) return NULL;
     PyObject *t=PyObject_GetAttrString(a,"array");Py_DECREF(a);if (!t) return NULL;
-    if (!PyType_Check(t)) {Py_DECREF(t);return NULL;}array_type=(PyTypeObject *)t;
+    if (!PyType_Check(t) || Py_TYPE(t)!=&PyType_Type ||
+        !(((PyTypeObject *)t)->tp_flags&Py_TPFLAGS_IMMUTABLETYPE) ||
+        strcmp(((PyTypeObject *)t)->tp_name,"array.array") ||
+        !((PyTypeObject *)t)->tp_as_buffer || !((PyTypeObject *)t)->tp_as_buffer->bf_getbuffer ||
+        !((PyTypeObject *)t)->tp_as_buffer->bf_releasebuffer) {
+        Py_DECREF(t);PyErr_SetString(PyExc_ImportError,"flat requires the built-in immutable array.array type");return NULL;
+    }
+    array_type=(PyTypeObject *)t;
     PyObject *m=PyModule_Create(&mod);if (!m) return NULL;
     EntryDecline=PyErr_NewException("recompyler._flat_native.EntryDecline",NULL,NULL);
     if (!EntryDecline || PyModule_AddObjectRef(m,"EntryDecline",EntryDecline)<0) {Py_DECREF(m);return NULL;}

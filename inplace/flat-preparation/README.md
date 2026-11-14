@@ -12,7 +12,7 @@ Tests: python -m pytest tests/test_flat_protocol.py -q
 Real target checks: python -m pytest inplace/flat-preparation/test_flat_targets.py -q
 Below-normal runner: python inplace/run_low.py <raw-log.txt> <command...>
 Ten-minute shared-oracle consumer: python inplace/run_low.py <raw-log.txt> python inplace/flat-preparation/fuzz_flat.py 10
-The oracle currently comes read-only from wave17-matrix/tools/difffuzz/core.py;
+The oracle currently comes from the merged tools/difffuzz/core.py;
 the consumer adds exact array typecode/itemsize/bytes/alias support.
 
 Timing: python inplace/flat-preparation/time_locked.py <label> python inplace/flat-preparation/measure_flat.py

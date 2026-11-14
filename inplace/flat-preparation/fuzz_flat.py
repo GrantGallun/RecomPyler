@@ -3,7 +3,7 @@ from array import array
 import collections,importlib.util,json,random,sys,time,types
 from pathlib import Path
 R=Path(__file__).resolve().parents[2]
-p=R.parent/'wave17-matrix/tools/difffuzz/core.py'
+p=R/'tools/difffuzz/core.py'
 spec=importlib.util.spec_from_file_location('shared_difffuzz_core',p)
 core=importlib.util.module_from_spec(spec);spec.loader.exec_module(core)
 # Consumer adapter for exact array exports, which the first shared generic
@@ -24,8 +24,17 @@ def freeze(self,value):
     identity=('external',self.external[id(value)]) if id(value) in self.external else ('fresh',number)
     return ('array',number,identity,value.typecode,value.itemsize,value.tobytes().hex())
 core.clone,core.children,core.Graph.freeze=clone,children,freeze
-spec=importlib.util.spec_from_file_location('flat_fuzz_subjects',R/'tests/test_flat_protocol.py')
-m=importlib.util.module_from_spec(spec);sys.modules[m.__name__]=m;spec.loader.exec_module(m)
+# Extract only the existing subject definitions. Pytest-decorated test functions
+# carry mutable marker attributes and are outside the oracle's inert globals.
+import ast
+subject_file=R/'tests/test_flat_protocol.py'
+names={'first','total','tuple_read','integer_last','array_store','array_partial',
+       'two_owners','return_owner','bool_read','none_store','partial_raise','partial_divide'}
+tree=ast.parse(subject_file.read_text(encoding='utf-8-sig'))
+definitions=[n for n in tree.body if isinstance(n,ast.FunctionDef) and n.name in names]
+m=types.ModuleType('flat_fuzz_subjects');m.__file__=str(subject_file);m.array=array;m.FACTOR=2.0
+sys.modules[m.__name__]=m
+exec(compile(ast.Module(body=definitions,type_ignores=[]),str(subject_file),'exec'),m.__dict__)
 from recompyler._flat import FlatLifted
 subjects=[('first',([1.25,-0.0],)),('total',([1.25,2.5],)),('tuple_read',((1,[1.25,2.5]),)),
  ('integer_last',([2,3],)),('array_store',(array('d',[4.5,-0.0]),0,1.25)),
@@ -40,6 +49,8 @@ while time.monotonic()<end:
   fn=getattr(m,name);w=wrapped[name]
   for args,kwargs in core.arguments(fn,base,seed=seed+rounds,trials=72):
    result=core.compare(fn,w,args,kwargs,m,warm=2);counts[result['status']]+=1
+   if result['status']=='unchecked':
+    print(json.dumps(dict(name=name,result=result)),flush=True);raise AssertionError('unchecked oracle domain')
    if result['status']=='wrong':
     print(json.dumps(dict(seed=seed+rounds,name=name,args=repr(args),result=result),default=repr),flush=True);raise AssertionError('differential wrong')
    if time.monotonic()>=end:break
