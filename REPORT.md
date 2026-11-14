@@ -1,13 +1,15 @@
 # wave16-inplace status report
 
-**S56 flat-first prototype is committed f28c7bb2 after2619tests/131subtests pass (2expected xfails). It is private JIT, with no default deployment gain yet.**
+**The private flat candidate f8a2177f cuts measured spectral_norm 20-loop time from 0.557s to 0.345s and FFT from 0.0288s to 0.0249s. Default deployment is unchanged.**
 
-| New20-loop target | Current Lifted s | Flat s | Result |
-|---|---:|---:|---|
-| spectral_norm | 0.5221753 | 0.5896047 | no gain |
-| FFT | 0.0262140 | 0.0281379 | no demonstrated gain; noisy |
+| New target,20 loops | Current Lifted s | Flat s | Measured change |
+|---|---:|---:|---:|
+| spectral_norm | 0.5567295 | 0.3445062 | -38.1% |
+| FFT | 0.0287759 | 0.0249037 | -13.5% |
 
-These are median3 alternating development pairs with peer tests alive, exact104,000/2,000boundary traces and0fallback. Complete real-target calls remain below Python, but Python shape/argument work costs1?2us and is the next small flat-entry target. [Full result and remaining costs](inplace/S56-FLAT-RESULT.md), [raw output](inplace/s56-flat-three-pair-v2.txt), [known gaps](KNOWN-GAPS.md). Readonly numeric lists and writable exactarray d buffers work in this bounded candidate; fields, list stores/result construction, default/AOT routing and4b remain open.
+One alternating three-pair development cohort with overlapping peer workloads; exact104,000/2,000 boundary traces and zero fallback. Native argument-shape selection removes most Python shape work; complete calls are 3.25/3.19us for the spectral parts and10.14/10.72us for FFT transform/inverse, below their Python calls. The synthetic one-item entry remains3.17us versus0.056us Python. Full suite2668passed/131subtests/2expected xfails; ten-minute shared fuzz159270checked/0wrong. [Full result](inplace/S56-FLAT-RESULT.md), [raw output](inplace/s56-native-shape-three-pair.txt), [known gaps](KNOWN-GAPS.md).
+
+Private JIT only: default/AOT routing, fields, list-reference stores and4b remain open. Default-route report after preceding f28c7bb2:243native/773declined/0wrong/0crash matrix;194captured/60verified complete-native functions of375. Last accepted deployment remains2/33programs; [count report](inplace/S56-DEFAULT-COUNTS.md). Array members are next, with original Array2D helpers still refused by shared source binding and assigned S57.
 
 ## Historical default-route comparison
 
