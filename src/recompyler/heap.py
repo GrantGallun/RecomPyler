@@ -1,4 +1,4 @@
-"""Lift a function and everything it calls into one compiled region with its own heap.
+﻿"""Lift a function and everything it calls into one compiled region with its own heap.
 
 ``lift_region(fn)`` compiles ``fn`` together with the functions, methods and
 constructors it reaches. Inside the region every object lives in one preallocated
@@ -944,6 +944,7 @@ class _Program:
                        + "\n\n".join(bodies) + "\n")
         if self.numeric_policy is not None:
             self.source = self.numeric_policy.source + self.source
+        self.prepare_boundary()
         from ._origin import cache_identity as origin_identity
         origins = [origin_identity(info.fn) for info in self.order]
         self.digest = _source_digest(self.source + "\n# origins: " + repr(origins) + ("\n# inference seed: " + self.seed_identity
@@ -978,6 +979,33 @@ class _Program:
             exec(compile(_plain(self.source), f"<recompyler region:{self.entry_fn.__name__}>", "exec"), module.__dict__)
         self.module = module
         self.run = module.__dict__[self.entry.name]
+
+    def prepare_boundary(self):
+        """Hoist only costs excluded by settled checked types and effects."""
+        from .direct import from_program
+
+        # Generation sets this flag at every generator method; publish the
+        # proven absence explicitly so missing runtime metadata stays conservative.
+        self.rng_used = bool(getattr(self, 'rng_used', False))
+        summary = from_program(self).summary('entry')
+        self.boundary_no_writeback = summary.read_only
+        self.needs_recursion_budget = any(info.recursive for info in self.order)
+        primitives = (INT, FLOAT, BOOL, NONE, MIXED)
+        scalar_types = all(kind in primitives for info in self.order
+                           for kind in (*info.vars.values(), info.ret))
+        # Named variables do not include expression temporaries: len([x]) can
+        # allocate a list with only scalar named variables. Checked bodies and
+        # emitted helpers must also have no arena reads or arguments. Internal
+        # calls passing F/I conservatively keep the full boundary.
+        sources = [info.source for info in self.order]
+        sources.extend(self.__dict__.get('helpers', {}).values())
+        uses_heap = any(isinstance(node, ast.Name) and isinstance(node.ctx, ast.Load)
+                        and node.id in ('F', 'I')
+                        for source in sources for node in ast.walk(ast.parse(source)))
+        self.scalar_entry = bool(scalar_types and not uses_heap and not self.global_objects
+                                 and summary.read_only and not summary.reads
+                                 and not summary.private_allocation and not summary.arrays_read
+                                 and not summary.recursive)
 
     def prove_zero_int_results(self):
         """Certify zero-only integer cases without changing any numeric kind/flag.
@@ -6885,6 +6913,21 @@ def _signature(program, kinds):
     return signature
 
 
+def _primitive_result(kind, codes):
+    """The existing numeric result conversion without an object identity map."""
+    if kind in (NONE, BOTTOM):
+        return None
+    if kind == FLOAT:
+        return float(codes[0])
+    if kind == MIXED:
+        return int(codes[0]) if codes[1] else float(codes[0])
+    if kind == INT:
+        return int(codes[0])
+    if kind == BOOL:
+        return bool(codes[0])
+    raise _Mismatch
+
+
 class Region:
     """A compiled stand-in for ``original`` that falls back whenever it cannot be sure."""
 
@@ -6899,6 +6942,7 @@ class Region:
         self.prepared_hits = self.prepared_misses = 0
         self.prepared_reasons = []
         self.programs, self.latest = {}, None
+        self._variants = ()
         self.compiled_calls = self.fallback_calls = 0
         self.aot_calls = self.jit_calls = 0
         self.problem = None
@@ -6990,6 +7034,35 @@ class Region:
         self.programs[key] = candidate
         return candidate
 
+    def _can_reuse_variants(self):
+        # Resolver overrides retain their dynamic behavior on a latest miss.
+        return (type(self) is Region and type(self.programs) is dict
+                and 'program_for' not in self.__dict__
+                and Region.program_for is _BASE_REGION_PROGRAM_FOR)
+
+    def _remember_variants(self):
+        # No extra ownership of programs, input classes or signature keys.
+        self._variants = (tuple(weakref.ref(program) for program in
+                          itertools.islice(self.programs.values(), MAX_SIGNATURES)
+                          if isinstance(program, _Program))
+                          if self._can_reuse_variants() else ())
+
+    def _retained_variant(self, args):
+        if not self._can_reuse_variants():
+            return None, None
+        for reference in self._variants:
+            program = reference()
+            if (program is None or program is self.latest or program.broken
+                    or not any(program is value for value in self.programs.values())
+                    or not program.guards_hold()):
+                continue
+            try:
+                loaded = self.load(program, args)
+            except (_Mismatch, RecursionError):
+                continue
+            return program, loaded
+        return None, None
+
     def _make_program(self):
         """A fresh strict program; explicit experimental wrappers override this."""
         return _Program(self.original)
@@ -7050,10 +7123,59 @@ class Region:
                     loader.blocks.append((handle + 2, points))
         return slots
 
+    def _scalar_attempt(self, program, args):
+        """Warm primitive-only entry; None requests ordinary specialization."""
+        passed = []
+        for name, value in zip(program.entry.params, args):
+            kind = program.entry.vars[name]
+            if kind == FLOAT and type(value) is float:
+                passed.append(value)
+            elif kind == INT and type(value) is int and INT_MIN <= value <= INT_MAX:
+                passed.append(value)
+            elif kind == BOOL and type(value) is bool:
+                passed.append(value)
+            elif kind == NONE and value is None:
+                passed.append(-1)
+            elif kind == MIXED and type(value) is float:
+                passed.extend((value, False))
+            elif kind == MIXED and type(value) is int and -EXACT <= value <= EXACT:
+                passed.extend((float(value), True))
+            else:
+                return None
+        if len(args) != len(program.entry.params):
+            return None
+        if not program.guards_hold():
+            return False, None
+        # Reuse the signature's four buffers; checked primitive-only bodies do
+        # not touch F/I or allocation/depth controls. Only failure state is reset.
+        F, I, top, st = self._arrays if self._arrays is not None else self.arrays()
+        top[3], st[0] = -1, 0
+        try:
+            result = program.run(F, I, top, st, *passed)
+        except Exception as exc:
+            program.broken, self.problem = True, f"{type(exc).__name__}: {str(exc)[:600]}"
+            return False, None
+        if st[0]:
+            if top[3] >= 0:
+                info = program.order[int(top[3]) // 1000000]
+                self.gave_up = info.fn.__qualname__, info.fn.__code__.co_firstlineno + int(top[3]) % 1000000 - 1
+            else:
+                self.gave_up = None
+            return False, None
+        kind = program.entry.ret
+        codes = [] if kind in (NONE, BOTTOM) else (list(result) if _width(kind) > 1 else [result])
+        try:
+            value = _primitive_result(kind, codes)
+        except (_Mismatch, MemoryError):
+            return False, None
+        if program.ahead_of_time:
+            self.aot_calls += 1
+        else:
+            self.jit_calls += 1
+        return True, value
+
     def attempt(self, args, kwargs=None, *, _bound_entry=False):
         """(True, result) from compiled code, or (False, None)."""
-
-        import numpy as np
 
         code = self.original.__code__
         if not _bound_entry:
@@ -7083,19 +7205,29 @@ class Region:
         program, loaded = self.latest, None
         if program is not None and program.broken:
             program = None
+        if program is not None and getattr(program, 'scalar_entry', False):
+            answer = self._scalar_attempt(program, args)
+            if answer is not None:
+                return answer
+        import numpy as np
+
         if program is not None:
             try:
                 loaded = self.load(program, args)
             except _Mismatch:
                 program = None
         if program is None:
-            program = self.program_for(args)
-            if program is None or program.broken:
-                return False, None
-            try:
-                loaded = self.load(program, args)
-            except _Mismatch:
-                return False, None
+            program, loaded = self._retained_variant(args)
+            if program is None:
+                program = self.program_for(args)
+                if program is None or program.broken:
+                    return False, None
+                # Build the weak index before staging this call's input values.
+                self._remember_variants()
+                try:
+                    loaded = self.load(program, args)
+                except _Mismatch:
+                    return False, None
             self.latest = program
         if not program.guards_hold():
             return False, None
@@ -7120,10 +7252,11 @@ class Region:
             for start, values in loader.blocks:
                 I[start:start + len(values)] = values
             top[0], top[1], top[3] = loader.top, 0, -1
-            frame, depth = sys._getframe(), 0
-            while frame is not None:
-                frame, depth = frame.f_back, depth + 1
-            top[2] = max(0, min(MAX_DEPTH, sys.getrecursionlimit() - depth - 50))
+            if getattr(program, 'needs_recursion_budget', True):
+                frame, depth = sys._getframe(), 0
+                while frame is not None:
+                    frame, depth = frame.f_back, depth + 1
+                top[2] = max(0, min(MAX_DEPTH, sys.getrecursionlimit() - depth - 50))
             st[0] = 0
             try:
                 result = program.run(F, I, top, st, *passed)
@@ -7156,19 +7289,22 @@ class Region:
                     self.gave_up = None
                 return False, None
             break
-        unloader = _Unloader(program, loader, F, I)
         kind = program.entry.ret
+        simple = (getattr(program, 'boundary_no_writeback', False)
+                  and kind in (NONE, BOTTOM, INT, FLOAT, BOOL, MIXED))
+        unloader = None if simple else _Unloader(program, loader, F, I)
         codes = [] if kind in (NONE, BOTTOM) else (list(result) if _width(kind) > 1 else [result])
         try:
-            value = unloader.result(kind, codes)
+            value = _primitive_result(kind, codes) if simple else unloader.result(kind, codes)
         except (_Mismatch, MemoryError):
             # Conversion precedes heap write-back. Zero-copy stores must also be
             # undone before Python retries the call.
             for array_value, state in array_states:
                 array_value[...] = state
             return False, None
-        unloader.write_back(loader)
-        if getattr(loader, "rngs", None):
+        if unloader is not None:
+            unloader.write_back(loader)
+        if getattr(program, 'rng_used', True) and getattr(loader, "rngs", None):
             from ._rng import store
 
             for rng, handle in loader.rngs:
@@ -7295,6 +7431,10 @@ def _bind_entry(fn, args, kwargs):
     if star:
         out.append(args[count:])
     return tuple(out)
+
+
+# Stable identity survives class-level resolver monkeypatches.
+_BASE_REGION_PROGRAM_FOR = Region.program_for
 
 
 async def _replay(values):
@@ -7468,3 +7608,4 @@ def build_regions(entries, folder, *, plan_factory=None):
                                sha256=hashlib.sha256(path.read_bytes()).hexdigest())
     section.update(module=module, folder=str(folder), prepared=prepared)
     return section
+

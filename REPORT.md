@@ -1,6 +1,6 @@
 # wave16-inplace status report
 
-**Run still open at the S37 steering boundary; this is a recovery/status report, not DONE or acceptance of Steps 2?4.**
+**Run open under S41: Step4 first, then resume Steps2/3 from WIP53503698. This is a progress report, not DONE or acceptance of Steps2?4.**
 
 The last complete ten-pair whole-call kernel comparison is checkpoint49, carried forward explicitly under S37.3. These are the recorded depth/control and integrated sources from that cohort, not a new Step2 result:
 
@@ -34,13 +34,36 @@ Source: [checkpoint49 paired analysis](inplace/step0-final-ten-v1/paired-analysi
 
 The held-out largest comparable buckets are create_gc_cycles result 9040.75 us, Task.qpkt lookup 2701.8125 us and DeviceTask.fn lookup 1033.85 us. Input direct access does not remove creation of a new output graph. Cold raytrace lookup and FFT observer bookkeeping are not removable production-cost estimates. Before values come from their explicitly separate frozen contexts; they cannot be added to independently timed complete calls.
 
+## S41 fixed-cost progress (checkpoints69?74)
+
+The earlier fixed-cost snapshot has one complete three-pair development comparison, with exact results/types, zero fallback, real compiled dispatchers and a separate untimed three-entry dispatch audit in each child. Source/helper manifests and all child-receipt hashes remain unchanged. This snapshot predates retained alternating-variant lookup and is not final acceptance.
+
+| Complete warmed call | Before us | Initial rules us | Change | Python us (after) |
+|---|---:|---:|---:|---:|
+| One field read/comparison | 7.059526 | 5.806244 | -17.8% | 0.029102 |
+| Scalar arithmetic | 4.710888 | 1.964356 | -58.3% | 0.024444 |
+
+Evidence: [development receipt](inplace/logs/s41-fixed-development-v1.receipt.json), [raw pairs/source manifests](inplace/s41-fixed-development-v1/complete.json). Both miss the well-under1us target and remain much slower than Python. No kernel recovery or new deployment count is claimed.
+
+Rules remove graph loading for primitive-only acyclic checked graphs, frame scans for acyclic graphs, unloader/writeback for proven readonly primitive results, and RNG export when no generated operation uses it. Missing proof stays conservative in authenticated prepared restoration. The reviewed retained-variant rule reuses already retained Programs with fresh load and live guards, current dictionary membership, bounded weak references, and ordinary resolver behavior for overrides or misses. It does not remove first-ever preparation or output-graph reconstruction.
+
+The initial full union passes1329tests/131subtests. Retained-variant focused compatibility passes152tests; identity/checked-overflow controls pass12tests. The final exact-source union passes1342tests/131subtests; its fresh four-kernel build completes in165.469s with source/artifact manifests pinned. Independent review and fail-first evidence: [review](inplace/S41-REVIEW.md), [design](inplace/S41-FIXED-COSTS.md). Invalid/incomplete directories are excluded and never reused.
+
+S41.6 is answered: the unchanged monitor assertion passes alone three times on accepted Step0 and three times on current source. Under the steering rule, the earlier failure is pre-existing timing sensitivity; no assertion/threshold changed. The final current-source union passes1342tests/131subtests; source/tests/harness manifests remain unchanged. Final whole-Step4 trivial/six-region/four-kernel/33-program acceptance remains pending.
+
+## S43 native-entry direction and partial Step4a
+
+S43 requests one remaining scalar/field component pass and a genuine C vectorcall entry if the floor is Python wrapper work. [The one pass](inplace/S43-BOUND.md) finds ordinary scalar2.295726us and field6.087000us in its own diagnostic context; scalar attempt1.957836us, helper1.709802us, dispatcher-call envelope0.378582us and guards-only0.128622us are separate descriptive envelopes. All128 observed calls in each case reconcile exact native status0/JIT/outer completions. Scope overhead is retained and cannot be added/subtracted from ordinary latency.
+
+The native public callable, raw JIT/AOT entry and independent C completion audit require more than about3hours of implementation. S43.5 therefore directs a commit of the reviewed current fixed-cost rules as **partial Step4a**, followed by unchanged33-program deployment selection before building **Step4b native entry**. This accepts the bounded current mechanisms; it does not accept the whole Step4 or waive its sub1us/kernel/deployment criteria. Field input conversion is explicitly Step2 underS43.4. The two-program selection smoke is underway; chaos completes with60captured/11verified/1deployed region and20AOT calls, and Richards remains pending. No full-cohort total is inferred from that partial row.
+
 ## Step2 foundation, still open
 
 The implementation now includes primitive effect summaries, recursive union fixed points, canonical aliases, conservative topology invalidation, backward numeric identity demand, and a conservative bridge from real compiler types. A shared no-NRT LLVM adapter actually invokes native code through owned test buffers, returns checked/static error statuses before Python boxing, preserves F/I aliasing, retains linked environments, and rejects unaudited intrinsics/dynamic globals. Global constructor escape facts are weak on class and init dependencies.
 
 One independent review supplied fail-first topology, identity-cycle, constructor, primitive-ownership and environment counterexamples. Final focused result: 169 passed, including existing R7/R8/escape controls and the unchanged monitor file. The full union attempt is excluded: 1304 passed/131 subtests passed, one existing monitor timing-ratio assertion failed (library 0.001462103 s versus required 5*self 0.002405220 s). Its later focused pass does not replace a passing full union, and the full attempt predates the final metadata validation. No full-suite pass on the final foundation is claimed. This does not establish a live object certificate. See [review and limits](inplace/step2-foundation-review.md).
 
-Still required: typed checked-op/source/CFG identity binding through R8 and calls; complete weak persistent descriptors; installed-header fresh C walk and strong-pin lifecycle; direct load lowering; token-aware original box materialization; actual native/cleanup accounting; saved-AOT capsules and no-Numba restoration. No direct counters, reach, half-bound achievement or performance gain are claimed. Step3 cannot publish speculative stores without that callback-free native interval and token-aware journal. Step4 has not been implemented or accepted.
+Still required: typed checked-op/source/CFG identity binding through R8 and calls; complete weak persistent descriptors; installed-header fresh C walk and strong-pin lifecycle; direct load lowering; token-aware original box materialization; actual native/cleanup accounting; saved-AOT capsules and no-Numba restoration. No direct counters, reach, half-bound achievement or performance gain are claimed. Step3 cannot publish speculative stores without that callback-free native interval and token-aware journal. Step4 has reviewed fixed-cost rules and a measured initial gain, with acceptance still pending as described above.
 
 At checkpoints67?68 the run requests costed scope/order steering under S37.4 rather than extending a no-gain subproblem indefinitely. [The request](inplace/STEP2-STEERING-REQUEST.md) names measured test cost and remaining implementation. Union verification and preservation continue independently while direction is pending. A final report must replace these pending fields and add DONE only when the authorized closure is actually reached.
 
