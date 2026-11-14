@@ -1,4 +1,4 @@
-"""Native-sealed post-analysis runtime descriptions for saved heap regions.
+﻿"""Native-sealed post-analysis runtime descriptions for saved heap regions.
 
 The native seal is authoritative for metadata; JSON checksums alone never grant
 entry. Binding resolves static recipes and creates current identity guards. It
@@ -536,7 +536,7 @@ def capture(program, *, seed=None, export, plan_key, build_key, variant=None):
         globals=[dict(namespace=refs.ref(ns), name=n, kind=kind(v)) for ns,n,v in program.global_objects],
         strings=list(vars(program).get('str_constants', {})),
         guards=[guard(g) for g in program.guards.values()],
-        flags={n:bool(getattr(program,n,False)) for n in ('arrays_used','arrays_written','array_views','rng_used','fast_mixed','saw_mixed','mixed_kind_used','zero_optimized')},
+        flags={n:bool(getattr(program,n,n == 'needs_recursion_budget')) for n in ('arrays_used','arrays_written','array_views','rng_used','fast_mixed','saw_mixed','mixed_kind_used','zero_optimized','boundary_no_writeback','scalar_entry','needs_recursion_budget')},
         reports={})
     for name in ('scalar_report','numeric_report','owner_report'):
         if name in vars(program):
@@ -991,3 +991,4 @@ def open_index(section, function_row, *, plan_snapshot, module=None):
 def sysconfig_extension():
     import sysconfig
     return sysconfig.get_config_var('EXT_SUFFIX')
+
