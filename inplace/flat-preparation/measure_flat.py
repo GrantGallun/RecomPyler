@@ -24,7 +24,10 @@ _NAMESPACES={}
 def install(ns,names,selected):
     # runpy functions use their original globals, which are not necessarily
     # identical to runpy's returned dict.
-    namespace=_NAMESPACES.setdefault(id(ns),ns[names[0]].__globals__)
+    namespace=_NAMESPACES.get(id(ns))
+    if namespace is None:
+        namespace=ns[names[0]].__globals__
+        _NAMESPACES[id(ns)]=namespace
     for name in names:namespace[name]=selected[name]
 
 def counters(variants):

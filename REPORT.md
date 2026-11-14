@@ -1,6 +1,15 @@
 # wave16-inplace status report
 
-**Run open at the S55.3 steering-request boundary: partial Step4a is committed; Steps2/3 and Step4b remain unimplemented. The conversion-only budget projects none of the ten regions below Python, so Step2/3 product activation awaits the required revised-entry steering. This is a progress report, not DONE.**
+**S56 flat-first prototype is committed f28c7bb2 after2619tests/131subtests pass (2expected xfails). It is private JIT, with no default deployment gain yet.**
+
+| New20-loop target | Current Lifted s | Flat s | Result |
+|---|---:|---:|---|
+| spectral_norm | 0.5221753 | 0.5896047 | no gain |
+| FFT | 0.0262140 | 0.0281379 | no demonstrated gain; noisy |
+
+These are median3 alternating development pairs with peer tests alive, exact104,000/2,000boundary traces and0fallback. Complete real-target calls remain below Python, but Python shape/argument work costs1?2us and is the next small flat-entry target. [Full result and remaining costs](inplace/S56-FLAT-RESULT.md), [raw output](inplace/s56-flat-three-pair-v2.txt), [known gaps](KNOWN-GAPS.md). Readonly numeric lists and writable exactarray d buffers work in this bounded candidate; fields, list stores/result construction, default/AOT routing and4b remain open.
+
+## Historical default-route comparison
 
 The last complete ten-pair whole-call kernel comparison is checkpoint49, carried forward explicitly under S37.3. These are the recorded depth/control and integrated sources from that cohort, not a new Step2 result:
 
@@ -11,7 +20,7 @@ The last complete ten-pair whole-call kernel comparison is checkpoint49, carried
 | scimark | 1.38415 | 1.40535 | +1.532% |
 | raytrace | 2.83640 | 2.83450 | -0.067% |
 
-Source: [checkpoint49 paired analysis](inplace/step0-final-ten-v1/paired-analysis.json). Barnes +2.5% and FFT +1.5% remain the named Step4 lifetime/allocation guard targets. Fannkuch and raytrace paired changes were unresolved. No live direct-access result exists yet. The complete partial-Step4a33-program normal20-loop selection reports2022captured/100verified/2deployed regions and2/33programs deploying, unchanged from2baseline;40savedAOT completions pass independent audits and exact behavior checks. This is current selection evidence, not final direct-access acceptance. See [complete receipt](inplace/s43-selection-full33-v1/complete.json) and [summary](inplace/S43-SELECTION.json).
+Source: [checkpoint49 paired analysis](inplace/step0-final-ten-v1/paired-analysis.json). Barnes +2.5% and FFT +1.5% remain the named Step4 lifetime/allocation guard targets. Fannkuch and raytrace paired changes were unresolved. Default Region direct access remains inactive; the private flat result above is separate. The complete partial-Step4a33-program normal20-loop selection reports2022captured/100verified/2deployed regions and2/33programs deploying, unchanged from2baseline;40savedAOT completions pass independent audits and exact behavior checks. This is current selection evidence, not final direct-access acceptance. See [complete receipt](inplace/s43-selection-full33-v1/complete.json) and [summary](inplace/S43-SELECTION.json).
 
 ## Resume verification after S49
 
