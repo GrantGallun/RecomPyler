@@ -47,6 +47,7 @@ from types import FunctionType, MethodType
 from . import facts as _facts
 from . import escape as _escape
 from . import scalar as _scalar
+from . import numeric_versions as _numeric_versions
 from . import flow as _flow
 from .lift import (INT_MAX, INT_MIN, MATH, MATH_CONSTANTS, TRANSCENDENTAL, Unsupported, _check_flow, _init_fields,
                    _cache_dir, _local_names, _math_agrees, _record_problem, _runtime_key, _start_numba, _unwrap,
@@ -911,7 +912,7 @@ class _Program:
         self.zero_vars, self.zero_returns = {}, {}
         self.zero_collect = self.zero_optimized = False
         self.settle()
-        if self.saw_mixed and self.floats_unseen():
+        if self.saw_mixed and self.floats_unseen() and not _numeric_versions.possible(self, sys.modules[__name__]):
             # Generate again with int-or-float arithmetic as plain floats; the types
             # stay as they are.
             self.fast_mixed = True
@@ -927,6 +928,7 @@ class _Program:
             self.facts.query('F2', ('lifetime-summary', info.name),
                 lambda info=info: _facts.Fact.proven(self.escape_analysis.summaries[info.name]))
         self.scalar_report = _scalar.ScalarReplacer(self, sys.modules[__name__], classes=('a','b','c')).run()
+        self.numeric_report = _numeric_versions.NumericVersions(self, sys.modules[__name__]).run()
         try:
             merged = _merge_cycles(self)
         except Unsupported:
@@ -1914,7 +1916,7 @@ class _Rewrite(ast.NodeTransformer):
 @functools.cache
 def _heap_key():
     """Changes whenever this module or the lifter's runtime changes."""
-    return hashlib.sha256(Path(__file__).read_bytes() + Path(_escape.__file__).read_bytes() + Path(_scalar.__file__).read_bytes() + _runtime_key().encode()).hexdigest()
+    return hashlib.sha256(Path(__file__).read_bytes() + Path(_escape.__file__).read_bytes() + Path(_scalar.__file__).read_bytes() + Path(_numeric_versions.__file__).read_bytes() + _runtime_key().encode()).hexdigest()
 
 
 def _cached_module(source):
@@ -3663,6 +3665,7 @@ class _Gen(_ContainerGen):
         # assignment happened to be visited last. Only immutable temps use codes.
         self.zero_codes, self.zero_locals = set(), {}
         self.object_allocations = {}
+        self.numeric_tag_expressions, self.numeric_tags = set(), set()
         for name, kind in info.vars.items():
             for path, _, key in _zero_parts(kind, self.var_codes(name, kind)):
                 self.zero_locals[key] = name, path
@@ -3683,6 +3686,8 @@ class _Gen(_ContainerGen):
         self.counter += 1
         name = f"t{self.counter}"
         self.emit(f"{name} = {code}")
+        if code in self.numeric_tag_expressions:
+            self.numeric_tags.add(name)
         return name
 
     def result_codes(self):
@@ -3709,12 +3714,13 @@ class _Gen(_ContainerGen):
 
     def peek(self, node):
         """The type of an expression, without keeping the code it would emit."""
-        saved = len(self.lines), self.depth, self.counter, self.zero_codes.copy(), self.object_allocations.copy()
+        saved = len(self.lines), self.depth, self.counter, self.zero_codes.copy(), self.object_allocations.copy(), self.numeric_tag_expressions.copy(), self.numeric_tags.copy()
         kind, _ = self.expr(node)
         del self.lines[saved[0]:]
         self.depth, self.counter = saved[1], saved[2]
         self.zero_codes = saved[3]
         self.object_allocations = saved[4]
+        self.numeric_tag_expressions, self.numeric_tags = saved[5:]
         return kind
 
     def unsupported(self, what, node):
@@ -4020,7 +4026,9 @@ class _Gen(_ContainerGen):
             if self.program.fast_mixed:
                 return [f"F[{at}]", "True"]
             flag = self.physical_index(f"{where} + 1", nonnegative)
-            return [f"F[{at}]", f"(I[{flag}] != 0)"]
+            tag = f"(I[{flag}] != 0)"
+            self.numeric_tag_expressions.add(tag)
+            return [f"F[{at}]", tag]
         if isinstance(kind, OptT):
             flag = self.physical_index(f"{where} + {_slots(kind.base)}", nonnegative)
             return self.slot(kind.base, where, nonnegative=nonnegative) + [f"(I[{flag}] != 0)"]
@@ -6072,6 +6080,9 @@ class _Gen(_ContainerGen):
         self.lines[:0] = self.unbound_prologue()
         info.math_used = self.math_used
         info.object_allocations = self.object_allocations
+        info.numeric_tags = frozenset(self.numeric_tags)
+        info.numeric_param_tags = tuple(code for name in info.params
+            for code in _numeric_versions.mixed_tags(info.vars.get(name, BOTTOM), self.var_codes(name, info.vars.get(name, BOTTOM)), sys.modules[__name__]))
         params = [code for name in info.params for code in self.var_codes(name, info.vars.get(name, BOTTOM))]
         inline = not info.recursive and info is not program.entry and len(self.lines) <= INLINE_LINES
         header = f"{_INLINED if inline else _DECORATOR}\ndef {info.name}(F, I, top, st{''.join(', ' + p for p in params)}):"
@@ -7164,7 +7175,7 @@ def _source_digest(source):
     """A hash of a region's generated code (constants included) and of the code that
     generates and runs it, computed without loading Numba."""
     digest = hashlib.sha256(source.encode())
-    for name in ("heap.py", "escape.py", "scalar.py", "lift.py", "_region_seed.py"):
+    for name in ("heap.py", "escape.py", "scalar.py", "numeric_versions.py", "lift.py", "_region_seed.py"):
         digest.update(hashlib.sha256((Path(__file__).parent / name).read_bytes()).digest())
     digest.update(sys.version.encode())
     return digest.hexdigest()

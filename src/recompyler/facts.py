@@ -35,7 +35,7 @@ RULES = {
     'R2': Rule(('F2', 'F3'), 'reuse dead local array'),
     'R5': Rule(('F1',), 'raw bounded numeric operation'),
     'R6': Rule(('F1',), 'raw nonnegative array access / permutation step'),
-    'R7': Rule(('F4',), 'fixed numeric kind'),
+    'R7': Rule(('F1','F4','F5'), 'guarded fixed-float function body'),
     'R8': Rule(('F2','F5'), 'virtual scalar fields'),
     'R4': Rule(('F2', 'F3'), 'one release at each owner exit'),
 }
