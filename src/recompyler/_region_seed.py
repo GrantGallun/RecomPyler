@@ -162,8 +162,6 @@ def capture(program, widen_objects=True):
             return ["range"]
         if isinstance(value, h.RngT):
             return ["random"]
-        if isinstance(value, h.FnT):
-            return ["callable", refs.ref(value.fn)]
         raise Unsupported("unsupported AOT seed type")
     classes = []
     for cls, names in program.class_fields.items():
