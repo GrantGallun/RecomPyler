@@ -18,3 +18,5 @@ matrix/numba/
 src/recompyler/*.lib
 src/recompyler/*.exp
 
+
+*.obj
