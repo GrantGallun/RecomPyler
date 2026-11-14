@@ -37,7 +37,7 @@ RULES = {
     'R6': Rule(('F1',), 'raw nonnegative array access / permutation step'),
     'R7': Rule(('F1','F4','F5'), 'guarded fixed-float function body'),
     'R8': Rule(('F2','F5'), 'virtual scalar fields'),
-    'R4': Rule(('F2', 'F3'), 'one release at each owner exit'),
+    'R4': Rule(('F1', 'F2', 'F3', 'F9'), 'stable borrowed copy; one release at each owner exit'),
 }
 
 class Facts:
@@ -96,12 +96,14 @@ def log_summary(fn):
     return True
 
 class FunctionFacts(Facts):
-    def __init__(self, node, params, builtin, fixed_arrays=(), aliases=None, namespace=None):
+    def __init__(self, node, params, builtin, fixed_arrays=(), aliases=None, namespace=None, owner_initializations=None):
         super().__init__()
         self.node,self.params=node,set(params)
         self.builtin=builtin
         self.namespace=namespace or {}
         self.fixed=set(fixed_arrays);self.aliases=aliases or {}
+        self.owner_initializations=dict(owner_initializations or {})
+        self.copy_sites={}
         self.index_sites,self.operation_sites,self.slice_sites,self.rotate_sites={},{},{},{}
         self.guards={};self.limits={};self.env={};self.geometric={}
         self.array_extents={};self.permutations={};self.control={}
@@ -366,12 +368,35 @@ class FunctionFacts(Facts):
             self.index_sites[id(node)]=Fact.guarded((array,index),'stable extent')
             self.need(index);self.need(extent)
 
+    def copy_owner(self, node, env):
+        """A full private permutation copy cannot replace either physical owner."""
+        if not (len(node.targets)==1 and isinstance(node.targets[0],ast.Name)
+                and isinstance(node.value,ast.Subscript) and isinstance(node.value.value,ast.Name)
+                and isinstance(node.value.slice,ast.Slice)
+                and all(getattr(node.value.slice,k) is None for k in ('lower','upper','step'))):return
+        target,source=node.targets[0].id,node.value.value.id
+        if any(name not in self.fixed or name not in self.permutations or name not in env
+               or self.owner_initializations.get(name,node.lineno)>=node.lineno
+               for name in (target,source)):return
+        extent=self.permutations[target]
+        if extent!=self.permutations[source] or not self.safe(extent):return
+        # These are the existing F2/F3 answers, not a second liveness analysis.
+        self.query('F2',('copy-owner',id(node)),lambda:Fact.proven((target,source)))
+        self.query('F3',('copy-owner',id(node)),lambda:Fact.proven(
+            {name:self.owner_initializations[name] for name in (target,source)}))
+        self.need(extent)
+        answer=Fact.guarded((target,source,extent),'stable equal physical permutation extents')
+        self.query('F1',('copy-owner',id(node)),lambda:answer)
+        # An earlier unrelated checked error cannot change either physical extent.
+        self.copy_sites[id(node)]=self.query('F9',('copy-owner',id(node)),lambda:answer)
+
     def assigned(self,body):
         return {x.id for s in body for x in ast.walk(s) if isinstance(x,ast.Name) and isinstance(x.ctx,ast.Store)}
 
     def body(self,body,env):
         for s in body:
             if isinstance(s,ast.Assign):
+                self.copy_owner(s,env)
                 value=self.expression(s.value,env)
                 for t in s.targets:
                     if isinstance(t,ast.Name):env[t.id]=value
@@ -493,6 +518,8 @@ class FunctionFacts(Facts):
     def report(self):
         total_index=sum(isinstance(x,ast.Subscript) and not isinstance(x.slice,ast.Slice) for x in ast.walk(self.node))
         total_op=sum(isinstance(x,(ast.BinOp,ast.AugAssign,ast.UnaryOp)) for x in ast.walk(self.node))
+        total_copy=sum(isinstance(x,ast.Assign) and len(x.targets)==1 and isinstance(x.targets[0],ast.Name) and x.targets[0].id in self.fixed and isinstance(x.value,ast.Subscript) and isinstance(x.value.slice,ast.Slice) and all(getattr(x.value.slice,k) is None for k in ('lower','upper','step')) for x in ast.walk(self.node))
         return {'function':self.node.name,'rules':{
+            'R4':{'fired':len(self.copy_sites),'blocked':max(0,total_copy-len(self.copy_sites)),'unknown':'F1/F2/F3/F9 equal kind/extent or dominating owners'},
             'R5':{'fired':len(self.operation_sites),'blocked':max(0,total_op-len(self.operation_sites)),'unknown':'F1 loop-carried or numeric domain'},
             'R6':{'fired':len(self.index_sites)+len(self.slice_sites)+len(self.rotate_sites),'blocked':max(0,total_index-len(self.index_sites)),'unknown':'F1 extent, content or carry relation'}},'guards':list(self.guards.values())}

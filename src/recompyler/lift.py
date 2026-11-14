@@ -1381,6 +1381,8 @@ class _Rewriter:
             value = self.create_array(node.targets[0].id, node.value)
             if isinstance(value, ast.Call) and value.func.id == "_rc_copy_reuse":
                 target, source = value.args[1:]
+                if self.proof is not None and id(node) in self.proof.copy_sites:
+                    return ast.Expr(value=_call("_rc_copy_into", target, source))
                 # Keep the existing owner bound on the borrowing fast path.
                 # Only a fresh-copy slow path needs NRT ownership replacement.
                 return ast.If(test=_call("_rc_copy_fits", target, source),
@@ -1933,10 +1935,11 @@ class _Unit:
         self.building.add(key)
         checked = _Rewriter(self, fn, local_names, node, params)
         proof = _facts.FunctionFacts(node, params, checked.builtin, checked.arrays,
-                                     checked.array_aliases, fn.__globals__)
+                                     checked.array_aliases, fn.__globals__,
+                                     owner_initializations=checked.array_initializations)
         body = checked.body(node.body) + list(tail)
         self.rule_reports.append(proof.report())
-        if proof.index_sites or proof.operation_sites or proof.slice_sites or proof.rotate_sites:
+        if proof.index_sites or proof.operation_sites or proof.slice_sites or proof.rotate_sites or proof.copy_sites:
             fast = _Rewriter(self, fn, local_names, node, params, proof, checked.facts).body(node.body) + list(tail)
             guards = []
             for guard_key, guard in sorted(proof.guards.items()):
