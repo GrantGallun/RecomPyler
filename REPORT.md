@@ -1,100 +1,53 @@
-# Wave15 depth2: measured compiler rules
+# wave16-inplace status report
 
-All four build items are complete and locally committed. The shared range rules save FFT 0.6919 ms and fannkuch 3.3132 ms; scalar replacement saves raytrace 0.5887 ms; guarded numeric bodies save raytrace a paired 0.25585 ms; stable owners save fannkuch a paired 1.82905 ms. These are separate matched experiments, not additive intrinsic cost shares. Strict behavior remains the default.
+**Run still open at the S37 steering boundary; this is a recovery/status report, not DONE or acceptance of Steps 2?4.**
 
-## Accepted changes and validation
+The last complete ten-pair whole-call kernel comparison is checkpoint49, carried forward explicitly under S37.3. These are the recorded depth/control and integrated sources from that cohort, not a new Step2 result:
 
-| Item | Achieved | Against bound | Native reach in fixed 49 selections |
-|---|---|---|---|
-| Step0 accepted wave13 lift | fann 23.1959 ->17.8968 ms; FFT 2.76575 ->2.09565 ms | reproduced copy reuse + unsigned physical index; multiply-flag experiment excluded | existing lift backend |
-| R5+R6 shared ranges | FFT 2.0957 ->1.4038 ms (33.02%); fann 17.8634 ->14.55025 (18.55%) | 99.0% of FFT 0.4354+0.2634 ms;91.1% of fann 3.6375 ms | R5:44 AST sites/5 functions;R6:30 sites/4 functions;2 workloads |
-| R8 scalar a+b+c | ray 3.7069 ->3.1182 ms (15.88%);451466/734941 bumps removed |79.32% of conditional 0.7422 ms |10 original Python allocation sites/9 Python functions/2 workloads;13 typed contexts/12 inference functions |
-| R7 guarded numeric versions | ray paired 0.25585 ms/8.07%,95%[0.21160,0.35140] |28.80% of historical 0.8883 ms; old rung unavailable post-R8 |37 emitted contexts/16 Python functions/2 workloads;17 ray contexts/10 Python functions actually entered |
-| R4 stable owners | fann paired 1.82905 ms/12.46%,95%[1.77255,1.91060] |90.81% of fresh 2.0141 ms;96.97% of historical 1.8862 ms |1 copy site/1 Python function/1 workload |
+| Kernel | Depth/control ms | Integrated ms | Change |
+|---|---:|---:|---:|
+| barnes_hut | 32.50365 | 33.33150 | +2.547% |
+| fannkuch | 12.81935 | 12.79390 | -0.199% |
+| scimark | 1.38415 | 1.40535 | +1.532% |
+| raytrace | 2.83640 | 2.83450 | -0.067% |
 
-Every acceptance cell checks exact outputs, exact selected AOT counts and zero JIT/fallback/missing selection/batches. Each rule has one ten-pair four-kernel acceptance cohort, with original Python best-of-five state resets and C best-of-twenty; final R7/R4 pair ordering alternates and C placement rotates. R7/R4 use the predeclared paired median,50,000 paired bootstrap resamples/seed30/95% intervals; no control is resolved slower. Short three-pair diagnostics use the established6% variation convention and are descriptive.
+Source: [checkpoint49 paired analysis](inplace/step0-final-ten-v1/paired-analysis.json). Barnes +2.5% and FFT +1.5% remain the named Step4 lifetime/allocation guard targets. Fannkuch and raytrace paired changes were unresolved. No current direct-access whole-call or deployed-region result exists; the six-region current captured / verified / deployed counts and the 33-program twenty-iteration selection have not been remeasured. The historical selection baseline is 2/33 programs and is not relabelled as current deployment.
 
-Full suites: Step0 733 tests/131 subtests; final ranges 766/131; scalar 797/131; numeric 810/131; final owner 813/131 in502.66 s. Focused fail-first proofs and independent source reviews precede native acceptance. A recursive R7 wrapper ABI regression found by the final suite was repaired and revalidated before accepting. The final owner cleanup tests require real compiled signatures and40 actual native attempts per case, including status-error replay; balanced NRT and meminfo counts cover normal/early/guard-miss/error exits.
+## Recovery and accepted steps
 
-## Per-stage context (milliseconds)
+- Protective WIP commit `066589e4` preserves the entire prior uncommitted tree. The interrupted checkpoint60 union is excluded and its directory is not reused.
+- Accepted Step0 commit `fd154095`: fresh union 1257 tests/131 subtests, one three-pair native-shape remeasure. Barnes differences -2.1540/-0.0084/-1.6204 ms consistently recover over half the earlier regression, so native shapes stay by S37.2. FFT differences +0.0341/+0.0126/+0.0008 ms remain adverse. No further guard variant or remeasure.
+- Step0 startup evidence remains checkpoint43: integrated/coverage 0.97480 chaos and 0.95574 Richards, 20 AOT calls each, no regeneration, as S37 directs.
+- Step1 commit `8128c4da`: complete per-region bound, named other components, warm/cold separation, observer-on/off exact behavior, and dominance checks. See [the full component tables](inplace/bounds/STEP1-BOUND.md). Trivial complete call 7.673212 us versus Python 0.055112 us.
 
-Columns below come from the named separate cohorts and must not be subtracted to claim gains. Wave13 is its published final acceptance. Step0 is this run reproduction; item1 is its final three-pair S20 confirmation; items2-4 are their respective ten-pair final medians. C is matched to item4. Hand fann/FFT are historical strict generic ceilings; Barnes uses the state-checked ceiling from this run; ray hand is freshly retimed below.
+## Component status
 
-| Kernel | Base | Wave13 | Step0 | Item1 | Item2 | Item3 | Item4 | Hand | C |
-|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|
-|fannkuch|23.19590|18.35290|17.89680|14.45990|14.72890|14.79225|12.84420|12.26030|12.31885|
-|scimark|2.76575|2.22890|2.09565|1.42020|1.43345|1.45290|1.42020|0.63350|0.42772|
-|barnes_hut|32.98770|36.54570|32.90425|32.68360|34.35490|35.07380|33.83625|10.93610|9.15825|
-|raytrace|3.47100|3.65360|3.45535|3.43160|3.11820|2.87755|2.89865|0.81230|0.60570|
+| Component / scope | Before | After Steps2?4 | Status |
+|---|---:|---:|---|
+| Barnes warm load | 93.62625 us/call | not measured | live direct access inactive |
+| Barnes warm writeback | 32.09075 us/call | not measured | journal inactive |
+| raytrace warm load | 117.375 us/call | not measured | live direct access inactive |
+| raytrace warm writeback | 439.575 us/call | not measured | journal inactive |
+| transform_point first lookup | 3504 us (later 3.6?4.2) | not measured | preparation target |
+| create_gc_cycles result conversion | 9040.75 us/instrumented attempt | not measured | new-output allocation/observation target |
+| Trivial complete compiled call | 7.673212 us | not measured | target below Python 0.055112 us |
 
-## Fresh raytrace ladder from final owner-v1 source
+The held-out largest comparable buckets are create_gc_cycles result 9040.75 us, Task.qpkt lookup 2701.8125 us and DeviceTask.fn lookup 1033.85 us. Input direct access does not remove creation of a new output graph. Cold raytrace lookup and FFT observer bookkeeping are not removable production-cost estimates. Before values come from their explicitly separate frozen contexts; they cannot be added to independently timed complete calls.
 
-All values here are new measurements in one lock hold, not carried over from wave13. Three fresh alternating processes per variant validate complete default pixels; direct native timers exclude setup/load/validation/writeback, while whole product includes them. Hand core and whole hand are both retimed through the existing strict generic AOT pipeline; no fastmath or false F/I alias metadata. Diagnostic source/runtime/native/hand hashes are frozen in ray-current-input-manifest-v2.json.
+## Step2 foundation, still open
 
-| Stage | Median ms | Scope |
-|---|---:|---|
-| product | 2.82580 | whole current product |
-| current | 1.66840 | identical current native body; boundary/setup excluded |
-| lists | 1.60810 | scene/light list capacity reserved upfront; growth removed |
-| tuples | 1.68060 | tuple bumps batched; payload/handle stores retained |
-| float | 1.27610 | standalone default fixedFLOAT fields/RGB; layout/scalar ABI changes together |
-| float-tuples | 1.23740 | fixedFLOAT plus batched tuple storage |
-| float-stream | 0.86200 | all temporary records/list and consumer fused into ordered minimum |
-| calls-replay | 0.86410 | unmodified LLVM reoptimization control after stream |
-| calls-inline | 0.87480 | constant-selector SCC split; colourAt call/packed-return edge inlined |
-| hand-core | 0.78620 | typed hand native core |
-| hand | 0.81230 | typed hand with setup |
-| c | 0.60415 | C reference |
+The implementation now includes primitive effect summaries, recursive union fixed points, canonical aliases, conservative topology invalidation, backward numeric identity demand, and a conservative bridge from real compiler types. A shared no-NRT LLVM adapter actually invokes native code through owned test buffers, returns checked/static error statuses before Python boxing, preserves F/I aliasing, retains linked environments, and rejects unaudited intrinsics/dynamic globals. Global constructor escape facts are weak on class and init dependencies.
 
-| Conditional comparison | Median difference ms | Interpretation |
-|---|---:|---|
-| product -> current | +1.15740 | packing/validation/writeback and setup excluded from native timer |
-| current -> lists | +0.06030 | all scene/light list growth and copy removed; upfront capacity reservation retained |
-| lists -> tuples | -0.07250 | all per-intersection tuple bumps batched; every tuple payload/handle store retained |
-| tuples -> float-tuples | +0.44320 | whole-graph fixedFLOAT storage/scalar payload ABI and numeric checks together; diagnostic not general Python |
-| float-tuples -> float-stream | +0.37540 | all intersection tuple payloads plus private list materialization and firstIntersection consumer fused; grouped, not pure tuple latency |
-| calls-replay -> calls-inline | -0.01070 | one recursive dispatch/packed return edge removed, rayColour recursion retained |
-| calls-inline -> hand-core | +0.08860 | unclosed grouped representation/control/remaining-call gap, not a single cost |
+One independent review supplied fail-first topology, identity-cycle, constructor, primitive-ownership and environment counterexamples. Final focused result: 169 passed, including existing R7/R8/escape controls and the unchanged monitor file. The full union attempt is excluded: 1304 passed/131 subtests passed, one existing monitor timing-ratio assertion failed (library 0.001462103 s versus required 5*self 0.002405220 s). Its later focused pass does not replace a passing full union, and the full attempt predates the final metadata validation. No full-suite pass on the final foundation is claimed. This does not establish a live object certificate. See [review and limits](inplace/step2-foundation-review.md).
 
-The current whole-product minus full-hand gap is 2.01350 ms. Native current minus hand-core is 0.88220 ms. After the grouped representation/call stages, 0.08860 ms remains unclosed native representation/control/recursive-ABI work. Restoring typed setup costs +0.02610 ms; replay reoptimization changes the preceding stream point by -0.00210 ms. These signed conditional values are not independent causal shares. Small/reversing paired samples remain unresolved, and adding the standalone float branch would double-count interaction.
+Still required: typed checked-op/source/CFG identity binding through R8 and calls; complete weak persistent descriptors; installed-header fresh C walk and strong-pin lifecycle; direct load lowering; token-aware original box materialization; actual native/cleanup accounting; saved-AOT capsules and no-Numba restoration. No direct counters, reach, half-bound achievement or performance gain are claimed. Step3 cannot publish speculative stores without that callback-free native interval and token-aware journal. Step4 has not been implemented or accepted.
 
-| Actual diagnostic removal | Successful arena bumps | High-water slots |
-|---|---:|---:|
-| current | 283475 | 1414615 |
-| lists | 268297 | 1343237 |
-| tuples | 146177 | 1343237 |
-| float-tuples | 146177 | 1028217 |
-| float-stream | 115647 | 371822 |
+At checkpoints67?68 the run requests costed scope/order steering under S37.4 rather than extending a no-gain subproblem indefinitely. [The request](inplace/STEP2-STEERING-REQUEST.md) names measured test cost and remaining implementation. Union verification and preservation continue independently while direction is pending. A final report must replace these pending fields and add DONE only when the authorized closure is actually reached.
 
-All counter rows have instrument-off/on full-pixel and highwater equality. Batched tuples remove individual allocation operations while retaining every record payload; streamed minimum removes the record stores and private list/consumer as a group. The original current render has122120intersection tuple blocks,35776list-growth blocks and20598list-storage/header blocks. FLOAT diagnostics intentionally change numeric kinds on this known valid scene; builder metadata records remaining MIXED fields, scalar-return ABI and numeric versions. The call diagnostic requires optimized zero colourAt-edge calls plus a surviving self-recursive rayColour edge; its benefit includes dispatch/DCE/return-ABI propagation, not isolated machine call latency. No diagnostic is product code.
+## Remaining steps and named soundness work
 
-## Rule details and remaining work
+Step3 is open, not rejected. The typed undo journal needs slot identity and alias-canonical first-store records; original references must survive until commit, restoration must run before Python error/replay, and unrelated pins must be released before observable allocation. Overflow, bounds, exception, allocation and recursion exits must exercise real partial stores. Without the Step2 C interval and identity/token lowering, a Python finally block would allow observers to see speculative state and cannot implement this contract. No such substitute was installed.
 
-Ranges use affine/geometric dependent-stride and permutation facts behind one proven/guarded/unknown API. Guards select a fast region, with original checks on a miss. FFT butterfly16indexed sites are proved; bitreverse carry-dependent j/k and unproven numeric-domain/step checks remain. Fann flip-count growth and count-element decrement retain checks. Typed float arithmetic was already raw and receives no new range credit. R5/R6 static counts are AST sites, not machine instructions or measured per-site time. Leaving FFT out leaves6R5 and9R6 sites.
+Step4 source inspection finds that `_Gen.call` reads `top[2]` only on checked recursive edges, while `Region.attempt` scans every Python frame on every call. A complete acyclic graph can therefore justify removing that scan; its source proof and regression cases still need implementation/review/timing under the chosen order. Other controls must follow actual emitted uses, not a blanket zeroing-removal assumption. The prepared runtime cache is already accepted startup work and does not prove that per-context Task.qpkt preparation has disappeared.
 
-Scalar replacement uses monotone recursive origin/effect summaries and checked local/field-passing/fresh-return clones, preserving aliases and real tags where required. Ray removes451466 bumps (61.43%), including98172a+b,319199c and34095safe contexts from a partially escaping scale site. Remaining instances are99648Vectors and5333Points. Barnes removes100/75348 root bumps; chaos removes5000/90521source-only bumps; float0/100004,go/nbody typed roots decline. Forty-five workloads have no selected native region; these source analyses are not new deployment. The corrected original Python reach is10 sites/9 functions;13/12in earlier results denoted typed allocation/function contexts. Independent normalization confirms four Vector.scale contexts share one source constructor.
-
-Conditional first-escape classd remains candidate under S26: current chaos60000immediate real-list stores and ray 5333real-child-handle Points cannot lose allocations without virtual receiving containers/child slots. No zero-reach general materializer was built. Designs, scope review and deferred regressions are preserved.
-
-R7 guards actual input/field tags and immutable integer conversion bounds, keeps checked miss bodies and int-only results, and directs only guard-implied callee versions. Logical predicate evaluations drop 4399585 ->431538 (90.19%) for ~0.17 msdevelopment and0.25585 msaccepted paired savings. The wave13 0.8883 ms rung used original arena code regenerated whole-graph fixedFLOAT before R8; it was not available in that form for post-R8 guarded function bodies retaining MIXED storage and same-width miss/join ABI. Branch prediction is unmeasured. Seven direct ray and three Barnes MIXED fields plus colour channels remain in product. Fann/FFT have no MIXED-field backend. Emitted 37 contexts/16 Python functions are separate from 17entered ray contexts/10 Python functions; Barnes inner-version execution weights are unmeasured.
-
-R4 proves both physical private int64-permutation buffers have equal guarded stable extents and earlier dominating owners, using existing F2/F3. F9 certifies the copy safe even after earlier unrelated failure, not whole-region freedom from error. Fast-loop NRT sites6 ->0; only llvm.smin/smax/memmove remain there. Two exit blocks each retain 4 decrefs (three arrays+status); fallback cycles retain 6 NRTsites. No manual NRT suppression enters product.
-
-The strict Barnes ordered-quadtree hand ceiling preserves original parent-COM behavior and all 200 particles/100 steps/seven final-field byte arrays and energyhex. Same cohort whole product/hand/C33.5300/10.9361/9.082556 ms. Instrumented native 16.1071 ms is48.04% ofwhole; the typed native 10.8937 ms leaves5.2134 ms (32.37% native, roughly15.5% whole), not the22.59 mswhole gap. Diagnostic phase timers add overhead.
-
-| Kernel | Closed/measured | Remaining values and scope |
-|---|---|---|
-| FFT | combined numeric/bounds 0.6919 ms against 0.6988 ms | Historical boundary0.5772,status0.0764,ABI0.0912,pipeline0.2058 ms remain context; current residuals not separately retimed. Remaining carry and float/domain checks are listed, not asserted free. |
-| fann | range/control3.3132 ms; owner paired 1.82905 ms,fast-loop NRT-free | Fresh ownerbound2.0141 ms before rule; do not subtract unrelated cohort endpoints to invent a residual. Initial/exit work and retained checked control/call/pipeline differences remain; C parity is not established. |
-| ray | scalar 0.5887 ms; guarded numeric paired 0.25585 ms | Fresh current ladder above supplies boundary, records/lists, FLOAT/scalarABI and partialcall opportunities; unclosed remainder explicit. |
-| Barnes |100 root bumps removed; no resolved control gain |5.2134 msnative representation opportunity; boundary about52% of instrumented whole, outside this brief. |
-
-Boundary/in-place and target/vectorizer changes are outside this build brief. Record/list fusion remains an open candidate requiring effect/identity/range/failure proofs. The tested selector-edge inline has no resolved gain; remaining recursive ABI work stays open. These are not shipped optimizations.
-
-## Evidence, commits and isolation
-
-Local branch codex/integrated-coverage in standalone wave15-depth2 starts at087c0dda. Accepted commits:4d5ef903(Step0),65c5ba48(ranges),d86f4e3(scalar),2455034(numeric),cb70f90(owners). No push. RULES.md records facts, accepted rules, corrected reach/bounds and follow-up candidates. The root ledger ../WAVE15-DEPTH2-PLAN.md contains every checkpoint, steering ACK and timing lock acquisition/release, including yields to wave14/wave16.
-
-Primary results: [item1](depth2/item1-result.md),[item2](depth2/item2-final-result.md),[item3](depth2/item3-final-result.md),[item4](depth2/item4-final-result.md),[fresh ray ladder](depth2/ray-current-summary.json),[independent evidence verification](depth2/accepted-evidence-review.md),[ray diagnostic review](depth2/ray-current-review.md). Raw process/stdout/stderr/count/validity receipts remain in depth2/raw/step0-confirm,item1-accept,item2-accept,item3-accept,item4-accept,owner-current-bound and ray-current. Failed/intermediate experiments remain intact and are excluded from final aggregates.
-
-Windows commands used reviewed ordinary-user execution around the broken sandbox helper. No privilege elevation, ACL changes, global installs, edits to other waves/original checkout/tools/prior results, or remote publication. Product source/tests match the final owner-v1 frozen manifest; all diagnostic work stays in this clone.
+For create_gc_cycles, native output allocation needs source-ordered observation/safepoints and an exact continuation after visible progress. Bulk graph reconstruction at the end changes allocation/GC observation and cannot be relabelled direct output. The detailed route and counterexamples are in `inplace/task2-preparation/future-step4.md`; no source-ordered allocation or continuation engine has been built. The 9 ms result bucket remains an explicit target, not an achieved saving.

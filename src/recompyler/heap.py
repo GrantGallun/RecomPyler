@@ -42,6 +42,7 @@ import struct
 import sys
 import textwrap
 import types as pytypes
+import weakref
 from types import FunctionType, MethodType
 
 from . import facts as _facts
@@ -1527,7 +1528,33 @@ def _plain_store(statement, unset):
 
 
 # (class, __init__) -> whether it stores the new object somewhere before the end.
-_ESCAPES = {}
+class _EscapeCache:
+    """Weak on both dependencies: an init closure can point back to its class."""
+    def __init__(self):
+        self.classes = weakref.WeakKeyDictionary()
+
+    def get(self, key, default=None):
+        cls, init = key
+        try:
+            entries = self.classes.get(cls)
+            return default if entries is None else entries.get(init, default)
+        except TypeError:
+            return default
+
+    def __setitem__(self, key, value):
+        cls, init = key
+        try:
+            entries = self.classes.get(cls)
+            if entries is None:
+                entries = weakref.WeakKeyDictionary()
+                self.classes[cls] = entries
+            entries[init] = value
+        except TypeError:
+            # Non-weak-referenceable builtin constructors are not cached.
+            pass
+
+
+_ESCAPES = _EscapeCache()
 
 
 def _super_init(statement, init, cls):
