@@ -1,5 +1,7 @@
 # S32 bytes ceiling final independent review
 
+Current route selection is S36's remaining-time rule: borrowed buffers are primary for all four byte controls. The half-saving decision section below is historical and superseded; the accepted measurements and correctness scope remain unchanged.
+
 Accepted as bounded diagnostic evidence after the half-ceiling decision correction. No concrete source, ownership, artifact or measurement blocker remains within the explicitly disclosed CPython 3.14/GIL/trusted-initial-context domain. This is not acceptance of a product capability or backend change. No workloads were executed by this reviewer; only this review document was written.
 
 ## Evidence checked
@@ -29,3 +31,14 @@ All three hot functions are from base64. Historical inclusive envelopes overlap,
 Context is captured from trusted initial modules under the GIL. Nonempty gc.callbacks forces entry fallback. Ambient cyclic finalizers, asynchronous/concurrent mutation, hostile import-time state, out-of-memory injection, free-threading and subinterpreters remain outside the proved domain. Module context retains references for process lifetime. Private _PyBytes_Resize means CPython ABI dependence; upper-bound allocation followed by resize is not a guarantee of one physical allocation. The a85 4*n+4 reservation/roughly five-times-result overhead is disclosed and peak memory was not measured.
 
 No production matrix rows, automatic whole-function counts or captured/verified/deployed counts change from these experiments. Implementation sizes are estimates. Keep the pending user backend decision and remaining subsystem ceilings distinct from this accepted bytes diagnostic.
+
+
+## S36 supersession and small-input arithmetic review
+
+Read S36, revised BYTES-BOUND.md, clone-local RULES.md and REPORT.md; checked arithmetic against sealed bytes-bridge-v6.json only. No new measurements or workloads were run. S36 explicitly withdraws the old half-absolute-saving rule, including the previously valid 0.511 a85 boxed-saving decision. Prefer remaining time within 2x of the best measured route. At 1MiB, borrowed-AOT/best-direct-C remaining-time ratios are approximately 1.0645 (a85decode), 1.0838 (_b32decode), 1.0180 (_85encode-a85), and 1.0042 (_85encode-b85). Thus all four choose borrowed buffers as primary; boxed/original paths remain for guard and profitability misses. The old half-saving fraction table is historical arithmetic and has no current selection authority.
+
+The revised small-input pipeline table correctly compares CPython, boxed AOT and borrowed AOT. At 20 raw bytes, a85 borrowed AOT wins at 1.9671us versus CPython 2.6173us. CPython wins for b32 (1.9597 versus 2.7144us), a85 encoding helper (1.1605 versus 2.0521us) and b85 encoding helper (1.0894 versus 2.0801us). At 127 bytes borrowed AOT wins all four. The first observed pipeline win is therefore already at the smallest measured 20-byte a85 input; for the other three it lies between the measured 20 and 127-byte points, reported as (20,127]. This is a sparse observed crossing, not a fitted/exact or universally monotonic threshold, and no significance is inferred from three samples.
+
+Direct-C context is also correctly separated from existing-pipeline overhead. At 20 bytes borrowed C has the lowest median for a85 decoding, b32 and a85 helper; CPython has the lowest median for b85 helper. At 127 bytes borrowed C wins all four. These raw-C minima are diagnostic context, not a promise that the AOT boundary is free.
+
+BYTES-BOUND.md and clone-local RULES.md state the current S36 choice consistently. The REPORT.md update explicitly supersedes its earlier recommendation; an old unlabeled 'choose that cheaper initial slice' sentence should be rewritten or marked historical to avoid two active-looking choices in a standalone report. This is a documentation clarity correction, not a source/artifact or measurement defect. No further blocker to the accepted bytes diagnostic was found.

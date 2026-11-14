@@ -35,7 +35,7 @@ Values below are median complete-call microseconds. C columns are ordinary hand-
 
 ## Decision and size
 
-Choose borrowed immutable bytes for byte arithmetic loops, with managed boxed calls for conversion, fallback and existing C operations. Interpret S32's half-ceiling test as half of absolute complete-call time saved, using the fastest measured direct-C route as the ceiling. At1MiB, boxed a85decode DOES exceed half of that saving; use the cheaper boxed route for an initial a85decode-only slice. Boxed _b32decode and _85encode do not meet half, so they justify the borrowed byte representation. Shared native-byte infrastructure may later make a85decode's borrowed loop cheap incrementally, but this experiment does not override the cheaper-route rule. Borrowed AOT retains nearly all of the best direct-C saving on the large inputs. Tiny calls often regress through managed boundaries and remain subject to the unchanged profitability gate. This is evidence for a native byte kind; no implementation is authorized before the pending backend choice.
+S36 withdraws the original half-absolute-saving rule: choose remaining time within2x of the best measured route. At1MiB, borrowed AOT is within2x of best direct-C time for all four controls; boxed AOT is far outside. Select borrowed native byte buffers for all four bodies, with boxed/original routes only for guard misses and small-input profitability misses. No implementation is authorized before the pending backend choice. The superseded half-saving arithmetic at the end remains historical evidence, not the selection rule.
 
 Estimated first sound product slice: 300-600 lines for an owned Python-bytes/native-span model and AOT boxing, 500-900 lines for read-only indexing/length/slices/concatenation/comparison recognizers with exact scalar semantics, and 300-600 lines for guards/callback/error/ownership regression integration. These are engineering estimates, not measured reach. Reuse Numba bytes lowering where strict oracle gates permit it; the accepted plain-njit experiment matched12 current byte-method fixtures, not universal semantics. Automatic whole-function native counts and new captured/verified/deployed counts remain unmeasured because no capability has been built.
 
@@ -61,3 +61,21 @@ v1/v2 exposed bytearray assumptions, altered partial-zero table behavior and cal
 |_b32decode | 0.069 | 0.999 |
 |_85encode-a85 | 0.219 | 1.000 |
 |_85encode-b85 | 0.258 | 1.000 |
+
+## S36 small inputs and observed crossovers
+
+Pipeline decision compares CPython with managed boxed/borrowed AOT complete calls; direct-C minima are shown separately because a direct C export omits the existing-pipeline boundary. Three medians at sparse measured sizes establish an observed crossing interval, not an exact threshold or statistical significance.
+
+| Body |20 bytes: CPython / boxed AOT / borrowed AOT us; winner |127 bytes: same; winner | First measured borrowed AOT win / crossing interval |
+|---|---|---|---|
+|a85decode|2.6173/3.4207/1.9671; borrowed-AOT|13.5100/8.9690/2.1415; borrowed-AOT|20 bytes; already at smallest measured size|
+|_b32decode|1.9597/3.8641/2.7144; cpython|10.2375/11.3110/2.7840; borrowed-AOT|127 bytes; (20,127] bytes|
+|_85encode-a85|1.1605/3.2059/2.0521; cpython|5.0540/6.3175/2.1760; borrowed-AOT|127 bytes; (20,127] bytes|
+|_85encode-b85|1.0894/3.2749/2.0801; cpython|5.2785/6.4685/2.3685; borrowed-AOT|127 bytes; (20,127] bytes|
+
+Direct-C winner at20/127 bytes (context for boundary overhead):
+
+- a85decode: 20: borrowed-C 1.2378us, 127: borrowed-C 1.4155us.
+- _b32decode: 20: borrowed-C 1.8510us, 127: borrowed-C 1.9730us.
+- _85encode-a85: 20: borrowed-C 1.0983us, 127: borrowed-C 1.2120us.
+- _85encode-b85: 20: cpython 1.0894us, 127: borrowed-C 1.2455us.
