@@ -296,11 +296,13 @@ class ProofTests(NumericTestCase):
         from unittest.mock import patch
         region = self.api.lift_numeric(proved_source, mode="checked",
                                        contract=self.contract(x=(2**60, 2**60)))
-        original_getsource = inspect.getsource
-        def changed_source(fn):
-            source = original_getsource(fn)
-            return source.replace("x * 1", "x * 9") if fn is proved_source or fn is proved_source.__code__ else source
-        with patch.object(heap.inspect, "getsource", side_effect=changed_source):
+        original_source = heap._source_lines
+        def changed_source(code):
+            lines, first = original_source(code)
+            if code is proved_source.__code__:
+                lines = [line.replace("x * 1", "x * 9") for line in lines]
+            return lines, first
+        with patch.object(heap, "_source_lines", side_effect=changed_source):
             with self.assertRaises(self.api.UnsupportedNumericRegion):
                 source_program(region)
 
@@ -443,11 +445,13 @@ class NativeTests(NumericTestCase):
         contract = self.contract(x=(2**60, 2**60))
         checked = self.api.lift_numeric(proved_source, mode="checked", contract=contract)
         unchecked = self.api.lift_numeric(proved_source, mode="unchecked-int64", contract=contract)
-        original_getsource = inspect.getsource
-        def changed_source(fn):
-            source = original_getsource(fn)
-            return source.replace("x * 1", "x * 9") if fn is proved_source or fn is proved_source.__code__ else source
-        with patch.object(heap.inspect, "getsource", side_effect=changed_source):
+        original_source = heap._source_lines
+        def changed_source(code):
+            lines, first = original_source(code)
+            if code is proved_source.__code__:
+                lines = [line.replace("x * 1", "x * 9") for line in lines]
+            return lines, first
+        with patch.object(heap, "_source_lines", side_effect=changed_source):
             self.assertEqual(checked(2**60), 2**60)
             self.assertEqual(checked.fallback_calls, 1)
             self.assertEqual(checked.jit_calls, 0)

@@ -67,7 +67,7 @@ def captured_owner(n):
 
 
 def fast_text(compiled):
-    node=ast.parse(compiled.source).body[0]
+    node=next(n for n in ast.parse(compiled.source).body if isinstance(n,ast.FunctionDef))
     first=node.body[0]
     return ast.unparse(ast.Module(body=first.body if isinstance(first,ast.If) else node.body,type_ignores=[]))
 

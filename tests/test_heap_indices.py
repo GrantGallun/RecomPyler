@@ -120,12 +120,13 @@ def test_python_negative_indices_and_bounds_keep_single_effect(loader):
     box = Box([10, 20, 30])
     region = heap.lift_region(negative_items)
     assert region(box, -1) == (32, [10, 20], "d")
-    assert region.compiled_calls == 1, region.problem
+    assert region.compiled_calls == 0 and region.fallback_calls == 1
+    assert "str/bytes result ownership" in region.problem
     with pytest.raises(IndexError):
         region(box, -4)
     assert box.calls == 2
     assert box.payload == [10, 20, 32]
-    assert region.fallback_calls == 1
+    assert region.fallback_calls == 2
 
 
 def test_nullable_tuple_field_payload_remains_safe(loader):

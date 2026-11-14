@@ -321,30 +321,30 @@ class ContainerTests(unittest.TestCase):
         return region
 
     def test_dict_of_strings(self):
-        self.agree(word_lengths, ["a", "bb", "a", "ccc", ""])
-        self.agree(count_words, ["x", "y", "x", "z", "x"])
-        self.agree(count_words, [])
+        self.agree(word_lengths, ["a", "bb", "a", "ccc", ""], compiled=False)
+        self.agree(count_words, ["x", "y", "x", "z", "x"], compiled=False)
+        self.agree(count_words, [], compiled=False)
 
     def test_dict_passed_in_is_changed(self):
-        self.agree(tally, {"a": 2, "q": 5}, ["a", "b", "a", "c"])
-        self.agree(tally, {}, ["a"])
+        self.agree(tally, {"a": 2, "q": 5}, ["a", "b", "a", "c"], compiled=False)
+        self.agree(tally, {}, ["a"], compiled=False)
 
     def test_strings(self):
-        self.agree(strings, "ab", "cd")
-        self.agree(strings, "zz", "b")
-        self.agree(strings, "", "x")
-        self.agree(fmt, 5, "n")
-        self.agree(fmt, -12, "")
-        self.agree(join_up, ["a", "b", "c"])
-        self.agree(join_up, [])
-        self.agree(chars, "héllo")
+        self.agree(strings, "ab", "cd", compiled=False)
+        self.agree(strings, "zz", "b", compiled=False)
+        self.agree(strings, "", "x", compiled=False)
+        self.agree(fmt, 5, "n", compiled=False)
+        self.agree(fmt, -12, "", compiled=False)
+        self.agree(join_up, ["a", "b", "c"], compiled=False)
+        self.agree(join_up, [], compiled=False)
+        self.agree(chars, "héllo", compiled=False)
 
     def test_tuple_keys_and_deletion(self):
         self.agree(pairs, 5)
         self.agree(pairs, 1, compiled=False)
 
     def test_objects_as_keys(self):
-        self.agree(by_object, [Item("a", 1), Item("b", 2), Item("a", 3)])
+        self.agree(by_object, [Item("a", 1), Item("b", 2), Item("a", 3)], compiled=False)
 
     def test_dict_growth_and_order(self):
         self.agree(grow_dict, {-1: 5}, 40)
@@ -374,39 +374,39 @@ class ContainerTests(unittest.TestCase):
     def test_empty_membership_of_supported_keys_compiles(self):
         self.agree(empty_contains, {}, 5, [])
         self.agree(empty_not_contains, {}, "absent", [])
-        self.agree(empty_contains, set(), (3, "absent"), [])
+        self.agree(empty_contains, set(), (3, "absent"), [], compiled=False)
         self.agree(empty_not_contains, set(), 5, [])
 
     def test_keyword_and_default_arguments(self):
-        self.agree(keywords, 3)
-        self.agree(keywords, 2.5)
+        self.agree(keywords, 3, compiled=False)
+        self.agree(keywords, 2.5, compiled=False)
         self.agree(starred, 4)
-        self.agree(scale, 1.5, offset=2.0)
+        self.agree(scale, 1.5, offset=2.0, compiled=False)
         self.agree(total, 1, 2, 3)
-        self.agree(nested_call, 3)
+        self.agree(nested_call, 3, compiled=False)
 
     def test_none_and_str_values(self):
-        self.agree(maybe_name, True)
-        self.agree(maybe_name, False)
+        self.agree(maybe_name, True, compiled=False)
+        self.agree(maybe_name, False, compiled=False)
 
     def test_super(self):
         self.agree(supers, 6)
 
     def test_made_objects_with_strings(self):
-        region = self.agree(make_items, 5)
+        region = self.agree(make_items, 5, compiled=False)
         self.assertEqual([item.name for item in region(4)], ["item0", "item1", "item2", "item0"])
 
     def test_str_methods(self):
-        self.agree(text_methods, "  a,b  c,,aa 	")
-        self.agree(text_methods, "")
+        self.agree(text_methods, "  a,b  c,,aa 	", compiled=False)
+        self.agree(text_methods, "", compiled=False)
         self.agree(text_methods, "x y", compiled=False)
 
     def test_unicode_and_extremes(self):
-        self.agree(unicode_bits, "a😀bc")
-        self.agree(unicode_bits, "xé😀")
+        self.agree(unicode_bits, "a😀bc", compiled=False)
+        self.agree(unicode_bits, "xé😀", compiled=False)
 
     def test_dict_order_after_changes(self):
-        self.agree(reinsert, {"a": 1, "b": 2, "c": 3})
+        self.agree(reinsert, {"a": 1, "b": 2, "c": 3}, compiled=False)
 
     def test_set_order_is_python_order(self):
         region = self.agree(set_order, {24, 8, 16, 0, 40, 3})
@@ -416,16 +416,16 @@ class ContainerTests(unittest.TestCase):
         self.assertEqual(list(region()), list(constant_set()))
 
     def test_str_attributes_written_back(self):
-        self.agree(rename, [Item("a", 1), Item("b", 2)], "!")
+        self.agree(rename, [Item("a", 1), Item("b", 2)], "!", compiled=False)
 
     def test_keyword_only_entry(self):
         self.agree(only_keywords, 1, b=3)
         self.agree(only_keywords, 1, b=3, c=5)
 
     def test_globals_and_closures(self):
-        self.agree(counts_global, "a")
-        self.agree(counts_global, "b")
-        self.agree(closure_maker(3), 4)
+        self.agree(counts_global, "a", compiled=False)
+        self.agree(counts_global, "b", compiled=False)
+        self.agree(closure_maker(3), 4, compiled=False)
 
 
 @unittest.skipIf(heap._native is None, "the C loader is not built")

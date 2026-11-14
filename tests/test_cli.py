@@ -183,8 +183,8 @@ class CliTests(unittest.TestCase):
             self.assertEqual(rows["grow"]["status"], "skipped")
             self.assertIn("fell back to Python", rows["grow"]["reason"])
             self.assertGreater(rows["grow"]["compiled_samples"], 0)
-            self.assertEqual(rows["label"]["status"], "verified", rows["label"])
-            self.assertEqual(rows["label"]["fallback_samples"], 0)
+            self.assertEqual(rows["label"]["status"], "skipped", rows["label"])
+            self.assertIn("str/bytes result ownership", rows["label"]["region_reason"])
             self.assertEqual(rows["half"]["status"], "verified", rows["half"])
             self.assertIn("cpu", rows["score"]["batch_backends"])
 
