@@ -523,13 +523,11 @@ assert r(1.0)==2.0 and r.compiled_calls==1,r.problem
 assert not any('sin' in getattr(info,'math_used',()) for info in r.latest.order)
 heap._math_agrees=lambda:set()
 exports=[]
-class NoBuild:
-    def __init__(self,*args): pass
+class ObservedBuild(_pycc.CC):
     def export(self,name,signature):
-        exports.append(name)
-        return lambda fn:fn
-    def compile(self): pass
-_pycc.CC=NoBuild
+        if name!='_prepared_seal': exports.append(name)
+        return super().export(name,signature)
+_pycc.CC=ObservedBuild
 section=heap.build_regions([(('run',9),startup_math.run,r)],'.')
 print(json.dumps(dict(exports=len(exports),seeds=len(section['functions'][0]['seeds']))))
 ''')

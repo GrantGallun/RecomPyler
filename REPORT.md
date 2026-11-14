@@ -17,6 +17,12 @@ The35-program before/after cohort completed with capture-monitor on/off behavior
 
 There is no speed claim for this correctness capability. Remaining set methods return escaping sets in their fixtures and await the managed owner; unsupported ordered-source update/reducers remain recognizer work. Next is the accepted fd154095 trunk merge under S39, then the largest remaining methods group under S40, with the character-loop ceiling before string scans. Load, write-back, start-up and prepared-cache code were not edited by this capability.
 
+## S39 accepted trunk integration
+
+Only the accepted wave16 commit fd15409571be940d966ccd1ca7dd48aa7227ba30 and its history were fetched read-only. Product changes merged automatically; the add/add report conflict retains this wave17 report. Step2 fixes and the accepted private-set rule remain. No uncommitted or later wave16 source was read into the merge.
+
+The post-merge matrix preserves every one of the1,016 per-ID verdicts:243 native/773 declined/0 wrong/0 crash. The combined union passes2,372 tests and131 subtests, with the same2 managed-set expected failures; logs/merge-fd154095-union-v1.receipt.json records exit0. Accepted merged C helpers were rebuilt in a fresh directory with their version probes. Complete source snapshots, fresh four-kernel artifacts and the single three-pair exact-output/native-count control pass. No JIT, fallback, missing or batch activity occurs. Pre/post median ms are Barnes33.9272/34.9997, fannkuch14.0028/12.7729, FFT1.4312/1.4912 and raytrace3.0875/2.8724; these short noisy controls make no speed or neutrality claim. Evidence: matrix/merge-fd154095-kernel-check/summary.json and companion process/count receipts; all six locked S39 receipts exit0, and live product hashes equal the frozen post-merge snapshot.
+
 ## What was built and accepted
 
 The isolated clone is based on wave16-inplace 7e3b688c00111a9f4bb7378718aabc4e210d9c72, branch codex/wave17-matrix. Accepted commits are b3aa9cd (executed inventory/pinned matrix gate) and b724f6d (Step 2 soundness/native-compatibility fixes). No other wave clone was edited; product changes touch only lift.py and profiler.py. Load/write-back/start-up paths, profitability policy, permissions and system settings were not changed. No push/global install/network tests were performed.
