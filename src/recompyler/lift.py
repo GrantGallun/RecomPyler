@@ -10,8 +10,8 @@ The supported subset is numeric code: numbers, tuples, lists and array.array val
 branches, slices, top-level helper functions and numeric module constants. List and
 array.array arguments travel as NumPy copies and are written back after a successful call.
 
-Known limits: comparing an int above 2**53 with a float follows machine rules, and
-transcendental ``math`` functions are used only if a self-test shows they match here.
+Mixed int/float comparisons outside the exact binary64 integer domain fall back.
+Transcendental ``math`` functions are used only if a self-test shows they match here.
 """
 
 import array
@@ -59,7 +59,8 @@ DIFF_MINIMUM = 512
 # array.array type codes that hold floats or signed integers, and the scalar they read as.
 ARRAY_CODES = {"d": "f", "q": "i", "l": "i", "i": "i", "h": "i", "b": "i"}
 BINARY = {ast.Add: "_rc_add", ast.Sub: "_rc_sub", ast.Mult: "_rc_mul", ast.Div: "_rc_div",
-          ast.FloorDiv: "_rc_floordiv", ast.Mod: "_rc_mod", ast.LShift: "_rc_lshift", ast.RShift: "_rc_rshift"}
+          ast.FloorDiv: "_rc_floordiv", ast.Mod: "_rc_mod", ast.LShift: "_rc_lshift", ast.RShift: "_rc_rshift",
+          ast.BitAnd: "_rc_and", ast.BitOr: "_rc_or", ast.BitXor: "_rc_xor"}
 # In-place operators rebind a name. For a list that would differ from Python's in-place
 # update, so these variants accept numbers only.
 IN_PLACE = {**BINARY, ast.Add: "_rc_nadd", ast.Mult: "_rc_nmul"}
@@ -783,6 +784,10 @@ def _holds_array(value):
 def _columns(values, shape, out):
     """Split rows that all have ``shape`` into one flat column per scalar, or reject."""
     if type(shape) is str:
+        if shape == "N":
+            if any(value is not None for value in values):
+                raise _Reject
+            return
         if set(map(type, values)) != {SCALARS[shape]}:
             raise _Reject
         out.append((shape, values))
@@ -1463,11 +1468,11 @@ class _Rewriter:
         raise Unsupported(f"expression statement at line {node.lineno}")
 
     def visit_If(self, node):
-        return ast.If(test=self.visit(node.test), body=self.body(node.body), orelse=self.body(node.orelse))
+        return ast.If(test=self.condition(node.test), body=self.body(node.body), orelse=self.body(node.orelse))
 
     def visit_While(self, node):
         # Once a check has failed the result is discarded, so stop looping.
-        test = ast.BoolOp(op=ast.And(), values=[ast.UnaryOp(op=ast.Not(), operand=_flagged()), self.visit(node.test)])
+        test = ast.BoolOp(op=ast.And(), values=[ast.UnaryOp(op=ast.Not(), operand=_flagged()), self.condition(node.test)])
         return ast.While(test=test, body=self.body(node.body), orelse=self.body(node.orelse))
 
     def visit_For(self, node):
@@ -1586,8 +1591,6 @@ class _Rewriter:
             self.unit.uses_pow = True
             return _call("_rc_pow", left, self.visit(right_node))
         right = self.visit(right_node)
-        if op in BITWISE:
-            return ast.BinOp(left=left, op=op(), right=right)
         if op not in table:
             raise Unsupported(f"operator {op.__name__} at line {node.lineno}")
         return _call(table[op], left, right)
@@ -1595,27 +1598,45 @@ class _Rewriter:
     def visit_BinOp(self, node):
         return self.operation(node, type(node.op), BINARY, self.visit(node.left), node.right)
 
+    def condition(self, node):
+        # Conditions observe truth only, never the identity of a selected value.
+        if isinstance(node, ast.BoolOp):
+            return ast.BoolOp(op=node.op, values=[self.condition(value) for value in node.values])
+        if isinstance(node, ast.UnaryOp) and isinstance(node.op, ast.Not):
+            return ast.UnaryOp(op=ast.Not(), operand=self.condition(node.operand))
+        return _call("_rc_truth", self.visit(node))
+
     def visit_UnaryOp(self, node):
+        if isinstance(node.op, ast.Not):
+            return ast.UnaryOp(op=ast.Not(), operand=self.condition(node.operand))
         operand = self.visit(node.operand)
         if self.proof is not None and id(node) in self.proof.operation_sites:
             return ast.UnaryOp(op=node.op, operand=operand)
         if isinstance(node.op, ast.Not):
-            return ast.UnaryOp(op=ast.Not(), operand=operand)
+            return ast.UnaryOp(op=ast.Not(), operand=_call("_rc_truth", operand))
         if isinstance(node.op, ast.USub) and isinstance(operand, ast.Constant) and type(operand.value) is not bool:
             return ast.Constant(value=-operand.value)
         return _call(UNARY[type(node.op)], operand)
 
     def visit_BoolOp(self, node):
-        return ast.BoolOp(op=node.op, values=[self.visit(value) for value in node.values])
+        return ast.BoolOp(op=node.op, values=[_call("_rc_bool_value", self.visit(value)) for value in node.values])
 
     def visit_Compare(self, node):
         if not all(isinstance(op, COMPARE) for op in node.ops):
             raise Unsupported(f"comparison at line {node.lineno}")
-        return ast.Compare(left=self.visit(node.left), ops=node.ops,
-                           comparators=[self.visit(item) for item in node.comparators])
+        if len(node.ops) > 1:
+            # Keep the backend's own short-circuit chain bytecode. Introducing a
+            # walrus inside an overload argument breaks its call-result inference.
+            # Each numeric operand is checked in evaluation order; restricting all
+            # integer operands to the exact float domain also covers mixed joins.
+            return ast.Compare(left=_call("_rc_chain_operand", self.visit(node.left)),
+                               ops=node.ops, comparators=[_call("_rc_chain_operand", self.visit(value))
+                                                        for value in node.comparators])
+        names = {ast.Eq: "eq", ast.NotEq: "ne", ast.Lt: "lt", ast.LtE: "le", ast.Gt: "gt", ast.GtE: "ge"}
+        return _call("_rc_compare_" + names[type(node.ops[0])], self.visit(node.left), self.visit(node.comparators[0]))
 
     def visit_IfExp(self, node):
-        return ast.IfExp(test=self.visit(node.test), body=self.visit(node.body), orelse=self.visit(node.orelse))
+        return ast.IfExp(test=self.condition(node.test), body=self.visit(node.body), orelse=self.visit(node.orelse))
 
     def visit_Slice(self, node):
         parts = [None if part is None else self.visit(part) for part in (node.lower, node.upper, node.step)]
@@ -1654,7 +1675,7 @@ class _Rewriter:
         self.renames.append({name: self.unit.fresh(name) for name in _target_names(generator.target)})
         try:
             inner = ast.comprehension(target=self.store(generator.target), iter=iterable,
-                                      ifs=[self.visit(test) for test in generator.ifs], is_async=0)
+                                      ifs=[self.condition(test) for test in generator.ifs], is_async=0)
             return ast.ListComp(elt=self.visit(node.elt), generators=[inner])
         finally:
             self.renames.pop()
@@ -2209,7 +2230,17 @@ def _runtime():
         stub.__name__ = name
         # Inlined at Numba's level: a record or array passed into a call that LLVM does
         # not inline costs reference-count updates on every call.
-        overload(stub, prefer_literal=prefer_literal, inline=inline or holds_record)(pick)
+        @functools.wraps(pick)
+        def checked(*args, **kwargs):
+            implementation = pick(*args, **kwargs)
+            if implementation is None:
+                # This is a type-domain decision, not a compiler failure. Keep
+                # backend exceptions distinct from a recognized missing lowering.
+                kinds = ", ".join(str(arg) for arg in args[1:])
+                raise Unsupported(f"native helper {name} does not support ({kinds})")
+            return implementation
+        checked.__signature__ = inspect.signature(pick)
+        overload(stub, prefer_literal=prefer_literal, inline=inline or holds_record)(checked)
         library[name] = stub
 
     dunders = {"_rc_add": ("__add__", "__radd__"), "_rc_nadd": ("__iadd__", "__add__", "__radd__"),
@@ -2248,8 +2279,15 @@ def _runtime():
             # An array argument stands in for a list; NumPy would work elementwise.
             if isinstance(a, types.Array) or isinstance(b, types.Array):
                 return None
-            if (number(a) and number(b)) or (sequences and not (number(a) and number(b))):
+            if number(a) and number(b):
                 return plain
+            if sequences:
+                if name == "_rc_add" and ((isinstance(a, types.List) and isinstance(b, types.List))
+                        or (isinstance(a, types.BaseTuple) and isinstance(b, types.BaseTuple))):
+                    return plain
+                if name == "_rc_mul" and ((isinstance(a, types.List) and integer(b))
+                        or (integer(a) and isinstance(b, types.List))):
+                    return plain
             return None
 
         register(name, pick)
@@ -2344,6 +2382,67 @@ def _runtime():
     binary("_rc_mod", mod, float_mod)
     binary("_rc_lshift", lshift, None)
     binary("_rc_rshift", rshift, None)
+
+    binary("_rc_and", lambda st, a, b: a & b, None)
+    binary("_rc_or", lambda st, a, b: a | b, None)
+    binary("_rc_xor", lambda st, a, b: a ^ b, None)
+
+    def truth(st, a):
+        return bool(a)
+
+    def sequence_truth(st, a):
+        return len(a) != 0
+
+    def pick_truth(st, a):
+        if number(a) or isinstance(a, types.NoneType):
+            return truth
+        if record_of(a) is None and columns_of(a) is None and isinstance(a, (types.BaseTuple, types.List, types.Array)):
+            return sequence_truth
+        return None
+
+    def integer_tuple(a):
+        return (record_of(a) is None and columns_of(a) is None and isinstance(a, types.BaseTuple)
+                and all(integer(item) or integer_tuple(item) for item in a.types))
+
+    def comparison_picker(symbol):
+        def pick(st, a, b):
+            if number(a) and number(b):
+                checks = []
+                if integer(a) and kind(b) == "f":
+                    checks.append("a > 9007199254740992 or a < -9007199254740992")
+                if integer(b) and kind(a) == "f":
+                    checks.append("b > 9007199254740992 or b < -9007199254740992")
+                check = "" if not checks else ("    if " + " or ".join(checks) + ":\n        st[0] = 1\n        return False\n")
+                return made("def impl(st, a, b):\n" + check + "    return a " + symbol + " b\n")
+            if isinstance(a, types.NoneType) or isinstance(b, types.NoneType):
+                if symbol not in ("==", "!="):
+                    return None
+                if not (number(a) or isinstance(a, types.NoneType)) or not (number(b) or isinstance(b, types.NoneType)):
+                    return None
+                equal = isinstance(a, types.NoneType) and isinstance(b, types.NoneType)
+                result = equal if symbol == "==" else not equal
+                return made("def impl(st, a, b):\n    return " + str(result) + "\n")
+            if integer_tuple(a) and integer_tuple(b):
+                return made("def impl(st, a, b):\n    return a " + symbol + " b\n")
+            return None
+        return pick
+
+    for label, symbol in (("eq", "=="), ("ne", "!="), ("lt", "<"), ("le", "<="), ("gt", ">"), ("ge", ">=")):
+        register("_rc_compare_" + label, comparison_picker(symbol))
+
+    def chain_operand(st, a):
+        if a > 9007199254740992 or a < -9007199254740992:
+            st[0] = 1
+        return a
+
+    register("_rc_chain_operand", lambda st, a: chain_operand if integer(a) else
+             (lambda st, a: a) if kind(a) == "f" else None)
+
+    register("_rc_truth", pick_truth)
+    # A represented tuple is reconstructed on return. Restrict value-producing
+    # Boolean expressions to singleton kinds so argument identity cannot be lost.
+    register("_rc_bool_value", lambda st, a: (lambda st, a: a)
+             if isinstance(a, (types.Boolean, types.NoneType)) else None)
 
     unary_dunders = {"_rc_neg": "__neg__", "_rc_pos": "__pos__", "_rc_abs": "__abs__"}
 
@@ -2555,7 +2654,7 @@ def _runtime():
         if columns_of(target) is not None:
             return row_reader(columns_of(target))
         if isinstance(target, types.List):
-            return list_read
+            return defaults.get(kind(target.dtype), list_read)
         if vector(target) or isinstance(target, types.UniTuple):
             return defaults.get(kind(target.dtype))
         return None
@@ -2653,8 +2752,9 @@ def _runtime():
         if not isinstance(index, types.IntegerLiteral):
             return None
         position = index.literal_value
-        # Numba checks list bounds itself and raises IndexError, so lists read directly.
-        if isinstance(target, (types.BaseTuple, types.List)):
+        if isinstance(target, types.List):
+            return defaults.get(kind(target.dtype), list_read)
+        if isinstance(target, types.BaseTuple):
             if isinstance(target, types.BaseTuple) and not -len(target) <= position < len(target):
                 return None
             if position not in constant_reads:
@@ -3275,6 +3375,7 @@ class Lifted:
                         if arg.arg not in read]
         self._flag = np.zeros(1, dtype=np.uint8)
         self.compiled_calls = self.fallback_calls = 0
+        self.problem = None
         self.gpu_note = None
 
     def _build(self):
@@ -3393,6 +3494,19 @@ class Lifted:
         except OSError:
             pass
 
+    def _binding_text(self):
+        # Record registry tokens contain a process address. Bind semantic recipes
+        # to their stable class descriptor, leaving method/slice names intact.
+        tokens = {info.token: repr((position, info.cls.__module__, info.cls.__qualname__))
+                  for position, info in enumerate(self._records.infos.values())}
+        bindings = []
+        for (family, name), alias in self._unit.names.items():
+            if family in ("make", "blank", "fill"):
+                token, separator, kinds = name.partition("|")
+                name = tokens.get(token, token) + separator + kinds
+            bindings.append((family, name, alias))
+        return repr(sorted(bindings))
+
     def _name_records(self):
         """Name this build's record classes after everything their compiled code
         depends on: the generated source, the constants, and each class's attributes,
@@ -3409,7 +3523,8 @@ class Lifted:
         described = [(info.cls.__module__, info.cls.__qualname__, info.fields, sorted(info.boxed), info.kinds)
                      for info in infos]
         constants = sorted((name, _stable(value)) for name, value in self._unit.constants.values())
-        stem = hashlib.sha256("\n".join((self.source, repr(constants), repr(described))).encode()).hexdigest()[:16]
+        stem = hashlib.sha256("\n".join((self.source, repr(constants), repr(described),
+                                         self._binding_text())).encode()).hexdigest()[:16]
         classes = tuple(info.cls for info in infos)
         issued = _ISSUED.setdefault(stem, [])
         for number, known in enumerate(issued):
@@ -3428,7 +3543,7 @@ class Lifted:
             return None
         constants = sorted((name, _stable(value)) for name, value in self._unit.constants.values())
         digest = hashlib.sha256("\n".join((self.source, repr(constants), self._record_text,
-                                           _runtime_key())).encode()).hexdigest()
+                                           self._binding_text(), _runtime_key())).encode()).hexdigest()
         path = folder / f"rc_{digest[:32]}.py"
         try:
             _write_once(path, self.source + "\n")
@@ -3445,9 +3560,17 @@ class Lifted:
     def _prepare(self, shape, packed):
         if len(self._shapes) >= MAX_SHAPES:
             return False
+        self.problem = None
         before = {(id(item), signature) for item in self._dispatchers for signature in item.overloads}
         try:
             self._run(packed)
+        except Unsupported as exc:
+            if self._retype():
+                self._save_verdict("retype", ["".join(info.kinds) for info in self._records.infos.values()])
+                self._build()
+                return self._prepare(shape, packed)
+            self.problem = str(exc)
+            return False
         except self._compile_error:
             if self._retype():
                 # Saved beside this build's module, so a later process starts from
@@ -3603,6 +3726,8 @@ class Lifted:
         counter = itertools.count()
 
         def expression(part):
+            if part == "N":
+                return "None"
             if type(part) is str:
                 return f"c{next(counter)}[i]"
             return "(" + "".join(expression(item) + ", " for item in part[1:]) + ")"

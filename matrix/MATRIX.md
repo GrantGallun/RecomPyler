@@ -4,24 +4,26 @@ Installed interpreter: `3.14.4 (tags/v3.14.4:23116f9, Apr  7 2026, 14:10:54) [MS
 
 | Group | Native | Declined | Wrong | Crash |
 |---|---:|---:|---:|---:|
-| aliases | 1 | 0 | 0 | 1 |
+| aliases | 2 | 0 | 0 | 0 |
 | async | 3 | 5 | 0 | 0 |
-| augmented | 29 | 76 | 0 | 38 |
-| boolean | 6 | 10 | 2 | 4 |
-| boundaries | 0 | 4 | 0 | 1 |
+| augmented | 29 | 114 | 0 | 0 |
+| boolean | 4 | 18 | 0 | 0 |
+| boundaries | 0 | 5 | 0 | 0 |
 | builtins | 15 | 133 | 0 | 0 |
 | calls | 7 | 8 | 0 | 0 |
-| comparisons | 46 | 68 | 0 | 8 |
+| comparisons | 48 | 74 | 0 | 0 |
 | comprehensions | 4 | 4 | 0 | 0 |
 | evaluation_order | 5 | 3 | 0 | 0 |
+| identity | 0 | 4 | 0 | 0 |
 | literals | 12 | 19 | 0 | 0 |
-| methods | 26 | 157 | 2 | 17 |
-| operators | 30 | 77 | 0 | 37 |
+| methods | 32 | 170 | 0 | 0 |
+| operators | 30 | 114 | 0 | 0 |
 | patterns | 0 | 10 | 0 | 0 |
+| review | 3 | 9 | 0 | 0 |
 | statements | 21 | 34 | 0 | 0 |
-| stdlib | 2 | 30 | 0 | 1 |
-| unary | 14 | 17 | 0 | 13 |
-| **Total** | 221 | 655 | 4 | 120 |
+| stdlib | 3 | 30 | 0 | 0 |
+| unary | 17 | 27 | 0 | 0 |
+| **Total** | 235 | 781 | 0 | 0 |
 
 Native requires an observed successful native counter increment and matching value/type, exception/chaining, argument poststate, alias relationships, fixture events, stdout and stderr. Declined requires identical Python behavior with an observed decline/guard; hidden compiler failures remain crashes. The full source, input, reference, compiled outcome, reason and raw receipt path of each row are in [matrix.json](matrix.json).
 
@@ -46,8 +48,8 @@ Native requires an observed successful native counter increment and matching val
 | statement.try_finally | native |  | unknown |
 | statement.try_all | native |  | unknown |
 | statement.except_star | declined | as a region: TryStar at line 3 of 'construct' | unknown |
-| statement.with_single | declined | as a region: With at line 2 of 'construct' | 10.745272824 |
-| statement.with_multiple | declined | as a region: With at line 2 of 'construct' | 10.745272824 |
+| statement.with_single | declined | as a region: With at line 2 of 'construct' | unknown |
+| statement.with_multiple | declined | as a region: With at line 2 of 'construct' | unknown |
 | statement.global | declined | as a region: 'construct' declares globals or defines functions inside itself | unknown |
 | statement.nonlocal | declined | as a region: 'construct' declares globals or defines functions inside itself | unknown |
 | statement.del_name | declined | as a region: this del at line 3 of 'construct' | unknown |
@@ -135,8 +137,8 @@ Native requires an observed successful native counter increment and matching val
 | operator.int.unary2 | native |  | unknown |
 | operator.int.unary3 | native |  | unknown |
 | operator.int.chain | native |  | unknown |
-| operator.int.and | native |  | unknown |
-| operator.int.or | native |  | unknown |
+| operator.int.and | declined | as a region: and/or whose result is used as a value, on values that are not bool at line 2 of 'construct' | unknown |
+| operator.int.or | declined | as a region: and/or whose result is used as a value, on values that are not bool at line 2 of 'construct' | unknown |
 | operator.float.binary0 | native |  | unknown |
 | operator.float.augmented0 | native |  | unknown |
 | operator.float.binary1 | native |  | unknown |
@@ -151,16 +153,16 @@ Native requires an observed successful native counter increment and matching val
 | operator.float.augmented5 | native |  | unknown |
 | operator.float.binary6 | native |  | unknown |
 | operator.float.augmented6 | native |  | unknown |
-| operator.float.binary7 | crash | TypingError: Failed in nopython mode pipeline (step: nopython frontend) | unknown |
-| operator.float.augmented7 | crash | TypingError: Failed in nopython mode pipeline (step: nopython frontend) | unknown |
-| operator.float.binary8 | crash | TypingError: Failed in nopython mode pipeline (step: nopython frontend) | unknown |
-| operator.float.augmented8 | crash | TypingError: Failed in nopython mode pipeline (step: nopython frontend) | unknown |
-| operator.float.binary9 | crash | TypingError: Failed in nopython mode pipeline (step: nopython frontend) | unknown |
-| operator.float.augmented9 | crash | TypingError: Failed in nopython mode pipeline (step: nopython frontend) | unknown |
-| operator.float.binary10 | crash | TypingError: Failed in nopython mode pipeline (step: nopython frontend) | unknown |
-| operator.float.augmented10 | crash | TypingError: Failed in nopython mode pipeline (step: nopython frontend) | unknown |
-| operator.float.binary11 | crash | TypingError: Failed in nopython mode pipeline (step: nopython frontend) | unknown |
-| operator.float.augmented11 | crash | TypingError: Failed in nopython mode pipeline (step: nopython frontend) | unknown |
+| operator.float.binary7 | declined | operator LShift on float and float at line 2 of 'construct' | unknown |
+| operator.float.augmented7 | declined | operator LShift on float and float at line 2 of 'construct' | unknown |
+| operator.float.binary8 | declined | operator RShift on float and float at line 2 of 'construct' | unknown |
+| operator.float.augmented8 | declined | operator RShift on float and float at line 2 of 'construct' | unknown |
+| operator.float.binary9 | declined | operator BitAnd on float and float at line 2 of 'construct' | unknown |
+| operator.float.augmented9 | declined | operator BitAnd on float and float at line 2 of 'construct' | unknown |
+| operator.float.binary10 | declined | operator BitOr on float and float at line 2 of 'construct' | unknown |
+| operator.float.augmented10 | declined | operator BitOr on float and float at line 2 of 'construct' | unknown |
+| operator.float.binary11 | declined | operator BitXor on float and float at line 2 of 'construct' | unknown |
+| operator.float.augmented11 | declined | operator BitXor on float and float at line 2 of 'construct' | unknown |
 | operator.float.binary12 | declined | operator MatMult at line 2; operator MatMult on float and float at line 2 of 'construct' | unknown |
 | operator.float.augmented12 | declined | operator MatMult at line 2; operator MatMult on float and float at line 2 of 'construct' | unknown |
 | operator.float.compare0 | native |  | unknown |
@@ -175,11 +177,11 @@ Native requires an observed successful native counter increment and matching val
 | operator.float.compare9 | declined | comparison at line 2; 'in' on float at line 2 of 'construct' | unknown |
 | operator.float.unary0 | native |  | unknown |
 | operator.float.unary1 | native |  | unknown |
-| operator.float.unary2 | crash | TypingError: Failed in nopython mode pipeline (step: nopython frontend) | unknown |
+| operator.float.unary2 | declined | this unary operator at line 2 of 'construct' | unknown |
 | operator.float.unary3 | native |  | unknown |
 | operator.float.chain | native |  | unknown |
-| operator.float.and | native |  | unknown |
-| operator.float.or | native |  | unknown |
+| operator.float.and | declined | as a region: and/or whose result is used as a value, on values that are not bool at line 2 of 'construct' | unknown |
+| operator.float.or | declined | as a region: and/or whose result is used as a value, on values that are not bool at line 2 of 'construct' | unknown |
 | operator.bool.binary0 | native |  | unknown |
 | operator.bool.augmented0 | native |  | unknown |
 | operator.bool.binary1 | native |  | unknown |
@@ -352,24 +354,24 @@ Native requires an observed successful native counter increment and matching val
 | operator.bytes.chain | declined | as a region: an argument of type bytes | 1.255327471 |
 | operator.bytes.and | declined | as a region: an argument of type bytes | 1.255327471 |
 | operator.bytes.or | declined | as a region: an argument of type bytes | 1.255327471 |
-| operator.list.binary0 | crash | TypingError: Failed in nopython mode pipeline (step: nopython frontend) | unknown |
-| operator.list.augmented0 | crash | TypingError: Failed in nopython mode pipeline (step: nopython frontend) | unknown |
-| operator.list.binary1 | crash | TypingError: Failed in nopython mode pipeline (step: nopython frontend) | unknown |
-| operator.list.augmented1 | crash | TypingError: Failed in nopython mode pipeline (step: nopython frontend) | unknown |
-| operator.list.binary2 | crash | TypingError: Failed in nopython mode pipeline (step: nopython frontend) | unknown |
-| operator.list.augmented2 | crash | TypingError: Failed in nopython mode pipeline (step: nopython frontend) | unknown |
-| operator.list.binary3 | crash | TypingError: Failed in nopython mode pipeline (step: nopython frontend) | unknown |
-| operator.list.augmented3 | crash | TypingError: Failed in nopython mode pipeline (step: nopython frontend) | unknown |
-| operator.list.binary4 | crash | TypingError: Failed in nopython mode pipeline (step: nopython frontend) | unknown |
-| operator.list.augmented4 | crash | TypingError: Failed in nopython mode pipeline (step: nopython frontend) | unknown |
-| operator.list.binary5 | crash | TypingError: Failed in nopython mode pipeline (step: nopython frontend) | unknown |
-| operator.list.augmented5 | crash | TypingError: Failed in nopython mode pipeline (step: nopython frontend) | unknown |
-| operator.list.binary6 | crash | TypingError: Failed in nopython mode pipeline (step: nopython frontend) | unknown |
-| operator.list.augmented6 | crash | TypingError: Failed in nopython mode pipeline (step: nopython frontend) | unknown |
-| operator.list.binary7 | crash | TypingError: Failed in nopython mode pipeline (step: nopython frontend) | unknown |
-| operator.list.augmented7 | crash | TypingError: Failed in nopython mode pipeline (step: nopython frontend) | unknown |
-| operator.list.binary8 | crash | TypingError: Failed in nopython mode pipeline (step: nopython frontend) | unknown |
-| operator.list.augmented8 | crash | TypingError: Failed in nopython mode pipeline (step: nopython frontend) | unknown |
+| operator.list.binary0 | declined | as a region: arithmetic on list[int] at line 2 of 'construct' | unknown |
+| operator.list.augmented0 | declined | as a region: arithmetic on list[int] at line 2 of 'construct' | unknown |
+| operator.list.binary1 | declined | arithmetic on list[int] at line 2 of 'construct' | unknown |
+| operator.list.augmented1 | declined | arithmetic on list[int] at line 2 of 'construct' | unknown |
+| operator.list.binary2 | declined | arithmetic on list[int] at line 2 of 'construct' | unknown |
+| operator.list.augmented2 | declined | arithmetic on list[int] at line 2 of 'construct' | unknown |
+| operator.list.binary3 | declined | arithmetic on list[int] at line 2 of 'construct' | unknown |
+| operator.list.augmented3 | declined | arithmetic on list[int] at line 2 of 'construct' | unknown |
+| operator.list.binary4 | declined | arithmetic on list[int] at line 2 of 'construct' | unknown |
+| operator.list.augmented4 | declined | arithmetic on list[int] at line 2 of 'construct' | unknown |
+| operator.list.binary5 | declined | arithmetic on list[int] at line 2 of 'construct' | unknown |
+| operator.list.augmented5 | declined | arithmetic on list[int] at line 2 of 'construct' | unknown |
+| operator.list.binary6 | declined | a power other than ** 2 at line 2 of 'construct' | unknown |
+| operator.list.augmented6 | declined | arithmetic on list[int] at line 2 of 'construct' | unknown |
+| operator.list.binary7 | declined | arithmetic on list[int] at line 2 of 'construct' | unknown |
+| operator.list.augmented7 | declined | arithmetic on list[int] at line 2 of 'construct' | unknown |
+| operator.list.binary8 | declined | arithmetic on list[int] at line 2 of 'construct' | unknown |
+| operator.list.augmented8 | declined | arithmetic on list[int] at line 2 of 'construct' | unknown |
 | operator.list.binary9 | declined | arithmetic on list[int] at line 2 of 'construct' | unknown |
 | operator.list.augmented9 | declined | arithmetic on list[int] at line 2 of 'construct' | unknown |
 | operator.list.binary10 | declined | arithmetic on list[int] at line 2 of 'construct' | unknown |
@@ -388,37 +390,37 @@ Native requires an observed successful native counter increment and matching val
 | operator.list.compare7 | native |  | unknown |
 | operator.list.compare8 | declined | as a region: arithmetic on list[int] at line 2 of 'construct' | unknown |
 | operator.list.compare9 | declined | as a region: arithmetic on list[int] at line 2 of 'construct' | unknown |
-| operator.list.unary0 | crash | TypingError: Failed in nopython mode pipeline (step: nopython frontend) | unknown |
-| operator.list.unary1 | crash | TypingError: Failed in nopython mode pipeline (step: nopython frontend) | unknown |
-| operator.list.unary2 | crash | TypingError: Failed in nopython mode pipeline (step: nopython frontend) | unknown |
-| operator.list.unary3 | crash | TypingError: Failed in nopython mode pipeline (step: nopython frontend) | unknown |
-| operator.list.chain | crash | ValueError: The truth value of an array with more than one element is ambiguous. Use a.any() or a.all() | unknown |
-| operator.list.and | crash | ValueError: The truth value of an array with more than one element is ambiguous. Use a.any() or a.all() | unknown |
-| operator.list.or | crash | ValueError: The truth value of an array with more than one element is ambiguous. Use a.any() or a.all() | unknown |
+| operator.list.unary0 | declined | arithmetic on list[int] at line 2 of 'construct' | unknown |
+| operator.list.unary1 | declined | arithmetic on list[int] at line 2 of 'construct' | unknown |
+| operator.list.unary2 | declined | arithmetic on list[int] at line 2 of 'construct' | unknown |
+| operator.list.unary3 | native |  | unknown |
+| operator.list.chain | declined | as a region: comparing lists at line 2 of 'construct' | unknown |
+| operator.list.and | declined | as a region: and/or whose result is used as a value, on values that are not bool at line 2 of 'construct' | unknown |
+| operator.list.or | declined | as a region: and/or whose result is used as a value, on values that are not bool at line 2 of 'construct' | unknown |
 | operator.tuple.binary0 | native |  | unknown |
-| operator.tuple.augmented0 | crash | TypingError: Failed in nopython mode pipeline (step: nopython frontend) | unknown |
-| operator.tuple.binary1 | crash | TypingError: Failed in nopython mode pipeline (step: nopython frontend) | unknown |
-| operator.tuple.augmented1 | crash | TypingError: Failed in nopython mode pipeline (step: nopython frontend) | unknown |
-| operator.tuple.binary2 | crash | TypingError: Failed in nopython mode pipeline (step: nopython frontend) | unknown |
-| operator.tuple.augmented2 | crash | TypingError: Failed in nopython mode pipeline (step: nopython frontend) | unknown |
-| operator.tuple.binary3 | crash | TypingError: Failed in nopython mode pipeline (step: nopython frontend) | unknown |
-| operator.tuple.augmented3 | crash | TypingError: Failed in nopython mode pipeline (step: nopython frontend) | unknown |
-| operator.tuple.binary4 | crash | TypingError: Failed in nopython mode pipeline (step: nopython frontend) | unknown |
-| operator.tuple.augmented4 | crash | TypingError: Failed in nopython mode pipeline (step: nopython frontend) | unknown |
-| operator.tuple.binary5 | crash | TypingError: Failed in nopython mode pipeline (step: nopython frontend) | unknown |
-| operator.tuple.augmented5 | crash | TypingError: Failed in nopython mode pipeline (step: nopython frontend) | unknown |
-| operator.tuple.binary6 | crash | TypingError: Failed in nopython mode pipeline (step: nopython frontend) | unknown |
-| operator.tuple.augmented6 | crash | TypingError: Failed in nopython mode pipeline (step: nopython frontend) | unknown |
-| operator.tuple.binary7 | crash | TypingError: Failed in nopython mode pipeline (step: nopython frontend) | unknown |
-| operator.tuple.augmented7 | crash | TypingError: Failed in nopython mode pipeline (step: nopython frontend) | unknown |
-| operator.tuple.binary8 | crash | TypingError: Failed in nopython mode pipeline (step: nopython frontend) | unknown |
-| operator.tuple.augmented8 | crash | TypingError: Failed in nopython mode pipeline (step: nopython frontend) | unknown |
-| operator.tuple.binary9 | crash | TypingError: Failed in nopython mode pipeline (step: nopython frontend) | unknown |
-| operator.tuple.augmented9 | crash | TypingError: Failed in nopython mode pipeline (step: nopython frontend) | unknown |
-| operator.tuple.binary10 | crash | TypingError: Failed in nopython mode pipeline (step: nopython frontend) | unknown |
-| operator.tuple.augmented10 | crash | TypingError: Failed in nopython mode pipeline (step: nopython frontend) | unknown |
-| operator.tuple.binary11 | crash | TypingError: Failed in nopython mode pipeline (step: nopython frontend) | unknown |
-| operator.tuple.augmented11 | crash | TypingError: Failed in nopython mode pipeline (step: nopython frontend) | unknown |
+| operator.tuple.augmented0 | declined | as a region: arithmetic on (int, int) at line 2 of 'construct' | unknown |
+| operator.tuple.binary1 | declined | arithmetic on (int, int) at line 2 of 'construct' | unknown |
+| operator.tuple.augmented1 | declined | arithmetic on (int, int) at line 2 of 'construct' | unknown |
+| operator.tuple.binary2 | declined | arithmetic on (int, int) at line 2 of 'construct' | unknown |
+| operator.tuple.augmented2 | declined | arithmetic on (int, int) at line 2 of 'construct' | unknown |
+| operator.tuple.binary3 | declined | arithmetic on (int, int) at line 2 of 'construct' | unknown |
+| operator.tuple.augmented3 | declined | arithmetic on (int, int) at line 2 of 'construct' | unknown |
+| operator.tuple.binary4 | declined | arithmetic on (int, int) at line 2 of 'construct' | unknown |
+| operator.tuple.augmented4 | declined | arithmetic on (int, int) at line 2 of 'construct' | unknown |
+| operator.tuple.binary5 | declined | arithmetic on (int, int) at line 2 of 'construct' | unknown |
+| operator.tuple.augmented5 | declined | arithmetic on (int, int) at line 2 of 'construct' | unknown |
+| operator.tuple.binary6 | declined | a power other than ** 2 at line 2 of 'construct' | unknown |
+| operator.tuple.augmented6 | declined | arithmetic on (int, int) at line 2 of 'construct' | unknown |
+| operator.tuple.binary7 | declined | arithmetic on (int, int) at line 2 of 'construct' | unknown |
+| operator.tuple.augmented7 | declined | arithmetic on (int, int) at line 2 of 'construct' | unknown |
+| operator.tuple.binary8 | declined | arithmetic on (int, int) at line 2 of 'construct' | unknown |
+| operator.tuple.augmented8 | declined | arithmetic on (int, int) at line 2 of 'construct' | unknown |
+| operator.tuple.binary9 | declined | arithmetic on (int, int) at line 2 of 'construct' | unknown |
+| operator.tuple.augmented9 | declined | arithmetic on (int, int) at line 2 of 'construct' | unknown |
+| operator.tuple.binary10 | declined | arithmetic on (int, int) at line 2 of 'construct' | unknown |
+| operator.tuple.augmented10 | declined | arithmetic on (int, int) at line 2 of 'construct' | unknown |
+| operator.tuple.binary11 | declined | arithmetic on (int, int) at line 2 of 'construct' | unknown |
+| operator.tuple.augmented11 | declined | arithmetic on (int, int) at line 2 of 'construct' | unknown |
 | operator.tuple.binary12 | declined | operator MatMult at line 2; arithmetic on (int, int) at line 2 of 'construct' | unknown |
 | operator.tuple.augmented12 | declined | operator MatMult at line 2; arithmetic on (int, int) at line 2 of 'construct' | unknown |
 | operator.tuple.compare0 | native |  | unknown |
@@ -431,13 +433,13 @@ Native requires an observed successful native counter increment and matching val
 | operator.tuple.compare7 | declined | as a region: this comparison at line 2 of 'construct' | unknown |
 | operator.tuple.compare8 | declined | as a region: 'in' on (int, int) at line 2 of 'construct' | unknown |
 | operator.tuple.compare9 | declined | as a region: 'in' on (int, int) at line 2 of 'construct' | unknown |
-| operator.tuple.unary0 | crash | TypingError: Failed in nopython mode pipeline (step: nopython frontend) | unknown |
-| operator.tuple.unary1 | crash | TypingError: Failed in nopython mode pipeline (step: nopython frontend) | unknown |
-| operator.tuple.unary2 | crash | TypingError: Failed in nopython mode pipeline (step: nopython frontend) | unknown |
-| operator.tuple.unary3 | crash | TypingError: Failed in nopython mode pipeline (step: nopython frontend) | unknown |
-| operator.tuple.chain | native |  | unknown |
-| operator.tuple.and | wrong | compiled replay differs | unknown |
-| operator.tuple.or | wrong | compiled replay differs | unknown |
+| operator.tuple.unary0 | declined | arithmetic on (int, int) at line 2 of 'construct' | unknown |
+| operator.tuple.unary1 | declined | arithmetic on (int, int) at line 2 of 'construct' | unknown |
+| operator.tuple.unary2 | declined | arithmetic on (int, int) at line 2 of 'construct' | unknown |
+| operator.tuple.unary3 | native |  | unknown |
+| operator.tuple.chain | declined | as a region: arithmetic on (int, int) at line 2 of 'construct' | unknown |
+| operator.tuple.and | declined | as a region: and/or whose result is used as a value, on values that are not bool at line 2 of 'construct' | unknown |
+| operator.tuple.or | declined | as a region: and/or whose result is used as a value, on values that are not bool at line 2 of 'construct' | unknown |
 | operator.dict.binary0 | declined | operator Add on dict[int, int] and dict[int, int] at line 2 of 'construct' | unknown |
 | operator.dict.augmented0 | declined | operator Add on dict[int, int] and dict[int, int] at line 2 of 'construct' | unknown |
 | operator.dict.binary1 | declined | operator Sub on dict[int, int] and dict[int, int] at line 2 of 'construct' | unknown |
@@ -524,49 +526,49 @@ Native requires an observed successful native counter increment and matching val
 | operator.set.chain | declined | as a region: comparing set[int] with set[int] at line 2 of 'construct' | unknown |
 | operator.set.and | declined | as a region: and/or whose result is used as a value, on values that are not bool at line 2 of 'construct' | unknown |
 | operator.set.or | declined | as a region: and/or whose result is used as a value, on values that are not bool at line 2 of 'construct' | unknown |
-| operator.none.binary0 | crash | TypingError: Failed in nopython mode pipeline (step: nopython frontend) | unknown |
-| operator.none.augmented0 | crash | TypingError: Failed in nopython mode pipeline (step: nopython frontend) | unknown |
-| operator.none.binary1 | crash | TypingError: Failed in nopython mode pipeline (step: nopython frontend) | unknown |
-| operator.none.augmented1 | crash | TypingError: Failed in nopython mode pipeline (step: nopython frontend) | unknown |
-| operator.none.binary2 | crash | TypingError: Failed in nopython mode pipeline (step: nopython frontend) | unknown |
-| operator.none.augmented2 | crash | TypingError: Failed in nopython mode pipeline (step: nopython frontend) | unknown |
-| operator.none.binary3 | crash | TypingError: Failed in nopython mode pipeline (step: nopython frontend) | unknown |
-| operator.none.augmented3 | crash | TypingError: Failed in nopython mode pipeline (step: nopython frontend) | unknown |
-| operator.none.binary4 | crash | TypingError: Failed in nopython mode pipeline (step: nopython frontend) | unknown |
-| operator.none.augmented4 | crash | TypingError: Failed in nopython mode pipeline (step: nopython frontend) | unknown |
-| operator.none.binary5 | crash | TypingError: Failed in nopython mode pipeline (step: nopython frontend) | unknown |
-| operator.none.augmented5 | crash | TypingError: Failed in nopython mode pipeline (step: nopython frontend) | unknown |
-| operator.none.binary6 | crash | TypingError: Failed in nopython mode pipeline (step: nopython frontend) | unknown |
-| operator.none.augmented6 | crash | TypingError: Failed in nopython mode pipeline (step: nopython frontend) | unknown |
-| operator.none.binary7 | crash | TypingError: Failed in nopython mode pipeline (step: nopython frontend) | unknown |
-| operator.none.augmented7 | crash | TypingError: Failed in nopython mode pipeline (step: nopython frontend) | unknown |
-| operator.none.binary8 | crash | TypingError: Failed in nopython mode pipeline (step: nopython frontend) | unknown |
-| operator.none.augmented8 | crash | TypingError: Failed in nopython mode pipeline (step: nopython frontend) | unknown |
-| operator.none.binary9 | crash | TypingError: Failed in nopython mode pipeline (step: nopython frontend) | unknown |
-| operator.none.augmented9 | crash | TypingError: Failed in nopython mode pipeline (step: nopython frontend) | unknown |
-| operator.none.binary10 | crash | TypingError: Failed in nopython mode pipeline (step: nopython frontend) | unknown |
-| operator.none.augmented10 | crash | TypingError: Failed in nopython mode pipeline (step: nopython frontend) | unknown |
-| operator.none.binary11 | crash | TypingError: Failed in nopython mode pipeline (step: nopython frontend) | unknown |
-| operator.none.augmented11 | crash | TypingError: Failed in nopython mode pipeline (step: nopython frontend) | unknown |
+| operator.none.binary0 | declined | runtime guard at ('construct', 3) | unknown |
+| operator.none.augmented0 | declined | runtime guard at ('construct', 3) | unknown |
+| operator.none.binary1 | declined | runtime guard at ('construct', 3) | unknown |
+| operator.none.augmented1 | declined | runtime guard at ('construct', 3) | unknown |
+| operator.none.binary2 | declined | runtime guard at ('construct', 3) | unknown |
+| operator.none.augmented2 | declined | runtime guard at ('construct', 3) | unknown |
+| operator.none.binary3 | declined | runtime guard at ('construct', 3) | unknown |
+| operator.none.augmented3 | declined | runtime guard at ('construct', 3) | unknown |
+| operator.none.binary4 | declined | runtime guard at ('construct', 3) | unknown |
+| operator.none.augmented4 | declined | runtime guard at ('construct', 3) | unknown |
+| operator.none.binary5 | declined | runtime guard at ('construct', 3) | unknown |
+| operator.none.augmented5 | declined | runtime guard at ('construct', 3) | unknown |
+| operator.none.binary6 | declined | a power other than ** 2 at line 2 of 'construct' | unknown |
+| operator.none.augmented6 | declined | runtime guard at ('construct', 3) | unknown |
+| operator.none.binary7 | declined | runtime guard at ('construct', 3) | unknown |
+| operator.none.augmented7 | declined | runtime guard at ('construct', 3) | unknown |
+| operator.none.binary8 | declined | runtime guard at ('construct', 3) | unknown |
+| operator.none.augmented8 | declined | runtime guard at ('construct', 3) | unknown |
+| operator.none.binary9 | declined | runtime guard at ('construct', 3) | unknown |
+| operator.none.augmented9 | declined | runtime guard at ('construct', 3) | unknown |
+| operator.none.binary10 | declined | runtime guard at ('construct', 3) | unknown |
+| operator.none.augmented10 | declined | runtime guard at ('construct', 3) | unknown |
+| operator.none.binary11 | declined | runtime guard at ('construct', 3) | unknown |
+| operator.none.augmented11 | declined | runtime guard at ('construct', 3) | unknown |
 | operator.none.binary12 | declined | operator MatMult at line 2; runtime guard at ('construct', 3) | unknown |
 | operator.none.augmented12 | declined | operator MatMult at line 2; runtime guard at ('construct', 3) | unknown |
-| operator.none.compare0 | crash | KeyError: 'N' | unknown |
-| operator.none.compare1 | crash | KeyError: 'N' | unknown |
-| operator.none.compare2 | crash | TypingError: Failed in nopython mode pipeline (step: nopython frontend) | unknown |
-| operator.none.compare3 | crash | TypingError: Failed in nopython mode pipeline (step: nopython frontend) | unknown |
-| operator.none.compare4 | crash | TypingError: Failed in nopython mode pipeline (step: nopython frontend) | unknown |
-| operator.none.compare5 | crash | TypingError: Failed in nopython mode pipeline (step: nopython frontend) | unknown |
+| operator.none.compare0 | native |  | unknown |
+| operator.none.compare1 | native |  | unknown |
+| operator.none.compare2 | declined | runtime guard at ('construct', 3) | unknown |
+| operator.none.compare3 | declined | runtime guard at ('construct', 3) | unknown |
+| operator.none.compare4 | declined | runtime guard at ('construct', 3) | unknown |
+| operator.none.compare5 | declined | runtime guard at ('construct', 3) | unknown |
 | operator.none.compare6 | native |  | unknown |
 | operator.none.compare7 | native |  | unknown |
 | operator.none.compare8 | declined | comparison at line 2; 'in' on None at line 2 of 'construct' | unknown |
 | operator.none.compare9 | declined | comparison at line 2; 'in' on None at line 2 of 'construct' | unknown |
-| operator.none.unary0 | crash | TypingError: Failed in nopython mode pipeline (step: nopython frontend) | unknown |
-| operator.none.unary1 | crash | TypingError: Failed in nopython mode pipeline (step: nopython frontend) | unknown |
-| operator.none.unary2 | crash | TypingError: Failed in nopython mode pipeline (step: nopython frontend) | unknown |
-| operator.none.unary3 | crash | TypingError: Failed in nopython mode pipeline (step: nopython frontend) | unknown |
-| operator.none.chain | crash | KeyError: 'N' | unknown |
-| operator.none.and | crash | KeyError: 'N' | unknown |
-| operator.none.or | crash | KeyError: 'N' | unknown |
+| operator.none.unary0 | declined | runtime guard at ('construct', 3) | unknown |
+| operator.none.unary1 | declined | runtime guard at ('construct', 3) | unknown |
+| operator.none.unary2 | declined | runtime guard at ('construct', 3) | unknown |
+| operator.none.unary3 | native |  | unknown |
+| operator.none.chain | native |  | unknown |
+| operator.none.and | native |  | unknown |
+| operator.none.or | native |  | unknown |
 | literal.int64 | declined | as a region: a power other than ** 2 at line 2 of 'construct' | unknown |
 | literal.bigint | declined | as a region: a power other than ** 2 at line 2 of 'construct' | unknown |
 | literal.negative_bigint | declined | as a region: a power other than ** 2 at line 2 of 'construct' | unknown |
@@ -908,18 +910,18 @@ Native requires an observed successful native counter increment and matching val
 | method.bytearray.upper | declined | constant b'Abc abc 12' at line 2; constant b'Abc abc 12' at line 2 of 'construct' | unknown |
 | method.bytearray.zfill | declined | constant b'Abc abc 12' at line 2; constant b'Abc abc 12' at line 2 of 'construct' | unknown |
 | method.list.append | native |  | unknown |
-| method.list.clear | crash | TypingError: Failed in nopython mode pipeline (step: nopython frontend) | unknown |
-| method.list.copy | crash | TypingError: Failed in nopython mode pipeline (step: nopython frontend) | unknown |
-| method.list.count | crash | TypingError: Failed in nopython mode pipeline (step: nopython frontend) | unknown |
-| method.list.extend | crash | TypingError: Failed in nopython mode pipeline (step: nopython frontend) | unknown |
-| method.list.index | crash | TypingError: Failed in nopython mode pipeline (step: nopython frontend) | unknown |
+| method.list.clear | native |  | unknown |
+| method.list.copy | declined | as a region: list method 'copy' at line 3 of 'construct' | unknown |
+| method.list.count | native |  | unknown |
+| method.list.extend | native |  | unknown |
+| method.list.index | native |  | unknown |
 | method.list.insert | native |  | unknown |
 | method.list.pop | native |  | unknown |
-| method.list.remove | crash | TypingError: Failed in nopython mode pipeline (step: nopython frontend) | unknown |
-| method.list.reverse | wrong | observed rejected-candidate replay differs | unknown |
-| method.list.sort | wrong | observed rejected-candidate replay differs | unknown |
-| method.tuple.count | crash | TypingError: Failed in nopython mode pipeline (step: nopython frontend) | unknown |
-| method.tuple.index | crash | TypingError: Failed in nopython mode pipeline (step: nopython frontend) | unknown |
+| method.list.remove | native |  | unknown |
+| method.list.reverse | native |  | unknown |
+| method.list.sort | declined | as a region: list method 'sort' at line 3 of 'construct' | unknown |
+| method.tuple.count | declined | as a region: method 'count' of (int, int, int) at line 3 of 'construct' | unknown |
+| method.tuple.index | declined | as a region: method 'index' of (int, int, int) at line 3 of 'construct' | unknown |
 | method.dict.clear | native |  | unknown |
 | method.dict.copy | native |  | unknown |
 | method.dict.fromkeys | declined | as a region: dict method 'fromkeys' at line 3 of 'construct' | unknown |
@@ -956,23 +958,23 @@ Native requires an observed successful native counter increment and matching val
 | method.frozenset.issuperset | declined | as a region: frozenset() on list[int] at line 2 of 'construct' | unknown |
 | method.frozenset.symmetric_difference | declined | as a region: frozenset() on list[int] at line 2 of 'construct' | unknown |
 | method.frozenset.union | declined | as a region: frozenset() on list[int] at line 2 of 'construct' | unknown |
-| method.int.as_integer_ratio | crash | TypingError: Failed in nopython mode pipeline (step: nopython frontend) | unknown |
+| method.int.as_integer_ratio | declined | as a region: method 'as_integer_ratio' of int at line 3 of 'construct' | unknown |
 | method.int.bit_count | native |  | unknown |
-| method.int.bit_length | crash | TypingError: Failed in nopython mode pipeline (step: nopython frontend) | unknown |
-| method.int.conjugate | crash | TypingError: Failed in nopython mode pipeline (step: nopython frontend) | unknown |
+| method.int.bit_length | declined | as a region: method 'bit_length' of int at line 3 of 'construct' | unknown |
+| method.int.conjugate | declined | as a region: method 'conjugate' of int at line 3 of 'construct' | unknown |
 | method.int.from_bytes | declined | as a region: method 'from_bytes' of int at line 3 of 'construct' | unknown |
-| method.int.is_integer | crash | TypingError: Failed in nopython mode pipeline (step: nopython frontend) | unknown |
+| method.int.is_integer | declined | as a region: method 'is_integer' of int at line 3 of 'construct' | unknown |
 | method.int.to_bytes | declined | as a region: method 'to_bytes' of int at line 3 of 'construct' | unknown |
-| method.float.as_integer_ratio | crash | TypingError: Failed in nopython mode pipeline (step: nopython frontend) | unknown |
-| method.float.conjugate | crash | TypingError: Failed in nopython mode pipeline (step: nopython frontend) | unknown |
-| method.float.from_number | crash | TypingError: Failed in nopython mode pipeline (step: nopython frontend) | unknown |
+| method.float.as_integer_ratio | declined | as a region: method 'as_integer_ratio' of float at line 3 of 'construct' | unknown |
+| method.float.conjugate | declined | as a region: method 'conjugate' of float at line 3 of 'construct' | unknown |
+| method.float.from_number | declined | as a region: method 'from_number' of float at line 3 of 'construct' | unknown |
 | method.float.fromhex | declined | as a region: method 'fromhex' of float at line 3 of 'construct' | unknown |
-| method.float.hex | crash | TypingError: Failed in nopython mode pipeline (step: nopython frontend) | unknown |
-| method.float.is_integer | crash | TypingError: Failed in nopython mode pipeline (step: nopython frontend) | unknown |
+| method.float.hex | declined | as a region: method 'hex' of float at line 3 of 'construct' | unknown |
+| method.float.is_integer | declined | as a region: method 'is_integer' of float at line 3 of 'construct' | unknown |
 | stdlib.math.sqrt | native |  | unknown |
 | stdlib.math.frexp | declined | as a region: math.frexp at line 2 of 'construct' | unknown |
 | stdlib.math.gcd | declined | as a region: math.gcd at line 2 of 'construct' | unknown |
-| stdlib.math.sin | crash | TypingError: Failed in nopython mode pipeline (step: nopython frontend) | unknown |
+| stdlib.math.sin | native |  | unknown |
 | stdlib.itertools.chain | declined | as a region: 'chain' customises allocation | unknown |
 | stdlib.itertools.repeat | declined | as a region: 'repeat' customises allocation | unknown |
 | stdlib.itertools.product | declined | as a region: 'product' customises allocation | unknown |
@@ -1003,9 +1005,9 @@ Native requires an observed successful native counter increment and matching val
 | boundary.int_large | declined | as a region: an int argument too large for 64 bits | unknown |
 | boundary.divide_zero | declined | runtime guard at ('construct', 3) | unknown |
 | boundary.negative_shift | declined | operator LShift on int and int at line 2 of 'construct' | unknown |
-| boundary.index | crash | IndexError: getitem out of range | unknown |
+| boundary.index | declined | runtime guard at ('construct', 3) | unknown |
 | alias.return_argument | native |  | unknown |
-| alias.mutation | crash | TypingError: Failed in nopython mode pipeline (step: nopython frontend) | unknown |
+| alias.mutation | native |  | unknown |
 | order.arguments | native |  | unknown |
 | order.and | declined | as a region: and/or whose result is used as a value, on values that are not bool at line 2 of 'construct' | unknown |
 | order.or | declined | as a region: and/or whose result is used as a value, on values that are not bool at line 2 of 'construct' | unknown |
@@ -1029,6 +1031,22 @@ Native requires an observed successful native counter increment and matching val
 | stdlib.functools.singledispatch | declined | as a region: 'singledispatch' declares globals or defines functions inside itself | unknown |
 | stdlib.functools.cached_property | declined | as a region: 'construct' declares globals or defines functions inside itself | unknown |
 | stdlib.functools.total_ordering | declined | as a region: 'construct' declares globals or defines functions inside itself | unknown |
+| review.mixed0.eq | declined | as a region: a check at construct line 3 sent it back to Python | unknown |
+| review.mixed0.gt | declined | as a region: a check at construct line 3 sent it back to Python | unknown |
+| review.mixed0.le | declined | as a region: a check at construct line 3 sent it back to Python | unknown |
+| review.mixed1.eq | declined | as a region: a check at construct line 3 sent it back to Python | unknown |
+| review.mixed1.gt | declined | as a region: a check at construct line 3 sent it back to Python | unknown |
+| review.mixed1.le | declined | as a region: a check at construct line 3 sent it back to Python | unknown |
+| review.tuple_nan_shared | declined | as a region: arithmetic on (float) at line 2 of 'construct' | unknown |
+| review.literal_index_high | declined | runtime guard at ('construct', 3) | unknown |
+| review.literal_index_low | declined | runtime guard at ('construct', 3) | unknown |
+| review.chain_call.0 | native |  | unknown |
+| review.chain_call.1 | native |  | unknown |
+| review.chain_call.2 | native |  | unknown |
+| review.identity.float_or | declined | as a region: and/or whose result is used as a value, on values that are not bool at line 2 of 'construct' | unknown |
+| review.identity.negative_zero_and | declined | as a region: and/or whose result is used as a value, on values that are not bool at line 2 of 'construct' | unknown |
+| review.identity.int_or | declined | as a region: and/or whose result is used as a value, on values that are not bool at line 2 of 'construct' | unknown |
+| review.identity.float_right | declined | as a region: and/or whose result is used as a value, on values that are not bool at line 2 of 'construct' | unknown |
 
 ## Weight limits
 

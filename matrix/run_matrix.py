@@ -7,7 +7,7 @@ import argparse, ast, asyncio, contextlib, copy, hashlib, importlib.util, inspec
 import io, json, math, os, struct, sys, traceback, types, warnings
 from pathlib import Path
 R=Path(__file__).resolve().parents[1]
-sys.path.insert(0,str(R/'src'));sys.path.insert(0,str(R/'matrix'))
+sys.path.insert(0,os.environ.get('MATRIX_PRODUCT_SOURCE',str(R/'src')));sys.path.insert(0,str(R/'matrix'))
 from catalogue import cases, source, inventory
 from recompyler import profiler
 from recompyler.monitor import CallMonitor, Yielded
@@ -91,7 +91,10 @@ def outcome(fn, args, module, kwargs=None):
         with contextlib.redirect_stdout(out),contextlib.redirect_stderr(err):
             try:raw=drive(fn(*args,**kwargs))
             except BaseException as exc:result={'exception':exception(exc)}
-            else:result={'result':freeze(raw,shared)}
+            else:
+                result={'result':freeze(raw,shared)}
+                if getattr(module,'CHECK_SCALAR_IDENTITY',False):
+                    result['result_argument_identity']=[raw is item for item in args]
     finally:sys.stdin=oldin;sys.breakpointhook=oldhook
     result.update(arguments=freeze(args,shared),keywords=freeze(kwargs,shared),events=freeze(module.EVENTS,shared),counter=module.COUNTER,stdout=out.getvalue(),stderr=err.getvalue())
     if hasattr(module,'box'):result['box']=freeze(vars(module.box),shared)
@@ -102,7 +105,7 @@ def fixture(case):
     path=T/(digest+'.py');path.write_text(source(case),encoding='utf-8')
     name='matrix_fixture_'+digest
     spec=importlib.util.spec_from_file_location(name,path);m=importlib.util.module_from_spec(spec)
-    m.EVENTS=[];m.COUNTER=0;m.TEMP_FILE=str(T/'open-fixture.txt')
+    m.CHECK_SCALAR_IDENTITY=case.group=='identity';m.EVENTS=[];m.COUNTER=0;m.TEMP_FILE=str(T/'open-fixture.txt')
     Path(m.TEMP_FILE).write_text('matrix file\n',encoding='utf-8')
     sys.modules[name]=m;spec.loader.exec_module(m)
     return m,path

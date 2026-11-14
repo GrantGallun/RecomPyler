@@ -11,3 +11,10 @@ dist/
 matrix/temp/
 matrix/cache/
 matrix/numba/
+
+*.pyd
+
+
+src/recompyler/*.lib
+src/recompyler/*.exp
+

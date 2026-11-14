@@ -249,6 +249,16 @@ def cases():
           'total_ordering':'@functools.total_ordering\nclass C:\n    def __init__(self,x): self.x=x\n    def __eq__(self,other): return self.x==other.x\n    def __lt__(self,other): return self.x<other.x\nreturn C(x)<=C(x+1)',
         }
         add('stdlib.functools.'+name,'stdlib',bodies[name],setup='import functools\ndef helper(x): return x+1\n')
+    for n,(a,b) in enumerate([('2**53+1','float(2**53)'),('2**63-1','float(2**63)')]):
+        for op,label in [('==','eq'),('>','gt'),('<=','le')]:
+            add('review.mixed'+str(n)+'.'+label,'review','return a '+op+' b','a,b','('+a+','+b+')')
+    add('review.tuple_nan_shared','review','return a==b','a,b','((NAN,),(NAN,))','NAN=float("nan")')
+    add('review.literal_index_high','review','return [1,2][3]')
+    add('review.literal_index_low','review','return [1,2][-3]')
+    for n,body in enumerate(['return 0<=int(x)<20','return not 0<=int(x)<20','if not 0<=int(x)<20: return .5\nreturn .25']):
+        add('review.chain_call.'+str(n),'review',body)
+    for label,op,args in [('float_or','or','(float("1.25"),0.0)'),('negative_zero_and','and','(float("-0.0"),1.0)'),('int_or','or','(int("1000"),0)'),('float_right','or','(0.0,float("1.25"))')]:
+        add('review.identity.'+label,'identity','return a '+op+' b','a,b',args)
     return out
 
 def source(case):

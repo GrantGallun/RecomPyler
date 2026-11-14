@@ -41,6 +41,7 @@
     "D:\\Code\\Datathon\\recompyler-codex-20261111\\wave14-capture\\capture\\s12-s13-native-trace4\\xml_etree\\data.json": "b8e71125deee47564715370463136f4c55964f36de1b812f9e88a6dd5c3555dd",
     "D:\\Code\\Datathon\\recompyler-codex-20261111\\wave14-capture\\capture\\s12-s13-native-trace4\\yaml\\data.json": "833f2d3e61e76a3929b879732cfb78c65f669bfe588711f322da659779dd14b2"
   },
+  "excluded_artifacts": "fastapi failed-recording frames above 1s old own time excluded from category aggregates/rankings, retained raw root records labeled overlapping",
   "groups": {
     "bytes": {
       "associated_old_self_s": 1.2552948372031096,
@@ -23719,28 +23720,16 @@
       ]
     },
     "dict_set": {
-      "associated_old_self_s": 0.0015331216272898018,
-      "leave_largest_program_out_s": 0.00029949613963253796,
+      "associated_old_self_s": 0.0012770177563652396,
+      "leave_largest_program_out_s": 4.3392268707975745e-05,
       "top5_programs": [
         [
           "sqlalchemy_declarative",
           0.0012336254876572639
         ],
         [
-          "yaml",
-          0.00015471465303562582
-        ],
-        [
           "deepcopy",
           4.3392268707975745e-05
-        ],
-        [
-          "gc_collect",
-          4.0110957343131304e-05
-        ],
-        [
-          "json_dumps",
-          2.6864116080105305e-05
         ]
       ],
       "frames": [
@@ -23754,62 +23743,6 @@
           "reason": "as a region: one value can be dict[nothing, nothing] or list[int]",
           "category": "dict_set",
           "old_self_s": 4.3392268707975745e-05,
-          "captured": true,
-          "verified": false,
-          "deployed": false
-        },
-        {
-          "program": "gc_collect",
-          "key": [
-            "D:\\Code\\Datathon\\recompyler-codex-20261111\\wave14-capture\\capture\\inputs\\gc_collect\\run_benchmark.py",
-            "__init__",
-            9
-          ],
-          "reason": "as a region: a 'Node' object with attributes its __init__ does not set",
-          "category": "dict_set",
-          "old_self_s": 4.0110957343131304e-05,
-          "captured": true,
-          "verified": false,
-          "deployed": false
-        },
-        {
-          "program": "json_dumps",
-          "key": [
-            "C:\\Python314\\Lib\\logging\\__init__.py",
-            "__init__",
-            601
-          ],
-          "reason": "as a region: a 'Formatter' object with attributes its __init__ does not set",
-          "category": "dict_set",
-          "old_self_s": 2.6864116080105305e-05,
-          "captured": true,
-          "verified": false,
-          "deployed": false
-        },
-        {
-          "program": "json_loads",
-          "key": [
-            "C:\\Python314\\Lib\\re\\_parser.py",
-            "__init__",
-            113
-          ],
-          "reason": "as a region: a 'SubPattern' object with attributes its __init__ does not set",
-          "category": "dict_set",
-          "old_self_s": 1.0896939784288406e-05,
-          "captured": true,
-          "verified": false,
-          "deployed": false
-        },
-        {
-          "program": "regex_effbot",
-          "key": [
-            "C:\\Python314\\Lib\\re\\_parser.py",
-            "__init__",
-            113
-          ],
-          "reason": "as a region: a 'SubPattern' object with attributes its __init__ does not set",
-          "category": "dict_set",
-          "old_self_s": 1.3456359738484025e-05,
           "captured": true,
           "verified": false,
           "deployed": false
@@ -23841,91 +23774,35 @@
           "captured": false,
           "verified": false,
           "deployed": false
-        },
-        {
-          "program": "typing_runtime_protocols",
-          "key": [
-            "C:\\Python314\\Lib\\inspect.py",
-            "_check_instance",
-            1677
-          ],
-          "reason": "as a region: a 'ManyInstanceVars' object with attributes its __init__ does not set",
-          "category": "dict_set",
-          "old_self_s": 1.006084494292736e-05,
-          "captured": true,
-          "verified": false,
-          "deployed": false
-        },
-        {
-          "program": "yaml",
-          "key": [
-            "C:\\Users\\grant\\AppData\\Roaming\\Python\\Python314\\site-packages\\yaml\\error.py",
-            "__init__",
-            6
-          ],
-          "reason": "as a region: a 'Mark' object with attributes its __init__ does not set",
-          "category": "dict_set",
-          "old_self_s": 9.021552978083491e-05,
-          "captured": true,
-          "verified": false,
-          "deployed": false
-        },
-        {
-          "program": "yaml",
-          "key": [
-            "C:\\Users\\grant\\AppData\\Roaming\\Python\\Python314\\site-packages\\yaml\\events.py",
-            "__init__",
-            65
-          ],
-          "reason": "as a region: a 'ScalarEvent' object with attributes its __init__ does not set",
-          "category": "dict_set",
-          "old_self_s": 6.44991232547909e-05,
-          "captured": true,
-          "verified": false,
-          "deployed": false
         }
       ]
     },
     "globals": {
-      "associated_old_self_s": 0.0031835416448302567,
-      "leave_largest_program_out_s": 0.001264682796318084,
+      "associated_old_self_s": 0.00022888864623382688,
+      "leave_largest_program_out_s": 7.437929161824286e-05,
       "top5_programs": [
         [
-          "json_dumps",
-          0.0019188588485121727
-        ],
-        [
           "regex_effbot",
-          0.00038289284566417336
-        ],
-        [
-          "deltablue",
-          0.0002502737333998084
+          0.00015450935461558402
         ],
         [
           "asyncio_websockets",
-          0.00010742709855549037
+          3.263403777964413e-05
+        ],
+        [
+          "python_startup",
+          1.112732570618391e-05
+        ],
+        [
+          "json_loads",
+          1.0674353688955307e-05
         ],
         [
           "logging",
-          6.0707738157361746e-05
+          1.0250572813674808e-05
         ]
       ],
       "frames": [
-        {
-          "program": "asyncio_websockets",
-          "key": [
-            "C:\\Users\\grant\\AppData\\Roaming\\Python\\Python314\\site-packages\\_distutils_hack\\__init__.py",
-            "find_spec",
-            82
-          ],
-          "reason": "as a region: 'DistutilsMetaFinder.find_spec' declares globals or defines functions inside itself",
-          "category": "globals",
-          "old_self_s": 7.479306077584624e-05,
-          "captured": true,
-          "verified": false,
-          "deployed": false
-        },
         {
           "program": "asyncio_websockets",
           "key": [
@@ -23936,146 +23813,6 @@
           "reason": "as a region: name '_sysrand' used as a value at line 13 of 'token_bytes'",
           "category": "globals",
           "old_self_s": 3.263403777964413e-05,
-          "captured": true,
-          "verified": false,
-          "deployed": false
-        },
-        {
-          "program": "comprehensions",
-          "key": [
-            "C:\\Users\\grant\\AppData\\Roaming\\Python\\Python314\\site-packages\\_distutils_hack\\__init__.py",
-            "find_spec",
-            82
-          ],
-          "reason": "as a region: 'DistutilsMetaFinder.find_spec' declares globals or defines functions inside itself",
-          "category": "globals",
-          "old_self_s": 4.7323235776275396e-05,
-          "captured": true,
-          "verified": false,
-          "deployed": false
-        },
-        {
-          "program": "deepcopy",
-          "key": [
-            "C:\\Users\\grant\\AppData\\Roaming\\Python\\Python314\\site-packages\\_distutils_hack\\__init__.py",
-            "find_spec",
-            82
-          ],
-          "reason": "as a region: 'DistutilsMetaFinder.find_spec' declares globals or defines functions inside itself",
-          "category": "globals",
-          "old_self_s": 4.718324635177851e-05,
-          "captured": true,
-          "verified": false,
-          "deployed": false
-        },
-        {
-          "program": "deltablue",
-          "key": [
-            "D:\\Code\\Datathon\\recompyler-codex-20261111\\wave14-capture\\capture\\inputs\\deltablue\\run_benchmark.py",
-            "projection_test",
-            561
-          ],
-          "reason": "as a region: 'projection_test' declares globals or defines functions inside itself",
-          "category": "globals",
-          "old_self_s": 0.00010676967212930322,
-          "captured": true,
-          "verified": false,
-          "deployed": false
-        },
-        {
-          "program": "deltablue",
-          "key": [
-            "D:\\Code\\Datathon\\recompyler-codex-20261111\\wave14-capture\\capture\\inputs\\deltablue\\run_benchmark.py",
-            "chain_test",
-            513
-          ],
-          "reason": "as a region: 'chain_test' declares globals or defines functions inside itself",
-          "category": "globals",
-          "old_self_s": 9.054262773133814e-05,
-          "captured": true,
-          "verified": false,
-          "deployed": false
-        },
-        {
-          "program": "deltablue",
-          "key": [
-            "C:\\Users\\grant\\AppData\\Roaming\\Python\\Python314\\site-packages\\_distutils_hack\\__init__.py",
-            "find_spec",
-            82
-          ],
-          "reason": "as a region: 'DistutilsMetaFinder.find_spec' declares globals or defines functions inside itself",
-          "category": "globals",
-          "old_self_s": 5.2961433539167047e-05,
-          "captured": true,
-          "verified": false,
-          "deployed": false
-        },
-        {
-          "program": "gc_collect",
-          "key": [
-            "C:\\Users\\grant\\AppData\\Roaming\\Python\\Python314\\site-packages\\_distutils_hack\\__init__.py",
-            "find_spec",
-            82
-          ],
-          "reason": "as a region: 'DistutilsMetaFinder.find_spec' declares globals or defines functions inside itself",
-          "category": "globals",
-          "old_self_s": 4.560386878438294e-05,
-          "captured": true,
-          "verified": false,
-          "deployed": false
-        },
-        {
-          "program": "gc_traversal",
-          "key": [
-            "C:\\Users\\grant\\AppData\\Roaming\\Python\\Python314\\site-packages\\_distutils_hack\\__init__.py",
-            "find_spec",
-            82
-          ],
-          "reason": "as a region: 'DistutilsMetaFinder.find_spec' declares globals or defines functions inside itself",
-          "category": "globals",
-          "old_self_s": 4.724209429696202e-05,
-          "captured": true,
-          "verified": false,
-          "deployed": false
-        },
-        {
-          "program": "json_dumps",
-          "key": [
-            "C:\\Python314\\Lib\\json\\encoder.py",
-            "iterencode",
-            207
-          ],
-          "reason": "as a region: 'JSONEncoder.iterencode' declares globals or defines functions inside itself",
-          "category": "globals",
-          "old_self_s": 0.0018711960292421281,
-          "captured": true,
-          "verified": false,
-          "deployed": false
-        },
-        {
-          "program": "json_dumps",
-          "key": [
-            "C:\\Users\\grant\\AppData\\Roaming\\Python\\Python314\\site-packages\\_distutils_hack\\__init__.py",
-            "find_spec",
-            82
-          ],
-          "reason": "as a region: 'DistutilsMetaFinder.find_spec' declares globals or defines functions inside itself",
-          "category": "globals",
-          "old_self_s": 4.7662819270044565e-05,
-          "captured": true,
-          "verified": false,
-          "deployed": false
-        },
-        {
-          "program": "json_loads",
-          "key": [
-            "C:\\Users\\grant\\AppData\\Roaming\\Python\\Python314\\site-packages\\_distutils_hack\\__init__.py",
-            "find_spec",
-            82
-          ],
-          "reason": "as a region: 'DistutilsMetaFinder.find_spec' declares globals or defines functions inside itself",
-          "category": "globals",
-          "old_self_s": 4.734343383461237e-05,
           "captured": true,
           "verified": false,
           "deployed": false
@@ -24097,20 +23834,6 @@
         {
           "program": "logging",
           "key": [
-            "C:\\Users\\grant\\AppData\\Roaming\\Python\\Python314\\site-packages\\_distutils_hack\\__init__.py",
-            "find_spec",
-            82
-          ],
-          "reason": "as a region: 'DistutilsMetaFinder.find_spec' declares globals or defines functions inside itself",
-          "category": "globals",
-          "old_self_s": 5.045716534368694e-05,
-          "captured": true,
-          "verified": false,
-          "deployed": false
-        },
-        {
-          "program": "logging",
-          "key": [
             "C:\\Python314\\Lib\\re\\_parser.py",
             "tell",
             293
@@ -24118,20 +23841,6 @@
           "reason": "as a region: and/or whose result is used as a value, on values that are not bool at line 2 of 'Tokenizer.tell'",
           "category": "globals",
           "old_self_s": 1.0250572813674808e-05,
-          "captured": true,
-          "verified": false,
-          "deployed": false
-        },
-        {
-          "program": "python_startup",
-          "key": [
-            "C:\\Users\\grant\\AppData\\Roaming\\Python\\Python314\\site-packages\\_distutils_hack\\__init__.py",
-            "find_spec",
-            82
-          ],
-          "reason": "as a region: 'DistutilsMetaFinder.find_spec' declares globals or defines functions inside itself",
-          "category": "globals",
-          "old_self_s": 4.734707181341946e-05,
           "captured": true,
           "verified": false,
           "deployed": false
@@ -24165,6 +23874,314 @@
           "deployed": false
         },
         {
+          "program": "typing_runtime_protocols",
+          "key": [
+            "D:\\Code\\Datathon\\recompyler-codex-20261111\\wave14-capture\\capture\\inputs\\typing_runtime_protocols\\run_benchmark.py",
+            "bench_protocols",
+            151
+          ],
+          "reason": "as a region: name 'HasX' used as a value at line 3 of 'bench_protocols'",
+          "category": "globals",
+          "old_self_s": 9.693001629784703e-06,
+          "captured": true,
+          "verified": false,
+          "deployed": false
+        }
+      ]
+    },
+    "globals_or_closures": {
+      "associated_old_self_s": 0.003078340698266402,
+      "leave_largest_program_out_s": 0.0011594818497542292,
+      "top5_programs": [
+        [
+          "json_dumps",
+          0.0019188588485121727
+        ],
+        [
+          "deltablue",
+          0.0002502737333998084
+        ],
+        [
+          "regex_effbot",
+          0.00022838349104858935
+        ],
+        [
+          "asyncio_websockets",
+          7.479306077584624e-05
+        ],
+        [
+          "comprehensions",
+          6.656517507508397e-05
+        ]
+      ],
+      "frames": [
+        {
+          "program": "asyncio_websockets",
+          "key": [
+            "C:\\Users\\grant\\AppData\\Roaming\\Python\\Python314\\site-packages\\_distutils_hack\\__init__.py",
+            "find_spec",
+            82
+          ],
+          "reason": "as a region: 'DistutilsMetaFinder.find_spec' declares globals or defines functions inside itself",
+          "category": "globals_or_closures",
+          "old_self_s": 7.479306077584624e-05,
+          "captured": true,
+          "verified": false,
+          "deployed": false
+        },
+        {
+          "program": "comprehensions",
+          "key": [
+            "C:\\Users\\grant\\AppData\\Roaming\\Python\\Python314\\site-packages\\_distutils_hack\\__init__.py",
+            "find_spec",
+            82
+          ],
+          "reason": "as a region: 'DistutilsMetaFinder.find_spec' declares globals or defines functions inside itself",
+          "category": "globals_or_closures",
+          "old_self_s": 4.7323235776275396e-05,
+          "captured": true,
+          "verified": false,
+          "deployed": false
+        },
+        {
+          "program": "comprehensions",
+          "key": [
+            "C:\\Python314\\Lib\\inspect.py",
+            "formatannotation",
+            1339
+          ],
+          "reason": "as a region: 'formatannotation' declares globals or defines functions inside itself",
+          "category": "globals_or_closures",
+          "old_self_s": 1.9241939298808575e-05,
+          "captured": true,
+          "verified": false,
+          "deployed": false
+        },
+        {
+          "program": "deepcopy",
+          "key": [
+            "C:\\Users\\grant\\AppData\\Roaming\\Python\\Python314\\site-packages\\_distutils_hack\\__init__.py",
+            "find_spec",
+            82
+          ],
+          "reason": "as a region: 'DistutilsMetaFinder.find_spec' declares globals or defines functions inside itself",
+          "category": "globals_or_closures",
+          "old_self_s": 4.718324635177851e-05,
+          "captured": true,
+          "verified": false,
+          "deployed": false
+        },
+        {
+          "program": "deepcopy",
+          "key": [
+            "C:\\Python314\\Lib\\inspect.py",
+            "formatannotation",
+            1339
+          ],
+          "reason": "as a region: 'formatannotation' declares globals or defines functions inside itself",
+          "category": "globals_or_closures",
+          "old_self_s": 1.3082579243928194e-05,
+          "captured": true,
+          "verified": false,
+          "deployed": false
+        },
+        {
+          "program": "deltablue",
+          "key": [
+            "D:\\Code\\Datathon\\recompyler-codex-20261111\\wave14-capture\\capture\\inputs\\deltablue\\run_benchmark.py",
+            "projection_test",
+            561
+          ],
+          "reason": "as a region: 'projection_test' declares globals or defines functions inside itself",
+          "category": "globals_or_closures",
+          "old_self_s": 0.00010676967212930322,
+          "captured": true,
+          "verified": false,
+          "deployed": false
+        },
+        {
+          "program": "deltablue",
+          "key": [
+            "D:\\Code\\Datathon\\recompyler-codex-20261111\\wave14-capture\\capture\\inputs\\deltablue\\run_benchmark.py",
+            "chain_test",
+            513
+          ],
+          "reason": "as a region: 'chain_test' declares globals or defines functions inside itself",
+          "category": "globals_or_closures",
+          "old_self_s": 9.054262773133814e-05,
+          "captured": true,
+          "verified": false,
+          "deployed": false
+        },
+        {
+          "program": "deltablue",
+          "key": [
+            "C:\\Users\\grant\\AppData\\Roaming\\Python\\Python314\\site-packages\\_distutils_hack\\__init__.py",
+            "find_spec",
+            82
+          ],
+          "reason": "as a region: 'DistutilsMetaFinder.find_spec' declares globals or defines functions inside itself",
+          "category": "globals_or_closures",
+          "old_self_s": 5.2961433539167047e-05,
+          "captured": true,
+          "verified": false,
+          "deployed": false
+        },
+        {
+          "program": "gc_collect",
+          "key": [
+            "C:\\Users\\grant\\AppData\\Roaming\\Python\\Python314\\site-packages\\_distutils_hack\\__init__.py",
+            "find_spec",
+            82
+          ],
+          "reason": "as a region: 'DistutilsMetaFinder.find_spec' declares globals or defines functions inside itself",
+          "category": "globals_or_closures",
+          "old_self_s": 4.560386878438294e-05,
+          "captured": true,
+          "verified": false,
+          "deployed": false
+        },
+        {
+          "program": "gc_collect",
+          "key": [
+            "C:\\Python314\\Lib\\inspect.py",
+            "formatannotation",
+            1339
+          ],
+          "reason": "as a region: 'formatannotation' declares globals or defines functions inside itself",
+          "category": "globals_or_closures",
+          "old_self_s": 1.1891097528859973e-05,
+          "captured": true,
+          "verified": false,
+          "deployed": false
+        },
+        {
+          "program": "gc_traversal",
+          "key": [
+            "C:\\Users\\grant\\AppData\\Roaming\\Python\\Python314\\site-packages\\_distutils_hack\\__init__.py",
+            "find_spec",
+            82
+          ],
+          "reason": "as a region: 'DistutilsMetaFinder.find_spec' declares globals or defines functions inside itself",
+          "category": "globals_or_closures",
+          "old_self_s": 4.724209429696202e-05,
+          "captured": true,
+          "verified": false,
+          "deployed": false
+        },
+        {
+          "program": "json_dumps",
+          "key": [
+            "C:\\Python314\\Lib\\json\\encoder.py",
+            "iterencode",
+            207
+          ],
+          "reason": "as a region: 'JSONEncoder.iterencode' declares globals or defines functions inside itself",
+          "category": "globals_or_closures",
+          "old_self_s": 0.0018711960292421281,
+          "captured": true,
+          "verified": false,
+          "deployed": false
+        },
+        {
+          "program": "json_dumps",
+          "key": [
+            "C:\\Users\\grant\\AppData\\Roaming\\Python\\Python314\\site-packages\\_distutils_hack\\__init__.py",
+            "find_spec",
+            82
+          ],
+          "reason": "as a region: 'DistutilsMetaFinder.find_spec' declares globals or defines functions inside itself",
+          "category": "globals_or_closures",
+          "old_self_s": 4.7662819270044565e-05,
+          "captured": true,
+          "verified": false,
+          "deployed": false
+        },
+        {
+          "program": "json_loads",
+          "key": [
+            "C:\\Users\\grant\\AppData\\Roaming\\Python\\Python314\\site-packages\\_distutils_hack\\__init__.py",
+            "find_spec",
+            82
+          ],
+          "reason": "as a region: 'DistutilsMetaFinder.find_spec' declares globals or defines functions inside itself",
+          "category": "globals_or_closures",
+          "old_self_s": 4.734343383461237e-05,
+          "captured": true,
+          "verified": false,
+          "deployed": false
+        },
+        {
+          "program": "json_loads",
+          "key": [
+            "C:\\Python314\\Lib\\inspect.py",
+            "formatannotation",
+            1339
+          ],
+          "reason": "as a region: 'formatannotation' declares globals or defines functions inside itself",
+          "category": "globals_or_closures",
+          "old_self_s": 1.231543137691915e-05,
+          "captured": true,
+          "verified": false,
+          "deployed": false
+        },
+        {
+          "program": "logging",
+          "key": [
+            "C:\\Users\\grant\\AppData\\Roaming\\Python\\Python314\\site-packages\\_distutils_hack\\__init__.py",
+            "find_spec",
+            82
+          ],
+          "reason": "as a region: 'DistutilsMetaFinder.find_spec' declares globals or defines functions inside itself",
+          "category": "globals_or_closures",
+          "old_self_s": 5.045716534368694e-05,
+          "captured": true,
+          "verified": false,
+          "deployed": false
+        },
+        {
+          "program": "logging",
+          "key": [
+            "C:\\Python314\\Lib\\inspect.py",
+            "formatannotation",
+            1339
+          ],
+          "reason": "as a region: 'formatannotation' declares globals or defines functions inside itself",
+          "category": "globals_or_closures",
+          "old_self_s": 1.3175216736271977e-05,
+          "captured": true,
+          "verified": false,
+          "deployed": false
+        },
+        {
+          "program": "python_startup",
+          "key": [
+            "C:\\Users\\grant\\AppData\\Roaming\\Python\\Python314\\site-packages\\_distutils_hack\\__init__.py",
+            "find_spec",
+            82
+          ],
+          "reason": "as a region: 'DistutilsMetaFinder.find_spec' declares globals or defines functions inside itself",
+          "category": "globals_or_closures",
+          "old_self_s": 4.734707181341946e-05,
+          "captured": true,
+          "verified": false,
+          "deployed": false
+        },
+        {
+          "program": "python_startup",
+          "key": [
+            "C:\\Python314\\Lib\\inspect.py",
+            "formatannotation",
+            1339
+          ],
+          "reason": "as a region: 'formatannotation' declares globals or defines functions inside itself",
+          "category": "globals_or_closures",
+          "old_self_s": 1.416602754034102e-05,
+          "captured": true,
+          "verified": false,
+          "deployed": false
+        },
+        {
           "program": "regex_effbot",
           "key": [
             "D:\\Code\\Datathon\\recompyler-codex-20261111\\wave14-capture\\capture\\inputs\\regex_effbot\\run_benchmark.py",
@@ -24172,7 +24189,7 @@
             59
           ],
           "reason": "as a region: 'gen_string_table' declares globals or defines functions inside itself",
-          "category": "globals",
+          "category": "globals_or_closures",
           "old_self_s": 0.00012383065768517554,
           "captured": true,
           "verified": false,
@@ -24186,7 +24203,7 @@
             274
           ],
           "reason": "as a region: 'can_colorize' declares globals or defines functions inside itself",
-          "category": "globals",
+          "category": "globals_or_closures",
           "old_self_s": 5.776970647275448e-05,
           "captured": true,
           "verified": false,
@@ -24200,7 +24217,7 @@
             82
           ],
           "reason": "as a region: 'DistutilsMetaFinder.find_spec' declares globals or defines functions inside itself",
-          "category": "globals",
+          "category": "globals_or_closures",
           "old_self_s": 4.678312689065933e-05,
           "captured": true,
           "verified": false,
@@ -24214,8 +24231,22 @@
             82
           ],
           "reason": "as a region: 'DistutilsMetaFinder.find_spec' declares globals or defines functions inside itself",
-          "category": "globals",
+          "category": "globals_or_closures",
           "old_self_s": 5.049485480412841e-05,
+          "captured": true,
+          "verified": false,
+          "deployed": false
+        },
+        {
+          "program": "sqlite_synth",
+          "key": [
+            "C:\\Python314\\Lib\\inspect.py",
+            "formatannotation",
+            1339
+          ],
+          "reason": "as a region: 'formatannotation' declares globals or defines functions inside itself",
+          "category": "globals_or_closures",
+          "old_self_s": 1.522002276033163e-05,
           "captured": true,
           "verified": false,
           "deployed": false
@@ -24228,7 +24259,7 @@
             82
           ],
           "reason": "as a region: 'DistutilsMetaFinder.find_spec' declares globals or defines functions inside itself",
-          "category": "globals",
+          "category": "globals_or_closures",
           "old_self_s": 4.945302498526871e-05,
           "captured": true,
           "verified": false,
@@ -24237,13 +24268,13 @@
         {
           "program": "typing_runtime_protocols",
           "key": [
-            "D:\\Code\\Datathon\\recompyler-codex-20261111\\wave14-capture\\capture\\inputs\\typing_runtime_protocols\\run_benchmark.py",
-            "bench_protocols",
-            151
+            "C:\\Python314\\Lib\\inspect.py",
+            "formatannotation",
+            1339
           ],
-          "reason": "as a region: name 'HasX' used as a value at line 3 of 'bench_protocols'",
-          "category": "globals",
-          "old_self_s": 9.693001629784703e-06,
+          "reason": "as a region: 'formatannotation' declares globals or defines functions inside itself",
+          "category": "globals_or_closures",
+          "old_self_s": 1.2315635103732347e-05,
           "captured": true,
           "verified": false,
           "deployed": false
@@ -24256,8 +24287,260 @@
             82
           ],
           "reason": "as a region: 'DistutilsMetaFinder.find_spec' declares globals or defines functions inside itself",
-          "category": "globals",
+          "category": "globals_or_closures",
           "old_self_s": 4.989586886949837e-05,
+          "captured": true,
+          "verified": false,
+          "deployed": false
+        },
+        {
+          "program": "unpack_sequence",
+          "key": [
+            "C:\\Python314\\Lib\\inspect.py",
+            "formatannotation",
+            1339
+          ],
+          "reason": "as a region: 'formatannotation' declares globals or defines functions inside itself",
+          "category": "globals_or_closures",
+          "old_self_s": 1.2279750080779195e-05,
+          "captured": true,
+          "verified": false,
+          "deployed": false
+        }
+      ]
+    },
+    "object_layout": {
+      "associated_old_self_s": 0.00861578926560469,
+      "leave_largest_program_out_s": 0.0016056708409450948,
+      "top5_programs": [
+        [
+          "sqlalchemy_declarative",
+          0.007010118424659595
+        ],
+        [
+          "json_dumps",
+          0.0010668560571502894
+        ],
+        [
+          "yaml",
+          0.00026824630913324654
+        ],
+        [
+          "deltablue",
+          0.0001323443721048534
+        ],
+        [
+          "logging",
+          5.185071495361626e-05
+        ]
+      ],
+      "frames": [
+        {
+          "program": "comprehensions",
+          "key": [
+            "D:\\Code\\Datathon\\recompyler-codex-20261111\\wave14-capture\\capture\\inputs\\comprehensions\\run_benchmark.py",
+            "_any_knobby",
+            35
+          ],
+          "reason": "as a region: 'WidgetTray.__init__' uses the new object before setting all its attributes",
+          "category": "object_layout",
+          "old_self_s": 1.1848285794258118e-05,
+          "captured": true,
+          "verified": false,
+          "deployed": false
+        },
+        {
+          "program": "deltablue",
+          "key": [
+            "D:\\Code\\Datathon\\recompyler-codex-20261111\\wave14-capture\\capture\\inputs\\deltablue\\run_benchmark.py",
+            "__init__",
+            92
+          ],
+          "reason": "as a region: 'Strength.__init__' uses the new object before setting all its attributes",
+          "category": "object_layout",
+          "old_self_s": 0.0001323443721048534,
+          "captured": true,
+          "verified": false,
+          "deployed": false
+        },
+        {
+          "program": "gc_collect",
+          "key": [
+            "D:\\Code\\Datathon\\recompyler-codex-20261111\\wave14-capture\\capture\\inputs\\gc_collect\\run_benchmark.py",
+            "__init__",
+            9
+          ],
+          "reason": "as a region: a 'Node' object with attributes its __init__ does not set",
+          "category": "object_layout",
+          "old_self_s": 4.0110957343131304e-05,
+          "captured": true,
+          "verified": false,
+          "deployed": false
+        },
+        {
+          "program": "json_dumps",
+          "key": [
+            "C:\\Python314\\Lib\\json\\encoder.py",
+            "encode",
+            185
+          ],
+          "reason": "as a region: 'JSONEncoder.__init__' uses the new object before setting all its attributes",
+          "category": "object_layout",
+          "old_self_s": 0.0010399919410701841,
+          "captured": true,
+          "verified": false,
+          "deployed": false
+        },
+        {
+          "program": "json_dumps",
+          "key": [
+            "C:\\Python314\\Lib\\logging\\__init__.py",
+            "__init__",
+            601
+          ],
+          "reason": "as a region: a 'Formatter' object with attributes its __init__ does not set",
+          "category": "object_layout",
+          "old_self_s": 2.6864116080105305e-05,
+          "captured": true,
+          "verified": false,
+          "deployed": false
+        },
+        {
+          "program": "json_loads",
+          "key": [
+            "C:\\Python314\\Lib\\re\\_parser.py",
+            "__init__",
+            113
+          ],
+          "reason": "as a region: a 'SubPattern' object with attributes its __init__ does not set",
+          "category": "object_layout",
+          "old_self_s": 1.0896939784288406e-05,
+          "captured": true,
+          "verified": false,
+          "deployed": false
+        },
+        {
+          "program": "logging",
+          "key": [
+            "C:\\Python314\\Lib\\logging\\__init__.py",
+            "format",
+            699
+          ],
+          "reason": "as a region: 'PercentStyle.__init__' uses the new object before setting all its attributes",
+          "category": "object_layout",
+          "old_self_s": 2.2365566110238433e-05,
+          "captured": true,
+          "verified": false,
+          "deployed": false
+        },
+        {
+          "program": "logging",
+          "key": [
+            "C:\\Python314\\Lib\\logging\\__init__.py",
+            "_format",
+            463
+          ],
+          "reason": "as a region: 'PercentStyle.__init__' uses the new object before setting all its attributes",
+          "category": "object_layout",
+          "old_self_s": 1.7795071471482515e-05,
+          "captured": true,
+          "verified": false,
+          "deployed": false
+        },
+        {
+          "program": "logging",
+          "key": [
+            "C:\\Python314\\Lib\\logging\\__init__.py",
+            "getMessage",
+            391
+          ],
+          "reason": "as a region: 'LogRecord.__init__' uses the new object before setting all its attributes",
+          "category": "object_layout",
+          "old_self_s": 1.1690077371895313e-05,
+          "captured": true,
+          "verified": false,
+          "deployed": false
+        },
+        {
+          "program": "regex_effbot",
+          "key": [
+            "C:\\Python314\\Lib\\re\\_parser.py",
+            "__init__",
+            113
+          ],
+          "reason": "as a region: a 'SubPattern' object with attributes its __init__ does not set",
+          "category": "object_layout",
+          "old_self_s": 1.3456359738484025e-05,
+          "captured": true,
+          "verified": false,
+          "deployed": false
+        },
+        {
+          "program": "sqlalchemy_declarative",
+          "key": [
+            "D:\\Code\\Datathon\\recompyler-codex-20261111\\wave14-capture\\capture\\inputs\\sqlalchemy_declarative\\run_benchmark.py",
+            "bench_sqlalchemy",
+            58
+          ],
+          "reason": "as a region: 'Session.__init__' uses the new object before setting all its attributes",
+          "category": "object_layout",
+          "old_self_s": 0.007010118424659595,
+          "captured": true,
+          "verified": false,
+          "deployed": false
+        },
+        {
+          "program": "typing_runtime_protocols",
+          "key": [
+            "C:\\Python314\\Lib\\inspect.py",
+            "_check_instance",
+            1677
+          ],
+          "reason": "as a region: a 'ManyInstanceVars' object with attributes its __init__ does not set",
+          "category": "object_layout",
+          "old_self_s": 1.006084494292736e-05,
+          "captured": true,
+          "verified": false,
+          "deployed": false
+        },
+        {
+          "program": "yaml",
+          "key": [
+            "C:\\Users\\grant\\AppData\\Roaming\\Python\\Python314\\site-packages\\yaml\\reader.py",
+            "get_mark",
+            114
+          ],
+          "reason": "as a region: 'Scanner.__init__' uses the new object before setting all its attributes",
+          "category": "object_layout",
+          "old_self_s": 0.00011353165609762073,
+          "captured": true,
+          "verified": false,
+          "deployed": false
+        },
+        {
+          "program": "yaml",
+          "key": [
+            "C:\\Users\\grant\\AppData\\Roaming\\Python\\Python314\\site-packages\\yaml\\error.py",
+            "__init__",
+            6
+          ],
+          "reason": "as a region: a 'Mark' object with attributes its __init__ does not set",
+          "category": "object_layout",
+          "old_self_s": 9.021552978083491e-05,
+          "captured": true,
+          "verified": false,
+          "deployed": false
+        },
+        {
+          "program": "yaml",
+          "key": [
+            "C:\\Users\\grant\\AppData\\Roaming\\Python\\Python314\\site-packages\\yaml\\events.py",
+            "__init__",
+            65
+          ],
+          "reason": "as a region: a 'ScalarEvent' object with attributes its __init__ does not set",
+          "category": "object_layout",
+          "old_self_s": 6.44991232547909e-05,
           "captured": true,
           "verified": false,
           "deployed": false
@@ -24265,8 +24548,8 @@
       ]
     },
     "other": {
-      "associated_old_self_s": 0.4946568591403775,
-      "leave_largest_program_out_s": 0.2228067224205006,
+      "associated_old_self_s": 0.48629717374569736,
+      "leave_largest_program_out_s": 0.21444703702582046,
       "top5_programs": [
         [
           "pidigits",
@@ -24405,20 +24688,6 @@
         {
           "program": "comprehensions",
           "key": [
-            "D:\\Code\\Datathon\\recompyler-codex-20261111\\wave14-capture\\capture\\inputs\\comprehensions\\run_benchmark.py",
-            "_any_knobby",
-            35
-          ],
-          "reason": "as a region: 'WidgetTray.__init__' uses the new object before setting all its attributes",
-          "category": "other",
-          "old_self_s": 1.1848285794258118e-05,
-          "captured": true,
-          "verified": false,
-          "deployed": false
-        },
-        {
-          "program": "comprehensions",
-          "key": [
             "C:\\Python314\\Lib\\re\\_parser.py",
             "get",
             261
@@ -24496,20 +24765,6 @@
           "reason": "as a region: id() on _DataclassParams at line 20 of 'unwrap'",
           "category": "other",
           "old_self_s": 1.3034994481131434e-05,
-          "captured": true,
-          "verified": false,
-          "deployed": false
-        },
-        {
-          "program": "deltablue",
-          "key": [
-            "D:\\Code\\Datathon\\recompyler-codex-20261111\\wave14-capture\\capture\\inputs\\deltablue\\run_benchmark.py",
-            "__init__",
-            92
-          ],
-          "reason": "as a region: 'Strength.__init__' uses the new object before setting all its attributes",
-          "category": "other",
-          "old_self_s": 0.0001323443721048534,
           "captured": true,
           "verified": false,
           "deployed": false
@@ -24601,20 +24856,6 @@
         {
           "program": "json_dumps",
           "key": [
-            "C:\\Python314\\Lib\\json\\encoder.py",
-            "encode",
-            185
-          ],
-          "reason": "as a region: 'JSONEncoder.__init__' uses the new object before setting all its attributes",
-          "category": "other",
-          "old_self_s": 0.0010399919410701841,
-          "captured": true,
-          "verified": false,
-          "deployed": false
-        },
-        {
-          "program": "json_dumps",
-          "key": [
             "D:\\Code\\Datathon\\recompyler-codex-20261111\\wave14-capture\\capture\\inputs\\json_dumps\\run_benchmark.py",
             "bench_json_dumps",
             19
@@ -24685,34 +24926,6 @@
         {
           "program": "logging",
           "key": [
-            "C:\\Python314\\Lib\\logging\\__init__.py",
-            "format",
-            699
-          ],
-          "reason": "as a region: 'PercentStyle.__init__' uses the new object before setting all its attributes",
-          "category": "other",
-          "old_self_s": 2.2365566110238433e-05,
-          "captured": true,
-          "verified": false,
-          "deployed": false
-        },
-        {
-          "program": "logging",
-          "key": [
-            "C:\\Python314\\Lib\\logging\\__init__.py",
-            "_format",
-            463
-          ],
-          "reason": "as a region: 'PercentStyle.__init__' uses the new object before setting all its attributes",
-          "category": "other",
-          "old_self_s": 1.7795071471482515e-05,
-          "captured": true,
-          "verified": false,
-          "deployed": false
-        },
-        {
-          "program": "logging",
-          "key": [
             "C:\\Python314\\Lib\\inspect.py",
             "unwrap",
             663
@@ -24748,20 +24961,6 @@
           "reason": "as a region: 'Tokenizer' has no method '__next' at line 3 of 'Tokenizer.get'",
           "category": "other",
           "old_self_s": 1.2199743650853634e-05,
-          "captured": true,
-          "verified": false,
-          "deployed": false
-        },
-        {
-          "program": "logging",
-          "key": [
-            "C:\\Python314\\Lib\\logging\\__init__.py",
-            "getMessage",
-            391
-          ],
-          "reason": "as a region: 'LogRecord.__init__' uses the new object before setting all its attributes",
-          "category": "other",
-          "old_self_s": 1.1690077371895313e-05,
           "captured": true,
           "verified": false,
           "deployed": false
@@ -25019,20 +25218,6 @@
           "deployed": false
         },
         {
-          "program": "sqlalchemy_declarative",
-          "key": [
-            "D:\\Code\\Datathon\\recompyler-codex-20261111\\wave14-capture\\capture\\inputs\\sqlalchemy_declarative\\run_benchmark.py",
-            "bench_sqlalchemy",
-            58
-          ],
-          "reason": "as a region: 'Session.__init__' uses the new object before setting all its attributes",
-          "category": "other",
-          "old_self_s": 0.007010118424659595,
-          "captured": true,
-          "verified": false,
-          "deployed": false
-        },
-        {
           "program": "sqlite_synth",
           "key": [
             "C:\\Python314\\Lib\\gettext.py",
@@ -25157,31 +25342,13 @@
           "captured": true,
           "verified": false,
           "deployed": false
-        },
-        {
-          "program": "yaml",
-          "key": [
-            "C:\\Users\\grant\\AppData\\Roaming\\Python\\Python314\\site-packages\\yaml\\reader.py",
-            "get_mark",
-            114
-          ],
-          "reason": "as a region: 'Scanner.__init__' uses the new object before setting all its attributes",
-          "category": "other",
-          "old_self_s": 0.00011353165609762073,
-          "captured": true,
-          "verified": false,
-          "deployed": false
         }
       ]
     },
     "statements": {
-      "associated_old_self_s": 10.746040916390484,
-      "leave_largest_program_out_s": 0.0007680919370613992,
+      "associated_old_self_s": 0.0007680919370613992,
+      "leave_largest_program_out_s": 0.00022353336680680513,
       "top5_programs": [
-        [
-          "fastapi",
-          10.745272824453423
-        ],
         [
           "sqlalchemy_declarative",
           0.0005445585702545941
@@ -25197,6 +25364,10 @@
         [
           "comprehensions",
           1.5636265743523836e-05
+        ],
+        [
+          "logging",
+          1.5298021025955677e-05
         ]
       ],
       "frames": [
@@ -25224,20 +25395,6 @@
           "reason": "as a region: Import at line 2 of '_expand_lang'",
           "category": "statements",
           "old_self_s": 1.428212272003293e-05,
-          "captured": true,
-          "verified": false,
-          "deployed": false
-        },
-        {
-          "program": "fastapi",
-          "key": [
-            "D:\\Code\\Datathon\\recompyler-codex-20261111\\wave14-capture\\capture\\inputs\\fastapi\\run_benchmark.py",
-            "setup_server",
-            46
-          ],
-          "reason": "as a region: With at line 2 of 'setup_server'",
-          "category": "statements",
-          "old_self_s": 10.745272824453423,
           "captured": true,
           "verified": false,
           "deployed": false
@@ -25371,8 +25528,8 @@
       ]
     },
     "strings": {
-      "associated_old_self_s": 0.0017171328363474458,
-      "leave_largest_program_out_s": 0.0009444098977837712,
+      "associated_old_self_s": 0.0015934451366774738,
+      "leave_largest_program_out_s": 0.0008207221981137991,
       "top5_programs": [
         [
           "sqlalchemy_declarative",
@@ -25380,19 +25537,19 @@
         ],
         [
           "unpack_sequence",
-          0.00021519348956644535
+          0.00020291373948566616
         ],
         [
           "logging",
-          8.524971781298518e-05
+          7.20745010767132e-05
         ],
         [
           "comprehensions",
-          8.385482942685485e-05
+          6.461289012804627e-05
         ],
         [
           "json_loads",
-          7.142964750528336e-05
+          5.9114216128364205e-05
         ]
       ],
       "frames": [
@@ -25420,20 +25577,6 @@
           "reason": "as a region: operator Mod on str and (str) at line 3 of '_is_private'",
           "category": "strings",
           "old_self_s": 3.3490767236799e-05,
-          "captured": true,
-          "verified": false,
-          "deployed": false
-        },
-        {
-          "program": "comprehensions",
-          "key": [
-            "C:\\Python314\\Lib\\inspect.py",
-            "formatannotation",
-            1339
-          ],
-          "reason": "as a region: 'formatannotation' declares globals or defines functions inside itself",
-          "category": "strings",
-          "old_self_s": 1.9241939298808575e-05,
           "captured": true,
           "verified": false,
           "deployed": false
@@ -25497,20 +25640,6 @@
         {
           "program": "deepcopy",
           "key": [
-            "C:\\Python314\\Lib\\inspect.py",
-            "formatannotation",
-            1339
-          ],
-          "reason": "as a region: 'formatannotation' declares globals or defines functions inside itself",
-          "category": "strings",
-          "old_self_s": 1.3082579243928194e-05,
-          "captured": true,
-          "verified": false,
-          "deployed": false
-        },
-        {
-          "program": "deepcopy",
-          "key": [
             "C:\\Python314\\Lib\\dataclasses.py",
             "_field_assign",
             579
@@ -25546,20 +25675,6 @@
           "reason": "as a region: operator Mod on str and (str) at line 3 of '_is_private'",
           "category": "strings",
           "old_self_s": 3.3325806725770235e-05,
-          "captured": true,
-          "verified": false,
-          "deployed": false
-        },
-        {
-          "program": "gc_collect",
-          "key": [
-            "C:\\Python314\\Lib\\inspect.py",
-            "formatannotation",
-            1339
-          ],
-          "reason": "as a region: 'formatannotation' declares globals or defines functions inside itself",
-          "category": "strings",
-          "old_self_s": 1.1891097528859973e-05,
           "captured": true,
           "verified": false,
           "deployed": false
@@ -25623,20 +25738,6 @@
         {
           "program": "json_loads",
           "key": [
-            "C:\\Python314\\Lib\\inspect.py",
-            "formatannotation",
-            1339
-          ],
-          "reason": "as a region: 'formatannotation' declares globals or defines functions inside itself",
-          "category": "strings",
-          "old_self_s": 1.231543137691915e-05,
-          "captured": true,
-          "verified": false,
-          "deployed": false
-        },
-        {
-          "program": "json_loads",
-          "key": [
             "C:\\Python314\\Lib\\enum.py",
             "_is_descriptor",
             36
@@ -25693,20 +25794,6 @@
         {
           "program": "logging",
           "key": [
-            "C:\\Python314\\Lib\\inspect.py",
-            "formatannotation",
-            1339
-          ],
-          "reason": "as a region: 'formatannotation' declares globals or defines functions inside itself",
-          "category": "strings",
-          "old_self_s": 1.3175216736271977e-05,
-          "captured": true,
-          "verified": false,
-          "deployed": false
-        },
-        {
-          "program": "logging",
-          "key": [
             "C:\\Python314\\Lib\\dataclasses.py",
             "_field_assign",
             579
@@ -25728,20 +25815,6 @@
           "reason": "as a region: operator Mod on str and (str) at line 3 of '_is_private'",
           "category": "strings",
           "old_self_s": 3.581208875402808e-05,
-          "captured": true,
-          "verified": false,
-          "deployed": false
-        },
-        {
-          "program": "python_startup",
-          "key": [
-            "C:\\Python314\\Lib\\inspect.py",
-            "formatannotation",
-            1339
-          ],
-          "reason": "as a region: 'formatannotation' declares globals or defines functions inside itself",
-          "category": "strings",
-          "old_self_s": 1.416602754034102e-05,
           "captured": true,
           "verified": false,
           "deployed": false
@@ -25819,20 +25892,6 @@
         {
           "program": "sqlite_synth",
           "key": [
-            "C:\\Python314\\Lib\\inspect.py",
-            "formatannotation",
-            1339
-          ],
-          "reason": "as a region: 'formatannotation' declares globals or defines functions inside itself",
-          "category": "strings",
-          "old_self_s": 1.522002276033163e-05,
-          "captured": true,
-          "verified": false,
-          "deployed": false
-        },
-        {
-          "program": "sqlite_synth",
-          "key": [
             "C:\\Python314\\Lib\\dataclasses.py",
             "_field_assign",
             579
@@ -25875,20 +25934,6 @@
         {
           "program": "typing_runtime_protocols",
           "key": [
-            "C:\\Python314\\Lib\\inspect.py",
-            "formatannotation",
-            1339
-          ],
-          "reason": "as a region: 'formatannotation' declares globals or defines functions inside itself",
-          "category": "strings",
-          "old_self_s": 1.2315635103732347e-05,
-          "captured": true,
-          "verified": false,
-          "deployed": false
-        },
-        {
-          "program": "typing_runtime_protocols",
-          "key": [
             "C:\\Python314\\Lib\\dataclasses.py",
             "_field_assign",
             579
@@ -25910,20 +25955,6 @@
           "reason": "as a region: operator Mod on str and (str) at line 3 of '_is_private'",
           "category": "strings",
           "old_self_s": 0.0001913708110805601,
-          "captured": true,
-          "verified": false,
-          "deployed": false
-        },
-        {
-          "program": "unpack_sequence",
-          "key": [
-            "C:\\Python314\\Lib\\inspect.py",
-            "formatannotation",
-            1339
-          ],
-          "reason": "as a region: 'formatannotation' declares globals or defines functions inside itself",
-          "category": "strings",
-          "old_self_s": 1.2279750080779195e-05,
           "captured": true,
           "verified": false,
           "deployed": false
@@ -26584,7 +26615,7 @@
         82
       ],
       "reason": "as a region: 'DistutilsMetaFinder.find_spec' declares globals or defines functions inside itself",
-      "category": "globals",
+      "category": "globals_or_closures",
       "old_self_s": 7.479306077584624e-05,
       "captured": true,
       "verified": false,
@@ -26682,7 +26713,7 @@
         323
       ],
       "reason": "as a region: 'a85encode' declares globals or defines functions inside itself",
-      "category": "globals",
+      "category": "globals_or_closures",
       "old_self_s": 0.4788526567572262,
       "captured": true,
       "verified": false,
@@ -26696,7 +26727,7 @@
         442
       ],
       "reason": "as a region: 'b85encode' declares globals or defines functions inside itself",
-      "category": "globals",
+      "category": "globals_or_closures",
       "old_self_s": 0.4788526567572262,
       "captured": true,
       "verified": false,
@@ -27074,7 +27105,7 @@
         82
       ],
       "reason": "as a region: 'DistutilsMetaFinder.find_spec' declares globals or defines functions inside itself",
-      "category": "globals",
+      "category": "globals_or_closures",
       "old_self_s": 4.7323235776275396e-05,
       "captured": true,
       "verified": false,
@@ -27592,7 +27623,7 @@
         82
       ],
       "reason": "as a region: 'DistutilsMetaFinder.find_spec' declares globals or defines functions inside itself",
-      "category": "globals",
+      "category": "globals_or_closures",
       "old_self_s": 4.718324635177851e-05,
       "captured": true,
       "verified": false,
@@ -27648,7 +27679,7 @@
         626
       ],
       "reason": "as a region: 'chain_test' declares globals or defines functions inside itself",
-      "category": "globals",
+      "category": "globals_or_closures",
       "old_self_s": 0.007708361430559307,
       "captured": true,
       "verified": false,
@@ -27914,7 +27945,7 @@
         82
       ],
       "reason": "as a region: 'DistutilsMetaFinder.find_spec' declares globals or defines functions inside itself",
-      "category": "globals",
+      "category": "globals_or_closures",
       "old_self_s": 5.2961433539167047e-05,
       "captured": true,
       "verified": false,
@@ -28208,7 +28239,7 @@
         82
       ],
       "reason": "as a region: 'DistutilsMetaFinder.find_spec' declares globals or defines functions inside itself",
-      "category": "globals",
+      "category": "globals_or_closures",
       "old_self_s": 4.560386878438294e-05,
       "captured": true,
       "verified": false,
@@ -28544,7 +28575,7 @@
         82
       ],
       "reason": "as a region: 'DistutilsMetaFinder.find_spec' declares globals or defines functions inside itself",
-      "category": "globals",
+      "category": "globals_or_closures",
       "old_self_s": 4.724209429696202e-05,
       "captured": true,
       "verified": false,
@@ -29118,7 +29149,7 @@
         82
       ],
       "reason": "as a region: 'DistutilsMetaFinder.find_spec' declares globals or defines functions inside itself",
-      "category": "globals",
+      "category": "globals_or_closures",
       "old_self_s": 4.7662819270044565e-05,
       "captured": true,
       "verified": false,
@@ -29132,7 +29163,7 @@
         601
       ],
       "reason": "as a region: a 'Formatter' object with attributes its __init__ does not set",
-      "category": "dict_set",
+      "category": "object_layout",
       "old_self_s": 2.6864116080105305e-05,
       "captured": true,
       "verified": false,
@@ -29412,7 +29443,7 @@
         82
       ],
       "reason": "as a region: 'DistutilsMetaFinder.find_spec' declares globals or defines functions inside itself",
-      "category": "globals",
+      "category": "globals_or_closures",
       "old_self_s": 4.734343383461237e-05,
       "captured": true,
       "verified": false,
@@ -29762,7 +29793,7 @@
         82
       ],
       "reason": "as a region: 'DistutilsMetaFinder.find_spec' declares globals or defines functions inside itself",
-      "category": "globals",
+      "category": "globals_or_closures",
       "old_self_s": 5.045716534368694e-05,
       "captured": true,
       "verified": false,
@@ -29972,7 +30003,7 @@
         810
       ],
       "reason": "as a region: 'rmtree' declares globals or defines functions inside itself",
-      "category": "globals",
+      "category": "globals_or_closures",
       "old_self_s": 0.0007356242858804762,
       "captured": true,
       "verified": false,
@@ -30420,7 +30451,7 @@
         82
       ],
       "reason": "as a region: 'DistutilsMetaFinder.find_spec' declares globals or defines functions inside itself",
-      "category": "globals",
+      "category": "globals_or_closures",
       "old_self_s": 4.734707181341946e-05,
       "captured": true,
       "verified": false,
@@ -31106,7 +31137,7 @@
         82
       ],
       "reason": "as a region: 'DistutilsMetaFinder.find_spec' declares globals or defines functions inside itself",
-      "category": "globals",
+      "category": "globals_or_closures",
       "old_self_s": 4.678312689065933e-05,
       "captured": true,
       "verified": false,
@@ -35152,7 +35183,7 @@
         82
       ],
       "reason": "as a region: 'DistutilsMetaFinder.find_spec' declares globals or defines functions inside itself",
-      "category": "globals",
+      "category": "globals_or_closures",
       "old_self_s": 5.049485480412841e-05,
       "captured": true,
       "verified": false,
@@ -36342,7 +36373,7 @@
         82
       ],
       "reason": "as a region: 'DistutilsMetaFinder.find_spec' declares globals or defines functions inside itself",
-      "category": "globals",
+      "category": "globals_or_closures",
       "old_self_s": 4.945302498526871e-05,
       "captured": true,
       "verified": false,
@@ -36762,7 +36793,7 @@
         82
       ],
       "reason": "as a region: 'DistutilsMetaFinder.find_spec' declares globals or defines functions inside itself",
-      "category": "globals",
+      "category": "globals_or_closures",
       "old_self_s": 4.989586886949837e-05,
       "captured": true,
       "verified": false,

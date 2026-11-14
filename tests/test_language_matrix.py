@@ -1,4 +1,4 @@
-﻿"""Execution gate: pinned verdicts, never AST/source-based support assertions."""
+"""Execution gate: pinned verdicts, never AST/source-based support assertions."""
 import json
 from pathlib import Path
 import sys
@@ -7,7 +7,7 @@ R=Path(__file__).resolve().parents[1]
 sys.path.insert(0,str(R/'matrix'))
 from catalogue import cases
 from run_matrix import run_case
-ROWS={r['id']:r for r in cases()}
+ROWS={r.id:r for r in cases()}
 PINS=json.loads((R/'matrix/matrix.json').read_text(encoding='utf-8'))['rows']
 
 @pytest.mark.parametrize('pin',PINS,ids=lambda p:p['id'])

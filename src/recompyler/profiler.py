@@ -808,7 +808,7 @@ def test_lifted(function, inputs, calls, list_reuse=0.0, extra=(), cumulative_s=
             if not same(lifted(*given), expected) or not same(given, after):
                 return {"status": "rejected", "reason": "a call with rarer argument types gave a different result"}
         if not compiled:
-            return {"status": "skipped", "reason": "the compiled version did not apply to the captured calls"}
+            return {"status": "skipped", "reason": lifted.problem or "the compiled version did not apply to the captured calls"}
         if compiled < MIN_COMPILED_SHARE * len(inputs):
             return {"status": "skipped", "samples": len(inputs), "compiled_samples": compiled,
                     "reason": f"only {compiled} of {len(inputs)} captured calls ran compiled; the rest fell back to Python"}

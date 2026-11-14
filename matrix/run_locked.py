@@ -34,7 +34,7 @@ def audit():
   known=workspace or descends(pid,roots) or (descends(pid,codex_roots) and 'jobs-serve' not in cmd.lower()) or relative_job
   coordinator=any(x in cmd.lower() for x in ['run_locked.py','codex exec','app-server','exec-server','jobs-serve'])
   shell_heavy=name in ('powershell.exe','pwsh.exe','cmd.exe') and known and cpu>.3 and not coordinator
-  if (workload and known) or shell_heavy:
+  if (workload and known and not (coordinator and cpu < .06)) or shell_heavy:
    blockers.append({'pid':pid,'name':name,'command':cmd,'cpu_s':cpu})
  return {'time':stamp(),'blockers':blockers,'active':active}
 def main():
