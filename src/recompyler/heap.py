@@ -3316,6 +3316,11 @@ class _ContainerGen:
                 self.unsupported("'is' between strings", node)
             if lk == NONE or rk == NONE:
                 return None
+            if lk in (INT, FLOAT, MIXED, BOOL) or rk in (INT, FLOAT, MIXED, BOOL):
+                # A dict/set reference and an exact numeric/singleton value
+                # cannot be the same object. Their lowered payloads may equal
+                # an arena handle; only the proven Python types matter here.
+                return "False" if op is ast.Is else "True"
             return f"({lc[0]} {'==' if op is ast.Is else '!='} {rc[0]})"
         if isinstance(lk, StrT) and isinstance(rk, StrT):
             if op in (ast.Eq, ast.NotEq):

@@ -13,6 +13,16 @@ The last complete ten-pair whole-call kernel comparison is checkpoint49, carried
 
 Source: [checkpoint49 paired analysis](inplace/step0-final-ten-v1/paired-analysis.json). Barnes +2.5% and FFT +1.5% remain the named Step4 lifetime/allocation guard targets. Fannkuch and raytrace paired changes were unresolved. No live direct-access result exists yet. The complete partial-Step4a33-program normal20-loop selection reports2022captured/100verified/2deployed regions and2/33programs deploying, unchanged from2baseline;40savedAOT completions pass independent audits and exact behavior checks. This is current selection evidence, not final direct-access acceptance. See [complete receipt](inplace/s43-selection-full33-v1/complete.json) and [summary](inplace/S43-SELECTION.json).
 
+## Resume verification after S49
+
+The accepted native integer-set capability90567278 is merged as4b777eaf. Its source-sealed union completed2457tests/131subtests with2expected xfails; the unchanged source/test/helper manifests were reverified on resume.
+
+The revised numeric contract requires exact builtin int/float/complex type/value, including float bits, and exempts numeric-box identity only. The original sixteen int/float value cases pass on frozen0ef65037 and merged source, strengthened to require an actual successful CPUDispatcher call on every first/warm call and no fallback. Source/test/helper seals and independent review are in [resume review](inplace/S49-RESUME-REVIEW.md) and [native baseline receipt](inplace/correctness/s49-native-baseline-v2/gate.json).
+
+A new independent-review witness exposed incorrect mixed numeric/dict-or-set identity: `0 is {1:2}` compiled asTrue by comparing the payload to arena handle0. The precise typed correction emits the proven type result after evaluating operands; numeric-vs-numeric identity observations remain declined. Expanded fail-first gate16failed/37passed becomes69focused passes including exact numeric values, BOOL/None/subclass identity, MIXED/special floats, effects/exceptions and chains. Complex controls verify interface type/component bits, with no native-complex claim. Full changed-source union passes2526tests/131subtests with2expected xfails; source/tests/harness seals are unchanged. The five-line correction has independent final review and is accepted as a correctness fix, with no performance claim.
+
+Direct-access preparation is rebased in [S46 resume preparation](inplace/S46-RESUME-PREPARATION.md). Its new ordinary local-class witnesses distinguish persistent cache retention after successful compilation from a reached `__class__` closure's initial eligibility refusal. One separate actual-executable lifetime control passes for a simple reader, without certifying every native owner graph. None of these results is a direct-call, journal or performance gain. S46's single ten-region component pass remains queued.
+
 ## Recovery and accepted steps
 
 - Protective WIP commit `066589e4` preserves the entire prior uncommitted tree. The interrupted checkpoint60 union is excluded and its directory is not reused.
