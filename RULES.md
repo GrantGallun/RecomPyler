@@ -160,3 +160,24 @@ None of them takes unannotated, unrestricted Python.
    independent review, the full suite and a paired measurement.
 5. Record achieved against bound and the reach count. Investigate any rule
    that reaches less than half its bound before moving on.
+
+## Wave17 measured coverage ceiling (diagnostic, not built)
+
+| Id | Fact | Emitted form | Bound | Reach | Status |
+|---|---|---|---|---|---|
+| W17-BYTES | Exact immutable bytes, stable helper/module/cache bindings, GIL-held trusted context | Managed objects with boxed CPython APIs or borrowed byte span loops | S32 bytes3-pair complete calls:1MiB a85decode109.8762ms CPython,54.0973ms boxedAOT,0.8699ms borrowedAOT; b32decode76.5699/71.3691/1.2648ms; encode helpers41.4286/32.5859/1.1026ms and43.6849/32.6772/1.0706ms |3 complete bodies from1 program;0 new product-native rows; leave-base64-out historical bytes association0.000510s | open; S36 remaining-time<=2x criterion selects borrowed buffers for all four bodies, boxed guard-miss fallback; product backend choice pending |
+
+See matrix/ceilings/BYTES-BOUND.md for all input sizes,1614 behavior gates, exact flags and soundness limits; this row is not a universal base64 replacement or measured unlocked held-out time.
+
+| Id | Fact | Emitted form | Bound | Reach | Status |
+|---|---|---|---|---|---|
+| W17-UNICODE | Exact immutable str, pinned input owner, PEP393 kind/data/length, trusted helper context | Complete boxed CPython API or borrowed Unicode dedent scans through managed AOT | Three real SQLAlchemy docstrings CPython/boxedAOT/borrowedAOT us4.0322/6.6740/5.5732,3.0010/5.0336/4.5394,2.7574/4.8140/3.3658 |1 stdlib body/3 source operands;0 product-native rows; historical dedent envelope0.001078s not assigned to operands | open shared Unicode kind; standalone dedent specialization not deployed because measured slower |
+
+Unicode evidence: matrix/ceilings/UNICODE-BOUND.md,unicode-seal.json and independent review;2328behavior gates,6ownership groups,63exact timing routes. Shared bytes/str owner/selection/result-allocation design is in SPAN-DESIGN.md. S36 remaining-time criterion and unchanged profitability gate apply; no rejection of the general Unicode analysis/capability follows from this standalone control.
+
+
+## Wave17 Step 3 non-escaping sets
+
+| Id | Fact | Emitted form | Bound | Reach | Status |
+|---|---|---|---|---|---|
+| W17-SET | Positive typed uses never observe set order or owners; exact signed-int64 inert inputs; no Set-bearing escape/store/unknown call/traversal | Detached input Set and private native Set operations with scalar outputs |27 plain-Numba candidate set matches; coverage correctness gate per S38.1, no speed claim | 7 set-comparison rows plus1 tuple-chain row converted;243/1016 total native; observed59/375 whole functions unchanged | open optimization rule (no speed bound); coverage slice accepted under S38.1, managed escaping owner pending S38.4 parity |

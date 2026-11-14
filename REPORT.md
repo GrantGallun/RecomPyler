@@ -80,3 +80,7 @@ For create_gc_cycles, native output allocation needs source-ordered observation/
 Merge wave17 accepted native-int-set90567278 before Step2 source edits, then run the union. Before Step2 DESIGN, split the ten S46 regions into load/native/write-back/other using existing evidence or one instrumented pass. Step2/3 acceptance adds allten complete-call times and one33-program selection against2regions/2programs; final ten-pair four-kernel recovery remains.
 
 [Reviewed native-entry preparation](inplace/S43-NATIVE-ENTRY-PLAN.md) is parked for afterSteps2/3. The fail-first identity file exposes12failures/3passes on4a, including returned numeric input/constant boxes and a mixed-origin branch; callable controls expose2expected missing-entry failures/12passes including raw adapter controls. They are preserved in inplace/step4b-preparation with the locked red receipts, excluded from passing-suite claims, and remain open correctness obligations for identity/token handling and final acceptance. No native C-entry product code has been written.
+
+## S46 capability integration in progress
+
+Merging wave17 accepted90567278 and its accepted ancestry, preserving wave16 report and both source behaviours. Effective source changes are in lift.py/profiler.py plus new matrix/set regression tests; no Step2 direct-access source edit is included. The integration union and independent source review remain pending.
