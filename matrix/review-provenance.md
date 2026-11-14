@@ -261,3 +261,130 @@ claim. That still requires its pinned union/matrix/held-out accounting and any
 required deployment/timing evidence. Copying the corpus for self-contained
 clone tests requires one final completed unchanged layer gate before the
 separate layer commit; any product source change invalidates this hash signoff.
+
+## S52 positive consumer corpus independent review (v1)
+
+Status: pending evaluator/corpus corrections; the current2/38 result is
+provisional. No shared-layer or Unicode product change is requested by this
+review. Missing real-consumer facts should be reported, not made to pass by
+masking source flags/positions or simplifying the original functions.
+
+The corpus contains38 queries from14 actual functions in8 embedded complete
+modules. Independently verified all8 current original raw files against their
+retained sha256 values, and all8 embedded logical texts against text_sha256.
+For shlex, the raw/logical hash difference is newline normalization. Real
+classes, nested closures, loops and unsupported constructs are retained. The
+parked wave18 borrowed-list example is explicitly auxiliary and is correctly
+excluded from38. The report's32 source/bytecode-binding blockers honestly name
+an earlier gate than the desired downstream ownership mechanisms.
+
+Required corrections before positive-corpus signoff:
+
+1. Four origin cases have expected_kind=None, making the proved predicate
+   impossible regardless of future correct facts. Define their actual useful
+   contracts: chaos.25 is the fresh per-invocation list allocated by the line99
+   comprehension, initially containing borrowed self.points elements rooted
+   at self; do not claim final members unchanged after loop stores.
+   regex_effbot.30 selects return strings at line93, preserving the same list
+   allocated at line65 and recursive escaped accumulated str/bytes owners.
+   .31 is an attribute receiver/closure-cell fact: both strings.append sites
+   use that same outer list, not the same bound-method object across lookups.
+   .32 is inner append formal0, not outer gen_string_table n argument0; require
+   the original inner lexical scope and formal-to-actual substitution, with
+   the optional encode call's result ownership separate. A missing nested-scope
+   query API is an honest missing fact; an outer argument0 assertion is wrong.
+
+2. ast.walk order plus unparse is not a consumer-site selector. It often picks
+   Store targets absent from expression facts, or a similarly spelled earlier
+   load. Pin original source coordinates/context/statement operation and verify
+   selected source text. gc_collect.27 currently proves initial current=node
+   at line24, though its consumer claims final link_next(node) at line30.
+   Other mismatches: schedule.15 initial Store370 versus task call380;
+   basepoint.23 Store187; d.25 Store99; current.29 initial Store24 versus link
+   updates27/30; strings.30 Store65 versus return Load93; seq.33 Store174 versus
+   first re.sub actual Load174; nextchar.36 Store136 versus read-call result.
+   Journal d.pending.9 needs the intended Store270/273, and virtual h.device_in
+   .12 needs Store305 rather than earlier Load301. State before/after timing
+   explicitly for destination/store queries.
+
+3. Kind plus membership of an argument in reachable roots is too weak for a
+   proved useful origin contract. It accepts unrelated field/global paths or
+   extra unallowed roots. Validate the full allowed root set and exact field,
+   element/site/scope descriptors. Current schedule.13 must be taskList rooted
+   specifically at global taskWorkArea; final-call node.27 must select arg0.
+   Keep exact type/layout, callbacks, dependency pins and runtime resolution
+   listed as consumer obligations; source-path facts do not authorize a load.
+
+4. Correct downstream attribution: Task.qpkt's t.addPacket(pkt,self) returns
+   an existing self/old-selected task. addPacket and Packet.append_to allocate
+   no task/packet, so the missing fact is callee selected-return transfer, not
+   callee allocation tags. Also distinguish an absent/unknown/widened queried
+   source value from a later physical/journal/virtual/callee API obligation.
+   Current valid summaries simply copy the desired label even when the selected
+   Store-site lookup is UNKNOWN; that is not an earliest-actual-blocker ranking.
+   Desired capabilities can remain a separate explicit mapping.
+
+5. The evaluator validates embedded text hashes but not original raw hashes.
+   The reviewer independently checked them for this attempt; keep that source
+   validation or add an available-source raw/logical verification gate. Its
+   clone-local corpus fallback still imports pyperf through an external root
+   wave14-capture shim that is neither embedded nor sealed. Copy/seal that test
+   dependency or state and validate it explicitly before claiming standalone
+   reproducibility. No installation or application source rewrite is needed.
+
+The two current positive answers are source-query facts, not extra native
+functions, physical root proofs or usable call/journal transfers. The missing
+count is useful evidence of practical gaps, subject to the contract and selector
+corrections above. This work should not delay scalar Unicode or trigger an
+unreviewed provenance extension; rerun only its evaluator/tests and bind the
+corrected report to complete frozen-source evidence.
+
+## S52 corrected positives and snapshot diagnostic signoff (v6)
+
+Approved as an honest diagnostic/coverage-gap report, with no new provenance
+capability claimed. Verified matrix/provenance-positive-v6/complete.json:
+complete=true,exit_code=0,unchanged=true; stdout reports72 passed,25 warnings.
+The evaluator SHA256 is
+3b441c13a324bc05b489e99d383fee1b3f1c60b0c88ccb18cdcd1842de16d4d2;
+snapshot helper SHA256 is
+4b6b479a1fda49b700f5bb25e830692bdf509696b3ceae885f8bcd5369339df3.
+Current files match those receipt hashes. Product provenance remains the
+previously reviewed9e9f1899...71b3e source; no layer API was weakened or extended.
+
+The corrected report is2/38 useful source queries proved,32 blocked first by
+original source/bytecode binding, and4 by an absent/widened queried source owner.
+Desired downstream gaps are separately mapped; they are not mislabeled as
+reached blockers. Explicit original source sites/context now select the actual
+consumer operations, including final link_next(node). Exact root sets, field
+chains, element sites and original-code scopes are checked. Argument/singleton
+origins alone may be unscoped; producer/global/path facts cannot use scope0 or
+a foreign code scope. Negative checker tests reject wrong field/root/extra root
+and scope answers. The two dynamic member contracts remain explicitly missing
+API, rather than being certified by nonempty children or an arbitrary count21.
+The comprehension's desired borrowed members correctly name self/points roots.
+Nested append formal/closure facts are distinguished from the outer n argument.
+qpkt's desired gap is selected-return transfer, not nonexistent allocations.
+
+All8 retained original raw-source hashes were independently rechecked against
+the current originals; logical embedded hashes and frozen pyperf support are
+validated by the evaluator. Embedded support removes the external shim import
+dependency and restores the exact prior sys.modules binding, including None.
+The auxiliary parked borrowed-list fixture remains outside38. The general
+counterexample corpus has134 declared cases:17 proved,117 explicitly declined;
+this includes the two declared MethodBindingTask methods rather than silently
+omitting class members. Positive source proofs retain exact type/layout,
+effect/dependency and runtime resolution obligations; no native/physical root,
+journal, virtual-field or callee-transfer result is inferred from the2 proofs.
+
+Both active correctness runners copy and seal the corpus per attempt, pass its
+path through PROVENANCE_CORPUS, and verify the consumed copy afterwards. All
+three test/evaluator consumers honor that explicit snapshot; missing explicit
+inputs fail closed. Live additions no longer alter a running attempt's corpus,
+while snapshot tampering invalidates it. Focused tests cover live mutation and
+addition versus frozen-copy mutation. Future root additions belong to the next
+snapshot and must be reported with that later receipt, not credited retroactively.
+
+No blocking diagnostic/reporting defect remains in this reviewed revision.
+This signoff permits final correctness/accounting gates to proceed; it neither
+accepts the missing consumer capabilities nor delays scalar Unicode for an
+unrequested speculative provenance implementation.
