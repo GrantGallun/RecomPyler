@@ -1,6 +1,6 @@
 # wave16-inplace status report
 
-**Run open under S46: partial Step4a is committed; resume Steps2/3 from preserved WIP53503698, then build Step4b native entry. This is a progress report, not DONE or whole-Step4 acceptance.**
+**Run open at the S55.3 steering-request boundary: partial Step4a is committed; Steps2/3 and Step4b remain unimplemented. The conversion-only budget projects none of the ten regions below Python, so Step2/3 product activation awaits the required revised-entry steering. This is a progress report, not DONE.**
 
 The last complete ten-pair whole-call kernel comparison is checkpoint49, carried forward explicitly under S37.3. These are the recorded depth/control and integrated sources from that cohort, not a new Step2 result:
 
@@ -21,7 +21,7 @@ The revised numeric contract requires exact builtin int/float/complex type/value
 
 A new independent-review witness exposed incorrect mixed numeric/dict-or-set identity: `0 is {1:2}` compiled asTrue by comparing the payload to arena handle0. The precise typed correction emits the proven type result after evaluating operands; numeric-vs-numeric identity observations remain declined. Expanded fail-first gate16failed/37passed becomes69focused passes including exact numeric values, BOOL/None/subclass identity, MIXED/special floats, effects/exceptions and chains. Complex controls verify interface type/component bits, with no native-complex claim. Full changed-source union passes2526tests/131subtests with2expected xfails; source/tests/harness seals are unchanged. The five-line correction has independent final review and is accepted as a correctness fix, with no performance claim.
 
-Direct-access preparation is rebased in [S46 resume preparation](inplace/S46-RESUME-PREPARATION.md). Its new ordinary local-class witnesses distinguish persistent cache retention after successful compilation from a reached `__class__` closure's initial eligibility refusal. One separate actual-executable lifetime control passes for a simple reader, without certifying every native owner graph. None of these results is a direct-call, journal or performance gain. S46's single ten-region component pass remains queued.
+Direct-access preparation is rebased in [S46 resume preparation](inplace/S46-RESUME-PREPARATION.md). Its new ordinary local-class witnesses distinguish persistent cache retention after successful compilation from a reached `__class__` closure's initial eligibility refusal. One separate actual-executable lifetime control passes for a simple reader, without certifying every native owner graph. None of these results is a direct-call, journal or performance gain. S46's fresh ten-region pass and its one required disturbed repeat both complete,160successful observed calls. The descriptive component ranges and every named other phase are in [S46 bound](inplace/S46-TEN-BOUND.md); observer overhead, dispatcher/boxing and peer correctness disturbance remain explicit.
 
 ## Recovery and accepted steps
 
@@ -87,10 +87,28 @@ For create_gc_cycles, native output allocation needs source-ordered observation/
 
 ## S46 continuation and open counterexamples
 
-Merge wave17 accepted native-int-set90567278 before Step2 source edits, then run the union. Before Step2 DESIGN, split the ten S46 regions into load/native/write-back/other using existing evidence or one instrumented pass. Step2/3 acceptance adds allten complete-call times and one33-program selection against2regions/2programs; final ten-pair four-kernel recovery remains.
+The required90567278 integration and union are complete. The complete ten-region diagnostic is S46-TEN-BOUND.md; the subsequent S55 cost table supersedes any conversion-only implementation projection. Step2/3 acceptance adds allten complete-call times and one33-program selection against2regions/2programs; final ten-pair four-kernel recovery remains.
 
 [Reviewed native-entry preparation](inplace/S43-NATIVE-ENTRY-PLAN.md) is parked for afterSteps2/3. The fail-first identity file exposes12failures/3passes on4a, including returned numeric input/constant boxes and a mixed-origin branch; callable controls expose2expected missing-entry failures/12passes including raw adapter controls. They are preserved in inplace/step4b-preparation with the locked red receipts, excluded from passing-suite claims, and remain open correctness obligations for identity/token handling and final acceptance. No native C-entry product code has been written.
 
-## S46 capability integration in progress
+## Completed S46 capability integration
 
-Merging wave17 accepted90567278 and its accepted ancestry, preserving wave16 report and both source behaviours. Effective source changes are in lift.py/profiler.py plus new matrix/set regression tests; no Step2 direct-access source edit is included. The integration union and independent source review remain pending.
+Accepted90567278 and ancestry are merged as4b777eaf after the2457-test/131-subtest union and independent review. Its effective runtime changes are lift.py/profiler.py and set regressions; no direct path activated. The later reviewed identity correction939570e4 passes2526tests. The current provenance integration passes2577tests/131subtests with2expected xfails on frozen source/tests/harness and an11-file immutable corpus; all seals independently verify.
+
+
+## Completed shared provenance integration
+
+Accepted shared source analysis0b8ffc2d is integrated for Steps2/3 consumption. The module supplies conservative original-source owner/escape facts and returns unknown where proof is absent; it activates no direct path. Its51focused tests and122corpus queries (17proved/105refused in peer acceptance) are verified separately from product execution. Current integration union:2577passed,131subtests,2expected xfails; source/tests/harness and the selected11-file corpus all retain their frozen hashes. Physical cell roots, layout validity, observer-safe journals and R8 transfer certificates remain consumer work. See inplace/S46-RESUME-PREPARATION.md.
+
+
+## S55 design budget and unresolved work
+
+The [per-region budget](inplace/S55-ENTRY-BUDGET.md) estimates the conversion-only design after granting zero load/write-back and excluding observer bookkeeping while retaining every other observed component. None of ten estimates is below its prior Python time: Task.qpkt127.63?162.19us against59.54us, HandlerTask.fn122.37?129.19us against12.81us. These are conservative provisional estimates with retained timers, not measured savings or a lower-bound proof. No cost is invented for the unbuilt C runtime.
+
+The [revised direct design](inplace/S46-DIRECT-DESIGN.md) specifies demand-based first-touch guards, shallow variant selection and returned-owner mapping instead of full reachable-graph entry work. Existing Task.qpkt/Task.runTask samples try1to4loads/guards; the single-attempt DeviceTask.fn still has9us of lookup, so repeated variants do not explain all of other. S55.3 requires a steering request with this table before product edits; the request asks to bound the demand-based entry/result-owner prototype and revise projections before activation. Step4b alone cannot remove the remaining large controls.
+
+Shared provenance consumption exposes a concrete prerequisite: eight original method bodies fail source binding on the accepted layer. The actual Task.qpkt comparison differs only in CPython3.14 CO_METHOD; six executed positive method queries fail and a central-owner request is in root REQUESTS.md. Current corpus collectors do not execute class-method metadata automatically, so the separate red tests are the executed evidence. This does not invalidate conservative layer refusal or authorize a private solver.
+
+S53 adds exact array.array d member buffer export/pin/release and scimark SOR20-loop acceptance after object-field work. Reused installed-Numba borrowing passes; seven product prerequisites remain red and the Python resize-callback control passes. No product buffer or native-rollback success is claimed. S54's future interpreter calls require commit/release before callbacks and fresh first-touch validation after; effectful post-call misses need continuation deopt, never replay of committed effects.
+
+Direct execution, journal/rollback, buffer runtime/SOR acceptance, Step4b, ten-region retiming, the next33-program selection and final ten-pair kernel acceptance all remain open. No new deployment or kernel speedup is reported.
