@@ -45,6 +45,8 @@ import types as pytypes
 from types import FunctionType, MethodType
 
 from . import facts as _facts
+from . import escape as _escape
+from . import scalar as _scalar
 from . import flow as _flow
 from .lift import (INT_MAX, INT_MIN, MATH, MATH_CONSTANTS, TRANSCENDENTAL, Unsupported, _check_flow, _init_fields,
                    _cache_dir, _local_names, _math_agrees, _record_problem, _runtime_key, _start_numba, _unwrap,
@@ -483,6 +485,20 @@ class _Function:
         self.locals = self.locals | {_OUT}
 
 
+def _object_leaf_codes(kind, codes):
+    if isinstance(kind, ObjT):
+        return codes[:1]
+    if isinstance(kind, (TupT, OptT)):
+        if isinstance(kind, OptT):return _object_leaf_codes(kind.base, codes[:-1])
+        result, at = [], 0
+        for item in kind.items:
+            width = _width(item)
+            result += _object_leaf_codes(item, codes[at:at+width])
+            at += width
+        return result
+    return []
+
+
 class _Program:
     """A region compiled for one set of argument types."""
 
@@ -901,6 +917,16 @@ class _Program:
             self.fast_mixed = True
             self.settle()
         self.prove_zero_int_results()
+        self.escape_analysis = _escape.EscapeAnalysis([
+            _escape.FunctionIR(info.name, info.source,
+                tuple(code for name in info.params
+                      for code in _object_leaf_codes(info.vars.get(name, BOTTOM), _Gen(self, info).var_codes(name, info.vars.get(name, BOTTOM)))),
+                getattr(info, 'object_allocations', {}), isinstance(info.ret, ObjT), info.fn.__name__ == '__init__')
+            for info in self.order])
+        for info in self.order:
+            self.facts.query('F2', ('lifetime-summary', info.name),
+                lambda info=info: _facts.Fact.proven(self.escape_analysis.summaries[info.name]))
+        self.scalar_report = _scalar.ScalarReplacer(self, sys.modules[__name__], classes=('a','b','c')).run()
         try:
             merged = _merge_cycles(self)
         except Unsupported:
@@ -1888,7 +1914,7 @@ class _Rewrite(ast.NodeTransformer):
 @functools.cache
 def _heap_key():
     """Changes whenever this module or the lifter's runtime changes."""
-    return hashlib.sha256(Path(__file__).read_bytes() + _runtime_key().encode()).hexdigest()
+    return hashlib.sha256(Path(__file__).read_bytes() + Path(_escape.__file__).read_bytes() + Path(_scalar.__file__).read_bytes() + _runtime_key().encode()).hexdigest()
 
 
 def _cached_module(source):
@@ -3636,6 +3662,7 @@ class _Gen(_ContainerGen):
         # Mutable local reads use all-definitions certificates, never whichever
         # assignment happened to be visited last. Only immutable temps use codes.
         self.zero_codes, self.zero_locals = set(), {}
+        self.object_allocations = {}
         for name, kind in info.vars.items():
             for path, _, key in _zero_parts(kind, self.var_codes(name, kind)):
                 self.zero_locals[key] = name, path
@@ -3682,11 +3709,12 @@ class _Gen(_ContainerGen):
 
     def peek(self, node):
         """The type of an expression, without keeping the code it would emit."""
-        saved = len(self.lines), self.depth, self.counter, self.zero_codes.copy()
+        saved = len(self.lines), self.depth, self.counter, self.zero_codes.copy(), self.object_allocations.copy()
         kind, _ = self.expr(node)
         del self.lines[saved[0]:]
         self.depth, self.counter = saved[1], saved[2]
         self.zero_codes = saved[3]
+        self.object_allocations = saved[4]
         return kind
 
     def unsupported(self, what, node):
@@ -4755,6 +4783,7 @@ class _Gen(_ContainerGen):
         args = self.call_args(node.args)
         keywords = self.call_keywords(node)
         made = self.temp(f"alloc(I, top, st, {self.program.layout(cls)[1]})")
+        self.object_allocations[made] = cls
         self.check()
         if self.program.polymorphic(_root(cls)):
             self.emit(f"I[{made}] = {self.program.tag(cls)}")
@@ -6042,6 +6071,7 @@ class _Gen(_ContainerGen):
         self.emit("return " + ", ".join(closing) if closing else "return")
         self.lines[:0] = self.unbound_prologue()
         info.math_used = self.math_used
+        info.object_allocations = self.object_allocations
         params = [code for name in info.params for code in self.var_codes(name, info.vars.get(name, BOTTOM))]
         inline = not info.recursive and info is not program.entry and len(self.lines) <= INLINE_LINES
         header = f"{_INLINED if inline else _DECORATOR}\ndef {info.name}(F, I, top, st{''.join(', ' + p for p in params)}):"
@@ -7134,7 +7164,7 @@ def _source_digest(source):
     """A hash of a region's generated code (constants included) and of the code that
     generates and runs it, computed without loading Numba."""
     digest = hashlib.sha256(source.encode())
-    for name in ("heap.py", "lift.py", "_region_seed.py"):
+    for name in ("heap.py", "escape.py", "scalar.py", "lift.py", "_region_seed.py"):
         digest.update(hashlib.sha256((Path(__file__).parent / name).read_bytes()).digest())
     digest.update(sys.version.encode())
     return digest.hexdigest()

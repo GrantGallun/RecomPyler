@@ -36,7 +36,7 @@ RULES = {
     'R5': Rule(('F1',), 'raw bounded numeric operation'),
     'R6': Rule(('F1',), 'raw nonnegative array access / permutation step'),
     'R7': Rule(('F4',), 'fixed numeric kind'),
-    'R8': Rule(('F2',), 'virtual scalar fields'),
+    'R8': Rule(('F2','F5'), 'virtual scalar fields'),
     'R4': Rule(('F2', 'F3'), 'one release at each owner exit'),
 }
 
