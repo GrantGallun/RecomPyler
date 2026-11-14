@@ -24,7 +24,7 @@ def test_plain_run_does_not_import_rewrite_or_native_modules(tmp_path, cli):
     plan.write_text(json.dumps({"functions": []}), encoding="utf-8")
     code = '''import json, sys
 from pathlib import Path
-blocked = {'ast', 'tokenize', 'recompyler.batch', 'recompyler.heap', 'numba'}
+blocked = {'ast', 'tokenize', 'recompyler.batch', 'recompyler.heap', 'numba', 'recompyler._origin', 'hashlib'}
 class UnusedImport:
     def find_spec(self, fullname, path=None, target=None):
         if fullname in blocked:

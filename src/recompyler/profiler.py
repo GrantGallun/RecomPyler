@@ -1,5 +1,6 @@
 import array
 import copy
+from functools import wraps
 import json
 import os
 from pathlib import Path
@@ -10,11 +11,12 @@ import runpy
 import statistics
 import sys
 from time import perf_counter
-from types import GetSetDescriptorType
+from types import GetSetDescriptorType, MemberDescriptorType
 import weakref
 
-from .lift import Unsupported, _record_fields, _record_problem, lift, same
+from .lift import Unsupported, _has_finalizer, _plain_allocation, _record_fields, _record_problem, lift, same
 from .monitor import CallMonitor, Yielded
+from ._comparison import ComparisonUnsupported
 
 MAX_ELEMENTS = 4096
 # A function counts as verified only if at least this share of captured calls ran compiled.
@@ -34,108 +36,156 @@ _CLASS_FIELDS = weakref.WeakKeyDictionary()
 _ANY_FIELDS = ("<instance dictionary>",)
 
 
-def _object_fields(value):
-    """lift._object_fields, with the per-class part cached."""
-    cls = type(value)
-    init = getattr(cls, "__init__", None)
-    cached = _CLASS_FIELDS.get(cls)
-    if cached is None or cached[0] is not init:
-        from .heap import _object_problem
+_INERT_SCALARS = (bool, int, float, complex, type(None), str, bytes, range)
+_INERT_HOOKS = ("__del__", "__reduce__", "__reduce_ex__", "__getstate__", "__setstate__",
+                "__getnewargs__", "__getnewargs_ex__", "__copy__", "__deepcopy__",
+                "__getattribute__", "__getattr__", "__setattr__", "__delattr__")
+_TYPE_DICT = type.__dict__["__dict__"]
+_TYPE_MRO = type.__dict__["__mro__"]
 
-        if _object_problem(cls) is not None:
-            fields = None
+
+def _snapshot_class_problem(cls):
+    """Positive Python-record eligibility; all metadata lookups bypass user code."""
+    if cls is object or type(cls) is not type:
+        return "snapshot rule: class not proven pure Python or custom metaclass"
+    mro = _TYPE_MRO.__get__(cls)
+    for base in mro[:-1]:
+        namespace = _TYPE_DICT.__get__(base)
+        # The compiler supplies this marker for Python class statements. Dynamic
+        # or extension classes without it are conservatively not proven inert.
+        if "__firstlineno__" not in namespace:
+            return "snapshot rule: class not proven pure Python (extension or dynamic type)"
+        for hook in _INERT_HOOKS:
+            if hook in namespace:
+                return "snapshot rule: lifetime/attribute/pickle/copy hook " + hook
+    if not _plain_allocation(cls):
+        return "snapshot rule: custom allocation hook __new__"
+    return None
+
+
+def _object_fields(value, remaining=float("inf")):
+    """Read only native instance-dict and slot descriptors, never user descriptors."""
+    cls = type(value)
+    problem = _snapshot_class_problem(cls)
+    if problem:
+        raise ValueError(problem)
+    for ref in weakref.getweakrefs(value):
+        if type(ref) is not weakref.ReferenceType or weakref.ReferenceType.__callback__.__get__(ref) is not None:
+            raise ValueError("snapshot rule: instance weakref callback or proxy")
+    fields = {}
+    slot_names = set()
+    for base in reversed(_TYPE_MRO.__get__(cls)[:-1]):
+        namespace = _TYPE_DICT.__get__(base)
+        descriptor = namespace.get("__dict__")
+        if descriptor is not None:
+            if type(descriptor) is not GetSetDescriptorType:
+                raise ValueError("snapshot rule: custom instance dictionary descriptor")
+            instance_dict = descriptor.__get__(value, cls)
+            if type(instance_dict) is not dict:
+                raise ValueError("snapshot rule: non-inert instance dictionary")
+            if len(instance_dict) > remaining:
+                raise ValueError("too large to capture")
+            if not all(type(key) is str for key in instance_dict):
+                raise ValueError("snapshot rule: non-inert instance dictionary")
+            fields.update(instance_dict)
+        for name, descriptor in namespace.items():
+            if type(descriptor) is MemberDescriptorType:
+                if name in slot_names:
+                    raise ValueError("snapshot rule: overlapping slot layout")
+                slot_names.add(name)
+                try:
+                    fields[name] = descriptor.__get__(value, cls)
+                except AttributeError:
+                    pass
+    # Setting a dictionary entry must not invoke a class data descriptor either.
+    for name in fields:
+        for base in _TYPE_MRO.__get__(cls):
+            descriptor = _TYPE_DICT.__get__(base).get(name)
+            if descriptor is not None:
+                descriptor_type = type(descriptor)
+                dmro = _TYPE_MRO.__get__(descriptor_type)
+                is_data = any("__set__" in _TYPE_DICT.__get__(part) or "__delete__" in _TYPE_DICT.__get__(part) for part in dmro)
+                if is_data and descriptor_type is not MemberDescriptorType:
+                    raise ValueError("snapshot rule: custom field descriptor")
+                break
+    return fields
+
+
+def _snapshot_graph(value, remaining=MAX_ELEMENTS):
+    # Validate the complete graph before allocating any user-class instance.
+    pending, seen = [value], set()
+    while pending:
+        item = pending.pop(); kind = type(item)
+        remaining -= 1
+        if remaining < 0:
+            raise ValueError("too large to capture")
+        if any(kind is cls for cls in _INERT_SCALARS) or kind is array.array:
+            continue
+        if id(item) in seen:
+            continue
+        seen.add(id(item))
+        if (kind is tuple or kind is list):
+            if len(item) > remaining - len(pending):
+                raise ValueError("too large to capture")
+            pending.extend(item)
+        elif kind is dict:
+            if len(item) > remaining - len(pending):
+                raise ValueError("too large to capture")
+            if not all(_plain_value(key) for key in item):
+                raise ValueError("snapshot rule: non-inert dictionary key")
+            pending.extend(item.values())
+        elif (kind is set or kind is frozenset):
+            if len(item) > remaining - len(pending):
+                raise ValueError("too large to capture")
+            if not all(_plain_value(part) for part in item):
+                raise ValueError("snapshot rule: non-inert set element")
         else:
-            # A plain class whose attributes the lifter cannot list from __init__ (a
-            # base class's __init__ sets some): its instance dictionary says.
-            fields = _record_fields(cls) or _ANY_FIELDS
-        try:
-            _CLASS_FIELDS[cls] = init, fields
-        except TypeError:
-            pass
-    else:
-        fields = cached[1]
-    if fields is None:
-        return None
-    if fields is _ANY_FIELDS:
-        found = getattr(value, "__dict__", None)
-        return dict(found) if found is not None else None
-    if hasattr(value, "__dict__") and vars(value).keys() != set(fields):
-        # Attributes set elsewhere too (a base class's __init__): copy what it holds.
-        return dict(vars(value))
-    try:
-        return {name: getattr(value, name) for name in fields}
-    except AttributeError:
-        return None
+            fields = _object_fields(item, remaining - len(pending))
+            if len(fields) > remaining - len(pending):
+                raise ValueError("too large to capture")
+            pending.extend(fields.values())
 
 
 def snapshot(value, budget=None):
-    """Copy a value made of numbers, tuples, lists and array.array, so later mutation cannot change it.
+    """Copy only proven-inert graphs, preserving aliases of mutable nodes."""
+    _snapshot_graph(value, MAX_ELEMENTS if budget is None else budget[0])
+    return _snapshot(value, [MAX_ELEMENTS, {}] if budget is None else budget)
 
-    An object that appears more than once appears as one object in the copy.
-    """
-    budget = [MAX_ELEMENTS, {}] if budget is None else budget
+
+def _snapshot(value, budget):
     kind = type(value)
-    if kind in (bool, int, float, type(None), str):
+    if any(kind is cls for cls in _INERT_SCALARS):
         budget[0] -= 1
         if budget[0] < 0:
             raise ValueError("too large to capture")
         return value
     if id(value) in budget[1]:
         return budget[1][id(value)]
-    # An array is copied in one block, far cheaper per item than a list.
     budget[0] -= 1 + (len(value) // 256 if kind is array.array else 0)
     if budget[0] < 0:
         raise ValueError("too large to capture")
     if kind is array.array:
         copied = budget[1][id(value)] = array.array(value.typecode, value)
-        return copied
-    if kind is list:
+    elif kind is list:
         copied = budget[1][id(value)] = []
-        copied.extend(snapshot(item, budget) for item in value)
-        return copied
-    if kind is tuple:
-        return tuple(snapshot(item, budget) for item in value)
-    if kind.__module__ == "numpy":
-        copied = _numpy_copy(value, kind, budget)
-        if copied is not None:
-            return copied
-    if kind is random.Random:
-        # A generator: its state, which compiled code advances as Python would.
-        copied = budget[1][id(value)] = random.Random()
-        copied.setstate(value.getstate())
-        copied.__dict__.update(vars(value))
-        return copied
-    if isinstance(value, random.Random):
-        raise ValueError("cannot copy this generator")
-    if kind is dict:
+        copied.extend(_snapshot(item, budget) for item in value)
+    elif kind is tuple:
+        copied = tuple(_snapshot(item, budget) for item in value)
+    elif kind is dict:
         copied = budget[1][id(value)] = {}
         for key, item in value.items():
-            copied[snapshot(key, budget)] = snapshot(item, budget)
-        return copied
-    if kind is set:
-        # A copy of a set of plain values keeps its order; new objects would not.
-        if not all(_plain_value(item) for item in value):
-            raise ValueError("a set of objects")
+            copied[key] = _snapshot(item, budget)
+    elif (kind is set or kind is frozenset):
         budget[0] -= len(value)
         if budget[0] < 0:
             raise ValueError("too large to capture")
         copied = budget[1][id(value)] = value.copy()
-        return copied
-
-    fields = _object_fields(value)
-    if fields is not None:
-        # A plain object: a new instance with copies of its attributes.
-        try:
-            copied = budget[1][id(value)] = kind.__new__(kind)
-            for name, field in fields.items():
-                setattr(copied, name, snapshot(field, budget))
-        except ValueError:
-            raise
-        except Exception:
-            # The script must run as it would without the profiler.
-            raise ValueError("cannot copy this object") from None
-        return copied
-    raise ValueError("unsupported value")
+    else:
+        fields = _object_fields(value)
+        copied = budget[1][id(value)] = object.__new__(kind)
+        for name, field in fields.items():
+            object.__setattr__(copied, name, _snapshot(field, budget))
+    return copied
 
 
 _NP_SCALARS = ("float64", "int64", "bool", "float32", "int32", "int16", "int8", "uint8", "uint16", "uint32",
@@ -163,7 +213,7 @@ def _plain_value(value):
     a copy."""
     if type(value) is tuple:
         return all(map(_plain_value, value))
-    return type(value) in (bool, int, float, str, type(None))
+    return any(type(value) is cls for cls in (bool, int, float, str, type(None)))
 
 
 
@@ -181,7 +231,7 @@ def fresh_copy(value):
 # Defining any of these changes what pickling an object does.
 _PICKLE_HOOKS = ("__reduce__", "__reduce_ex__", "__getstate__", "__setstate__", "__getnewargs__",
                  "__getnewargs_ex__", "__copy__", "__deepcopy__", "__new__",
-                 "__getattribute__", "__getattr__", "__slots__")
+                 "__getattribute__", "__getattr__", "__slots__", "__del__")
 
 
 class _Copies:
@@ -196,6 +246,10 @@ class _Copies:
         import pickle
 
         self.blob, self.classes = None, []
+        try:
+            _snapshot_graph(arguments)
+        except ValueError:
+            return
         if not _plain_pickle_graph(arguments):
             return
         classes = self.classes
@@ -212,7 +266,7 @@ class _Copies:
             Pickler(buffer, protocol=5).dump(arguments)
         except Exception:
             return
-        if not all(_plain_pickle(cls) for cls in classes if cls.__module__ not in ("builtins", "array")):
+        if not all(_plain_pickle(cls) for cls in classes if not any(cls is known for known in _INERT_SCALARS + (list, tuple, dict, set, frozenset, array.array))):
             return
         self.blob = buffer.getvalue()
         try:
@@ -226,6 +280,11 @@ class _Copies:
         import pickle
 
         classes = self.classes
+        for cls in classes:
+            if not any(cls is known for known in _INERT_SCALARS + (list, tuple, dict, set, frozenset, array.array)):
+                problem = _snapshot_class_problem(cls)
+                if problem or not _plain_pickle(cls):
+                    raise ValueError(problem or "snapshot rule: acquired pickle hook")
 
         class Unpickler(pickle.Unpickler):
             def persistent_load(self, pid):
@@ -238,8 +297,10 @@ class _Copies:
 
 
 def _plain_pickle(cls):
-    for klass in cls.__mro__[:-1]:
-        if klass.__module__ == "builtins" or any(hook in vars(klass) for hook in _PICKLE_HOOKS):
+    if _snapshot_class_problem(cls):
+        return False
+    for base in _TYPE_MRO.__get__(cls)[:-1]:
+        if "__slots__" in _TYPE_DICT.__get__(base):
             return False
     return True
 
@@ -259,14 +320,14 @@ def _plain_pickle_graph(value):
         if id(item) in seen:
             continue
         seen.add(id(item))
-        if kind in (tuple, list):
+        if (kind is tuple or kind is list):
             pending.extend(item)
         elif kind is dict:
             # Rebuilding keys must not invoke user-defined hashing either.
             if not all(_plain_value(key) for key in item):
                 return False
             pending.extend(item.values())
-        elif kind in (set, frozenset):
+        elif (kind is set or kind is frozenset):
             if not all(_plain_value(part) for part in item):
                 return False
         else:
@@ -365,9 +426,41 @@ def compare_backends(lifted, rows, expected, python_s, cpu_s):
     return ratios, note
 
 
+def _bound_caller(callable_, function):
+    """Replay a captured flat fixed-parameter tuple as a real Python call.
+
+    A compiled warm call still uses Region's ordinary runtime binder; its cost
+    is included. Captured aliases are passed directly without copying here.
+    """
+    code = function.__code__
+    if not code.co_kwonlyargcount:
+        return callable_
+    count = code.co_argcount
+    names = code.co_varnames[count:count + code.co_kwonlyargcount]
+    def call(*arguments):
+        if len(arguments) != count + len(names):
+            raise TypeError("captured parameter arity differs from the function")
+        return callable_(*arguments[:count], **dict(zip(names, arguments[count:])))
+    return call
+
+
+def _comparison_guard(function):
+    @wraps(function)
+    def checked(*args, **kwargs):
+        try:return function(*args, **kwargs)
+        except ComparisonUnsupported as exc:
+            return {"status": "unverified", "reason": str(exc)}
+    return checked
+
+
+@_comparison_guard
 def test_candidate(function, inputs, calls, list_reuse=0.0, extra=(), cumulative_s=None):
     """Test the usual lifter on one function, and where it does not apply, the
     whole-region lifter (recompyler.heap), which also takes the functions it calls."""
+    if function.__code__.co_kwonlyargcount:
+        if function.__code__.co_flags & (_GENERATORS | 0x80 | 0x0C):
+            return {"status": "skipped", "reason": "keyword-only capture requires a fixed ordinary signature"}
+        return test_region(function, inputs, calls, extra, cumulative_s)
     result = test_lifted(function, inputs, calls, list_reuse, extra, cumulative_s)
     if result["status"] == "verified" and result["_lifted"]._records.infos:
         # Code on objects of Python classes cannot be built ahead of time by the usual
@@ -387,6 +480,7 @@ def test_candidate(function, inputs, calls, list_reuse=0.0, extra=(), cumulative
     return region
 
 
+@_comparison_guard
 def test_region(function, inputs, calls, extra=(), cumulative_s=None):
     """test_lifted for recompyler.heap: the function and everything it calls compiled
     as one region, with objects held in the region's own heap. Never batched.
@@ -396,8 +490,10 @@ def test_region(function, inputs, calls, extra=(), cumulative_s=None):
     against Python run on the same state: both start from a copy of the state as it
     is now, which is put back afterwards. Running the original is safe here: a region
     compiles only if its whole body does, so it changes nothing but those objects."""
-    from .heap import lift_region
+    from .heap import lift_region, _binding_metadata
 
+    if function.__code__.co_kwonlyargcount and _binding_metadata(function) is None:
+        return {"status": "skipped", "reason": "as a region: unsupported default metadata"}
     start = perf_counter()
     try:
         region = lift_region(function)
@@ -432,7 +528,7 @@ def test_region(function, inputs, calls, extra=(), cumulative_s=None):
             if function.__code__.co_flags & _GENERATORS:
                 result = Yielded(_collected(function)(*given), True, False)
             else:
-                result = (_driven(function) if function.__code__.co_flags & 0x80 else function)(*given)
+                result = (_driven(function) if function.__code__.co_flags & 0x80 else _bound_caller(function, function))(*given)
         except Exception:
             return None
         finally:
@@ -530,7 +626,7 @@ def _test_region(region, function, inputs, calls, extra, cumulative_s, start, re
                     continue
                 expected, after = found
             given = fresh_copy(arguments)
-            ok, got = region.attempt(tuple(given))
+            ok, got = region.attempt(tuple(given), _bound_entry=bool(function.__code__.co_kwonlyargcount))
             if reset is not None:
                 reset()
             if not ok:
@@ -549,7 +645,7 @@ def _test_region(region, function, inputs, calls, extra, cumulative_s, start, re
                     continue
                 expected, after = found
             given = fresh_copy(arguments)
-            ok, got = region.attempt(tuple(given))
+            ok, got = region.attempt(tuple(given), _bound_entry=bool(function.__code__.co_kwonlyargcount))
             if reset is not None:
                 reset()
             if ok and (not _same_result(got, expected) or not same(given, after)):
@@ -581,9 +677,11 @@ def _test_region(region, function, inputs, calls, extra, cumulative_s, start, re
             compiled_s = warm_time(_driven(region), inputs, fresh=mutates)
             warm_start = warm_start_time(function, inputs, lambda fn: _driven(lift_region(fn, built)))
         else:
-            python_s = warm_time(function, inputs, fresh=mutates)
-            compiled_s = warm_time(region, inputs, fresh=mutates)
-            warm_start = warm_start_time(function, inputs, lambda fn: lift_region(fn, built))
+            python_s = warm_time(_bound_caller(function, function), inputs, fresh=mutates)
+            compiled_s = warm_time(_bound_caller(region, function), inputs, fresh=mutates)
+            warm_start = warm_start_time(function, inputs, lambda fn: _bound_caller(lift_region(fn, built), fn))
+    except ComparisonUnsupported as exc:
+        return {"status": "unverified", "reason": str(exc)}
     except Exception as exc:
         return {"status": "rejected", "engine": "region",
                 "reason": f"a captured call raised {type(exc).__name__} when replayed"}
@@ -672,6 +770,7 @@ def _driven(function):
     return run
 
 
+@_comparison_guard
 def test_lifted(function, inputs, calls, list_reuse=0.0, extra=(), cumulative_s=None):
     """Lift one function and compare it with what the script itself computed.
 
@@ -735,6 +834,8 @@ def test_lifted(function, inputs, calls, list_reuse=0.0, extra=(), cumulative_s=
             batch_s = batch_time(lifted, batch)
             ratios, note = compare_backends(lifted, batch, batch_expected, python_s, batch_s)
         warm_start = warm_start_time(function, inputs)
+    except ComparisonUnsupported as exc:
+        return {"status": "unverified", "reason": str(exc)}
     except Exception as exc:
         return {"status": "rejected", "reason": f"a captured call raised {type(exc).__name__} when replayed"}
     advice = recommend(calls, python_s, compiled_s, first_pass, warm_start, cumulative_s)
@@ -789,6 +890,59 @@ def recommend(calls, python_s, compiled_s, first_pass_s, warm_start_s, cumulativ
     return {"recommended": verdict, "recommendation": why, "net_s_first_run": net_cold, "net_s_cached": net_warm}
 
 
+def _rank_candidates(observed, monitor, limit, can_compile, try_compile):
+    """Prioritize inclusive-hot entries, budgeting only disjoint own-self time.
+
+    Inclusive times overlap and are used only for ordering. The coverage target
+    describes replayable Python self time, not accelerated or whole-process time.
+    Rows without a retained sample cannot spend a compiler-attempt slot.
+    """
+    ordered = sorted(observed, key=lambda row: (row["cumulative_s"], row["self_s"]), reverse=True)
+    positive = lambda row: max(0.0, row["self_s"])
+    replayable, uncaptured = [], []
+    for row in ordered:
+        key = row["_key"]
+        sampler = monitor.samplers.get(key)
+        if sampler is not None and sampler.samples:
+            replayable.append(row)
+        else:
+            reason = monitor.skipped.get(key)
+            if not reason and sampler is not None:
+                reason = next(iter(getattr(sampler, "declines", {})), None)
+            diagnostic = {name: value for name, value in row.items() if name != "_key"}
+            diagnostic["capture_reason"] = reason or "no replayable samples"
+            uncaptured.append(diagnostic)
+    observed_mass = sum(map(positive, ordered))
+    replayable_mass = sum(map(positive, replayable))
+    selected, selected_mass = [], 0.0
+    stop = "eligible_exhausted"
+    if can_compile:
+        for row in replayable:
+            if len(selected) >= limit:
+                stop = "hard_limit"
+                break
+            selected.append(row)
+            selected_mass += positive(row)
+            if replayable_mass > 0 and selected_mass >= 0.99 * replayable_mass:
+                stop = "target_reached"
+                break
+    else:
+        selected = ordered[:limit]
+        stop = "profiling_only" if not try_compile else "compiler_unavailable"
+    ranking = dict(priority="cumulative_s", target_fraction=0.99, hard_limit=limit,
+                   eligible_candidates=len(replayable),
+                   attempted_candidates=len(selected) if can_compile else 0,
+                   observed_positive_self_s=observed_mass,
+                   replayable_positive_self_s=replayable_mass,
+                   selected_positive_self_s=selected_mass,
+                   uncaptured_positive_self_s=max(0.0, observed_mass - replayable_mass),
+                   unselected_replayable_positive_self_s=max(0.0, replayable_mass - selected_mass),
+                   replayable_coverage=selected_mass / replayable_mass if replayable_mass else None,
+                   all_observed_coverage=selected_mass / observed_mass if observed_mass else None,
+                   stop_reason=stop)
+    return selected, ranking, uncaptured[:10]
+
+
 def profile_script(script, script_args, limit, sample_limit, try_compile, include=(), declared=None):
     """Run ``script`` once, timing the functions in it and in ``include`` (more files
     or folders), and test compiled versions of the hottest ones.
@@ -796,24 +950,36 @@ def profile_script(script, script_args, limit, sample_limit, try_compile, includ
     ``declared`` maps script inputs to the number types they can select
     (``recompyler.variants``); those variants are checked and built as well."""
     can_compile = try_compile and importlib.util.find_spec("numba") is not None
-    monitor = CallMonitor([script, *include], sample_limit if can_compile else 0, snapshot)
+    monitor = CallMonitor([script, *include], sample_limit if can_compile else 0, snapshot, all_origins=True)
     original_argv, original_path = sys.argv, sys.path[:]
     try:
         sys.argv = [str(script), *script_args]
         sys.path.insert(0, str(script.parent))
-        with monitor:
-            try:
-                runpy.run_path(str(script), run_name="__main__")
-            except SystemExit as exc:
-                if exc.code is not None and exc.code != 0:
-                    raise
+        # Prepare runpy's loading machinery before profiling application code.
+        # Otherwise widening origins ranks the profiler's own source/import
+        # bootstrap ahead of short application functions.
+        filename = str(script)
+        if sys.version_info >= (3, 14):
+            code = runpy._get_code_from_file(filename)
+        else:
+            code, filename = runpy._get_code_from_file("__main__", filename)
+        with runpy._TempModule("__main__") as main:
+            namespace = main.module.__dict__
+            namespace.update(__name__="__main__", __file__=filename, __cached__=None,
+                             __doc__=None, __loader__=None, __package__="", __spec__=None)
+            with monitor:
+                try:
+                    exec(code, namespace)
+                except SystemExit as exc:
+                    if exc.code is not None and exc.code != 0:
+                        raise
     finally:
         sys.argv = original_argv
         sys.path[:] = original_path
 
-    rows = monitor.rows()
-    rows.sort(key=lambda item: item["self_s"], reverse=True)
-    rows, samplers = rows[:limit], []
+    observed = monitor.rows()
+    rows, ranking, uncaptured = _rank_candidates(observed, monitor, limit, can_compile, try_compile)
+    samplers = []
     for row in rows:
         key = row.pop("_key")
         if row["file"] == str(script):
@@ -841,7 +1007,8 @@ def profile_script(script, script_args, limit, sample_limit, try_compile, includ
         row["candidate"] = candidate
     # total_s is the whole run with the profiler's own time taken out.
     report = {"script": str(script), "profiler": monitor.backend, "total_s": monitor.total_s,
-              "script_self_s": sum(row["self_s"] for row in monitor.rows()), "functions": rows}
+              "script_self_s": sum(row["self_s"] for row in observed), "functions": rows,
+              "candidate_ranking": ranking, "uncaptured_hotspots": uncaptured}
     if declared:
         from .variants import add_variants
 
@@ -975,6 +1142,21 @@ def run_plan(chosen, section=None, region_section=None):
 
 def print_profile(report):
     print(f"\nRecomPyler profile — {report['script']}", file=sys.stderr)
+    ranking = report.get("candidate_ranking")
+    if ranking:
+        percent = lambda value: "unknown" if value is None else f"{value:.1%}"
+        print(f"Candidate attempts {ranking['attempted_candidates']}/{ranking['hard_limit']}; "
+              f"priority {ranking['priority']}; target {ranking['target_fraction']:.1%} replayable own-self; "
+              f"stop {ranking['stop_reason']}.", file=sys.stderr)
+        print(f"Attempted own-self coverage: replayable {percent(ranking['replayable_coverage'])}; "
+              f"all-observed {percent(ranking['all_observed_coverage'])}. "
+              f"Positive own-self seconds: observed {ranking['observed_positive_self_s']:.6g}, "
+              f"replayable {ranking['replayable_positive_self_s']:.6g}, "
+              f"attempted {ranking['selected_positive_self_s']:.6g}.", file=sys.stderr)
+        print("Coverage describes attempted candidates, not verified or native execution.", file=sys.stderr)
+    for row in report.get("uncaptured_hotspots", [])[:10]:
+        print(f"No retained sample: {row['function']}:{row['line']}  "
+              f"{row['capture_reason'][:160]}", file=sys.stderr)
     for row in report["functions"]:
         print(f"{row['function']}:{row['line']}  {row['calls']:,} calls  {row['self_s'] * 1000:.3f} ms self",
               file=sys.stderr)

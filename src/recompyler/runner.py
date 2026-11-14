@@ -6,7 +6,18 @@ from pathlib import Path
 import sys
 import types
 
+def _origin_key(*args):
+    # Empty-deployment runs do not need hashing or distribution metadata.
+    from ._origin import key
+    return key(*args)
+
+
+def _origin_identity(fn):
+    from ._origin import identity
+    return identity(fn)
+
 USE = "__recompyler_use__"
+DISPATCH = "__recompyler_dispatch__"
 
 
 class _AotOnlyExports(dict):
@@ -47,7 +58,7 @@ def _recommended(data, force=False):
     for row in rows:
         candidate = row.get("candidate", row)
         if candidate.get("status") == "verified" and candidate.get("recommended"):
-            picks.add((row["function"], row["line"]))
+            picks.add(_origin_key(row,data.get("script")))
     return picks
 
 
@@ -58,7 +69,7 @@ def regional(plan):
 
 
 def _regional(data):
-    return {(row["function"], row["line"]) for row in data.get("functions") or []
+    return {_origin_key(row,data.get("script")) for row in data.get("functions") or []
             if row.get("candidate", {}).get("engine") == "region"}
 
 
@@ -111,8 +122,11 @@ def run_script(script, script_args, plan, force=False):
         return _run_plain(script, script_args)
     from .batch import Batches, Sites, plan_ratios
 
-    ratios = plan_ratios(data)
-    if not picks and not force and not batch_pays(data, ratios, picks):
+    # Batch rewriting identifies lexical names in this script only. External
+    # origins must use the identity-checked single-call dispatch below.
+    local_data = dict(data,functions=[r for r in data.get("functions",[]) if len(_origin_key(r,script))==2])
+    ratios = plan_ratios(local_data)
+    if not picks and not force and not batch_pays(local_data, ratios, picks):
         return _run_plain(script, script_args)
 
     import ast
@@ -120,12 +134,13 @@ def run_script(script, script_args, plan, force=False):
     import tokenize
 
     section = data.get("plan", {}).get("aot")
-    built = {(item["function"], item["line"]): item for item in section["functions"]} if section else {}
+    built = {_origin_key(item,script): item for item in section["functions"]} if section else {}
     regions = _regional(data)
     region_section = data.get("plan", {}).get("aot_regions")
-    region_exports = {(item["function"], item["line"]): item["exports"]
+    region_exports = {_origin_key(item,script): item["exports"]
                       for item in region_section["functions"]} if region_section else {}
-    region_seeds = {(item["function"], item["line"]): item.get("seeds", {})
+    region_entries = {_origin_key(item,script): item for item in region_section["functions"]} if region_section else {}
+    region_seeds = {_origin_key(item,script): item.get("seeds", {})
                     for item in region_section["functions"]} if region_section else {}
     covered = {key for key in picks if (region_exports.get(key) if key in regions
                                        else built.get(key, {}).get("exports"))}
@@ -139,21 +154,33 @@ def run_script(script, script_args, plan, force=False):
     sites = Sites({name for name, _ in ratios})
     tree = sites.visit(tree)
     ratios = {key: value for key, value in ratios.items() if key[0] in {name for name, _ in sites.found}}
-    if ratios and not force and not batch_pays(data, ratios, picks):
+    if ratios and not force and not batch_pays(local_data, ratios, picks):
         ratios = {}
     if not picks and not ratios:
         # No accepted sites remain. Execute the original source so each rejected
         # site costs nothing and the script receives no unused runtime hooks.
         return _run_plain(script, script_args)
     batches = Batches(ratios)
-    marker = _Mark(picks | set(ratios))
+    library_picks = {key for key in picks if len(key) == 3}
+    local_picks = picks - library_picks
+    marker = _Mark(local_picks | set(ratios))
     tree = marker.visit(tree)
+    if library_picks:
+        class Calls(ast.NodeTransformer):
+            def visit_Call(self, node):
+                self.generic_visit(node)
+                # Expansion errors must keep the original callable's error path.
+                if any(k.arg is None for k in node.keywords) or any(isinstance(a,ast.Starred) for a in node.args):
+                    return node
+                node.func = ast.copy_location(ast.Call(func=ast.Name(id=DISPATCH,ctx=ast.Load()),args=[node.func],keywords=[]),node.func)
+                return node
+        tree = ast.fix_missing_locations(Calls().visit(tree))
     code = compile(tree, str(script), "exec")
     used = []
-    def use(fn):
-        key = fn.__name__, fn.__code__.co_firstlineno
+    def use(fn, key=None):
+        key = key or (fn.__name__, fn.__code__.co_firstlineno)
         state = {"lifted": None, "failed": False, "aot_loaded": False, "region": key in regions,
-                 "python_calls": 0}
+                 "python_calls": 0, "file": fn.__code__.co_filename}
         if key not in picks:
             # Only batch sites use this function compiled; single calls stay in Python
             # and pay nothing, so the function itself is kept, just registered.
@@ -161,6 +188,17 @@ def run_script(script, script_args, plan, force=False):
         entry = None if state["region"] else built.get(key)
 
         def prepare():
+            origin_entry = (region_entries if state["region"] else built).get(key)
+            if origin_entry and origin_entry.get("origin") and _origin_identity(fn) != origin_entry["origin"]:
+                if aot_only:
+                    state["failed"] = True
+                elif state["region"]:
+                    from .heap import lift_region
+                    state["lifted"] = lift_region(fn)
+                else:
+                    from .lift import lift
+                    state["lifted"] = lift(fn)
+                return
             # The ahead-of-time module first: it needs no Numba. If the function or
             # its constants changed since the build, compile it the usual way.
             if entry is not None:
@@ -220,8 +258,26 @@ def run_script(script, script_args, plan, force=False):
         used.append((fn.__qualname__, state))
         return fast
 
+    dispatched = {}
+    def dispatch(fn):
+        # Inspect exact builtin function/method objects only; arbitrary callable
+        # objects receive no extra attribute lookups and keep their Python path.
+        bound = type(fn) is types.MethodType
+        target = fn.__func__ if bound else fn
+        if type(target) is not types.FunctionType:
+            return fn
+        code = target.__code__
+        key = _origin_key(dict(file=code.co_filename,function=code.co_name,line=code.co_firstlineno))
+        if key not in library_picks:
+            return fn
+        fast = dispatched.get(target)
+        if fast is None:
+            fast = dispatched[target] = use(target,key)
+            marker.found.add(key)
+        return types.MethodType(fast,fn.__self__) if bound else fast
+
     module = types.ModuleType("__main__")
-    module.__dict__.update({"__file__": str(script), "__builtins__": builtins, USE: use, **batches.namespace()})
+    module.__dict__.update({"__file__": str(script), "__builtins__": builtins, USE: use, DISPATCH: dispatch, **batches.namespace()})
     saved = sys.modules.get("__main__"), sys.argv, sys.path[:]
     sys.modules["__main__"], sys.argv = module, [str(script), *script_args]
     sys.path.insert(0, str(script.parent))
@@ -239,14 +295,14 @@ def run_script(script, script_args, plan, force=False):
     for name, state in used:
         lifted = state["lifted"]
         aot_calls, jit_calls = _execution_counts(state)
-        report.append({"function": name, "compiled_calls": lifted.compiled_calls if lifted else 0,
+        report.append({"function": name, "file": state["file"], "compiled_calls": lifted.compiled_calls if lifted else 0,
                        "aot_calls": aot_calls, "jit_calls": jit_calls,
                        "fallback_calls": (lifted.fallback_calls if lifted else 0) + state["python_calls"],
                        "lifted": lifted is not None,
                        "ahead_of_time": _executed_ahead_of_time(state),
                        "aot_loaded": state["aot_loaded"], "region": state["region"]})
     missing = sorted(picks - marker.found)
-    return {"script": str(script), "functions": report, "not_found": [f"{name}:{line}" for name, line in missing],
+    return {"script": str(script), "functions": report, "not_found": [":".join(map(str,key)) for key in missing],
             "batches": batches.used, "batch_failures": {f"{name}:{line}": why for (name, line), why in batches.failed.items()},
             "exit_code": exit_code}
 

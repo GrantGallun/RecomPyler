@@ -133,10 +133,9 @@ def test_copy_optimization_does_not_run_nested_pickle_hooks(kind):
     copier = _Copies(original)
     assert _PICKLE_EFFECTS == []
     assert copier.blob is None
-    copied = copier(original)
+    with pytest.raises(ValueError, match="snapshot rule:.*hook"):
+        copier(original)
     assert _PICKLE_EFFECTS == []
-    assert copied[0].value["nested"][0].value == 3
-    assert copied[0] is not original[0]
 
 
 def test_plain_copy_optimization_preserves_cycles_and_aliases():

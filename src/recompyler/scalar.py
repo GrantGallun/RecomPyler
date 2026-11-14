@@ -66,7 +66,47 @@ class ScalarReplacer:
             self.p.order[:]=originals;self.p.calls=calls
             return {'rule':'R8','removed_sites':[], 'blocked':[{'site':'region','unknown':'F2/F5 '+str(exc)}], 'field_clones':[], 'classes_enabled':sorted(self.classes)}
 
+    def _identity_proof(self):
+        """No representable seed means origin transfer cannot create a Virtual.
+
+        Use the same local and fresh-call eligibility as the full pass. Any
+        possible seed retains that pass, including its conservative failures.
+        """
+        blocked=[]
+        for name,tree in self.originals.items():
+            for token,row in self.analysis.allocations.items():
+                if row['function']!=name or row['class'] not in self.classes or row['class'] not in ('a','b'):
+                    continue
+                try:
+                    self.virtual(self.analysis.functions[name].allocations[row['variable']],token,'_sr_'+row['variable'])
+                except CannotScalar as exc:
+                    blocked.append({'site':token,'unknown':'F2/F5 '+str(exc)})
+                else:
+                    return None
+            if 'c' not in self.classes:
+                continue
+            for node in ast.walk(tree):
+                if isinstance(node,ast.Assign) and len(node.targets)==1 and isinstance(node.targets[0],ast.Name) and isinstance(node.value,ast.Call) and isinstance(node.value.func,ast.Name):
+                    cls=self.fresh_class(node.value.func.id)
+                    if cls is not None:
+                        var=node.targets[0].id
+                        try:self.virtual(cls,'@call:'+name+':'+var,'_sr_call_'+var)
+                        except CannotScalar:pass
+                        else:return None
+        return blocked
+
     def _run(self):
+        blocked=self._identity_proof()
+        if blocked is not None:
+            # Empty local/parameter/fresh sets cannot seed a Virtual. Lower's
+            # pointer visitors are therefore identities and no clone is reachable.
+            self.p.facts.query('F5',('scalar-identity',tuple(sorted(self.classes)),tuple(self.originals)),
+                lambda:self.h._facts.Fact.proven({'virtual_seeds':0,'functions':tuple(self.originals)}))
+            all_infos={i.name:i for i in self.p.order}
+            self.p.calls={i:{all_infos[n] for n in self.calls(self.originals[i.name]) if n in all_infos} for i in self.p.order}
+            self.p.mark_recursive()
+            return {'rule':'R8','identity_noop':True,'fresh_sites':[], 'removed_sites':[], 'blocked':blocked,
+                    'field_clones':[],'fresh_return_clones':[],'classes_enabled':sorted(self.classes)}
         originals=list(self.p.order);selected={}
         for info in originals:
             candidates=[(token,r) for token,r in self.analysis.allocations.items() if r['function']==info.name and r['class'] in self.classes and r['class'] in ('a','b')]

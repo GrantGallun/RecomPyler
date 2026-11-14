@@ -105,11 +105,12 @@ class Sampler:
 
     def __init__(self, function, code, size, copy, seed):
         self.function, self.copy, self.size = function, copy, size
-        self.names = code.co_varnames[:code.co_argcount]
+        self.names = code.co_varnames[:code.co_argcount + code.co_kwonlyargcount]
         self.random = random.Random(seed)
         self.seen, self.next, self.weight = 0, 0, 1.0
         self.samples, self.rare, self.signatures = [], {}, {}
         self.failures, self.uncaptured, self.info = 0, 0, None
+        self.declines = {}
         # Set by the C backend: this sampler's index there, and how to stop it.
         self.index, self.stop = None, None
         # Captured samples are copies, so this is the only record of list reuse, which
@@ -183,6 +184,7 @@ class Sampler:
                 return [self.copy(given), given, slot, signature if new else None, []]
             return self.copy(given), given, slot, signature if new else None
         except Exception as exc:
+            self.declines[str(exc)] = self.declines.get(str(exc), 0) + 1
             # A value of a type that cannot be copied fails the same way every time,
             # usually after walking much of the arguments; size limits vary by call.
             if "too large" not in str(exc):
@@ -203,7 +205,8 @@ class Sampler:
         values = pending[4]
         try:
             values.append(self.copy(value))
-        except Exception:
+        except Exception as exc:
+            self.declines[str(exc)] = self.declines.get(str(exc), 0) + 1
             self.discard(pending)
             self._failed()
             return False
@@ -246,7 +249,8 @@ class Sampler:
             else:
                 result = self.copy(result)
             sample = inputs, result, self.copy(given)
-        except Exception:
+        except Exception as exc:
+            self.declines[str(exc)] = self.declines.get(str(exc), 0) + 1
             self._failed()
             return
         if slot is not None:
@@ -288,8 +292,8 @@ def _unsupported(code):
     for flag, reason in _UNSUPPORTED:
         if code.co_flags & flag:
             return reason
-    if code.co_kwonlyargcount:
-        return "takes keyword-only arguments"
+    if code.co_kwonlyargcount and code.co_flags & (_GENERATOR | 0x80):
+        return "takes keyword-only arguments in a generator or coroutine"
     return None
 
 
@@ -300,7 +304,9 @@ class CallMonitor:
     and methods, copied with ``copy`` (which raises for values it cannot copy).
     """
 
-    def __init__(self, paths, max_samples=0, copy=None, seed=0, bias=None, backend=None, yield_bias=None):
+    def __init__(self, paths, max_samples=0, copy=None, seed=0, bias=None, backend=None, yield_bias=None, all_origins=False):
+        self.all_origins = all_origins
+        self._own_folder = os.path.normcase(os.path.dirname(__file__)) + os.sep
         self.files, self.folders = set(), []
         for path in paths:
             path = os.path.normcase(os.path.abspath(path))
@@ -329,7 +335,12 @@ class CallMonitor:
         found = self._watched.get(filename)
         if found is None:
             path = os.path.normcase(os.path.abspath(filename)) if filename[:1] != "<" else filename
-            found = self._watched[filename] = path in self.files or path.startswith(tuple(self.folders))
+            found = path in self.files or path.startswith(tuple(self.folders))
+            if self.all_origins and not path.startswith(self._own_folder):
+                # Real source files only: frozen import machinery, exec strings and
+                # native boundaries keep the existing attribution path.
+                found = found or (not path.startswith('<') and path.endswith(('.py', '.pyw')) and os.path.isfile(path))
+            self._watched[filename] = found
         return found
 
     def _register(self, code, frame):
@@ -719,18 +730,20 @@ def calibrate(backend="python", calls=20000, rounds=5):
 
 
 def _function(code, frame):
-    """The function object running ``code``: a module-level function, or a method
-    found on the class of its first argument."""
+    """Find a plain function without probing arbitrary user metadata."""
     function = frame.f_globals.get(code.co_name)
-    if getattr(function, "__code__", None) is code:
+    if type(function) is FunctionType and function.__code__ is code:
         return function
+    for candidate in tuple(frame.f_globals.values()):
+        if type(candidate) is FunctionType and candidate.__code__ is code:
+            return candidate
     if code.co_argcount:
         try:
             first = frame.f_locals.get(code.co_varnames[0])
         except Exception:
             return None
-        for klass in type(first).__mro__:
-            candidate = vars(klass).get(code.co_name)
-            if getattr(candidate, "__code__", None) is code:
+        for klass in type.__getattribute__(type(first), "__mro__"):
+            candidate = type.__getattribute__(klass, "__dict__").get(code.co_name)
+            if type(candidate) is FunctionType and candidate.__code__ is code:
                 return candidate
     return None

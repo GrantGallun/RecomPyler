@@ -299,7 +299,7 @@ class ProofTests(NumericTestCase):
         original_getsource = inspect.getsource
         def changed_source(fn):
             source = original_getsource(fn)
-            return source.replace("x * 1", "x * 9") if fn is proved_source else source
+            return source.replace("x * 1", "x * 9") if fn is proved_source or fn is proved_source.__code__ else source
         with patch.object(heap.inspect, "getsource", side_effect=changed_source):
             with self.assertRaises(self.api.UnsupportedNumericRegion):
                 source_program(region)
@@ -446,7 +446,7 @@ class NativeTests(NumericTestCase):
         original_getsource = inspect.getsource
         def changed_source(fn):
             source = original_getsource(fn)
-            return source.replace("x * 1", "x * 9") if fn is proved_source else source
+            return source.replace("x * 1", "x * 9") if fn is proved_source or fn is proved_source.__code__ else source
         with patch.object(heap.inspect, "getsource", side_effect=changed_source):
             self.assertEqual(checked(2**60), 2**60)
             self.assertEqual(checked.fallback_calls, 1)

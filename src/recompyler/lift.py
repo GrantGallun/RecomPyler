@@ -144,52 +144,7 @@ class _Fallback(Exception):
     """Raised by compiled code in place of the function's own exception."""
 
 
-def same(a, b):
-    """Exact equality: same types all the way down and bit-identical floats. Object
-    graphs may hold cycles; one too deep to compare counts as different."""
-    try:
-        return _same(a, b, set())
-    except RecursionError:
-        return False
-
-
-def _same(a, b, seen):
-    if type(a) is not type(b):
-        return False
-    if type(a) is float:
-        return struct.pack("d", a) == struct.pack("d", b)
-    if type(a) in (list, array.array, dict) or type(a).__module__ != "builtins":
-        # A pair already being compared further up: cycles compare equal there.
-        key = id(a), id(b)
-        if key in seen:
-            return True
-        seen.add(key)
-    if type(a) in (tuple, list):
-        return len(a) == len(b) and all(_same(x, y, seen) for x, y in zip(a, b))
-    if type(a) is dict:
-        # Equal in order too: iteration shows it.
-        return len(a) == len(b) and all(_same(k, m, seen) and _same(v, w, seen)
-                                        for (k, v), (m, w) in zip(a.items(), b.items()))
-    if type(a) is set:
-        return a == b and all(_same(x, y, seen) for x, y in zip(a, b))
-    if type(a) is array.array:
-        return a.typecode == b.typecode and a.tobytes() == b.tobytes()
-    if type(a).__module__ == "numpy" and hasattr(a, "dtype"):
-        # A numpy array or scalar: the same dtype, shape and bytes.
-        return a.dtype == b.dtype and a.shape == b.shape and a.tobytes() == b.tobytes()
-    if isinstance(a, random.Random):
-        # A generator is its state, which no attribute shows.
-        if a.getstate() != b.getstate():
-            return False
-    if type(a).__module__ != "builtins":
-        fields_a, fields_b = _object_fields(a), _object_fields(b)
-        if fields_a is None or fields_b is None:
-            # Objects whose attributes the lifter cannot list (a base class's
-            # __init__ sets some): compare what they hold.
-            fields_a, fields_b = getattr(a, "__dict__", None), getattr(b, "__dict__", None)
-        if fields_a is not None and fields_b is not None:
-            return fields_a.keys() == fields_b.keys() and all(_same(fields_a[k], fields_b[k], seen) for k in fields_a)
-    return a == b
+from ._comparison import ComparisonUnsupported, same
 
 
 def _constant_ok(value):
@@ -222,6 +177,26 @@ class _NeedClass(Exception):
         self.cls = cls
 
 
+def _has_finalizer(cls):
+    # Builtin descriptors bypass hostile metaclass attribute access.
+    mro = type.__dict__["__mro__"].__get__(cls)
+    dictionaries = type.__dict__["__dict__"]
+    return any("__del__" in dictionaries.__get__(base) for base in mro)
+
+
+def _plain_allocation(cls):
+    mro = type.__dict__["__mro__"].__get__(cls)
+    dictionaries = type.__dict__["__dict__"]
+    for base in mro:
+        namespace = dictionaries.__get__(base)
+        if "__new__" in namespace:
+            allocator = namespace["__new__"]
+            if type(allocator) is staticmethod:
+                allocator = allocator.__func__
+            return allocator is object.__new__
+    return False
+
+
 def _record_problem(cls):
     """Why instances of ``cls`` cannot travel as records, or None."""
     # Only classes written in Python (heap types); C types such as re.Pattern may not
@@ -229,6 +204,10 @@ def _record_problem(cls):
     if (not isinstance(cls, type) or type(cls) is not type or cls.__module__ == "builtins"
             or not cls.__flags__ & (1 << 9)):
         return f"'{getattr(cls, '__name__', cls)}' is not a plain class"
+    if _has_finalizer(cls):
+        return f"'{cls.__name__}' has a finalizer"
+    if not _plain_allocation(cls):
+        return f"'{cls.__name__}' customises allocation"
     for klass in cls.__mro__[:-1]:
         if klass.__module__ == "builtins":
             return f"'{cls.__name__}' subclasses a built-in type"
@@ -240,10 +219,20 @@ def _record_problem(cls):
     return None
 
 
+def _python_constructor(cls):
+    """Only Python initializers have a source body and Python call metadata."""
+    init = getattr(cls, "__init__")
+    if type(init) is not FunctionType:
+        raise Unsupported(f"'{cls.__name__}.__init__': native constructor has no Python body")
+    return init
+
+
 def _init_fields(init):
     """Attributes ``__init__`` assigns on its first parameter, or None without source."""
+    if type(init) is not FunctionType:
+        return None
     try:
-        node = ast.parse(textwrap.dedent(inspect.getsource(init))).body[0]
+        node = ast.parse(textwrap.dedent(inspect.getsource(init.__code__))).body[0]
     except (OSError, TypeError, SyntaxError):
         return None
     if not isinstance(node, ast.FunctionDef) or not node.args.args:
@@ -1368,9 +1357,8 @@ class _Rewriter:
             if call.keywords or any(isinstance(arg, ast.Starred) for arg in call.args):
                 raise Unsupported(f"keyword or starred argument at line {node.lineno}")
             args = [self.visit(arg) for arg in call.args]
-            init = getattr(info.cls, "__init__")
-            if init is not object.__init__:
-                args += self.defaults(init, len(args) + 1, call)
+            init = _python_constructor(info.cls)
+            args += self.defaults(init, len(args) + 1, call)
             values = _call(self.unit.constructor(info.cls, fields_only=True), *args)
             return ast.Expr(value=_call(self.unit.named("fill", self.fill_key(info)),
                                         self.visit(node.targets[0].value), self.visit(node.targets[0].slice), values))
@@ -1708,9 +1696,8 @@ class _Rewriter:
                     return _call("_rc_" + known, *args)
                 if isinstance(value, type) and _record_problem(value) is None:
                     self.unit.guard(self.namespace, name)
-                    init = getattr(value, "__init__")
-                    if init is not object.__init__:
-                        args += self.defaults(init, len(args) + 1, node)
+                    init = _python_constructor(value)
+                    args += self.defaults(init, len(args) + 1, node)
                     return _call(self.unit.constructor(value), *args)
                 if isinstance(self.namespace[name], FunctionType):
                     # ``recompyler run`` swaps in wrappers; compile what they wrap.
@@ -1847,7 +1834,7 @@ class _Unit:
             raise Unsupported(f"'{fn.__name__}' has a closure, keyword-only arguments, *args or is a generator")
         self.guards.append(({"": fn}, "", fn, code))
         try:
-            tree = ast.parse(textwrap.dedent(inspect.getsource(fn)))
+            tree = ast.parse(textwrap.dedent(inspect.getsource(fn.__code__)))
         except (OSError, TypeError, SyntaxError) as exc:
             raise Unsupported(f"no source for '{fn.__name__}'") from exc
         node = tree.body[0]
@@ -1866,13 +1853,8 @@ class _Unit:
         if key in self.functions:
             return self.functions[key]
         info = self.records.register(cls)
-        init = getattr(cls, "__init__")
-        if init is object.__init__:
-            node = ast.FunctionDef(name="__init__", args=ast.arguments(
-                posonlyargs=[], args=[ast.arg(arg="self")], kwonlyargs=[], kw_defaults=[], defaults=[]),
-                body=[], decorator_list=[], lineno=1, col_offset=0)
-        else:
-            node = self.source(init)
+        init = _python_constructor(cls)
+        node = self.source(init)
         if node.args.posonlyargs or not node.args.args:
             raise Unsupported(f"'{cls.__name__}.__init__' has an unusual signature")
         me, params = node.args.args[0].arg, [arg.arg for arg in node.args.args[1:]]
@@ -1978,6 +1960,8 @@ class _Unit:
                 [(namespace, name, lookup, BUILTINS[name])
                  for (_, _, name), (namespace, lookup) in self.builtin_guards.items()],
                 [(name, MATH[name]) for name in self.math_guards])
+        if self.records.infos and any(_has_finalizer(info.cls) or not _plain_allocation(info.cls) for info in self.records.infos.values()):
+            return False
         plain, builtin, maths = checks
         for namespace, name, value, code in plain:
             current = namespace.get(name)
@@ -1995,8 +1979,13 @@ class _Unit:
     def _guards_hold_fully(self):
         for namespace, name, value, code in self.guards:
             current = namespace.get(name)
-            if current is not value and not (type(value) is not tuple and same(current, value)):
-                return False
+            if current is not value:
+                try:
+                    equivalent = type(value) is not tuple and same(current, value)
+                except ComparisonUnsupported:
+                    return False
+                if not equivalent:
+                    return False
             if code is not None and current.__code__ is not code:
                 return False
         return (all(namespace.get(name, lookup.get(name)) is BUILTINS[name]

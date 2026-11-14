@@ -23,6 +23,12 @@ class EscapeAnalysis:
     def __init__(self, functions):
         self.functions={f.name:f for f in functions}
         self.trees={n:ast.parse(f.source).body[0] for n,f in self.functions.items()}
+        # Trees are immutable throughout this analysis. Keep structural work
+        # local to the instance; summary-dependent origin transfer stays live.
+        self._nodes={n:tuple(ast.walk(tree)) for n,tree in self.trees.items()}
+        self._parents={n:{child:parent for parent in nodes for child in ast.iter_child_nodes(parent)}
+                       for n,nodes in self._nodes.items()}
+        self._unparsed={}
         self.summaries={n:self.empty(n) for n in self.functions}
         self.events={}
         self.origins={}
@@ -56,13 +62,19 @@ class EscapeAnalysis:
     def callee(call):
         return call.func.id if isinstance(call.func,ast.Name) else None
 
+    def _text(self,node):
+        text=self._unparsed.get(node)
+        if text is None:
+            text=self._unparsed[node]=ast.unparse(node)
+        return text
+
     def scan(self,name):
         f,tree=self.functions[name],self.trees[name]
         params=[a.arg for a in tree.args.args]
         env={p:{'@'+str(i)} for i,p in enumerate(params) if p in f.object_params}
         for variable in f.allocations:env[variable]={name+':'+variable}
         events=set();aliases=set();fresh=set();unknown=False
-        parents={c:p for p in ast.walk(tree) for c in ast.iter_child_nodes(p)}
+        nodes,parents=self._nodes[name],self._parents[name]
 
         def origin(node):
             if isinstance(node,ast.Name):return env.get(node.id,set())
@@ -70,7 +82,7 @@ class EscapeAnalysis:
             if isinstance(node,ast.IfExp):return origin(node.body)|origin(node.orelse)
             if isinstance(node,ast.BinOp):return origin(node.left)|origin(node.right)
             if isinstance(node,ast.UnaryOp):return origin(node.operand)
-            if isinstance(node,ast.Call) and isinstance(node.func,ast.Attribute) and ast.unparse(node.func) in ('np.uint64','np.int64'):return origin(node.args[0])
+            if isinstance(node,ast.Call) and isinstance(node.func,ast.Attribute) and self._text(node.func) in ('np.uint64','np.int64'):return origin(node.args[0])
             if isinstance(node,(ast.Tuple,ast.List,ast.Set)):return set().union(*(origin(x) for x in node.elts)) if node.elts else set()
             if isinstance(node,ast.Call) and self.callee(node) in self.functions:
                 callee=self.callee(node);s=self.summaries[callee]
@@ -87,9 +99,9 @@ class EscapeAnalysis:
         # Local names represent joins over all reaching definitions. These
         # unions are deliberately path insensitive; a mixed identity never gets
         # silently selected from the last syntactic assignment.
-        for _ in range(len(list(ast.walk(tree)))+1):
+        for _ in range(len(nodes)+1):
             changed=False
-            for x in ast.walk(tree):
+            for x in nodes:
                 if isinstance(x,ast.Assign):
                     values=origin(x.value)
                     for target in x.targets:
@@ -106,7 +118,7 @@ class EscapeAnalysis:
             return False
 
         allocation_nodes={}
-        for x in ast.walk(tree):
+        for x in nodes:
             if isinstance(x,ast.Assign) and len(x.targets)==1 and isinstance(x.targets[0],ast.Name) and x.targets[0].id in f.allocations:
                 allocation_nodes[name+':'+x.targets[0].id]=x
         def controls(node):
@@ -122,28 +134,28 @@ class EscapeAnalysis:
                 if token!='?':events.add((token,kind,force_conditional or is_conditional,detail))
 
         def address(node):
-            while isinstance(node,ast.Call) and isinstance(node.func,ast.Attribute) and ast.unparse(node.func) in ('np.uint64','np.int64') and len(node.args)==1:node=node.args[0]
+            while isinstance(node,ast.Call) and isinstance(node.func,ast.Attribute) and self._text(node.func) in ('np.uint64','np.int64') and len(node.args)==1:node=node.args[0]
             offset=0
             while isinstance(node,ast.BinOp) and isinstance(node.op,ast.Add) and isinstance(node.right,ast.Constant) and type(node.right.value) is int:
                 offset+=node.right.value;node=node.left
-                while isinstance(node,ast.Call) and isinstance(node.func,ast.Attribute) and ast.unparse(node.func) in ('np.uint64','np.int64') and len(node.args)==1:node=node.args[0]
+                while isinstance(node,ast.Call) and isinstance(node.func,ast.Attribute) and self._text(node.func) in ('np.uint64','np.int64') and len(node.args)==1:node=node.args[0]
             return origin(node),offset
 
-        for x in ast.walk(tree):
+        for x in nodes:
             if isinstance(x,ast.Assign):
                 for target in x.targets:
                     if isinstance(target,ast.Subscript):
                         base,offset=address(target.slice)
-                        emit(base,'mutated',x,ast.unparse(target.value)+':'+str(offset))
+                        emit(base,'mutated',x,self._text(target.value)+':'+str(offset))
                         emit(origin(x.value),'captured',x,'store')
                     elif isinstance(target,ast.Attribute):emit(origin(x.value),'captured',x,'attribute store')
                     elif not isinstance(target,ast.Name):emit(origin(x.value),'captured',x,'unsupported binding')
             elif isinstance(x,ast.AugAssign) and isinstance(x.target,ast.Subscript):
-                base,offset=address(x.target.slice);emit(base,'mutated',x,ast.unparse(x.target.value)+':'+str(offset))
+                base,offset=address(x.target.slice);emit(base,'mutated',x,self._text(x.target.value)+':'+str(offset))
             elif isinstance(x,ast.Call):
                 callee=self.callee(x)
                 # Physical-index casts observe an address, not Python identity.
-                if isinstance(x.func,ast.Attribute) and ast.unparse(x.func) in ('np.uint64','np.int64'):continue
+                if isinstance(x.func,ast.Attribute) and self._text(x.func) in ('np.uint64','np.int64'):continue
                 if callee in self.functions:
                     summary=self.summaries[callee]
                     for i,arg in enumerate(x.args):
@@ -154,7 +166,7 @@ class EscapeAnalysis:
                         if effect['identity_observed']:emit(sources,'identity',x,'callee '+callee)
                         for field in effect['mutated']:emit(sources,'mutated',x,field)
                 elif callee!='alloc':
-                    for arg in x.args:emit(origin(arg),'captured',x,'unknown callee '+ast.unparse(x.func))
+                    for arg in x.args:emit(origin(arg),'captured',x,'unknown callee '+self._text(x.func))
             elif isinstance(x,ast.Compare):
                 # Compiler-inserted nullable/sentinel tests do not compare two
                 # object identities. All other direct object comparisons do.

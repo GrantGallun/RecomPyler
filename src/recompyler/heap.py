@@ -438,7 +438,8 @@ class _Function:
         if code.co_flags & 0x08:
             raise Unsupported(f"'{fn.__qualname__}' takes **kwargs")
         try:
-            tree = ast.parse(textwrap.dedent(inspect.getsource(fn)))
+            # The code object names the actual body without following __wrapped__.
+            tree = ast.parse(textwrap.dedent(inspect.getsource(code)))
         except (OSError, TypeError, SyntaxError) as exc:
             raise Unsupported(f"no source for '{fn.__qualname__}'") from exc
         node = tree.body[0]
@@ -650,6 +651,7 @@ class _Program:
         problem = _object_problem(cls)
         if problem:
             raise Unsupported(problem)
+        self.guard("lifetime", cls)
         init = getattr(cls, "__init__")
         if init is object.__init__:
             names = []
@@ -939,7 +941,9 @@ class _Program:
                        + "\n\n".join(bodies) + "\n")
         if self.numeric_policy is not None:
             self.source = self.numeric_policy.source + self.source
-        self.digest = _source_digest(self.source + ("\n# inference seed: " + self.seed_identity
+        from ._origin import cache_identity as origin_identity
+        origins = [origin_identity(info.fn) for info in self.order]
+        self.digest = _source_digest(self.source + "\n# origins: " + repr(origins) + ("\n# inference seed: " + self.seed_identity
                                                     if hasattr(self, "seed_identity") else ""))
         built = (ahead_of_time or {}).get(self.digest)
         if built is not None:
@@ -1154,6 +1158,10 @@ class _Program:
             kind = guard[0]
             if kind == "code":
                 if guard[1].__code__ is not guard[2]:
+                    return False
+            elif kind == "lifetime":
+                from .lift import _has_finalizer, _plain_allocation
+                if _has_finalizer(guard[1]) or not _plain_allocation(guard[1]):
                     return False
             elif kind == "attr":
                 if getattr(guard[1], guard[2], None) is not guard[3]:
@@ -1434,18 +1442,22 @@ def _inline_generator(consumer, callee, args, receiver, site):
     fn, params = callee.fn, callee.params
     if fn.__closure__:
         raise Unsupported(f"inlining generator '{fn.__qualname__}' with a closure")
-    try:
-        bound = inspect.signature(fn).bind(*args)
-    except TypeError as exc:
-        raise Unsupported(f"a call of '{fn.__qualname__}' with invalid arguments") from exc
-    bound.apply_defaults()
-    values = []
-    for name in params:
-        value = bound.arguments[name]
-        if isinstance(value, tuple):
-            value = ast.Tuple(elts=[part if isinstance(part, ast.AST) else ast.Constant(part)
-                                   for part in value], ctx=ast.Load())
-        values.append(value if isinstance(value, ast.AST) else ast.Constant(value))
+    bound = _bind_entry(fn, tuple(args), {})
+    if bound is None:
+        raise Unsupported("a generator call has invalid arguments or default metadata")
+    argument_ids = {id(argument) for argument in args}
+    def expression(value):
+        # Only parsed argument expressions are AST nodes. Defaults may contain
+        # arbitrary application values; never inspect them with isinstance.
+        if id(value) in argument_ids:
+            return value
+        kind = type(value)
+        if kind is tuple:
+            return ast.Tuple(elts=[expression(part) for part in value], ctx=ast.Load())
+        if any(kind is cls for cls in (bool, int, float, complex, str, bytes, type(None))):
+            return ast.Constant(value)
+        raise Unsupported("a generator default is not an inert literal")
+    values = [expression(value) for value in bound]
     statements = [ast.Assign(targets=[ast.Name(id=prefix + name, ctx=ast.Store())], value=value)
                   for name, value in zip(params, values)]
     if receiver:
@@ -1537,7 +1549,7 @@ def _init_assigned(cls, init):
     if names is None:
         raise Unsupported(f"no source for '{cls.__name__}.__init__'")
     names = set(names)
-    node = ast.parse(textwrap.dedent(inspect.getsource(init))).body[0]
+    node = ast.parse(textwrap.dedent(inspect.getsource(init.__code__))).body[0]
     me = node.args.args[0].arg
     assigned, escaped = set(), False
     for statement in node.body:
@@ -3560,7 +3572,10 @@ class _ContainerGen:
             if name not in named or named.index(name) < code.co_posonlyargcount or name in bound:
                 self.unsupported(f"a call of '{fn.__qualname__}' with a keyword it does not take", node)
             bound[name] = value
-        defaults, kwdefaults = fn.__defaults__ or (), fn.__kwdefaults__ or {}
+        metadata = _binding_metadata(fn)
+        if metadata is None:
+            self.unsupported("a call with unsupported default metadata", node)
+        defaults, kwdefaults = metadata
         out = []
         for index, name in enumerate(named):
             if name in bound:
@@ -5767,12 +5782,16 @@ class _Gen(_ContainerGen):
         statements = cache.get(fn)
         if statements is None:
             callee = self.program.function(fn, owner)
-            if fn.__defaults__:
+            metadata = _binding_metadata(fn)
+            if metadata is None:
+                self.unsupported("a generator call with unsupported default metadata", node)
+            defaults, kwdefaults = metadata
+            if defaults:
                 self.program.guard("attr", fn, "__defaults__", fn.__defaults__)
-            if fn.__kwdefaults__:
-                self.program.guard("attr", fn, "__kwdefaults__", fn.__kwdefaults__)
-                for name, value in fn.__kwdefaults__.items():
-                    self.program.guard("item", fn.__kwdefaults__, name, value)
+            if kwdefaults:
+                self.program.guard("attr", fn, "__kwdefaults__", kwdefaults)
+                for name, value in kwdefaults.items():
+                    self.program.guard("item", kwdefaults, name, value)
             statements = cache[fn] = _inline_generator(self.info, callee, args, receiver, node)
         for name in getattr(statements[0], "_rc_reset_flags", ()):
             self.emit(f"u_{name} = False")
@@ -6957,13 +6976,19 @@ class Region:
 
         code = self.original.__code__
         if not _bound_entry:
+            if kwargs is not None and type(kwargs) is not dict:
+                return False, None
             if kwargs or code.co_kwonlyargcount or code.co_flags & _VARARGS:
                 args = _bind_entry(self.original, args, kwargs or {})
                 if args is None:
                     return False, None
             else:
                 entry_params = code.co_argcount
-                defaults = self.original.__defaults__ or ()
+                defaults = self.original.__defaults__
+                if defaults is None:
+                    defaults = ()
+                if type(defaults) is not tuple:
+                    return False, None
                 if not 0 <= entry_params - len(args) <= len(defaults):
                     return False, None
                 if len(args) < entry_params:
@@ -7122,20 +7147,74 @@ class Region:
         return await self.original(*args, **kwargs)
 
 
-def _bind_entry(fn, args, kwargs):
-    """The arguments of a call of ``fn`` in its compiled parameter order, defaults
-    filled in and extra positional ones as one tuple; None where Python raises."""
-    try:
-        bound = inspect.signature(fn).bind(*args, **kwargs)
-    except TypeError:
+def _binding_metadata(fn):
+    """Exact parameter metadata shared by entry and compiled-callee binding."""
+    if type(fn) is not FunctionType:
         return None
-    bound.apply_defaults()
-    values = bound.arguments
+    defaults, kwdefaults = fn.__defaults__, fn.__kwdefaults__
+    if defaults is None:
+        defaults = ()
+    if kwdefaults is None:
+        kwdefaults = {}
+    if type(defaults) is not tuple or type(kwdefaults) is not dict:
+        return None
     code = fn.__code__
-    out = [values[name] for name in code.co_varnames[:code.co_argcount + code.co_kwonlyargcount]]
-    if code.co_flags & _VARARGS:
-        out.append(tuple(values[code.co_varnames[len(out)]]))
+    names = code.co_varnames[:code.co_argcount + code.co_kwonlyargcount]
+    if not all(type(name) is str for name in names) or not all(type(name) is str for name in kwdefaults):
+        return None
+    return defaults, kwdefaults
+
+
+def _bind_entry(fn, args, kwargs):
+    """Bind exact Python parameter metadata without signature/annotation hooks.
+
+    Unsupported metadata returns None so the original call owns its behavior.
+    Compiled order is positional, keyword-only, then the existing *args tuple.
+    """
+    if type(fn) is not FunctionType or type(args) is not tuple or type(kwargs) is not dict:
+        return None
+    code = fn.__code__
+    if code.co_flags & 0x08:
+        return None
+    metadata = _binding_metadata(fn)
+    if metadata is None:
+        return None
+    defaults, kwdefaults = metadata
+    count, kwcount = code.co_argcount, code.co_kwonlyargcount
+    names = code.co_varnames[:count + kwcount]
+    if not all(type(name) is str for name in names):
+        return None
+    if not all(type(name) is str for name in kwargs) or not all(type(name) is str for name in kwdefaults):
+        return None
+    star = bool(code.co_flags & _VARARGS)
+    if len(args) > count and not star:
+        return None
+    indices = {name: index for index, name in enumerate(names)}
+    provided = min(len(args), count)
+    for name in kwargs:
+        index = indices.get(name)
+        if index is None or index < code.co_posonlyargcount or index < provided:
+            return None
+    out = list(args[:count])
+    for index in range(provided, count):
+        name = names[index]
+        if name in kwargs:
+            out.append(kwargs[name])
+        elif index >= count - len(defaults):
+            out.append(defaults[index - count + len(defaults)])
+        else:
+            return None
+    for name in names[count:]:
+        if name in kwargs:
+            out.append(kwargs[name])
+        elif name in kwdefaults:
+            out.append(kwdefaults[name])
+        else:
+            return None
+    if star:
+        out.append(args[count:])
     return tuple(out)
+
 
 async def _replay(values):
     for value in values:
@@ -7251,7 +7330,8 @@ def build_regions(entries, folder):
                 kept = set(legacy.values())
                 exports = [row for row in exports if row[0] not in function_exports or row[0] in kept]
                 digests, seeds = legacy, {}
-            planned.append({"function": name, "line": line, "qualname": fn.__qualname__,
+            planned.append({"function": name, "line": line, "qualname": fn.__qualname__, "file": fn.__code__.co_filename,
+                        "origin": __import__("recompyler._origin", fromlist=["identity"]).identity(fn),
                             "exports": digests, "seeds": seeds,
                             "seed_policy": "guarded" if complete_strict_coverage else "legacy-only",
                             "seed_policy_reason": None if complete_strict_coverage else

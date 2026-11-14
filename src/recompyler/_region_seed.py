@@ -27,7 +27,7 @@ def identity(seed):
 
 
 def _literal(value):
-    if value is None or type(value) in (bool, int, float, str, bytes):
+    if value is None or any(type(value) is cls for cls in (bool, int, float, str, bytes)):
         return (type(value).__name__, repr(value))
     if type(value) is tuple:
         return ("tuple", tuple(_literal(item) for item in value))
@@ -65,7 +65,7 @@ class Bindings:
         for index, part in enumerate(path):
             value = space.get(part)
             if index + 1 < len(path):
-                if type(value) not in (type, ModuleType):
+                if type(value) is not type and type(value) is not ModuleType:
                     raise Unsupported("AOT binding is no longer a plain class/module")
                 space = vars(value)
         # Arbitrary replacement objects must not get an attribute lookup merely
@@ -80,15 +80,35 @@ class Bindings:
     def ref(self, value):
         if value is self.entry:
             return ["$entry"]
-        qualname = getattr(value, "__qualname__", "")
+        if type(value) is ModuleType:
+            # A module-backed global namespace needs only its direct binding.
+            # Missing metadata must not dispatch ModuleType.__getattr__.
+            paths = [[name] for name, item in self.entry.__globals__.items()
+                     if type(name) is str and item is value]
+            for path in sorted(paths):
+                if self.resolve(path) is value:
+                    return path
+            raise Unsupported("an AOT module binding is not reachable from entry globals")
+        if type(value) is not FunctionType and type(value) is not type:
+            raise Unsupported("an AOT seed requires a plain function, class or module binding")
+        qualname = value.__qualname__
+        module = value.__module__
+        if type(qualname) is not str:
+            raise Unsupported("an AOT seed requires a plain qualified name")
+        if type(module) is not str:
+            module = None
         if "<locals>" in qualname:
             raise Unsupported("an AOT seed cannot bind a local definition")
-        paths = [[name] for name, item in self.entry.__globals__.items() if item is value]
+        paths = [[name] for name, item in self.entry.__globals__.items()
+                 if type(name) is str and item is value]
         if qualname:
             parts = qualname.split(".")
             paths.append(parts)
-            paths.extend([name] + parts for name, item in self.entry.__globals__.items()
-                         if type(item) is ModuleType and item.__name__ == getattr(value, "__module__", None))
+            if module is not None:
+                paths.extend([name] + parts for name, item in self.entry.__globals__.items()
+                             if type(name) is str and type(item) is ModuleType
+                             and type(vars(item).get("__name__")) is str
+                             and vars(item)["__name__"] == module)
         for path in sorted(paths, key=lambda path: (len(path), path)):
             try:
                 if self.resolve(path) is value:
@@ -245,6 +265,7 @@ def _check_dependencies(program, refs, dependencies):
         expected = object.__init__ if init_ref is None else refs.resolve(init_ref)
         if init is not expected or (init is not object.__init__ and type(init) is not FunctionType):
             raise Unsupported("an AOT constructor binding changed")
+        program.guard("lifetime", cls)
         program.guard("attr", cls, "__mro__", cls.__mro__)
         program.guard("attr", cls, "__init__", init)
     for path, fingerprint, class_cell in dependencies["functions"]:
@@ -254,8 +275,11 @@ def _check_dependencies(program, refs, dependencies):
         program.guard("code", fn, fn.__code__)
         program.guard("attr", fn, "__defaults__", fn.__defaults__)
         program.guard("attr", fn, "__kwdefaults__", fn.__kwdefaults__)
-        if fn.__kwdefaults__ is not None:
-            program.guard("kwdefaults", fn, fn.__kwdefaults__, tuple(fn.__kwdefaults__.items()))
+        kwdefaults = fn.__kwdefaults__
+        if kwdefaults is not None:
+            if type(kwdefaults) is not dict or any(type(name) is not str for name in kwdefaults):
+                raise Unsupported("an AOT seed requires a plain keyword-default dictionary")
+            program.guard("kwdefaults", fn, kwdefaults, tuple(kwdefaults.items()))
         if class_cell is not None:
             cls = refs.resolve(class_cell)
             if type(cls) is not type or fn.__code__.co_freevars != ("__class__",) or (

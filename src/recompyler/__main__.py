@@ -80,7 +80,8 @@ def main(argv=None):
     profile.add_argument("--json", type=Path, help="also save the report as JSON")
     profile.add_argument("--format", choices=("text", "compact"), default="text",
                          help="emit a human-readable report or versioned compact JSON")
-    profile.add_argument("--limit", type=positive, default=10, help="number of hotspots to show")
+    profile.add_argument("--limit", type=positive, default=128,
+                         help="compiler-attempt ceiling (default: 128); hotspot count with --no-compile")
     profile.add_argument("--samples", type=positive, default=64, help="maximum captured calls per helper")
     profile.add_argument("--no-compile", action="store_true", help="only profile the script")
     profile.add_argument("--include", type=Path, action="append", default=[], metavar="PATH",
