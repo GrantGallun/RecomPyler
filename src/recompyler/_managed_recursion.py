@@ -99,4 +99,5 @@ def recursive_descent(node, parameters, recursive, descendant_iterator=lambda ta
                     if isinstance(child,ast.expr):expression(child,env)
         return env
     block(node.body,initial)
+    if has_recursion and '__class__' in fields:return None
     return (fields,has_recursion) if valid and (root_calls or not has_recursion or len(parameters)==1) else None
