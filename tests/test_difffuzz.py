@@ -229,3 +229,16 @@ def test_explicit_ast_fixture_arguments(tmp_path):
     descriptor=discover(root,(),[path])[0]
     assert descriptor['args']=="(ast.Name(id='value'),)"
     assert 'import ast' in descriptor['source']
+
+def test_anchor_addresses_keep_their_original_objects_alive():
+    import gc
+    import weakref
+    from difffuzz.core import anchors
+    class Box: pass
+    box = Box()
+    reference = weakref.ref(box)
+    external = anchors({'args': (box,)}, lambda: None)
+    del box
+    gc.collect()
+    assert reference() is not None
+    assert id(reference()) in external
