@@ -252,11 +252,12 @@ construction keeps the original code and closure cells and never creates or
 starts a generator. Native producer/resume lowering remains explicitly declined.
 
 The common emitter handles ordinary `GET_ITER`, `FOR_ITER` and `POP_ITER`
-through `PyObject_GetIter` and `PyIter_NextItem`. These consume the original
+through `PyObject_GetIter` and the canonical `iter_next` adapter. These consume the original
 CPython iterator or generator object, preserve the exhausted edge and original
 stack/PC, and retain canonical backedge pending checks. Fused local store/load
 captures the loaded reference before releasing the overwritten local, as CPython
 does; a finalizer can change that local after the captured value is already safe.
+
 ## Globals and calls
 
 `global.load` uses `_PyEval_LoadGlobalStackRef` on the original frame globals,
@@ -325,3 +326,24 @@ Callback-capable generic operations check for newly enabled tracing, profiling
 or monitoring before the next opcode. Iterator exhaustion also performs the
 interpreter's StopIteration notification before clearing the exception; observer
 continuations publish the actual exhausted/next successor stack separately.
+
+## Protected normal paths
+
+The existing-frame emitter lowers the normal CFG of protected functions and
+retains the complete original graph and exception table. An error returns NULL
+with the original failing PC and live operand stack; CPython Tier 1 enters the
+original exception handler on that same frame. Handler-only blocks remain
+interpreted, including exception context, cleanup and reraising. This is native
+normal-path preparation with interpreted handler continuations, not a native
+handler or whole-function speed claim. The synthetic vectorcall diagnostic lane
+continues to decline protected scopes. Branch classification ignores exception
+metadata, preserving protected iterator exhaustion and next edges.
+
+Generic BUILD_SLICE keeps the original start/stop/step objects and closes its
+input words top to bottom after PySlice_New. BINARY_SLICE/STORE_SLICE use small
+canonical provider adapters over the original source stack: bounds are consumed,
+SP shrinks during the item protocol, then the slice and container/value retire
+at their interpreter sites. python314.dll does not export the internal consuming
+slice constructor; PySlice_New uses that same allocator, and the adapter retires
+its original bounds in the constructor's start/stop order. No user index
+conversion, private slice representation, or whole-function replay is added.

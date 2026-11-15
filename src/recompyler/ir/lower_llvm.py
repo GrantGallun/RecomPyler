@@ -19,7 +19,7 @@ SUPPORTED={'resume','nop','frame.borrow','frame.load','frame.load_check','frame.
            'frame.load_load','frame.store','frame.store_load','frame.store_store','load_attr','store_attr','store_subscr','contains','binary','branch','jump','return',
            'constant','small_int','null','is','pop','pop_iter','get_iter','for_iter','build_map','build_set','build_list',
            'cell.new','cell.copy_free','cell.get','cell.set','cell.delete',
-           'build_tuple','make_function','set_function_attribute',
+           'build_slice','binary_slice','store_slice','build_tuple','make_function','set_function_attribute',
            'global.load','global.store','global.delete','dict_update','dict_merge','call_ex','call','call_kw','unpack','unpack_ex','load_super_attr','format_simple','format_spec','convert','build_string','common_constant','copy','swap','to_bool','compare','import_name','import_from'}
 BINARY={0:'PyNumber_Add',1:'PyNumber_And',2:'PyNumber_FloorDivide',3:'PyNumber_Lshift',
         4:'PyNumber_MatrixMultiply',5:'PyNumber_Multiply',6:'PyNumber_Remainder',7:'PyNumber_Or',
@@ -92,11 +92,25 @@ def lower(graph,*,structure_calls=None,readonly_loops=False,frame_entry=False,en
         raise UnsupportedBytecode('owned readonly traversal requires the existing-frame ABI')
     if start<resume:
         raise UnsupportedBytecode('cell initialization prelude belongs to CPython before native RESUME')
-    if graph.exceptions or (not frame_entry and (code.co_kwonlyargcount or code.co_flags & (inspect.CO_VARARGS|inspect.CO_VARKEYWORDS))):
+    if not frame_entry and (graph.exceptions or code.co_kwonlyargcount or code.co_flags & (inspect.CO_VARARGS|inspect.CO_VARKEYWORDS)):
         raise UnsupportedBytecode('probe requires fixed ordinary unprotected scope')
-    producers={value.id:op for block in graph.blocks.values() for op in block.operations for value in op.results}
-    for block in graph.blocks.values():
+    # Errors leave the actual frame to Tier 1, which reads its original
+    # exception table. Native code covers the normal CFG; exception-only
+    # handler blocks execute in the interpreter after that error handoff.
+    blocks=graph.blocks
+    if graph.exceptions:
+        reachable={graph.entry};pending=[graph.entry]
+        while pending:
+            for edge in graph.blocks[pending.pop()].edges:
+                if edge.kind!='exception' and edge.target not in reachable:
+                    reachable.add(edge.target);pending.append(edge.target)
+        blocks={offset:block for offset,block in graph.blocks.items() if offset in reachable}
+        if start not in blocks:
+            raise UnsupportedBytecode('native entry must reach a normal CFG path')
+    producers={value.id:op for block in blocks.values() for op in block.operations for value in op.results}
+    for block in blocks.values():
         for op in block.operations:
+            if op.name=='exception_state':continue
             if op.name in ('cell.new','cell.copy_free') and op.offset>=resume:
                 raise UnsupportedBytecode('cell initialization must precede native RESUME')
             if op.name=='make_function' and op.arguments[0].type.exact is not types.CodeType:
@@ -107,6 +121,8 @@ def lower(graph,*,structure_calls=None,readonly_loops=False,frame_entry=False,en
                     seen.add(producer.attributes['oparg']);producer=producers.get(producer.arguments[1].id)
                 if flag not in (1,2,4,8,16) or flag in seen or producer is None or producer.name!='make_function':
                     raise UnsupportedBytecode('function attributes require a fresh original-code function')
+            if op.name=='build_slice' and op.attributes['oparg'] not in (2,3):
+                raise UnsupportedBytecode('slice construction requires two or three operands')
             if op.name=='call_ex' and not frame_entry:
                 raise UnsupportedBytecode('expanded calls require the original existing-frame boundary')
             selected=op.attributes.get('lowering')
@@ -145,7 +161,7 @@ def lower(graph,*,structure_calls=None,readonly_loops=False,frame_entry=False,en
         body=ir.Function(module,ir.FunctionType(p,[p,p.as_pointer(),word,p]),name='body')
         original,args,nargsf,kwnames=body.args
     builder=ir.IRBuilder(body.append_basic_block('entry'))
-    call_pending=builder.alloca(i32,name='call_pending') if any(op.name in ('call','call_kw') for block in graph.blocks.values() for op in block.operations) else None
+    call_pending=builder.alloca(i32,name='call_pending') if any(op.name in ('call','call_kw') for block in blocks.values() for op in block.operations) else None
     values={}
     null_pointer=ir.Constant(p,None)
     zero=ir.Constant(word,0)
@@ -177,7 +193,7 @@ def lower(graph,*,structure_calls=None,readonly_loops=False,frame_entry=False,en
                                if op.name=='load_attr' and op.attributes.get('argval')==plan.attribute),None)
                 _emit_readonly(builder,original,args,code,plan,structure_calls,symbols,feedback)
                 return _finish(graph,module,structure_calls,symbols)
-    llvm_blocks={offset:body.append_basic_block('bytecode_'+str(offset)) for offset in graph.blocks}
+    llvm_blocks={offset:body.append_basic_block('bytecode_'+str(offset)) for offset in blocks}
     if not frame_entry:
         resume=next(i.offset for i in dis.get_instructions(code) if i.opname=='RESUME')
         frame=helper('enter',p,[original,pointer(code),args,count,integer(resume)])
@@ -282,14 +298,15 @@ def lower(graph,*,structure_calls=None,readonly_loops=False,frame_entry=False,en
         _emit_borrowed_loop(builder,code,plan,structure_calls,symbols,current,owner,miss,done,
                             backedge=backedge,attribute_feedback=feedback)
 
-    for offset,block in graph.blocks.items():
+    for offset,block in blocks.items():
         builder.position_at_end(llvm_blocks[offset])
         for param in block.parameters:values[param.id]=builder.phi(word,name='stack_'+str(param.id))
     incoming=[]
-    for offset,block in graph.blocks.items():
+    for offset,block in blocks.items():
         builder.position_at_end(llvm_blocks[offset])
         stack=[values[v.id] for v in block.parameters]
         for op in block.operations:
+            if op.name=='exception_state':continue
             pc=op.offset
             builder.store(builder.gep(pointer(code),[integer(layout['code_data_offset']+pc)]),instruction_pointer)
             before=list(stack)
@@ -399,6 +416,25 @@ def lower(graph,*,structure_calls=None,readonly_loops=False,frame_entry=False,en
             elif name=='cell.delete':
                 status=helper('cell_delete',i32,[frame,integer(arg)])
                 fail_if(builder.icmp_signed('<',status,ir.Constant(i32,0)),before,pc)
+            elif name=='build_slice':
+                step=raw(operands[2]) if arg==3 else null_pointer
+                result=call('PySlice_New',p,[raw(operands[0]),raw(operands[1]),step])
+                retiring=list(before)
+                for index in range(len(operands)-1,-1,-1):
+                    retiring[len(prefix)+index]=null_word
+                    sync(retiring);close(operands[index])
+                sync(prefix)
+                fail_if(builder.icmp_unsigned('==',result,null_pointer),prefix,pc)
+                results=[helper('word_from_owned',word,[result])]
+            elif name=='binary_slice':
+                result=helper('slice_get',p,[frame,builder.gep(stack_base,[integer(len(prefix))])])
+                sync(prefix)
+                fail_if(builder.icmp_unsigned('==',result,null_pointer),prefix,pc)
+                results=[helper('word_from_owned',word,[result])]
+            elif name=='store_slice':
+                status=helper('slice_set',i32,[frame,builder.gep(stack_base,[integer(len(prefix))])])
+                sync(prefix)
+                fail_if(builder.icmp_signed('!=',status,ir.Constant(i32,0)),prefix,pc)
             elif name=='build_tuple':
                 result=call('_PyTuple_FromStackRefStealOnSuccess',p,[builder.gep(stack_base,[integer(len(prefix))]),integer(arg)])
                 fail_if(builder.icmp_unsigned('==',result,null_pointer),before,pc)
@@ -647,7 +683,7 @@ def lower(graph,*,structure_calls=None,readonly_loops=False,frame_entry=False,en
             if name in {'frame.store','cell.set','cell.delete','make_function','set_function_attribute',
                         'build_tuple','build_list','build_map','build_set','global.load','call','call_kw',
                         'load_attr','store_attr','store_subscr','binary','contains','is','pop','branch','import_name','import_from','to_bool','compare','global.store','global.delete','dict_update','dict_merge','get_iter','unpack','unpack_ex',
-                        'frame.store_load','frame.store_store','pop_iter','load_super_attr','format_simple','format_spec','convert'}:
+                        'frame.store_load','frame.store_store','pop_iter','load_super_attr','format_simple','format_spec','convert','build_slice','binary_slice','store_slice'}:
                 if name=='branch':
                     taken=next(edge.target for edge in block.edges if edge.kind=='taken')
                     fall=next(edge.target for edge in block.edges if edge.kind=='fallthrough')
@@ -657,7 +693,8 @@ def lower(graph,*,structure_calls=None,readonly_loops=False,frame_entry=False,en
         if builder.block.is_terminated:continue
         normal=[e for e in block.edges if e.kind!='exception']
         if len(normal)==2:
-            iterating=block.operations[-1].name=='for_iter'
+            terminator=next(op for op in reversed(block.operations) if op.name!='exception_state')
+            iterating=terminator.name=='for_iter'
             taken=next(e for e in normal if e.kind==('exhausted' if iterating else 'taken'))
             fall=next(e for e in normal if e.kind==('next' if iterating else 'fallthrough'))
             source=builder.block
