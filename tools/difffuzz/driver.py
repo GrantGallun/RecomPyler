@@ -68,6 +68,14 @@ def worker(jobfile):
         m=importlib.import_module('recompyler.heap');factories.append(('heap',m.lift_region,importlib.import_module('recompyler.lift').Unsupported))
     if job['engine']=='managed':
         m=importlib.import_module('recompyler.managed');factories.append(('managed',m.lift_managed,importlib.import_module('recompyler.lift').Unsupported))
+    if job['engine']=='structures':
+        m=importlib.import_module('recompyler.heap')
+        unsupported=importlib.import_module('recompyler.lift').Unsupported
+        def structures(fn):
+            region=m.lift_structures(fn)
+            if region.run is None:raise unsupported(region.problem)
+            return region
+        factories.append(('structures',structures,unsupported))
     for engine,factory,decline in factories:
         try:compiled=factory(fn)
         except decline as exc:write_line(output,dict(status='construction-declined',engine=engine,reason=str(exc)));continue
@@ -179,7 +187,7 @@ def main(argv=None):
     parser.add_argument('--sources',default='matrix,tests,corpus');parser.add_argument('--file',action='append',default=[])
     parser.add_argument('--match',default='');parser.add_argument('--trials',type=int,default=48)
     parser.add_argument('--case-timeout',type=float,default=60);parser.add_argument('--warm',type=int,default=2)
-    parser.add_argument('--engine',choices=('lift','heap','both','managed'),default='both')
+    parser.add_argument('--engine',choices=('lift','heap','both','managed','structures'),default='both')
     parser.add_argument('--mutations',type=int,default=0);parser.add_argument('--output',type=Path)
     parser.add_argument('--product-source',type=Path);parser.add_argument('--product-repo',type=Path);parser.add_argument('--product-commit',default='working-tree')
     parser.add_argument('--run',default='wave17-matrix');parser.add_argument('--publish',action='store_true')

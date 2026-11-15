@@ -236,4 +236,8 @@ class StructureRegion(CallRegion):
 
 
 def lift_structures(fn):
+    import types
+    if type(fn) is types.FunctionType and (fn.__code__.co_cellvars or fn.__code__.co_freevars or any(type(value) is types.CodeType for value in fn.__code__.co_consts)):
+        from ._functions import lift_functions
+        return lift_functions(fn)
     return StructureRegion(fn)

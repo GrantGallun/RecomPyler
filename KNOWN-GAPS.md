@@ -48,3 +48,5 @@ Managed library calls: functions carrying future compiler flags decline before e
 
 - Managed import-from uses the installed CPython3.14 IMPORT_FROM ABI and declines other runtimes or missing symbols before entry; star imports remain declined.
 - Native visitors: owned captures rebound through loop targets conservatively decline until alias-safe capture mutation is supported.
+
+- Function creation WIP: actual nested CodeType/default tuple/keyword keys and real cells are preserved; inline comprehensions with cells decline until shared frame scopes are supplied. Nested callable bodies remain managed CPython, not native child control flow.

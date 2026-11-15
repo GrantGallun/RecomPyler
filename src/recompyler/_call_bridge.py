@@ -376,6 +376,10 @@ class CallRegion:
     def admit_entry(self, passed):
         return True
 
+    def make_frame(self, passed):
+        from .heap import _signature_names
+        return dict(zip(_signature_names(self.original), passed))
+
     def record_counters(self, counts):
         self.managed_calls += int(counts[0])
 
@@ -390,7 +394,7 @@ class CallRegion:
             return self.original(*args, **kwargs)
         import numpy as np
         counts = np.zeros(self.counter_slots, dtype=np.int64)
-        frame = dict(zip(_signature_names(self.original), passed))
+        frame = self.make_frame(passed)
         errors = [None]
         self.compiled_calls += 1
         try:
