@@ -39,3 +39,5 @@
 - Managed AST: the first public experimental API compiles read-only fields/control/recursion; general call sites and the ordinary profile/run pipeline require the sibling bridge integration.
 - Managed AST: callback-capable owners/descriptors and cyclic/deep graphs decline before entry; nested visitors and actual function/class creation are the next slices.
 - Managed AST: general external managed-call counts exclude field/type/iterator/list intrinsics, which still use CPython objects and protocols.
+
+Managed library calls: functions carrying future compiler flags decline before entry until compile/eval/exec inherit the original frame flags. Concrete annotations flag regression returns16777216 in CPython versus0 without this refusal.
