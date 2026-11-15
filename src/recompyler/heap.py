@@ -8297,7 +8297,7 @@ def lift_region(fn, ahead_of_time=None, seeds=None, prepared=None, *, backend=No
     if backend == 'managed':
         return lift_calls(_unwrap(fn), callees=callees, call_kinds=call_kinds)
     if call_kinds or callees is not None:
-        raise ValueError("call_kinds and callees require the managed backend")
+        raise ValueError('call_kinds and callees require the managed backend')
     if backend is not None:
         raise ValueError("unknown region backend: " + str(backend))
     return Region(_unwrap(fn), ahead_of_time, seeds, prepared)

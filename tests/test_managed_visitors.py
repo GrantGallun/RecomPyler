@@ -172,34 +172,30 @@ def test_missing_source_keeps_public_unsupported_contract():
     exec(compile('def function(value): return value','<wave17-review-visitor-missing-source>','exec'),namespace)
     with pytest.raises(Unsupported):lift_managed(namespace['function'])
 
-
-# Canonical wave17 S66 concrete recursion guards. These checks never enter the
-# rejected body, which would otherwise recurse without a physical descent.
 def class_progress(node):
-    def visit(item): return visit(item.__class__)
+    def visit(item):return visit(item.__class__)
     return visit(node)
 
 
 def inherited_progress(node):
-    def visit(item): return visit(item.body[0])
+    def visit(item):return visit(item.body[0])
     return visit(node)
 
 
 def test_class_pseudo_descent_declines_native_construction():
     from recompyler._visitors import lift_visitors
-    native = lift_visitors(class_progress)
+    native=lift_visitors(class_progress)
     assert native.run is None
 
 
 def test_class_provided_recursive_edges_are_not_owned_input_edges():
     from recompyler._visitors import lift_visitors
-    node = ast.Name(id='root')
-    previous = vars(ast.Name).get('body', None)
-    had = 'body' in vars(ast.Name)
+    node=ast.Name(id='root');previous=vars(ast.Name).get('body',None)
+    had='body' in vars(ast.Name)
     try:
-        ast.Name.body = [node]
-        native = lift_visitors(inherited_progress)
+        ast.Name.body=[node]
+        native=lift_visitors(inherited_progress)
         assert native.run is None or not native.admit_entry((node,))
     finally:
-        if had: ast.Name.body = previous
-        else: del ast.Name.body
+        if had:ast.Name.body=previous
+        else:del ast.Name.body

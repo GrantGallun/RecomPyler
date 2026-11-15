@@ -181,9 +181,12 @@ class ChainCompiler(_StructureCompiler):
             callee=self.operation('_getattr_object',owner,self.constant(node.func.attr))
             candidates=[fn for fn in self.shared['functions'] if fn.__name__==node.func.attr and fn is not self.fn]
         else:
-            callee=self.expression(node.func)
-            expected=self.fn.__globals__.get(node.func.id) if isinstance(node.func,ast.Name) else None
+            expected=self.fn.__globals__.get(node.func.id) if isinstance(node.func,ast.Name) and node.func.id not in self.locals else None
             candidates=[expected] if type(expected) is pytypes.FunctionType and expected in self.shared['functions'] and expected is not self.fn else []
+            if candidates:
+                callee=self.operation('_read_global_owned','_namespace','_builtins',self.constant(node.func.id),self.pooled(expected))
+            else:
+                callee=self.expression(node.func)
         args=[self.expression(a) for a in node.args]
         keywords=[(self.constant(k.arg),self.expression(k.value)) for k in node.keywords]
         # A catalogue/code match does not establish an observable CPython frame.

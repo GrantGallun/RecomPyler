@@ -24,3 +24,6 @@ where = ["src"]
 "recompyler._pycc" = ["modulemixin.c", "LICENSE.numba"]
 
 "recompyler.ir" = ["*.c"]
+
+[tool.pytest.ini_options]
+markers = ["slow: integration-only AOT, subprocess and long fuzz checks"]
