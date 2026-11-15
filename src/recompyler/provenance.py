@@ -329,6 +329,9 @@ class SourceBinding:
     node: object
     constants: dict
     first: int
+    nested_codes: dict = field(default_factory=dict)
+    definition_defaults: dict = field(default_factory=dict)
+    definition_keywords: dict = field(default_factory=dict)
 
 
 def bind_source(fn):
@@ -340,8 +343,14 @@ def bind_source(fn):
     if not isinstance(node, ast.FunctionDef):
         raise ValueError('not an ordinary function')
     constants = {}
+    nested_codes = {}
+    definition_defaults = {}
+    definition_keywords = {}
+    code_spans = {}
     spans = {}
     for n in ast.walk(node):
+        if isinstance(n,(ast.FunctionDef,ast.AsyncFunctionDef,ast.ClassDef,ast.Lambda,ast.GeneratorExp)) and n is not node:
+            code_spans.setdefault(site(n)[:4],[]).append(n)
         if isinstance(n,ast.expr):
             spans.setdefault(site(n)[:4],[]).append(n)
     indent = len(lines[0]) - len(lines[0].lstrip())
@@ -366,6 +375,18 @@ def bind_source(fn):
             if pos is None or pos.lineno is None or pos.col_offset is None:
                 raise _PositionsUnavailable('instruction positions unavailable')
             span = (pos.lineno-first+1,pos.col_offset-indent,pos.end_lineno-first+1,pos.end_col_offset-indent)
+            if ins.opname == 'LOAD_CONST':
+                for n in code_spans.get(span,()):
+                    if not isinstance(n,ast.FunctionDef):continue
+                    if type(ins.argval) is tuple and n.args.defaults and all(foldable(value) for value in n.args.defaults):
+                        definition_defaults.setdefault(site(n),ins.argval)
+                    elif type(ins.argval) is str:
+                        definition_keywords.setdefault(site(n),[]).append(ins.argval)
+            if ins.opname == 'LOAD_CONST' and type(ins.argval) is types.CodeType:
+                for n in code_spans.get(span,()):
+                    key=site(n)
+                    if key not in nested_codes:nested_codes[key]=ins.argval
+                    elif nested_codes[key] is not ins.argval:nested_codes[key]=None
             for n in spans.get(span,()):
                 if not foldable(n):continue
                 if ins.opname == 'LOAD_CONST':
@@ -373,9 +394,9 @@ def bind_source(fn):
                 elif type(ins.argval) is int:
                     constants[site(n)] = Value(frozenset((Origin('operation',site(n),scope=id(fn.__code__)),)))
     finally:
-        # Recursive preparation helpers must release their captured source fn.
+        # Break temporary recursive helper cycles, including their source owner.
         constant = foldable = None
-    return SourceBinding(node, constants, first)
+    return SourceBinding(node, constants, first, nested_codes, definition_defaults, definition_keywords)
 
 
 def analyze(fn, node=None, *, pure_sites=frozenset()):

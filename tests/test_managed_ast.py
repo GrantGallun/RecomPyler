@@ -105,9 +105,10 @@ def test_comprehension_scope_restores_outer_local():
     assert result[0][0] is node.elts[0] and result[1] is node.id
 
 
-def test_potentially_unbound_local_declines_at_construction():
+def test_native_ast_potentially_unbound_local_declines_at_construction():
+    from recompyler.managed import ManagedLifted
     with pytest.raises(Unsupported,match='before assignment'):
-        build(unbound_local)
+        ManagedLifted(unbound_local)
 
 
 def test_native_predicate_value_keeps_singleton_owner():
@@ -348,3 +349,33 @@ def test_managed_ast_preserves_preexisting_handled_exception_context():
                 return type(exc.__context__),str(exc.__context__)
     assert outcome(fast)==outcome(constructor_context)==(ValueError,'inner context')
     assert fast.compiled_calls==0 and fast.fallback_calls==1
+
+
+GUARD_MODULE_EVENTS=[]
+class GuardModuleValue:
+    def __eq__(self,other):GUARD_MODULE_EVENTS.append(other);return False
+class GuardPayload:
+    def __init__(self,payload):self.payload=payload
+class GuardForeignSlot:
+    __slots__=('ghost',)
+class GuardForeignPayload:
+    foreign=GuardForeignSlot.__dict__['ghost']
+    def __init__(self,payload):self.payload=payload
+
+
+def guard_payload(value):return value.payload
+
+
+def test_guard_does_not_compare_arbitrary_class_module_values():
+    original=GuardPayload.__module__
+    marker=object();value=GuardPayload(marker);fast=build(guard_payload)
+    try:
+        GuardPayload.__module__=GuardModuleValue();GUARD_MODULE_EVENTS.clear()
+        assert fast(value) is marker
+        assert GUARD_MODULE_EVENTS==[]
+    finally:GuardPayload.__module__=original;GUARD_MODULE_EVENTS.clear()
+
+
+def test_irrelevant_foreign_slot_declines_without_guard_exception():
+    marker=object();value=GuardForeignPayload(marker);fast=build(guard_payload)
+    assert fast(value) is marker

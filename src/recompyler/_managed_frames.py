@@ -26,6 +26,14 @@ class Frame(MutableMapping):
             self.cells.pop(name,None)
             self.data.pop(name,None)
 
+    def comprehension_copy(self):
+        """Copy scoped locals while sharing the original live closure cells."""
+        scoped=Frame.__new__(Frame)
+        scoped.data=self.data.copy()
+        scoped.cells=self.cells.copy()
+        scoped.order=self.order
+        return scoped
+
     @property
     def native_data(self):
         """Execution view only; the Python carrier must retain this owner."""

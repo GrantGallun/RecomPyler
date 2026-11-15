@@ -83,8 +83,9 @@ def test_unbound_free_cell_raises_once_without_entry_replay():
 
 
 def test_escaping_helper_stays_an_explicit_decline():
-    with pytest.raises(Unsupported,match='escap|nonescap'):
-        lift_managed(escaping_helper)
+    from recompyler._visitors import lift_visitors
+    region=lift_visitors(escaping_helper)
+    assert region.run is None and ('escap' in region.problem or 'nonescap' in region.problem)
 
 SHADOW_AST=__import__('types').SimpleNamespace(iter_child_nodes=lambda node:iter((node,)))
 
@@ -113,13 +114,15 @@ def positional_only_child(tree):
 
 @pytest.mark.parametrize('fn',[captured_iterator_shadow,unknown_capture_rebinding])
 def test_shadowed_or_unknown_capture_protocols_decline_before_native_recursion(fn):
-    with pytest.raises(Unsupported,match='shadow|capture|proved|binding'):
-        lift_managed(fn)
+    from recompyler._visitors import lift_visitors
+    region=lift_visitors(fn)
+    assert region.run is None and any(word in region.problem for word in ('shadow','capture','proved','binding'))
 
 
 def test_positional_only_child_binding_is_not_relaxed():
-    with pytest.raises(Unsupported,match='argument|binding'):
-        lift_managed(positional_only_child)
+    from recompyler._visitors import lift_visitors
+    region=lift_visitors(positional_only_child)
+    assert region.run is None and any(word in region.problem for word in ('argument','binding'))
 
 
 def list_chain_visitor(tree):
@@ -159,8 +162,9 @@ def global_chain_visitor():
 
 
 def test_recursive_global_graph_cannot_bypass_argument_admission():
-    with pytest.raises(Unsupported,match='root|argument|graph|proved'):
-        lift_managed(global_chain_visitor)
+    from recompyler._visitors import lift_visitors
+    region=lift_visitors(global_chain_visitor)
+    assert region.run is None and any(word in region.problem for word in ('root','argument','graph','proved'))
 
 
 def test_missing_source_keeps_public_unsupported_contract():

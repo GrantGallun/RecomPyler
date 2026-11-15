@@ -491,9 +491,9 @@ class CallRegion:
 
     def make_frame(self, passed):
         from ._managed_frames import Frame
-        return Frame(self.original, zip(self.entry.names, passed))
+        return Frame(self.original,zip(self.entry.names,passed))
 
-    def native_frame(self, owner):
+    def native_frame(self,owner):
         return owner.native_data
 
     def record_counters(self, counts):
@@ -534,8 +534,8 @@ class CallRegion:
             errors = [None]
             self.compiled_calls += 1
             try:
-                scratch.results.extend(self.run(self.pool, frame, active_original.__globals__,
-                                                active_original.__builtins__, errors, scratch.counts))
+                scratch.results.extend(self.run(self.pool, frame, original.__globals__,
+                                                original.__builtins__, errors, scratch.counts))
             finally:
                 self.record_counters(scratch.counts)
             if not scratch.results.pop():
