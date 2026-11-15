@@ -150,7 +150,11 @@ def lower(graph,*,structure_calls=None,readonly_loops=False):
                 sync(prefix);close(prior)
             elif name=='load_attr':
                 if op.attributes.get('lowering')=='structure.load_attr':
-                    result=structure_calls.load_attr(builder,raw(operands[0]),pointer(code.co_names[arg>>1]))
+                    plan=op.attributes.get('attribute_plan')
+                    if plan is not None and hasattr(structure_calls,'load_attr_cached'):
+                        result=structure_calls.load_attr_cached(builder,raw(operands[0]),pointer(code.co_names[arg>>1]),plan)
+                    else:
+                        result=structure_calls.load_attr(builder,raw(operands[0]),pointer(code.co_names[arg>>1]))
                 else:
                     result=call('PyObject_GetAttr',p,[raw(operands[0]),pointer(code.co_names[arg>>1])])
                 sync(prefix);close(operands[0])
