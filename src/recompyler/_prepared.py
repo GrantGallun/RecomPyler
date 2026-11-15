@@ -506,13 +506,14 @@ def capture(program, *, seed=None, export, plan_key, build_key, variant=None):
     def kind(v):
         if type(v) is str: return v
         if type(v) is h.ObjT: return ['object', refs.ref(v.cls), v.nullable, [refs.ref(c) for c in sorted(v.classes, key=program.tag)]]
-        if _is_type(type(v), (h.ListT, h.ArrT)): return ['array' if type(v) is h.ArrT else 'list', cell(v.cell)]
+        if _is_type(type(v), (h.ListT, h.ArrT)): return ['array', cell(v.cell), v.code] if type(v) is h.ArrT else ['list', cell(v.cell)]
         if type(v) is h.TupT: return ['tuple', [kind(i) for i in v.items], v.nullable]
         if type(v) is h.OptT: return ['optional', kind(v.base)]
         if type(v) is h.StrT: return ['string', v.nullable]
         if type(v) is h.DictT: return ['dict', cell(v.kcell), cell(v.vcell), v.nullable]
         if type(v) is h.SetT: return ['set', cell(v.cell), v.nullable]
         if type(v) is h.NdT: return ['ndarray', v.dtype, v.ndim, v.writable]
+        if type(v) is h.FnT: return ['callable', refs.ref(v.fn)]
         if type(v) is h.RangeT: return ['range']
         if type(v) is h.RngT: return ['random']
         raise PreparedMiss('kind')
@@ -789,7 +790,7 @@ def _restore(core, entry, run):
         t,*p=v
         if t=='object': return h.ObjT(cls(p[0]),p[1],[cls(c) for c in p[2]])
         if t=='list': return h.ListT(cells[p[0]])
-        if t=='array': return h.ArrT(cells[p[0]])
+        if t=='array': return h.ArrT(cells[p[0]], *([p[1]] if len(p) > 1 and p[1] in h.ARRAY_CODES else []))
         if t=='tuple': return h.TupT([kind(i) for i in p[0]],p[1])
         if t=='optional': return h.OptT(kind(p[0]))
         if t=='string': return h.StrT(p[0])
@@ -798,6 +799,10 @@ def _restore(core, entry, run):
         if t=='ndarray': return h.NdT(*p)
         if t=='range': return h.RangeT()
         if t=='random': return h.RngT()
+        if t=='callable':
+            found=refs.resolve(p[0])
+            if type(found) is not type and type(found) is not type(_is_type): raise PreparedMiss('callable binding')
+            return h.FnT(found)
         raise PreparedMiss('kind')
     for c,row in zip(cells,e['cells']): c.elem,c.mutated=kind(row['elem']),row['mutated']
     class RuntimeProgram(h._Program):
