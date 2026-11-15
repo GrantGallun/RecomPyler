@@ -32,6 +32,14 @@ class _Emitter:
         self.counter = 0
         args = self.node.args.posonlyargs+self.node.args.args+self.node.args.kwonlyargs
         self.parameters = [arg.arg for arg in args]
+        from ._managed_recursion import recursive_descent
+        def recursive(target):
+            if not isinstance(target,ast.Name):return False
+            namespace=fn.__globals__ if target.id in fn.__globals__ else fn.__builtins__
+            return namespace.get(target.id) is fn
+        proof=recursive_descent(self.node,self.parameters,recursive)
+        if proof is None:raise Unsupported('native recursive progress requires a descending owner')
+        self.recursion_fields,self.recursive=proof
         from .flow import analyse,function_locals
         unbound=analyse(self.node,self.parameters).nodes
         if unbound:raise Unsupported('managed local may be read before assignment: '+unbound[0].id)
@@ -107,7 +115,9 @@ class _Emitter:
                     if node.attr in namespace:self.attribute_dependencies.append((namespace,node.attr,namespace[node.attr]))
             return self.operation('_getattr',self.expression(node.value),self.constant(node.attr))
         if isinstance(node,ast.Subscript) and not isinstance(node.slice,ast.Slice):
-            return self.operation('_getitem',self.expression(node.value),self.expression(node.slice))
+            owner=self.expression(node.value)
+            if self.recursive:self.write('if not _owned_container('+owner+'): return _errors,False')
+            return self.operation('_getitem',owner,self.expression(node.slice))
         if isinstance(node,(ast.List,ast.Tuple)):
             return self.operation('_list' if isinstance(node,ast.List) else '_tuple',*[self.expression(x) for x in node.elts])
         if isinstance(node,ast.Call) and isinstance(node.func,ast.Name):
@@ -183,7 +193,9 @@ class _Emitter:
         self.write(self.local(target.id)+' = '+value)
 
     def iteration(self,target,iterable,body,prepared=None):
-        iterator=self.operation('_iter',self.expression(iterable) if prepared is None else prepared)
+        owner=self.expression(iterable) if prepared is None else prepared
+        if self.recursive:self.write('if not _owned_container('+owner+'): return _errors,False')
+        iterator=self.operation('_iter',owner)
         self.write('while True:');self.depth+=1
         value=self.fresh();ended=self.fresh()
         self.write(value+','+ended+',_ok = _next('+iterator+')')
@@ -229,7 +241,7 @@ def _argument_signature(fn):
     return inspect.Signature(parameters)
 
 
-def _admitted_arguments(values, attributes=None):
+def _admitted_arguments(values, attributes=None, physical_fields=()):
     """Read-only owners: native allocation is legal; unknown callbacks decline.
 
     Cycles and deep graphs stay Python before entry, protecting native recursive
@@ -250,6 +262,22 @@ def _admitted_arguments(values, attributes=None):
         budget-=1
         if budget<0 or depth>128:return False
         cls=type(value)
+        # A class-level descriptor/value may return the same object forever;
+        # only actual owned fields may discharge recursive descent.
+        if physical_fields:
+            namespaces=[dictionaries.__get__(base) for base in mros.__get__(cls)]
+            own=None
+            for namespace in namespaces:
+                if '__dict__' in namespace:
+                    descriptor=namespace['__dict__']
+                    if type(descriptor) is types.GetSetDescriptorType:
+                        own=descriptor.__get__(value,cls)
+                    break
+            if own is not None and (type(own) is not dict or any(type(key) is not str for key in own)):return False
+            for field in physical_fields:
+                if own is not None and field in own:continue
+                descriptor=next((namespace[field] for namespace in namespaces if field in namespace),None)
+                if descriptor is not None and type(descriptor) is not types.MemberDescriptorType:return False
         if cls in (str,bytes,int,float,complex,bool,type(None),object):continue
         if identity in active:return False
         if identity in seen:continue
@@ -268,10 +296,10 @@ def _admitted_arguments(values, attributes=None):
                 pass
             else:
                 hooks=('__del__','__getattribute__','__getattr__','__bool__',
-                       '__len__','__iter__','__getitem__','__format__','__str__')
+                       '__len__','__iter__','__getitem__','__index__','__format__','__str__')
                 if any(name in namespace for name in hooks):return False
                 for key,item in namespace.items():
-                    if attributes is not None and key not in attributes:continue
+                    if attributes is not None and key not in attributes and key!='__class__':continue
                     if type(item) in descriptors:continue
                     if any('__get__' in dictionaries.__get__(part) for part in mros.__get__(type(item))):return False
             if '__dict__' in namespace and dictionary is None:
@@ -310,7 +338,7 @@ class ManagedLifted:
                    '_list':native.list_object,'_tuple':native.tuple_object,'_isinstance':native.isinstance_object,
                    '_truth':native.truth_object,'_iter':native.getiter_object,'_next':native.next_object,
                    '_append':native.append_object,'_str':native.str_object,'_concat':native.concat_object,
-                   '_raise':native.raise_object,'_capture':native.capture_error_into,'_bool':native.bool_object,'_format':native.format_object}
+                   '_raise':native.raise_object,'_capture':native.capture_error_into,'_bool':native.bool_object,'_format':native.format_object,'_owned_container':native.owned_container}
             exec(compile(self.source,'<recompyler-managed>','exec'),scope)
             from numba.core import types as ntypes
             signature=ntypes.Tuple((native.managed,ntypes.boolean))(*([native.managed]*(len(self._signature.parameters)+2)))
@@ -327,7 +355,7 @@ class ManagedLifted:
         valid=valid and all(namespace.get(name) is value for namespace,name,value in self._emitter.attribute_dependencies)
         dependencies=[value for _,_,value in self._emitter.dependencies]
         dependencies.extend(value for _,_,value in self._emitter.attribute_dependencies)
-        valid=valid and all(value is self.original or value is builtins.isinstance or type(value) is types.ModuleType or type(value) is type or _admitted_arguments((value,),self._attributes) for value in dependencies)
+        valid=valid and all(value is self.original or value is builtins.isinstance or type(value) is types.ModuleType or type(value) is type or _admitted_arguments((value,),self._attributes,self._emitter.recursion_fields) for value in dependencies)
         valid=valid and all((self.original.__globals__ if name in self.original.__globals__ else self.original.__builtins__) is namespace and namespace.get(name) is value for namespace,name,value in self._emitter.dependencies)
         current=self.original.__kwdefaults__
         valid=valid and (current is None or type(current) is dict and len(current)==len(self._keyword_values) and all(type(key) is str for key in current) and all(current.get(key) is value for key,value in self._keyword_values.items()))
@@ -335,14 +363,22 @@ class ManagedLifted:
             try:
                 bound=self._signature.bind(*args,**kwargs);bound.apply_defaults();full=tuple(bound.arguments[name] for name in self._emitter.parameters)
             except TypeError:valid=False
-            else:valid=_admitted_arguments(full,self._attributes)
+            else:valid=_admitted_arguments(full,self._attributes,self._emitter.recursion_fields)
         if not valid:
             self.fallback_calls+=1;self.whole_function_fallback_calls+=1
             return self.original(*args,**kwargs)
         self.compiled_calls+=1
         errors=[None]
         result,ok=self._entry(self._pool,errors,*full)
-        if not ok:raise errors.pop()
+        if not ok:
+            if errors[0] is None:
+                # This frontend has no external call/mutation sites before a
+                # guard: only read-only protocols over proved inert owners.
+                self.compiled_calls-=1
+                self.fallback_calls+=1;self.whole_function_fallback_calls+=1
+                self.problem='native recursive descent requires an owned list/tuple'
+                return self.original(*args,**kwargs)
+            raise errors.pop()
         return result
 
     def map(self,calls,backend='cpu'):return [self(*args) for args in calls]
@@ -357,7 +393,7 @@ def _managed_key(source):
     import hashlib
     from pathlib import Path
     digest=hashlib.sha256(source.encode())
-    for name in ('managed.py','_managed_native.py','provenance.py'):
+    for name in ('managed.py','_managed_native.py','_managed_recursion.py','provenance.py'):
         digest.update(Path(__file__).with_name(name).read_bytes())
     return digest.hexdigest()
 
