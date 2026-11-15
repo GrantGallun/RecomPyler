@@ -181,6 +181,8 @@ materializes the current local/PC and then continues generically, discarding all
 borrowed assumptions. The flag is disabled by default. Entry observation guards,
 executor installation/invalidation and whole-family speed/admission remain open.
 
+
+
 ## Attribute and subscript stores
 
 The common emitter lowers `store_attr` and `store_subscr` through
@@ -206,3 +208,57 @@ or restore entry before source destruction/code replacement, and active dispatch
 must pin the owner while the original frame owns its code. The diagnostic
 `LoweredFunction.keepalive` still retains the full graph and is not suitable for
 an automatic function-watcher registry.
+
+
+## Real cells and original-code functions
+
+The bytecode graph splits the original prelude from its first `RESUME`. Ordinary
+function entry leaves `MAKE_CELL`/`COPY_FREE_VARS` to CPython; the canonical test
+provider already performs that same real-cell initialization. Compiled bodies
+start at `RESUME` and reject prelude re-entry or cell initialization later in the
+body. The stack base uses the actual code object's `co_nlocalsplus`, including
+non-argument cells and free variables, rather than only ordinary locals.
+
+`cell.get/set/delete` operate on the existing `PyCellObject`. Stores consume the
+actual operand stackref before replacing the cell value and running old-value
+finalizers. Tuple building uses CPython's stackref-stealing constructor.
+`MAKE_FUNCTION` calls `PyFunction_New` with the original code and actual frame
+globals and sets CPython's function version. Fresh function attributes transfer
+defaults/closure ownership directly into their original CPython fields. Returned
+functions retain their exact code, globals, names and real shared cells; their
+ordinary Python call path supplies argument/default/keyword binding. No code or
+cell is cloned, and there is no second binder. Native CALL lowering is a following
+slice; this capability compiles the factories and cell operations themselves.
+
+## Container construction
+
+`build_map`, `build_set` and `build_list` use the pinned CPython runtime's
+`_PyDict_FromItems`, `_PySet_AddTakeRef` and
+`_PyList_FromStackRefStealOnSuccess` paths in the common emitter. Dictionary
+construction retains CPython table sizing and collision callbacks. Set inputs
+are consumed in forward order, including cleanup after an insertion fails;
+this preserves finalizers that affect later hashes. List construction steals
+stack references only on success. Original source PC, stack publication and
+error cleanup stay with the shared frame machinery. No Numba/NRT owner or
+separate container representation is introduced.
+
+## Globals and calls
+
+`global.load` uses `_PyEval_LoadGlobalStackRef` on the original frame globals,
+builtins and name, including the NULL call sentinel. Ordinary Python CALL and
+CALL_KW transfer their real operand references to `_PyEvalFramePushAndInit`;
+CPython binds positional, keyword, variadic and default arguments and executes
+the actual child frame. Bound methods expand with original function/self owners.
+Other ordinary callables use CPython vectorcall conversion and reverse input
+retirement. Pending checks match the non-Python CALL boundary; a returning Python
+child adds no check that CPython's inlined dispatch would skip.
+
+Non-Python CALL_KW resumes Tier 1 at that same original instruction, preserving
+its adaptive cold/specialized pending behavior. A near-C-stack-limit Python call
+also hands off before binding, avoiding an extra recursive evaluator entry. Both
+paths retain current stack words and prior effects. The existing-frame ABI
+returns that original PC; the canonical diagnostic scope can relinquish its
+registered frame to Tier 1. These are native-prefix continuations, not a claim
+that the remaining function ran natively. Generic-op coverage has no timing gate
+under S78; actual installation still requires exact observer/resume behavior and
+an independently measured deployment decision.

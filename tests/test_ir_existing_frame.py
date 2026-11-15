@@ -33,7 +33,7 @@ def frame_entry(function,*,compile_as=None,entry_offset=None,pending_callback=No
     claimed=call('existing_test_claim_call_args',i,[frame,actual,args,count])
     b.store(claimed,number(ctypes.addressof(status)).inttoptr(i.as_pointer()))
     localbase=b.bitcast(b.gep(frame,[number(layout['locals_offset'])]),n.as_pointer())
-    base=b.gep(localbase,[number(function.__code__.co_nlocals)])
+    base=b.gep(localbase,[number(frames.localsplus_count(function.__code__))])
     sp=b.bitcast(b.gep(frame,[number(layout['stackpointer_offset'])]),n.as_pointer().as_pointer())
     ip=b.bitcast(b.gep(frame,[number(layout['instrptr_offset'])]),p.as_pointer())
     thread=call('PyThreadState_Get',p,[])
@@ -46,6 +46,12 @@ def frame_entry(function,*,compile_as=None,entry_offset=None,pending_callback=No
     with b.if_then(b.icmp_unsigned('==',next_pc,null)):
         offset=b.sub(b.ptrtoint(b.load(ip),n),b.ptrtoint(code_base,n))
         call('existing_test_leave_raw',i,[frame,ir.Constant(i,0),offset]);b.ret(null)
+    returns=[ins.offset for ins in dis.get_instructions(function) if ins.opname=='RETURN_VALUE']
+    is_return=ir.Constant(ir.IntType(1),0)
+    for pc in returns:is_return=b.or_(is_return,b.icmp_unsigned('==',next_pc,b.gep(code_base,[number(pc)])))
+    with b.if_then(b.not_(is_return)):
+        b.store(next_pc,ip)
+        b.ret(call('existing_test_resume_python',p,[frame]))
     value=b.load(base);b.store(base,sp)
     offset=b.sub(b.ptrtoint(next_pc,n),b.ptrtoint(code_base,n))
     b.ret(call('existing_test_word_return',p,[frame,value,offset]))
