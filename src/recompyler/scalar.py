@@ -464,6 +464,13 @@ class Lower(ast.NodeTransformer):
         if isinstance(node.value,ast.Call):
             transformed=self.call(node.value,node.targets[0] if len(node.targets)==1 else None)
             if transformed is not None:return transformed
+        if len(node.targets)==1 and isinstance(node.targets[0],ast.Subscript) and getattr(node.targets[0].value,'id',None)=='I':
+            base,_=address(node.targets[0].slice)
+            if base in self.aliases:
+                # The heap store made an int of a bool; the scalar that replaces the slot must too.
+                node=self.generic_visit(node)
+                node.value=ast.copy_location(ast.Call(func=parse_expr('np.int64'),args=[node.value],keywords=[]),node.value)
+                return ast.fix_missing_locations(node)
         return self.generic_visit(node)
 
     def visit_Expr(self,node):

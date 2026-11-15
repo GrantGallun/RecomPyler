@@ -123,3 +123,247 @@ Shared provenance consumption exposes a concrete prerequisite: eight original me
 S53 adds exact array.array d member buffer export/pin/release and scimark SOR20-loop acceptance after object-field work. Reused installed-Numba borrowing passes; seven product prerequisites remain red and the Python resize-callback control passes. No product buffer or native-rollback success is claimed. S54's future interpreter calls require commit/release before callbacks and fresh first-touch validation after; effectful post-call misses need continuation deopt, never replay of committed effects.
 
 Direct execution, journal/rollback, buffer runtime/SOR acceptance, Step4b, ten-region retiming, the next33-program selection and final ten-pair kernel acceptance all remain open. No new deployment or kernel speedup is reported.
+
+
+## Merged range report history
+
+# wave18-lift range values under S49
+
+The guarded range coverage slice is accepted after fail-first tests, independent review, exact CPython comparisons, fresh prepared-AOT reload, full matrix/held-out/union and the repeated four-kernel control. Commit identity is recorded in the root ledger; the range source seal remains the measurement identity. S49 exempts only exact int/float/complex identity; exact types and values remain required. Singleton and all other object identity remain binding, and numeric identity observers stay Python.
+
+The flat signed-int64 range representation supports assignment, reuse, exact-range arguments, direct internal parameters/results, iteration, len, int/bool indexing and int/bool membership. Bounds/count overflow, zero/INT_MIN step, unrepresentable domains, unsupported queries and every public range escape fall back to Python. Newly enabled regions conservatively refuse nonnumeric object-containing shapes pending the shared provenance consumer. No backend changes or general load/write-back changes were made.
+
+Frozen-source evidence: [design](lift-evidence/S49-RANGE-DESIGN.md), [independent final review](lift-evidence/review-range-final.md), [source seal](lift-evidence/range-s49-source-seal-v1.json). Focused/prepared-AOT gate: **109 passed**. Project union: **2576 passed, 2 xfailed, 131 subtests**. Full matrix: **251 native / 775 declined / 0 wrong / 0 crash**, up eight held-out-form rows; all original1016 verdicts are unchanged. Raw matrix and complete receipt are [retained](lift-evidence/range-s49-matrix-v1.complete.json). Bare-pytest union-v1 was excluded after duplicate fixture collection; union-v2 uses the established `pytest -q tests` scope. Incomplete attempts are never acceptance evidence.
+
+Whole functions: captured194, verified60, fully native**60/375 (16%)**, native with fallback**0/375 (0 sites)**, collector-deployed0 because no selection ran. Historical59 becomes60 through `richards_super.fn` line284; the frozen pre-range merged source also verifies this function, so **range caused zero whole-function gain**. Fresh and attribution receipts: [held-out](lift-evidence/range-s49-heldout-v1/complete.json), [pre-range Richards](lift-evidence/range-s49-richards-original-v1/complete.json). Of25functions first stopped by range,0became native:14now stop on C/library calls,3tuple(range),2list(range),2range slices,2generator for-else,1aggregate/global range and1range/list join. No fallback-time share or deployment gain is claimed.
+
+Kernel candidate/base median ratios on the repeated three-pair cohort are Barnes1.02773,fannkuch0.99005,scimark1.00540,raytrace1.01641. Both cohorts recorded test activity and show no detected material regression; differences below about6% remain unresolved. One repeat was completed underS47, with both receipts retained. There is no clean-timing or range speed claim. [Repeated control](matrix/range-s49-kernel-control-v2/complete.json).
+
+S50 unmodified selection, three alternating fresh-process pairs, whole-process wall including startup, specified20-loop shim: scimark Python7.454360s / RecomPyler4.408065s (1.6911x), spectral_norm1.593662s /1.369898s (1.1633x). Test activity was recorded during the cohort. These are observed contextual ratios, not a range-attributed improvement or a PyPy rerun. scimark executes2000AOT calls and spectral_norm104000AOT calls per process, with0JIT/0fallback; both deploy2functions. Source/shim/plan/artifact hashes, exact stdout-byte comparison and command receipts are in [S50 completion](lift-evidence/range-s49-s50-long-v1/complete.json) and [timing limits](lift-evidence/range-s49-s50-long-v1/timing.complete.json). The benchmarks' empty stdout is not an independent numerical correctness certificate; the separate exact correctness gates supply semantics evidence.
+
+## Current ten largest first-failure groups
+
+| Current reason family | Functions | Programs |
+|---|---:|---:|
+| as a region: a '<name>' object with attributes its __init__ does not set | 26 | 8 |
+| as a region: a call of '<name>' at line N of '<name>' | 21 | 11 |
+| as a region: '<name>' is not a plain method at line N of '<name>' | 18 | 2 |
+| as a region: '<name>' declares globals or defines functions inside itself | 7 | 5 |
+| as a region: '<name>' uses the new object before setting all its attributes | 6 | 3 |
+| as a region: a call of '<name>' that relies on a default that is _ZeroSentinel at line N of '<name>' | 6 | 2 |
+| as a region: '<name>' takes **kwargs | 5 | 3 |
+| as a region: name '<name>' used as a value at line N of '<name>' | 4 | 4 |
+| as a region: a list holds both ints and floats, or floats and None | 3 | 1 |
+| as a region: tuple() on range at line N of '<name>' | 3 | 2 |
+
+These are observed first failures, not completion predictions. S51 requires the all-blockers census before another capability; S54 then requests opaque managed references and safe interpreter fallback at individual constructs. Shared accepted provenance0b8ffc2d merges at the next range boundary. Its current source does not expose a product managed-call representation; precise lifetime/callback/replay interface requests are appended in root `provenance-cases/REQUESTS.md`. No private provenance or second managed representation is being built.
+
+The unaccepted local prototype remains preserved in `lift-evidence/parked-local-functions`; its old matrix and identity-certificate evidence is superseded. S49 numeric-only corpus cases are marked exempt, while every nonnumeric ownership counterexample remains binding. The prepared scalar-local design and red tests are preparation only; S51/S54 replace their fixed priority. This report is not DONE.
+
+## Every original in-scope row at this handoff
+
+All 102 original rows retain their initial verdicts (8 previously native, 94 declined); no superseded prototype conversion is counted. The following baseline table preserves each exact reason. The ten additional range witnesses are listed separately above.
+
+| Row | Blocker | Baseline verdict | Reason |
+|---|---|---|---|
+| statement.assert_error | exception paths and numeric kind changes | declined | Assert at line 2; runtime guard at ('construct', 10) |
+| statement.raise | exception paths and numeric kind changes | declined | runtime guard at ('construct', 10) |
+| statement.nonlocal | local functions and closures | declined | as a region: 'construct' declares globals or defines functions inside itself |
+| statement.del_item | list operations and aliasing | declined | as a region: del of an item of list[int] at line 3 of 'construct' |
+| statement.function_def | local functions and closures | declined | as a region: 'construct' declares globals or defines functions inside itself |
+| statement.annotated_assign | local annotation statements | declined | as a region: AnnAssign at line 2 of 'construct' |
+| statement.annotation_only | local annotation statements | declined | as a region: AnnAssign at line 2 of 'construct' |
+| statement.lambda | local functions and closures | declined | as a region: 'construct' declares globals or defines functions inside itself |
+| pattern.value | match statement recognition | declined | as a region: Match at line 2 of 'construct' |
+| pattern.singleton | match statement recognition | declined | as a region: Match at line 2 of 'construct' |
+| pattern.or | match statement recognition | declined | as a region: Match at line 2 of 'construct' |
+| pattern.wildcard | match statement recognition | declined | as a region: Match at line 2 of 'construct' |
+| pattern.guard | match statement recognition | declined | as a region: Match at line 2 of 'construct' |
+| operator.int.compare6 | identity provenance | declined | as a region: this comparison at line 2 of 'construct' |
+| operator.int.compare7 | identity provenance | declined | as a region: this comparison at line 2 of 'construct' |
+| operator.int.and | selected-value provenance | declined | as a region: and/or whose result is used as a value, on values that are not bool at line 2 of 'construct' |
+| operator.int.or | selected-value provenance | declined | as a region: and/or whose result is used as a value, on values that are not bool at line 2 of 'construct' |
+| operator.float.compare6 | identity provenance | declined | as a region: this comparison at line 2 of 'construct' |
+| operator.float.compare7 | identity provenance | declined | as a region: this comparison at line 2 of 'construct' |
+| operator.float.and | selected-value provenance | declined | as a region: and/or whose result is used as a value, on values that are not bool at line 2 of 'construct' |
+| operator.float.or | selected-value provenance | declined | as a region: and/or whose result is used as a value, on values that are not bool at line 2 of 'construct' |
+| operator.bool.binary3 | exception paths and numeric kind changes | declined | runtime guard at ('construct', 3) |
+| operator.bool.augmented3 | exception paths and numeric kind changes | declined | one value can be bool or float |
+| operator.bool.compare6 | identity provenance | declined | as a region: this comparison at line 2 of 'construct' |
+| operator.bool.compare7 | identity provenance | declined | as a region: this comparison at line 2 of 'construct' |
+| operator.complex.binary0 | complex scalar representation | declined | as a region: an argument of type complex |
+| operator.complex.augmented0 | complex scalar representation | declined | as a region: an argument of type complex |
+| operator.complex.binary1 | complex scalar representation | declined | as a region: an argument of type complex |
+| operator.complex.augmented1 | complex scalar representation | declined | as a region: an argument of type complex |
+| operator.complex.binary2 | complex scalar representation | declined | as a region: an argument of type complex |
+| operator.complex.augmented2 | complex scalar representation | declined | as a region: an argument of type complex |
+| operator.complex.binary3 | complex scalar representation | declined | as a region: an argument of type complex |
+| operator.complex.augmented3 | complex scalar representation | declined | as a region: an argument of type complex |
+| operator.complex.binary6 | complex scalar representation | declined | as a region: an argument of type complex |
+| operator.complex.augmented6 | complex scalar representation | declined | as a region: an argument of type complex |
+| operator.complex.compare0 | complex scalar representation | declined | as a region: an argument of type complex |
+| operator.complex.compare1 | complex scalar representation | declined | as a region: an argument of type complex |
+| operator.complex.compare6 | complex scalar representation | declined | as a region: an argument of type complex |
+| operator.complex.compare7 | complex scalar representation | declined | as a region: an argument of type complex |
+| operator.complex.unary0 | complex scalar representation | declined | as a region: an argument of type complex |
+| operator.complex.unary1 | complex scalar representation | declined | as a region: an argument of type complex |
+| operator.complex.unary3 | complex scalar representation | declined | as a region: an argument of type complex |
+| operator.complex.chain | complex scalar representation | declined | as a region: an argument of type complex |
+| operator.complex.and | complex scalar representation | declined | as a region: an argument of type complex |
+| operator.complex.or | complex scalar representation | declined | as a region: an argument of type complex |
+| operator.list.binary0 | list operations and aliasing | declined | as a region: arithmetic on list[int] at line 2 of 'construct' |
+| operator.list.augmented0 | list operations and aliasing | declined | as a region: arithmetic on list[int] at line 2 of 'construct' |
+| operator.list.compare0 | list operations and aliasing | declined | as a region: comparing lists at line 2 of 'construct' |
+| operator.list.compare1 | list operations and aliasing | declined | as a region: comparing lists at line 2 of 'construct' |
+| operator.list.compare2 | list operations and aliasing | declined | as a region: arithmetic on list[int] at line 2 of 'construct' |
+| operator.list.compare3 | list operations and aliasing | declined | as a region: arithmetic on list[int] at line 2 of 'construct' |
+| operator.list.compare4 | list operations and aliasing | declined | as a region: arithmetic on list[int] at line 2 of 'construct' |
+| operator.list.compare5 | list operations and aliasing | declined | as a region: arithmetic on list[int] at line 2 of 'construct' |
+| operator.list.chain | list operations and aliasing | declined | as a region: comparing lists at line 2 of 'construct' |
+| operator.list.and | selected-value provenance | declined | as a region: and/or whose result is used as a value, on values that are not bool at line 2 of 'construct' |
+| operator.list.or | selected-value provenance | declined | as a region: and/or whose result is used as a value, on values that are not bool at line 2 of 'construct' |
+| operator.tuple.compare6 | identity provenance | declined | as a region: this comparison at line 2 of 'construct' |
+| operator.tuple.compare7 | identity provenance | declined | as a region: this comparison at line 2 of 'construct' |
+| operator.tuple.chain | tuple operations | native |  |
+| operator.set.binary1 | set result ownership | declined | as a region: operator Sub on set[int] and set[int] at line 2 of 'construct' |
+| operator.set.augmented1 | set result ownership | declined | as a region: operator Sub on set[int] and set[int] at line 2 of 'construct' |
+| operator.set.binary9 | set result ownership | declined | as a region: operator BitAnd on set[int] and set[int] at line 2 of 'construct' |
+| operator.set.augmented9 | set result ownership | declined | as a region: operator BitAnd on set[int] and set[int] at line 2 of 'construct' |
+| operator.set.binary10 | set result ownership | declined | as a region: operator BitOr on set[int] and set[int] at line 2 of 'construct' |
+| operator.set.augmented10 | set result ownership | declined | as a region: operator BitOr on set[int] and set[int] at line 2 of 'construct' |
+| operator.set.binary11 | set result ownership | declined | as a region: operator BitXor on set[int] and set[int] at line 2 of 'construct' |
+| operator.set.augmented11 | set result ownership | declined | as a region: operator BitXor on set[int] and set[int] at line 2 of 'construct' |
+| operator.set.compare0 | set result ownership | native |  |
+| operator.set.compare1 | set result ownership | native |  |
+| operator.set.compare2 | set result ownership | native |  |
+| operator.set.compare3 | set result ownership | native |  |
+| operator.set.compare4 | set result ownership | native |  |
+| operator.set.compare5 | set result ownership | native |  |
+| operator.set.chain | set result ownership | native |  |
+| operator.set.and | selected-value provenance | declined | as a region: and/or whose result is used as a value, on values that are not bool at line 2 of 'construct' |
+| operator.set.or | selected-value provenance | declined | as a region: and/or whose result is used as a value, on values that are not bool at line 2 of 'construct' |
+| literal.int64 | integer power | declined | as a region: a power other than ** 2 at line 2 of 'construct' |
+| literal.complex | complex scalar representation | declined | as a region: constant 3j at line 2 of 'construct' |
+| literal.list_star | list operations and aliasing | declined | as a region: Starred at line 2 of 'construct' |
+| literal.tuple_star | tuple operations | declined | as a region: Starred at line 2 of 'construct' |
+| literal.set_star | set result ownership | declined | as a region: Starred at line 2 of 'construct' |
+| call.varargs | variadic binding and tuple reduction | declined | 'construct' has a closure, keyword-only arguments, *args or is a generator; sum() on (int, int, int) at line 2 of 'construct' |
+| call.closure | local functions and closures | declined | as a region: 'construct' declares globals or defines functions inside itself |
+| builtin.bool | builtin.bool | declined | as a region: bool() on int at line 2 of 'construct' |
+| builtin.complex | complex scalar representation | declined | as a region: complex() on int, int at line 2 of 'construct' |
+| builtin.divmod | builtin.divmod | declined | as a region: divmod() on int, int at line 2 of 'construct' |
+| builtin.filter | iterator builtin recognition | declined | as a region: filter() on None, list[int] at line 2 of 'construct' |
+| builtin.hash | builtin.hash | declined | as a region: hash() on (int, int) at line 2 of 'construct' |
+| builtin.isinstance | builtin.isinstance | declined | as a region: isinstance() with something other than one class at line 2 of 'construct' |
+| builtin.iter | iterator builtin recognition | declined | as a region: iter() on list[int] at line 2 of 'construct' |
+| builtin.map | callable values | declined | as a region: name 'abs' used as a value at line 2 of 'construct' |
+| builtin.next | iterator builtin recognition | declined | as a region: iter() on list[int] at line 2 of 'construct' |
+| builtin.pow | integer power | declined | as a region: pow() on int, int at line 2 of 'construct' |
+| builtin.round | builtin.round | declined | as a region: round() on float, int at line 2 of 'construct' |
+| builtin.sorted | builtin.sorted | declined | as a region: sorted() on list[int] at line 2 of 'construct' |
+| builtin.zip | iterator builtin recognition | declined | as a region: zip() on list[int], list[int] at line 2 of 'construct' |
+| stdlib.math.frexp | stdlib.math.frexp | declined | as a region: math.frexp at line 2 of 'construct' |
+| stdlib.math.gcd | stdlib.math.gcd | declined | as a region: math.gcd at line 2 of 'construct' |
+| statement.bare_except | exception paths and numeric kind changes | declined | as a region: a check at construct line 4 sent it back to Python |
+| boundary.divide_zero | exception paths and numeric kind changes | declined | runtime guard at ('construct', 3) |
+| review.mixed1.gt | mixed numeric exact comparison | declined | as a region: a check at construct line 3 sent it back to Python |
+| review.mixed1.le | mixed numeric exact comparison | declined | as a region: a check at construct line 3 sent it back to Python |
+
+---
+
+# Preserved wave17 and trunk reports
+
+| Matrix population | Native | Declined | Wrong | Crash |
+|---|---:|---:|---:|---:|
+| Original 1,000, base 7e3b688 | 221 | 655 | 4 | 120 |
+| Same original 1,000, accepted b724f6d | 232 | 768 | 0 | 0 |
+| Original 1,000 after native sets | 240 | 760 | 0 | 0 |
+| Expanded current 1,016 | 243 | 773 | 0 | 0 |
+
+This progress report records completed Steps 1-2 and the independently reviewed S33-S35 backend/reuse experiments. **Step 3 is in progress on the user-authorized Extend Numba route (S38). The native non-escaping set capability is accepted; Step 3 remains in progress. The run is not marked DONE.** Every matrix verdict is from actual construct execution through capture/verify/compile/replay, with native counters; the prototype reach estimate is kept separate.
+
+## Step 3: accepted non-escaping native sets
+
+Exact signed-int64 sets now work as private native values for pure algebra/comparisons, length/truth, recognized pure methods and local mutation. Inputs are copied; a positive typed-use certificate rejects Set-bearing returns (including Optional, records and nested containers), stores, unknown calls, traversal, pop and reflected input mutation. Selected owner identity and CPython table history are preserved by Python for escaping sets. No0..7 domain, CPython table-version guard or256-subset product test remains. Managed owners are the designed escaping representation after S38.4 parity.
+
+The final matrix is243 native/773 declined/0 wrong/0 crash:seven set-comparison rows and one integer-tuple chain converted; no native loss. The remaining37 plain-Numba differences stay guarded/declined. Final focused/AOT tests:42 passed,2 strict expected-fails for future managed escaping/mutable ownership. Real ordinary capture/verification and AOT build/reload pass, including a fresh process without Numba. Union:2,064 tests and131 subtests passed,2 expected-fails. Independent review findings include actual order, Optional identity and future-mutation wrongs; all are retained as passing regressions and their raw red receipts remain. Final acceptance sources/hashes/receipts are in matrix/native-set-acceptance.json and review-native-sets.md.
+
+The35-program before/after cohort completed with capture-monitor on/off behavior identical. Captured194, verified59 and observed native whole functions59 are unchanged;59/375=15.73% of all own definitions.365 definitions are in non-network program sources, while10 excluded network definitions remain in the fixed375 denominator. New whole functions native:0. No runner deployment was performed;deployed0 here describes collector activity, not unmodified selection. Largest native contributor is richards_super22; leave it out:37/336=11.01%. All per-program counts and next captured first failures are in matrix/SET-REACH.md and sets-heldout-v1/summary.json. Two pre-existing richards candidate rejections remain rejected in both sources; they are excluded from native coverage, not hidden as successes.
+
+There is no speed claim for this correctness capability. Remaining set methods return escaping sets in their fixtures and await the managed owner; unsupported ordered-source update/reducers remain recognizer work. Next is the accepted fd154095 trunk merge under S39, then the largest remaining methods group under S40, with the character-loop ceiling before string scans. Load, write-back, start-up and prepared-cache code were not edited by this capability.
+
+## S39 accepted trunk integration
+
+Only the accepted wave16 commit fd15409571be940d966ccd1ca7dd48aa7227ba30 and its history were fetched read-only. Product changes merged automatically; the add/add report conflict retains this wave17 report. Step2 fixes and the accepted private-set rule remain. No uncommitted or later wave16 source was read into the merge.
+
+The post-merge matrix preserves every one of the1,016 per-ID verdicts:243 native/773 declined/0 wrong/0 crash. The combined union passes2,372 tests and131 subtests, with the same2 managed-set expected failures; logs/merge-fd154095-union-v1.receipt.json records exit0. Accepted merged C helpers were rebuilt in a fresh directory with their version probes. Complete source snapshots, fresh four-kernel artifacts and the single three-pair exact-output/native-count control pass. No JIT, fallback, missing or batch activity occurs. Pre/post median ms are Barnes33.9272/34.9997, fannkuch14.0028/12.7729, FFT1.4312/1.4912 and raytrace3.0875/2.8724; these short noisy controls make no speed or neutrality claim. Evidence: matrix/merge-fd154095-kernel-check/summary.json and companion process/count receipts; all six locked S39 receipts exit0, and live product hashes equal the frozen post-merge snapshot.
+
+## What was built and accepted
+
+The isolated clone is based on wave16-inplace 7e3b688c00111a9f4bb7378718aabc4e210d9c72, branch codex/wave17-matrix. Accepted commits are b3aa9cd (executed inventory/pinned matrix gate) and b724f6d (Step 2 soundness/native-compatibility fixes). No other wave clone was edited; product changes touch only lift.py and profiler.py. Load/write-back/start-up paths, profitability policy, permissions and system settings were not changed. No push/global install/network tests were performed.
+
+The installed CPython 3.14.4 inventory covers all requested concrete AST families and keyword/soft-keyword tokens, all public builtin callables/types, all public methods of the ten requested kinds, operator kinds/call forms/effects/exception/async/generator fixtures, and retained hot stdlib entry points. matrix/MATRIX.md and matrix/matrix.json contain per-group and per-row results, reasons, sources, inputs, reference/compiled observations and evidence provenance. Verdicts are input-specific. Native means an observed native entry and identical tested behavior; it does not mean ordinary deployment.
+
+Step 2 binds generated module/record cache keys to stable semantic helper recipes; emits named declines at unsupported typed operations; preserves singleton-only selected Boolean values while compiling truth-only numeric conditions; checks list bounds; represents constant None batch columns; protects mixed int/float precision and shared-NaN tuple comparisons; and retains native chained-comparison evaluation order without introduced walrus inference failures. Five original native rows now decline conservatively (int/float selected and/or and tuple chains). Fifteen prior crashing rows and one prior wrong row become native; the remaining unsafe domains decline.
+
+The four original wrong rows are reported precisely in matrix/STEP2-REACHABILITY.md. Tuple and/or passed existing value verification but lost selected-object identity through direct public lift execution; the tiny fixtures failed profitability and no ordinarily deployed wrong region was observed. Reverse/sort reused a warmed pop binding and were rejected by verification before deployment; direct native replay still demonstrated their wrong results. All four are sound in the current executed matrix.
+
+Independent review: matrix/review-initial.md, review-step2.md, review-step2-final.md and review-step2-third.md. Fail-first and intermediate failures remain raw evidence rather than being erased. The accepted full union passed **2,022 tests and 131 subtests**; matrix/logs/step2-union-v4.* retains output/receipt/audit. The pinned matrix test remains in tests/test_language_matrix.py.
+
+The exact-source four-kernel check used three alternating pairs, fresh saved/AOT processes and five iterations per process; outputs match the reference bit-for-bit, native/AOT counters match the expected multiplicity, and no JIT/fallback/not-found/batch activity occurs. Median base/candidate ms: Barnes 33.796/34.652; fannkuch 14.584/14.189; FFT 1.480/1.430; raytrace 3.147/3.315. The short cohort is a correctness/control check; no speed gain or statistically resolved neutrality is claimed. Raw noisy raytrace samples remain visible. Evidence: matrix/step2-kernel-check/summary.json and companion files.
+
+## Direct-call and reuse question: actual result
+
+**Extending Numba works:** a custom typed NRT-owned PyObject model with CPython-API intrinsics compiles through nopython and the unchanged vendored AOT builder. Its fresh AOT extension runs without importing Numba. Unchanged types.pyobject remains unsupported, while generic forceobj works JIT-only here. This supersedes the broad initial S33 feasibility conclusion; it does not implement an automatic product backend.
+
+All figures below are complete-call microsecond medians from the same three alternating pairs under audited TIMING.lock (`s35-combined-pairs-v2`). All compiler/error-rendering setup precedes C guard capture. Explicit route counters prove zero Python fallback in nominal timed C calls.
+
+| Complete function | CPython us | Object-mode direct entry us | Handwritten C us | Managed-object AOT us |
+|---|---:|---:|---:|---:|
+| chaos.GVector.__str__ |0.228190|0.242605|0.223495|0.371820|
+| json_loads.mutate_dict |18.936600|27.542600|13.063400|not prototyped|
+| mdp.applyHPChange |0.514405|0.751975|0.207320|not prototyped|
+
+The string C difference is unresolved (about2%); dict/HP diagnostics show1.45x/2.48x ceilings for guarded exact domains. All14 C behavior cases pass with identity, mutation/Random state,10000 success/error-refcount calls, weakrefs/finalizers, six extra guard/unwind witnesses and16 GC invalidation probe pairs. Counterexamples and superseded cohorts remain raw evidence. The extension model passes the same four string cases, output ownership, success/error refs, child and reverse-operand finalizers in both JIT and AOT; its tiny string call is slower than CPython. See matrix/direct_calls/COMBINED-BOUND.md for specializations, exact guards, limits, raw timing/route counters and sized choices. Scope remains diagnostic, not universal arbitrary-object semantics.
+
+Plain installed numba.njit executed all781 current declined rows with unchanged source/fixture arguments: **170 compile and match,37 compile but differ,574 do not compile,zero unresolved oracle errors**. The original655 subset is153/23/479 by ID. Largest matching groups:55 methods,34 comparisons,14 builtins,12 boolean,11 operators,11 augmented,9 statements. All row IDs and product blockers are in matrix/PLAIN-NUMBA.md. Existing Numba support is therefore substantial; strict identity, bigint, mixed precision, public result types and error behavior still need guarded product integration. Five typed-dict returns are differences despite equal contents; dedicated scalar identity rows differ. This is fixture coverage, not a claim of complete construct support.
+
+These prototypes make **zero production matrix rows newly native**. Earlier548/655 object-route reach is still an explicit overlapping syntactic estimate, never measured new coverage. The153/655 direct-njit matches are measured and are not added to548. Current product whole functions remain0/3 native in this diagnostic selection. The375 held-out source-definition denominator below has no inferred native share.
+
+Recommended next choice is to reuse native Numba support plus managed-object intrinsics (estimated800-1500 shared adapter/guard/ownership lines, then300-800 for a first primitive slice). A whole-function C emitter remains a1500-3000-line alternative; native-kinds-only first is600-1200 lines. These are sized designs, not accepted implementation. The user chose Extend Numba on 2026-11-14; S38 authorizes implementation. Per S34.3, borrowed string/bytes ceilings can proceed independently while that decision is pending.
+
+Installed Numba0.68.1 still marks pycc pending deprecation; the vendored builder replaces its wrapper/build layer and retains Numba compiler/runtime dependencies. PIXIE has a0.0.1.dev0 development release, incompatible LLVM dependencies and documented Linux/macOS targets; it is not a Windows drop-in replacement here. Primary-source evidence and exact scope are in matrix/extension/AOT-STATUS.md.
+
+## Remaining work, with time and ordinary-source weights
+
+matrix/STATIC-FREQUENCY.md and static-frequency.json give top-40 matrix rows and grouped features, own/stdlib counts, exact source/matrix hashes, all 1,016 mappings, zero skipped files and the source manifest. There are 375 function definitions in 40 available held-out-owned files and 340 total own/possible-imported-stdlib files. Shim code is excluded. Receiver types, computed boundary predicates, binding/shadowing and dynamic imports are not inferred; overlapping syntactic counts are not additive or runtime support proofs. A future capability must execute/join whole-function before/after native counts to this denominator, with unexercised definitions explicit. The first Step3 before/after measurement is now in SET-REACH.md; the static mappings remain historical syntactic evidence.
+
+Historical wave14 capture/verification/deployment are not current wave17 results: at two iterations final other37 has 2,483 captured / 177 verified / 0 native reached, with pprint 47 / 2 / 0 separately; at twenty iterations two of 33 programs actually reached native regions. The current non-network owned-function cohort is separate from those historical figures and is reported above. Subsequent capabilities must retain the same captured/verified/native/deployment distinctions and next-first-failure reporting.
+
+| Remaining capability / route | Historical hot complete-call candidates (overlapping seconds; not additive) | First usable slice and estimated size |
+|---|---|---|
+| Dict/set plus graph eligibility | pprint._safe_repr 3.773; Battle.evaluate 1.954; meteor.solve 0.135 | Guarded boxed objects or finite-universe set masks; 1.5-3k lines for first container/control slice; capture and callbacks are separate blockers |
+| Closures/callable values | SymPy cache wrapper 0.953; MDP topoSort 0.703; Fraction.forward 0.304 | Owned guarded environment/call entry; 1-2k shared call/environment lines plus nested-body lowering; aggregated closure instances cannot be ranked individually from retained data |
+| Immutable bytes | a85decode 0.936; _85encode 0.570; _b32decode 0.346 | Borrowed immutable buffer + checked scans, allocate result once; 1-2k lines for first read/codec primitives; base64 concentration must be reported |
+| C builtins/methods and keyword/variadic binding | Decimal pi 0.366; factorial 0.329; regex block1 0.012 | Boxed direct calls with exact binding/ownership/guards; 1-2k shared lines, or whole-function emitter route above; no float Decimal surrogate |
+| Unicode strings and formatting | textwrap.dedent 0.00108 explicit string-method control; ordinary-source f-strings and formatting counted separately | Borrowed Unicode kind/data or boxed CPython operations, then formatting; 1-2k first slice plus format parser/semantic work |
+| Generators, async and larger statement forms | Retained generator/waiting envelopes are not simple compute bounds | Explicit continuation/frame/exception design required; several thousand lines per major subsystem; no implementation or weight fraction credited yet |
+
+These are plans/sizes, not completed capabilities or timed ceilings. S32-ceiling-selection-review.md supplies exact source/input recipes and weight caveats. S32 requires the three-version hottest-function ceilings before each representation DESIGN; native string/bytes ceiling experiments can proceed while product implementation awaits the S33 backend choice. Existing bytes first-decline own-time association is 1.255295 s, of which base64 is 1.254785 s; leaving it out gives 0.000510 s. The failed fastapi busy-wait is excluded from aggregates/rankings. Primary-entry inclusive envelopes overlap and are never summed as unlocked time. C builtin/method individual counts were not serialized by wave14; all public methods are tested, with unavailable counts recorded unknown.
+
+## Open soundness limits and run status
+
+The clean matrix is finite execution evidence, not a proof of all Python values or alias graphs. General scalar argument/return identity outside the witnessed and/or domains, arbitrary object graphs/hooks, NaN payload details, unexercised signatures, and new callback/ownership rules remain explicit wider limits. Non-numeric chains and some otherwise-safe large integer chains conservatively decline. The named-decline policy must remain strict; unexpected backend failures are not relabeled as unsupported merely to clear tests.
+
+No Step 3 item has been closed as "missing analysis." The missing backend/analyses are sized above and remain work to implement after the explicit S33 decision. Per S33.1, implementation is awaiting that decision; there is no CHECKPOINT DONE yet. TIMING.lock is released after every measured job, and audit receipts include before/after atomic-acquisition no-competing-workload checks. The only stopped process was this run's verified idle waiter to resolve mutual coordinator waiting; no other process was touched.
+
+Accepted diagnostic commits: b83836e (backend/reuse), f804668 (bytes), cbee527 (S36 route correction). S32 bytes ceiling is independently reviewed in matrix/ceilings/BYTES-BOUND.md and matrix/review-s32-bytes-final.md. All1614 behavior gates,18 ownership groups,24 three-pair timing cells and fresh-process AOT pass with zero timed fallback. At1MiB raw input CPython/boxed-AOT/borrowed-AOT ms: a85decode109.8762/54.0973/0.8699; b32decode76.5699/71.3691/1.2648; a85encode helper41.4286/32.5859/1.1026; b85encode helper43.6849/32.6772/1.0706. The superseded S32 arithmetic gave boxed a85decode0.511 of absolute best direct-C saving; S36 withdraws that rule and selects borrowed buffers for all four bodies by remaining time<=2x of best. Tiny-call boundary regressions remain gated. This is a base64-concentrated diagnostic with default decoder flags, explicit trusted/GIL/ambient-finalizer limitations, no product capability or new native rows. Unicode control follows independently; backend decision still pending and no DONE.
+
+S36 supersedes the earlier half-time-saving selection: all four byte bodies use borrowed buffers as primary (boxed/original for guard misses), because remaining time must be within2x of the best measured route. Small20/127-byte winners and sparse measured crossover intervals are now in BYTES-BOUND.md; no new timing was required. Shared bytes/Unicode pinned-owner representation will be stated with the Unicode bound.
+
+The Unicode control is independently accepted in matrix/ceilings/UNICODE-BOUND.md and matrix/review-s32-unicode-final.md: 2,328 all-identical value/type/input-alias/exception/event gates, every one of CPython's29 whitespace code points, six1,000-call ownership groups and fresh AOT without Numba. Session.commit / Session.flush / Query.all docstring complete-call CPython/boxed-AOT/borrowed-AOT us are4.0322/6.6740/5.5732,3.0010/5.0336/4.5394,2.7574/4.8140/3.3658. Borrowed direct C improves only Query.all by6.6%, and that gain disappears at the existing pipeline boundary. Both AOT variants fall within S36's2x remaining-time bound but are slower than CPython, so standalone dedent remains in Python under the unchanged profitability gate. These are actual uncleaned SQLAlchemy source docstrings selected by its real helper recipe, not serialized historical arguments or a whole-program unlock claim.
+
+The shared future mechanism is in matrix/ceilings/SPAN-DESIGN.md: exact-type/context guards, pinned buffer owner, data/length plus Unicode kind, checked indexing and one Python-result construction. It reuses installed Numba model/lowering support where strict semantics match, while keeping selected-object provenance distinct from buffer ownership, accounting for native-to-Python result copies and forbidding rerun-from-entry after effects. No product implementation is started until the explicit S34.3/S36.4 backend choice; the matrix remains235native/781declined/0wrong/0crash. Dict/set and call/closure ceilings remain next subsystem experiments rather than closed steps.
+
+---
+

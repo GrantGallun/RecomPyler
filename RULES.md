@@ -181,3 +181,10 @@ Unicode evidence: matrix/ceilings/UNICODE-BOUND.md,unicode-seal.json and indepen
 | Id | Fact | Emitted form | Bound | Reach | Status |
 |---|---|---|---|---|---|
 | W17-SET | Positive typed uses never observe set order or owners; exact signed-int64 inert inputs; no Set-bearing escape/store/unknown call/traversal | Detached input Set and private native Set operations with scalar outputs |27 plain-Numba candidate set matches; coverage correctness gate per S38.1, no speed claim | 7 set-comparison rows plus1 tuple-chain row converted;243/1016 total native; observed59/375 whole functions unchanged | open optimization rule (no speed bound); coverage slice accepted under S38.1, managed escaping owner pending S38.4 parity |
+
+## wave18-lift candidates under S49/S51/S54
+
+| Id | Capability | Required fact | Emitted form | Coverage evidence | Accepted reach | Status |
+|---|---|---|---|---|---|---|
+| W18-L1 | Non-escaping direct local numeric calls | Exact numeric type/value; shared provenance for nonnumeric owners | Eager argument snapshots and local body adaptation | Four matching backend rows; initial three-row prototype result is superseded by owner counterexamples | 0 new accepted rows/functions | candidate; numeric-only plan/red tests prepared, priority superseded by census/fallback (S51/S54) |
+| W18-R1 | First-class range values | Checked signed bounds/count; no range escape; numeric-only or inert numeric-container region kinds | Existing native range iteration from flat bounds | Ten fail-first held-out forms:8native/2declined; focused109, union2576; matrix251/775/0/0; fresh60/375 includes inherited+1 | 8new rows accepted,0new whole functions caused | open optimization rule (no speed bound); guarded range coverage accepted, repeated controls/S50 retain disturbance flags |
