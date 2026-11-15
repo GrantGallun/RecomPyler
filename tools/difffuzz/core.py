@@ -100,12 +100,21 @@ def children(value):
     return [('__dict__',fields(value))]
 
 
+class _Anchors(dict):
+    def __init__(self):
+        super().__init__()
+        self.keepalive=[]
+
+
 def anchors(roots,fn):
-    answer={}
+    answer=_Anchors()
     def visit(value,path):
         if type(value) in (int,float,complex):return
         if id(value) in answer:return
         answer[id(value)]=path
+        # An anchored input may be replaced during the call. Retain its owner
+        # so a later projection cannot recycle that address as an input alias.
+        answer.keepalive.append(value)
         if type(value).__module__!='builtins':answer.setdefault(id(type(value)),path+('<type>',))
         for key,child in children(value):visit(child,path+(str(key),))
     for key,value in roots.items():visit(value,(key,))
