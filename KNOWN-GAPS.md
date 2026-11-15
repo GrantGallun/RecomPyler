@@ -47,3 +47,5 @@
 Managed library calls: functions carrying future compiler flags decline before entry until compile/eval/exec inherit the original frame flags. Concrete annotations flag regression returns16777216 in CPython versus0 without this refusal.
 
 - Managed call/structure entries decline before effects while a caller exception is actively handled, preserving CPython exception context until native handled-exception propagation is supported.
+
+- Managed ordinary imports currently decline dotted aliases before entry; import-from attribute extraction is a separate next boundary.

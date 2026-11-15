@@ -53,6 +53,14 @@ def _store_name(frame, name, value):
     frame[name] = value
 
 
+def _import_name(namespace, builtins, name):
+    if '__import__' not in builtins:
+        raise ImportError('__import__ not found')
+    importer = builtins['__import__']
+    # Optimized ordinary CPython function frames pass None as import locals.
+    return importer(name, namespace, None, None, 0)
+
+
 def _context_functions():
     # Rebound application functions must remain ordinary calls.
     result = []
@@ -262,6 +270,13 @@ class _Compiler:
             if isinstance(statement, ast.Return):
                 value = self.expression(statement.value) if statement.value is not None else self.pooled(None)
                 self.line(f'return {value}, True')
+            elif isinstance(statement, ast.Import):
+                for alias in statement.names:
+                    if alias.asname is not None and '.' in alias.name:
+                        raise UnsupportedCall('dotted import aliases require import-from handling')
+                    value = self.runtime_call(self.pooled(_import_name),
+                        ['_namespace', '_builtins', self.constant(alias.name)], counted=True)
+                    self.assign(ast.Name(id=alias.asname or alias.name.split('.')[0], ctx=ast.Store()), value)
             elif isinstance(statement, ast.Assign):
                 value = self.expression(statement.value)
                 for target in statement.targets:
