@@ -34,9 +34,9 @@ def _read_free(frame, name):
     return frame[name]
 
 
-def _ast_graph(values):
+def _ast_graph(values, physical_fields=(), attributes=()):
     """Only bounded inert syntax trees enter structural native recursion."""
-    if not _admitted_arguments(values, _FIELD_NAMES):return False
+    if not _admitted_arguments(values, _FIELD_NAMES|set(attributes),physical_fields):return False
     pending=list(values);seen=set();budget=4096
     while pending:
         value=pending.pop();budget-=1
@@ -107,10 +107,13 @@ class _VisitorCompiler(_StructureCompiler):
             lambda target:self._iterator_call(target,self.child))
         if proof is None:raise UnsupportedCall('native visitor recursive progress is not proved')
         self.recursive=proof[1]
-        if self.recursive and recursive_descent(self.node,self.parameters,
+        self.guard_fields=set(proof[0])
+        root_proof=recursive_descent(self.node,self.parameters,
                 lambda target:isinstance(target,ast.Name) and target.id==self.helper_name,
-                lambda target:self._iterator_call(target,self),root_calls=True) is None:
+                lambda target:self._iterator_call(target,self),root_calls=True) if self.recursive else (set(),False)
+        if root_proof is None:
             raise UnsupportedCall('recursive visitor root arguments are not proved in the admitted graph')
+        self.guard_fields.update(root_proof[0])
 
     def _resolve(self, name):
         namespace=self.fn.__globals__ if name in self.fn.__globals__ else self.fn.__builtins__
@@ -261,7 +264,7 @@ class _VisitorCompiler(_StructureCompiler):
             for name,value in (('AST',_AST),('isinstance',builtins.isinstance),('list',list),('getattr',getattr),('AttributeError',AttributeError)):
                 if namespace.get(name,self.fn.__builtins__.get(name,_MISSING)) is not value:return False
         if vars(_AST).get('__getattribute__') is not _AST_GETATTRIBUTE:return False
-        return _ast_graph(passed)
+        return _ast_graph(passed,self.guard_fields,self.fn.__code__.co_names+self.child.fn.__code__.co_names)
 
 
 class VisitorRegion(CallRegion):
