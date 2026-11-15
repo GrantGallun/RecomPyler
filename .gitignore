@@ -22,3 +22,6 @@ src/recompyler/*.exp
 *.obj
 
 .worktrees/
+
+# S76 persistent per-clone correctness caches
+.cache/

@@ -12,6 +12,7 @@ from llvmlite import ir
 
 PTR=ir.IntType(8).as_pointer()
 STATUS=ir.IntType(32)
+GUARD_MISS=object()
 
 class StructureCalls:
     def __init__(self,symbols,provider):
@@ -20,7 +21,7 @@ class StructureCalls:
         self.library=ctypes.PyDLL(provider.__file__)
         self.caches=[]
         self.layout=provider.inline_layout()
-        for name in ('load_attr_uncounted','store_attr_uncounted','getitem','setitem','contains'):
+        for name in ('load_attr_uncounted','store_attr_uncounted','getitem','setitem','contains','try_load_attr','identity_dict_guard'):
             symbol='rc_structure_'+name
             address=ctypes.cast(getattr(self.library,symbol),ctypes.c_void_p).value
             symbols.register_external(symbol,address,(provider,self.library))
@@ -48,6 +49,18 @@ class StructureCalls:
         return builder.load(builder.bitcast(at,kind.as_pointer()))
 
     def load_attr(self,builder,owner,name):
+        return self._attribute(builder,owner,name,borrowed=False)
+
+    def try_load_attr(self,builder,owner,name):
+        """Nullable BORROWED hit, callback-free miss; no exception or replay.
+
+        Only a caller with a complete callback/lifetime proof may use this.
+        In particular this alone does not prove a rebinding cannot free an
+        object with finalizers/weakref callbacks, or permit frame elision.
+        """
+        return self._attribute(builder,owner,name,borrowed=True)
+
+    def _attribute(self,builder,owner,name,borrowed):
         # Same guarded inline-values representation as LOAD_ATTR_INSTANCE_VALUE.
         # Cache misses update through the shared helper at this operation, never
         # replaying the function. A nonnegative index certifies inline storage.
@@ -74,16 +87,19 @@ class StructureCalls:
         valid=self.field(builder,values,layout['values_valid'],byte)
         capacity=builder.zext(self.field(builder,values,layout['values_capacity'],byte),size)
         present=builder.and_(builder.icmp_unsigned('!=',valid,ir.Constant(byte,0)),builder.icmp_unsigned('<',index,capacity))
+        if borrowed:
+            dictionary=self.field(builder,owner,layout['managed_dict'],PTR)
+            present=builder.and_(present,builder.icmp_unsigned('==',dictionary,ir.Constant(PTR,None)))
         builder.cbranch(present,item,miss)
         builder.position_at_end(item)
         items=builder.bitcast(builder.gep(values,[ir.Constant(size,layout['values_items'])]),PTR.as_pointer())
         value=builder.load(builder.gep(items,[index]))
         builder.cbranch(builder.icmp_unsigned('!=',value,ir.Constant(PTR,None)),hit,miss)
         builder.position_at_end(hit)
-        self.capi(builder,'Py_IncRef',ir.VoidType(),[value])
+        if not borrowed:self.capi(builder,'Py_IncRef',ir.VoidType(),[value])
         builder.branch(done);hit_end=builder.block
         builder.position_at_end(miss)
-        generic=self.call(builder,'load_attr_uncounted',PTR,[owner,name,cache])
+        generic=self.call(builder,'try_load_attr' if borrowed else 'load_attr_uncounted',PTR,[owner,name,cache])
         builder.branch(done);miss_end=builder.block
         builder.position_at_end(done)
         result=builder.phi(PTR);result.add_incoming(value,hit_end);result.add_incoming(generic,miss_end)
@@ -171,6 +187,22 @@ class StructureCalls:
         result=builder.phi(STATUS)
         for value,block in results:result.add_incoming(value,block)
         return result
+
+    def identity_key_guard(self,builder,key):
+        """Class keys with the immutable ordinary type hash/equality slots."""
+        kind=self.field(builder,key,self.layout['object_type'],PTR)
+        plain_type=self.symbols.declare_global(builder.module,'PyType_Type',ir.IntType(8))
+        return builder.zext(builder.icmp_unsigned('==',kind,plain_type),STATUS)
+
+    def identity_dict_guard(self,builder,owner):
+        """Prove resident keys callback-free once per mutation-free interval.
+
+        The caller must combine this with identity_key_guard on EACH lookup
+        key and end the proof interval before any Python callback or mutation.
+        This makes contains+getitem CSE exact even for colliding dictionary keys.
+        No dictionary/type version is cached across calls.
+        """
+        return self.call(builder,'identity_dict_guard',STATUS,[owner])
 
     def build_map(self,builder,*values):
         # Exactly BUILD_MAP's original presized construction; this borrows
