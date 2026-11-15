@@ -1,4 +1,4 @@
-﻿"""S60 fail-first: compile the actual AST target helper, not a call to it."""
+"""S60 fail-first: compile the actual AST target helper, not a call to it."""
 import ast
 import importlib
 import sys
@@ -310,4 +310,41 @@ def primitive_index_descent(node):
 def test_nonphysical_recursive_step_declines_before_replayable_read_only_entry(fn,value):
     fast=build(fn)
     with pytest.raises(RecursionError):fast(value)
+    assert fast.compiled_calls==0 and fast.fallback_calls==1
+
+META_EVENTS=[]
+class QuietMeta(type):
+    def __eq__(cls,other):
+        META_EVENTS.append('comparison')
+        return False
+    __hash__=type.__hash__
+class MetaValue(metaclass=QuietMeta):
+    def __init__(self):self.payload='instance owner'
+
+
+def test_custom_metaclass_decline_does_not_call_comparison_hooks():
+    fast=build(allocated_field);value=MetaValue();META_EVENTS.clear()
+    assert fast(value) is value.payload
+    assert META_EVENTS==[]
+    assert fast.compiled_calls==0 and fast.fallback_calls==1
+
+class ContextConstructorError(Exception):
+    def __init__(self,value):
+        try:raise ValueError('inner context')
+        except ValueError:raise RuntimeError('constructor failed')
+
+
+def constructor_context(value):
+    raise ContextConstructorError(value)
+
+
+def test_managed_ast_preserves_preexisting_handled_exception_context():
+    fast=build(constructor_context)
+    def outcome(fn):
+        try:raise KeyError('outer context')
+        except KeyError:
+            try:fn(3)
+            except RuntimeError as exc:
+                return type(exc.__context__),str(exc.__context__)
+    assert outcome(fast)==outcome(constructor_context)==(ValueError,'inner context')
     assert fast.compiled_calls==0 and fast.fallback_calls==1
