@@ -4,8 +4,8 @@ from pathlib import Path
 import pytest
 from recompyler import provenance as p
 
-ROOT=Path(os.environ.get('PROVENANCE_CORPUS',Path(__file__).resolve().parents[2]/'provenance-cases'))
-if not ROOT.exists() and 'PROVENANCE_CORPUS' not in os.environ:ROOT=Path(__file__).parent/'provenance_cases'
+ROOT=Path(os.environ.get('PROVENANCE_CORPUS',os.environ.get('RECOMPYLER_PROVENANCE_CORPUS',Path(__file__).resolve().parents[2]/'provenance-cases')))
+if not ROOT.exists() and 'PROVENANCE_CORPUS' not in os.environ and 'RECOMPYLER_PROVENANCE_CORPUS' not in os.environ:ROOT=Path(__file__).parent/'provenance_cases'
 assert ROOT.is_dir(), 'explicit provenance snapshot missing'
 
 def modules():

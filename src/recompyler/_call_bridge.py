@@ -1,0 +1,321 @@
+"""Compile Python control flow while keeping library values as CPython objects.
+
+This opt-in path never converts an application heap and never retries an entry
+once native execution begins. The shared managed-reference ABI owns all values.
+"""
+import ast
+import builtins
+import operator
+import struct
+from types import FunctionType, BuiltinFunctionType
+
+from .provenance import bind_source, site, resolve_origin, _inert_namespaces
+
+
+class UnsupportedCall(Exception):
+    pass
+
+
+_MISSING = object()
+
+
+def _read_name(frame, namespace, builtins, name, local):
+    if local:
+        value = frame.get(name, _MISSING)
+        if value is _MISSING:
+            raise UnboundLocalError(f"cannot access local variable '{name}' where it is not associated with a value")
+        return value
+    value = namespace.get(name, _MISSING)
+    if value is _MISSING:
+        value = builtins.get(name, _MISSING)
+    if value is _MISSING:
+        raise NameError(f"name '{name}' is not defined", name=name)
+    return value
+
+
+def _store_name(frame, name, value):
+    frame[name] = value
+
+
+def _context_functions():
+    # Rebound application functions must remain ordinary calls.
+    result = []
+    for name in ('globals', 'locals', 'vars', 'dir', 'exec', 'eval'):
+        value = getattr(builtins, name)
+        if not (type(value) is BuiltinFunctionType and value.__self__ is builtins
+                and value.__name__ == name and value.__module__ == 'builtins'):
+            value = object()
+        result.append(value)
+    return tuple(result)
+
+
+_CONTEXT_FUNCTIONS = _context_functions()
+
+
+def _context_call(callee, args, keywords, frame, namespace):
+    global_fn, local_fn, vars_fn, dir_fn, exec_fn, eval_fn = _CONTEXT_FUNCTIONS
+    if not args and not keywords:
+        if callee is global_fn:
+            return namespace
+        if callee is local_fn or callee is vars_fn:
+            return dict(frame)
+        if callee is dir_fn:
+            return sorted(frame)
+    if (callee is exec_fn or callee is eval_fn) and 1 <= len(args) <= 3:
+        # Duplicate/invalid arguments remain the builtin's own errors.
+        duplicate = (len(args) >= 2 and 'globals' in keywords) or (len(args) >= 3 and 'locals' in keywords)
+        if not duplicate:
+            globals_ = args[1] if len(args) >= 2 else keywords.get('globals')
+            locals_ = args[2] if len(args) >= 3 else keywords.get('locals')
+            if globals_ is None:
+                globals_ = namespace
+                if locals_ is None:
+                    locals_ = dict(frame)
+                remaining = {key: value for key, value in keywords.items() if key not in ('globals', 'locals')}
+                return callee(args[0], globals_, locals_, **remaining)
+    return callee(*args, **keywords)
+
+
+class _Compiler:
+    allow_closure_cells = False
+
+    def __init__(self, fn):
+        if type(fn) is not FunctionType or not _inert_namespaces(fn):
+            raise UnsupportedCall('requires a plain function with inert namespaces')
+        if (fn.__code__.co_flags & (0x20 | 0x80 | 0x200) or
+                (fn.__code__.co_freevars or fn.__code__.co_cellvars) and not self.allow_closure_cells):
+            raise UnsupportedCall('closures and suspended frames are not supported')
+        self.fn = fn
+        self.binding = bind_source(fn)
+        self.node = self.binding.node
+        if not isinstance(self.node, ast.FunctionDef):
+            raise UnsupportedCall('requires an ordinary function')
+        self.locals = set(fn.__code__.co_varnames) | set(fn.__code__.co_cellvars)
+        self.pool = []
+        self.counter = 0
+        self.lines = []
+        self.intrinsics = {}
+        self.indent = 1
+        self.names = list(fn.__code__.co_names) + list(fn.__code__.co_varnames)
+        self.constants = []
+        def collect(values):
+            for value in values:
+                self.constants.append(value)
+                if type(value) is tuple:
+                    collect(value)
+        collect(fn.__code__.co_consts)
+        self.constants += self.names
+
+    def fresh(self):
+        self.counter += 1
+        return f'_v{self.counter}'
+
+    def line(self, text):
+        self.lines.append('    ' * self.indent + text)
+
+    def operation(self, name, *arguments):
+        result = self.fresh()
+        packed = ', '.join(arguments)
+        if name in ('_tuple_object', '_list_object', '_dict_object'):
+            packed = '(' + packed + (',' if len(arguments) == 1 else '') + ')'
+        self.line(f'{result}, _ok = {name}({packed})')
+        self.line('if not _ok:')
+        self.indent += 1
+        self.line('_capture_error(_errors)')
+        self.line('return _errors, False')
+        self.indent -= 1
+        return result
+
+    def pooled(self, value):
+        index = next((i for i, old in enumerate(self.pool) if old is value), None)
+        if index is None:
+            index = len(self.pool)
+            self.pool.append(value)
+        return self.operation('_pool_item', '_pool', str(index))
+
+    def constant(self, value):
+        def key(item):
+            if type(item) is float:
+                return (float, struct.pack('!d', item))
+            if type(item) is complex:
+                return (complex, struct.pack('!dd', item.real, item.imag))
+            if type(item) is tuple:
+                return (tuple, tuple(map(key, item)))
+            return (type(item), item)
+        matches = [original for original in self.constants
+                   if type(original) is type(value) and key(original) == key(value)]
+        if matches:
+            if any(original is not matches[0] for original in matches):
+                raise UnsupportedCall('ambiguous original constant owner')
+            return self.pooled(matches[0])
+        if value is None:
+            return self.pooled(None)
+        raise UnsupportedCall('constant has no original-code owner: ' + repr(value))
+
+    def runtime_call(self, callee, args, keywords=(), counted=False):
+        positional = self.operation('_tuple_object', *args)
+        keyword_args = []
+        for key, value in keywords:
+            keyword_args += [key, value]
+        keywords = self.operation('_dict_object', *keyword_args)
+        if counted:
+            self.line('_counts[0] += 1')
+        if counted:
+            return self.operation('_call_in_frame', callee, positional, keywords, '_frame', '_namespace',
+                                  self.pooled(_context_call), self.pooled(_CONTEXT_FUNCTIONS))
+        return self.operation('_call_object', callee, positional, keywords)
+
+    def name(self, name):
+        return self.runtime_call(self.pooled(_read_name),
+            ['_frame', '_namespace', '_builtins', self.constant(name), self.pooled(name in self.locals)])
+
+    def assign(self, target, value):
+        if not isinstance(target, ast.Name):
+            raise UnsupportedCall('only local name stores are supported')
+        self.runtime_call(self.pooled(_store_name), ['_frame', self.constant(target.id), value])
+
+    def expression(self, node):
+        facts = self.binding.constants.get(site(node))
+        if facts is not None and len(facts.origins) == 1:
+            origin = next(iter(facts.origins))
+            if origin.kind == 'constant':
+                return self.pooled(resolve_origin(self.fn, origin))
+        if isinstance(node, ast.Name):
+            return self.name(node.id)
+        if isinstance(node, ast.Constant):
+            return self.constant(node.value)
+        if isinstance(node, ast.Attribute):
+            value = self.expression(node.value)
+            return self.operation('_getattr_object', value, self.constant(node.attr))
+        if isinstance(node, ast.Call):
+            if any(isinstance(arg, ast.Starred) for arg in node.args) or any(key.arg is None for key in node.keywords):
+                raise UnsupportedCall('expanded call arguments are not supported')
+            callee = self.expression(node.func)
+            args = [self.expression(arg) for arg in node.args]
+            keywords = [(self.constant(key.arg), self.expression(key.value)) for key in node.keywords]
+            return self.runtime_call(callee, args, keywords, counted=True)
+        if isinstance(node, ast.Tuple):
+            try:
+                literal = ast.literal_eval(node)
+            except (ValueError, TypeError):
+                pass
+            else:
+                try:
+                    return self.constant(literal)
+                except UnsupportedCall:
+                    pass
+        if isinstance(node, (ast.Tuple, ast.List)):
+            operation = '_tuple_object' if isinstance(node, ast.Tuple) else '_list_object'
+            return self.operation(operation, *[self.expression(item) for item in node.elts])
+        if isinstance(node, ast.Subscript):
+            return self.operation('_getitem_object', self.expression(node.value), self.expression(node.slice))
+        if isinstance(node, ast.BinOp):
+            operations = {ast.Div: operator.truediv, ast.Add: operator.add, ast.Sub: operator.sub,
+                          ast.Mult: operator.mul, ast.Mod: operator.mod, ast.FloorDiv: operator.floordiv}
+            op = operations.get(type(node.op))
+            if op is None:
+                raise UnsupportedCall('binary operator is unsupported')
+            return self.runtime_call(self.pooled(op), [self.expression(node.left), self.expression(node.right)])
+        raise UnsupportedCall('expression ' + type(node).__name__)
+
+    def statements(self, body):
+        for statement in body:
+            if isinstance(statement, ast.Return):
+                value = self.expression(statement.value) if statement.value is not None else self.pooled(None)
+                self.line(f'return {value}, True')
+            elif isinstance(statement, ast.Assign):
+                value = self.expression(statement.value)
+                for target in statement.targets:
+                    self.assign(target, value)
+            elif isinstance(statement, ast.Expr):
+                self.expression(statement.value)
+            elif isinstance(statement, ast.Pass):
+                self.line('pass')
+            elif isinstance(statement, ast.For):
+                if statement.orelse:
+                    raise UnsupportedCall('for-else is not supported')
+                iterator = self.operation('_getiter_object', self.expression(statement.iter))
+                self.line('while True:')
+                self.indent += 1
+                value = self.fresh()
+                self.line(f'{value}, _ended, _ok = _next_object({iterator})')
+                self.line('if not _ok:')
+                self.indent += 1
+                self.line('_capture_error(_errors)')
+                self.line('return _errors, False')
+                self.indent -= 1
+                self.line('if _ended:')
+                self.indent += 1
+                self.line('break')
+                self.indent -= 1
+                self.assign(statement.target, value)
+                self.statements(statement.body)
+                self.indent -= 1
+            else:
+                raise UnsupportedCall('statement ' + type(statement).__name__)
+
+    def native_namespace(self):
+        """Shared operation bindings for sibling/hoisted compiler frontends."""
+        from . import _managed_native as refs
+        from . import _managed_calls as calls
+        namespace = {'_capture_error': calls.capture_error, '_call_object': calls.call_object,
+                     '_dict_object': calls.dict_object, '_call_in_frame': calls.call_in_frame}
+        for name in ('pool_item', 'tuple_object', 'list_object', 'getattr_object', 'getitem_object',
+                     'getiter_object', 'next_object', 'truth_object'):
+            namespace['_' + name] = getattr(refs, name)
+        namespace.update(self.intrinsics)
+        return namespace
+
+    def compile(self):
+        from numba import njit, types
+        from . import _managed_native as refs
+        body = self.node.body
+        if body and isinstance(body[0], ast.Expr) and isinstance(body[0].value, ast.Constant) and type(body[0].value.value) is str:
+            body = body[1:]
+        self.statements(body)
+        self.line(f'return {self.pooled(None)}, True')
+        source = 'def _run(_pool, _frame, _namespace, _builtins, _errors, _counts):\n' + '\n'.join(self.lines)
+        namespace = self.native_namespace()
+        exec(compile(source, '<recompyler managed calls>', 'exec'), namespace)
+        run = njit(namespace['_run'])
+        signature = (refs.managed,) * 5 + (types.Array(types.int64, 1, 'C'),)
+        run.compile(signature)
+        return run.overloads[signature].entry_point, tuple(self.pool), source
+
+
+class CallRegion:
+    """Opt-in compiled control flow with managed library calls and no entry replay."""
+    compiler_type = _Compiler
+
+    def __init__(self, fn):
+        self.original = fn
+        self.compiled_calls = self.managed_calls = self.fallback_calls = 0
+        self.problem = None
+        self.run = None
+        self.code = fn.__code__
+        try:
+            self.run, self.pool, self.source = self.compiler_type(fn).compile()
+        except (UnsupportedCall, ValueError, OSError) as exc:
+            self.problem = str(exc)
+
+    def __call__(self, *args, **kwargs):
+        if self.run is None or self.original.__code__ is not self.code:
+            self.fallback_calls += 1
+            return self.original(*args, **kwargs)
+        from .heap import _bind_entry, _signature_names
+        passed = _bind_entry(self.original, args, kwargs)
+        if passed is None:
+            self.fallback_calls += 1
+            return self.original(*args, **kwargs)
+        import numpy as np
+        counts = np.zeros(1, dtype=np.int64)
+        frame = dict(zip(_signature_names(self.original), passed))
+        errors = [None]
+        self.compiled_calls += 1
+        try:
+            value, ok = self.run(self.pool, frame, self.original.__globals__, self.original.__builtins__, errors, counts)
+        finally:
+            self.managed_calls += int(counts[0])
+        if not ok:
+            raise value.pop()
+        return value
