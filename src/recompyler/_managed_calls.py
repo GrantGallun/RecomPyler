@@ -77,3 +77,22 @@ def slice_object(typing_context, lower, upper, step):
         result = builder.call(fn, [borrowed_object(context, builder, value) for value in args])
         return adopt_owned(context, builder, py, result)
     return signature, codegen
+
+
+@intrinsic
+def import_from_object(typing_context, module, name):
+    if module != managed or name != managed:
+        return
+    signature = types.Tuple((managed, types.boolean))(module, name)
+    def codegen(context, builder, signature, args):
+        py = context.get_python_api(builder)
+        # CPython 3.14's own IMPORT_FROM operation includes circular-import
+        # sys.modules lookup and exact ImportError metadata, beyond getattr.
+        state_fn = cgutils.get_or_insert_function(builder.module,
+            ir.FunctionType(py.pyobj, []), 'PyThreadState_Get')
+        fn = cgutils.get_or_insert_function(builder.module,
+            ir.FunctionType(py.pyobj, [py.pyobj] * 3), '_PyEval_ImportFrom')
+        result = builder.call(fn, [builder.call(state_fn, []),
+            borrowed_object(context, builder, args[0]), borrowed_object(context, builder, args[1])])
+        return adopt_owned(context, builder, py, result)
+    return signature, codegen

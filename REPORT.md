@@ -1,5 +1,9 @@
 # wave16-inplace status report
 
+Current S63 self-compilation batch is accepted and integrated as `66eed8b4` in wave18: combined suite3169passed/131subtests/4xfail/2optional skips; concrete corrections85focused passes; all five real helpers pass fresh-process checks with every provider inside the same clone. Corrected structure source `4d748e9b` compiles unchanged `_Cell.__init__` (1compiled/3managed calls/0whole-function fallback), `_find` (3/0/0), and `_Program.widen` (2/9/0), alongside AST `_target_names` and library `_source_digest`. Managed field/iterator protocols still use CPython objects; these counts do not claim Python-free native arithmetic. `heap.lift_structures(fn)` and `heap.lift_region(fn, backend='managed')` are experimental; ordinary automatic profile/run deployment is unchanged. No speed claim. Next inference/layout prototypes remain separate until their own acceptance.
+
+The numerical deployment figures below are historical accepted results.
+
 **Merged accepted wave19 whole-region support as02a02882 and guarded field/array-member primitive as62d80170. Combined full suite:2812passed,131subtests,2expected xfails.**
 
 | Whole process,20 loops | CPython median s | RecomPyler median s | Observed speedup | Recorded PyPy speedup |
