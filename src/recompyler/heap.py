@@ -8277,12 +8277,22 @@ async def _replay(values):
         yield value
 
 
-def lift_region(fn, ahead_of_time=None, seeds=None, prepared=None):
+def lift_calls(fn):
+    """Compile control flow with managed CPython library calls (no entry replay)."""
+    from ._call_bridge import CallRegion
+    return CallRegion(fn)
+
+
+def lift_region(fn, ahead_of_time=None, seeds=None, prepared=None, *, backend=None):
 
     """Compile ``fn`` and everything it reaches as one region. Compilation happens on
     the first call, when the argument types are known; a region that cannot be
     compiled runs as plain Python, and ``problem`` says why. ``ahead_of_time`` maps
     source digests to functions of a module built by ``build_regions``."""
+    if backend == 'managed':
+        return lift_calls(_unwrap(fn))
+    if backend is not None:
+        raise ValueError("unknown region backend: " + str(backend))
     return Region(_unwrap(fn), ahead_of_time, seeds, prepared)
 
 
