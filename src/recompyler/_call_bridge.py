@@ -389,4 +389,8 @@ class CallRegion:
             self.managed_calls += int(counts[0])
         if not ok:
             raise value.pop()
-        return value
+        # A returned exception can retain callback frames and their f_back chain.
+        # Leave no result reference in this frame before handing it to the caller.
+        returned = [value]
+        value = None
+        return returned.pop()
