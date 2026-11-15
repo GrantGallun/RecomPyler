@@ -167,9 +167,16 @@ def attempt_ir(fn):
         except refusals as error:
             return dict(base,status='declined',reason=str(error)[:1500])
         from recompyler.ir._entry_native import NativeEntry
-        if type(result) is not NativeEntry:
-            return dict(base,status='error',reason='IR compiler did not return a native entry; graphs are not native compilation')
-        return dict(base,status='compiled',native_compiled=True,reason=None)
+        if type(result) is NativeEntry:
+            return dict(base,status='compiled',native_compiled=True,installed=False,reason=None)
+        if result is fn:
+            from recompyler.ir._entry_native import compilation_info
+            info=compilation_info(fn)
+            if info is None:
+                return dict(base,status='declined',reason='public compiler left unsupported function in Python')
+            if info['compiled'] and info['body_address']>0:
+                return dict(base,status='compiled',native_compiled=True,installed=info['installed'],reason=None)
+        return dict(base,status='error',reason='IR compiler did not return a native entry; graphs are not native compilation')
     except Exception as error:
         return dict(base,status='error',reason=type(error).__name__+': '+str(error)[:1500])
 

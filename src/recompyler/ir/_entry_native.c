@@ -31,6 +31,7 @@ struct Entry {
 static Entry *entries=NULL;
 static int watcher=-1;
 static vectorcallfunc standard_vectorcall=NULL;
+static PyObject *CompilationChangedError=NULL;
 static void frame_function_changed(PyFunction_WatchEvent,PyFunctionObject*);
 
 static int changed(PyFunction_WatchEvent event,PyFunctionObject *function,PyObject *new_value) {
@@ -178,11 +179,13 @@ struct FrameHandle {
     PyObject_HEAD
     PyObject *original,*code,*executor,*keepalive,*module,*weakrefs;
     FrameBody body,saved;
-    FrameHandle *next;
-    int installed;
+    FrameHandle *next,*managed_next;
+    int installed,managed;
 };
 #define FRAME_BUCKETS 4096
 static FrameHandle *frame_handles[FRAME_BUCKETS];
+/* Managed entries own executable memory, never a source function/code owner. */
+static FrameHandle *managed_frames=NULL;
 typedef struct FrameMutation {
     PyObject *function;
     struct FrameMutation *next;
@@ -196,6 +199,13 @@ static FrameHandle *find_frame_handle(PyObject *executor) {
 }
 static _Py_CODEUNIT *frame_dispatch(_PyInterpreterFrame *frame,_PyStackRef *stack,PyThreadState *thread);
 static int frame_clear(FrameHandle *self) {
+    int managed=self->managed;
+    if(managed) {
+        FrameHandle **link=&managed_frames;
+        while(*link && *link!=self)link=&(*link)->managed_next;
+        if(*link)*link=self->managed_next;
+        self->managed_next=NULL;self->managed=0;
+    }
     if(self->installed) {
         FrameHandle **link=&frame_handles[frame_bucket(self->executor)];
         while(*link && *link!=self)link=&(*link)->next;
@@ -205,18 +215,23 @@ static int frame_clear(FrameHandle *self) {
         if(executor->jit_code==(void*)frame_dispatch)executor->jit_code=(void*)self->saved;
     }
     /* A running dispatch holds its OWN code keepalive until LLVM returns. */
-    Py_CLEAR(self->keepalive);Py_CLEAR(self->executor);Py_CLEAR(self->code);
-    Py_CLEAR(self->original);Py_CLEAR(self->module);
+    Py_CLEAR(self->keepalive);Py_CLEAR(self->executor);
+    if(managed) {self->original=NULL;self->code=NULL;}
+    else {Py_CLEAR(self->code);Py_CLEAR(self->original);}
+    Py_CLEAR(self->module);
+    if(managed)Py_DECREF(self); /* release the native registry's lifetime pin */
     return 0;
 }
 static void frame_function_changed(PyFunction_WatchEvent event,PyFunctionObject *function) {
-    if(event!=PyFunction_EVENT_MODIFY_CODE)return;
+    if(event!=PyFunction_EVENT_MODIFY_CODE && event!=PyFunction_EVENT_DESTROY)return;
     FrameMutation mutation={(PyObject*)function,frame_mutations};frame_mutations=&mutation;
     for(;;) {
         FrameHandle *found=NULL;
-        for(int i=0;i<FRAME_BUCKETS && !found;i++)
+        for(int i=0;event!=PyFunction_EVENT_DESTROY && i<FRAME_BUCKETS && !found;i++)
             for(FrameHandle *item=frame_handles[i];item;item=item->next)
                 if(item->original==(PyObject*)function){found=item;break;}
+        if(!found)for(FrameHandle *item=managed_frames;item;item=item->managed_next)
+            if(item->original==(PyObject*)function){found=item;break;}
         if(!found)break;
         Py_INCREF(found);frame_clear(found);Py_DECREF(found);
     }
@@ -244,7 +259,8 @@ static _Py_CODEUNIT *frame_dispatch(_PyInterpreterFrame *frame,_PyStackRef *stac
     return next;
 }
 static int frame_traverse(FrameHandle *self,visitproc visit,void *arg) {
-    Py_VISIT(self->original);Py_VISIT(self->code);Py_VISIT(self->executor);
+    if(!self->managed){Py_VISIT(self->original);Py_VISIT(self->code);}
+    Py_VISIT(self->executor);
     Py_VISIT(self->keepalive);Py_VISIT(self->module);return 0;
 }
 static void frame_dealloc(FrameHandle *self) {
@@ -325,9 +341,9 @@ static PyObject *seed_frame_body(PyObject *function,PyObject *const *args,size_t
     return PyLong_FromLong(result);
 }
 static PyObject *install_frame(PyObject *module,PyObject *args) {
-    PyObject *function,*address,*keepalive,*values,*enter_address,*leave_address,*run_address,*branches;
-    if(!PyArg_ParseTuple(args,"OOOOOOOO:install_frame_entry",&function,&address,&keepalive,&values,
-                         &enter_address,&leave_address,&run_address,&branches))return NULL;
+    PyObject *function,*address,*keepalive,*values,*enter_address,*leave_address,*run_address,*branches,*entry_offset=Py_None,*expected_code=Py_None;
+    if(!PyArg_ParseTuple(args,"OOOOOOOO|OO:install_frame_entry",&function,&address,&keepalive,&values,
+                         &enter_address,&leave_address,&run_address,&branches,&entry_offset,&expected_code))return NULL;
     if(!PyFunction_Check(function)||!PyTuple_CheckExact(values)||!PyTuple_CheckExact(branches)) {
         PyErr_SetString(PyExc_TypeError,"Python function and exact seed argument tuple required");return NULL;
     }
@@ -342,10 +358,20 @@ static PyObject *install_frame(PyObject *module,PyObject *args) {
     }
     FrameBody body=(FrameBody)PyLong_AsVoidPtr(address);
     if(!body){if(!PyErr_Occurred())PyErr_SetString(PyExc_ValueError,"nonzero frame body address required");return NULL;}
+    if(expected_code!=Py_None && PyFunction_GetCode(function)!=expected_code) {
+        PyErr_SetString(CompilationChangedError,"function changed before native installation");return NULL;
+    }
     PyObject *code=Py_NewRef(PyFunction_GetCode(function));
     for(int i=0;i<FRAME_BUCKETS;i++)for(FrameHandle *item=frame_handles[i];item;item=item->next)
         if(item->code==code) {Py_DECREF(code);PyErr_SetString(PyExc_ValueError,"frame entry already installed for code");return NULL;}
     Py_ssize_t pc=((PyCodeObject*)code)->_co_firsttraceable*2;
+    if(entry_offset!=Py_None) {
+        Py_ssize_t requested=PyLong_AsSsize_t(entry_offset);
+        if(PyErr_Occurred()){Py_DECREF(code);return NULL;}
+        if(requested!=pc) {
+            Py_DECREF(code);PyErr_SetString(PyExc_ValueError,"entry offset must identify first RESUME after the original prelude");return NULL;
+        }
+    }
     _PyExecutorObject *executor=_Py_GetExecutor((PyCodeObject*)code,(int)pc);
     if(!executor) {
         if(!PyErr_ExceptionMatches(PyExc_ValueError)){Py_DECREF(code);return NULL;}
@@ -382,12 +408,84 @@ static PyObject *install_frame(PyObject *module,PyObject *args) {
     self->original=Py_NewRef(function);self->code=code;self->executor=(PyObject*)executor;
     self->keepalive=Py_NewRef(keepalive);self->module=Py_NewRef(module);self->weakrefs=NULL;
     self->body=body;self->saved=(FrameBody)executor->jit_code;self->installed=1;
+    self->managed=0;self->managed_next=NULL;
     size_t bucket=frame_bucket((PyObject*)executor);self->next=frame_handles[bucket];frame_handles[bucket]=self;
     executor->jit_code=(void*)frame_dispatch;PyObject_GC_Track(self);
     return (PyObject*)self;
 }
 
-static PyMethodDef methods[]={{"install_frame_entry",install_frame,METH_VARARGS,NULL},{"create_callable",create,METH_VARARGS,NULL},{NULL}};
+/* The compiler passes a source-independent execution owner (no graph, function,
+ * code constants or application objects). Function watchers delimit its lifetime.
+ * The executor owns no code reference; its GC edges are only executor exits. */
+static FrameHandle *managed_for(PyObject *function) {
+    for(FrameHandle *item=managed_frames;item;item=item->managed_next)
+        if(item->original==function)return item;
+    return NULL;
+}
+static PyObject *prepare_frame(PyObject *module,PyObject *args) {
+    PyObject *function,*address,*keepalive,*expected_code;
+    if(!PyArg_ParseTuple(args,"OOOO:prepare_frame_entry",&function,&address,&keepalive,&expected_code))return NULL;
+    if(!PyFunction_Check(function)) {PyErr_SetString(PyExc_TypeError,"Python function required");return NULL;}
+    if(PyInterpreterState_GetID(PyInterpreterState_Get())!=0) {
+        PyErr_SetString(PyExc_RuntimeError,"frame compilation requires main interpreter");return NULL;
+    }
+    if(!PyCode_Check(expected_code) || PyFunction_GetCode(function)!=expected_code) {
+        PyErr_SetString(CompilationChangedError,"function changed during compilation");return NULL;
+    }
+    for(FrameMutation *item=frame_mutations;item;item=item->next)if(item->function==function) {
+        PyErr_SetString(CompilationChangedError,"function code is changing");return NULL;
+    }
+    if(managed_for(function)){PyErr_SetString(PyExc_ValueError,"function already compiled");return NULL;}
+    FrameBody body=(FrameBody)PyLong_AsVoidPtr(address);
+    if(!body){if(!PyErr_Occurred())PyErr_SetString(PyExc_ValueError,"nonzero body required");return NULL;}
+    if(watcher<0){watcher=PyFunction_AddWatcher(changed);if(watcher<0)return NULL;}
+    FrameHandle *self=PyObject_GC_New(FrameHandle,&FrameHandleType);
+    if(!self)return NULL;
+    self->original=function;self->code=PyFunction_GetCode(function); /* non-owning */
+    self->executor=NULL;self->keepalive=Py_NewRef(keepalive);self->module=Py_NewRef(module);self->weakrefs=NULL;
+    self->body=body;self->saved=NULL;self->installed=0;self->next=NULL;self->managed=1;
+    self->managed_next=managed_frames;managed_frames=self;
+    Py_INCREF(self);PyObject_GC_Track(self);
+    return (PyObject*)self;
+}
+static PyObject *retain_frame(PyObject *module,PyObject *args) {
+    PyObject *object,*keepalive;
+    if(!PyArg_ParseTuple(args,"OO:retain_frame_entry",&object,&keepalive))return NULL;
+    if(Py_TYPE(object)!=&FrameHandleType){PyErr_SetString(PyExc_TypeError,"frame handle required");return NULL;}
+    FrameHandle *self=(FrameHandle*)object;
+    if(!self->installed || self->managed || managed_for(self->original)) {
+        PyErr_SetString(PyExc_ValueError,"unmanaged active frame handle required");return NULL;
+    }
+    PyObject *original=self->original,*code=self->code;
+    self->managed=1;self->managed_next=managed_frames;managed_frames=self;Py_INCREF(self);
+    Py_SETREF(self->keepalive,Py_NewRef(keepalive));
+    Py_DECREF(original);Py_DECREF(code); /* registry stores only borrowed identities */
+    Py_RETURN_NONE;
+}
+static PyObject *compilation_info(PyObject *module,PyObject *function) {
+    FrameHandle *self=managed_for(function);
+    if(!self)Py_RETURN_NONE;
+    return Py_BuildValue("{s:O,s:O,s:K,s:s}","compiled",Py_True,"installed",self->installed?Py_True:Py_False,
+        "body_address",(unsigned long long)(uintptr_t)self->body,"abi","frame");
+}
+static PyObject *compilation_owner(PyObject *module,PyObject *function) {
+    FrameHandle *self=managed_for(function);
+    if(!self)Py_RETURN_NONE;
+    return Py_BuildValue("(OO)",self->code,self->keepalive);
+}
+static PyObject *forget_compilation(PyObject *module,PyObject *function) {
+    FrameHandle *self=managed_for(function);
+    if(self){Py_INCREF(self);frame_clear(self);Py_DECREF(self);}
+    Py_RETURN_NONE;
+}
+
+static PyMethodDef methods[]={
+    {"prepare_frame_entry",prepare_frame,METH_VARARGS,NULL},
+    {"retain_frame_entry",retain_frame,METH_VARARGS,NULL},
+    {"compilation_info",compilation_info,METH_O,NULL},
+    {"forget_compilation",forget_compilation,METH_O,NULL},
+    {"_compilation_owner",compilation_owner,METH_O,NULL},
+    {"install_frame_entry",install_frame,METH_VARARGS,NULL},{"create_callable",create,METH_VARARGS,NULL},{NULL}};
 static struct PyModuleDef definition={PyModuleDef_HEAD_INIT,"_entry_native",NULL,-1,methods};
 PyMODINIT_FUNC PyInit__entry_native(void) {
     if (Py_Version!=PY_VERSION_HEX) {PyErr_SetString(PyExc_ImportError,"IR entry CPython ABI mismatch");return NULL;}
@@ -407,6 +505,11 @@ PyMODINIT_FUNC PyInit__entry_native(void) {
     if (PyType_Ready(&EntryType)<0 || PyType_Ready(&FrameHandleType)<0) return NULL;
     PyObject *module=PyModule_Create(&definition);
     if (!module) return NULL;
+    if(!CompilationChangedError) {
+        CompilationChangedError=PyErr_NewException("recompyler.ir._entry_native.CompilationChanged",PyExc_RuntimeError,NULL);
+        if(!CompilationChangedError){Py_DECREF(module);return NULL;}
+    }
+    if(PyModule_AddObjectRef(module,"CompilationChanged",CompilationChangedError)<0){Py_DECREF(module);return NULL;}
     if (PyModule_AddObjectRef(module,"NativeEntry",(PyObject*)&EntryType)<0) {Py_DECREF(module);return NULL;}
     if (PyModule_AddObjectRef(module,"FrameEntryHandle",(PyObject*)&FrameHandleType)<0) {Py_DECREF(module);return NULL;}
     return module;

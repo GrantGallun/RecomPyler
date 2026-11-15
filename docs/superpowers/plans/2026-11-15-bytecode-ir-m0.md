@@ -83,3 +83,10 @@ fast3598PASS129subtests/5xfail/194slow deselected312.608s3workers,sole review0;
 28,740,959explicit keyword Tier1 continuations separately counted.12next-op
 REDs already recorded: common constants/copy/swap/truth/comparison. Next merge
 public18c35, implement these generic ops and retain owner18 observer correction.
+
+S78 generic breadth validated:20checks140affectedGREEN; public18c35 consumed
+by git and own entry rebuilt; fast3627PASS129subtests/5xfail/198slow deselected,
+337.152s3workers; sole review0concrete;60s91,078,572native/11,950,993errors0wrong.
+Next protected normal-path scope7RED already prepared; use actual Tier1 original
+exception-table dispatch on native error, with explicit handler continuation
+reporting, while preserving owner18 observer correction and owner16 iteration.

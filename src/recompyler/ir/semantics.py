@@ -74,6 +74,9 @@ def contract(instruction):
         return 1, (PYOBJECT,), 'generator.stop_error', attrs
     if name == 'PUSH_NULL': return 0, (NULL,), 'null', attrs
     if name == 'LOAD_CONST': return 0, (exact_type(type(instruction.argval)),), 'constant', attrs
+    if name == 'LOAD_COMMON_CONSTANT':
+        if not 0 <= arg < 5:raise UnsupportedBytecode('invalid common constant index')
+        return 0, (PYOBJECT,), 'common_constant', attrs
     if name == 'LOAD_SMALL_INT': return 0, (exact_type(int),), 'small_int', attrs
     if name == 'LOAD_GLOBAL':
         return 0, (PYOBJECT, NULL) if arg & 1 else (PYOBJECT,), 'global.load', attrs
@@ -111,7 +114,7 @@ def contract(instruction):
             attrs['slots'] = (arg >> 4, arg & 15)
         if name == 'LOAD_FAST_AND_CLEAR':
             types = (ValueType('object-or-null',maybe_unbound=True),)
-        elif name == 'TO_BOOL' or name in ('IS_OP','CONTAINS_OP'):
+        elif name == 'TO_BOOL' or name in ('IS_OP','CONTAINS_OP') or name=='COMPARE_OP' and arg&16:
             types = (exact_type(bool),)
         else: types = (PYOBJECT,) * produced
         return consumed, types, semantic, attrs

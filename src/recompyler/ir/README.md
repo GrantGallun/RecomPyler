@@ -292,3 +292,23 @@ callbacks can replace a source local. Fused two-local stores publish and retire
 each old local separately, so first-local finalizers can affect the second.
 These generic operations add coverage without a specialization/timing gate;
 installation still follows canonical admission and observation handling.
+
+Generic `common_constant` reads the running interpreter's actual `common_consts`
+table, independently of `dis`'s mutable display list. COPY duplicates the existing
+stack reference and SWAP only permutes live words. TO_BOOL calls `PyObject_IsTrue`
+and retires its operand before propagating an error. Rich comparisons use
+`PyObject_RichCompare(oparg >> 5)`, retire right then left, and honor the boolean
+flag by truth-testing and retiring the result once. Original source stacks and
+error PCs remain with the same shared emitter. S78 generic coverage requires no
+timing gate; preparation is distinct from verified native deployment.
+
+
+Generic `LOAD_SUPER_ATTR` follows the interpreter's vectorcall of the current
+`super` binding with the original zero/two-argument bit, retires self/class/super
+inputs in order, and reads the attribute before retiring the temporary super
+object. Method form retains the original bound attribute plus NULL protocol.
+Formatting and conversion use `PyObject_Format`/`Str`/`Repr`/`ASCII`; string
+assembly uses `_PyUnicode_JoinArray` with original reverse input retirement.
+The shared emitter preserves exact string result identity and subtype, callback
+source PC/live locals, and failure cleanup. This generic slice does not claim
+native generator producer support or an independently measured installation.
