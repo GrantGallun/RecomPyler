@@ -44,5 +44,15 @@ def install_frame_entry(original_function,body_address,keepalive,*,seed_argument
     branches=tuple(op.offset for op in dis.get_instructions(original_function)
                    if op.opname in ('POP_JUMP_IF_NONE','POP_JUMP_IF_NOT_NONE',
                                     'POP_JUMP_IF_FALSE','POP_JUMP_IF_TRUE'))
+    seed_depth=0
+    import inspect
+    code=original_function.__code__
+    if code.co_flags & inspect.CO_GENERATOR:
+        resumes=[op.offset for op in dis.get_instructions(original_function) if op.opname=='RESUME']
+        selected=resumes[0] if entry_offset is None else entry_offset
+        if selected not in resumes:raise ValueError('generator entry must identify RESUME')
+        if selected!=resumes[0]:
+            from .builder import build
+            seed_depth=len(build(original_function).blocks[selected].parameters)
     return _entry_native.install_frame_entry(original_function,body_address,keepalive,
-        tuple(seed_arguments),addresses['enter'],addresses['leave_raw'],addresses['run_vectorcall'],branches,entry_offset,expected_code,expected_prepared)
+        tuple(seed_arguments),addresses['enter'],addresses['leave_raw'],addresses['run_vectorcall'],branches,entry_offset,expected_code,expected_prepared,seed_depth)

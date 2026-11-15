@@ -319,6 +319,19 @@ explicit native-prefix boundaries, not native exception-handler or whole-body
 speed claims. No-active-exception reraise has a counted native-prefix check. Active-exception
 entries are explicitly guarded to Python by the shared entry observer predicate;
 their exact behavior is tested as fallback, without claiming native admission.
+
+
+Inlined list/set/dict comprehensions now use the shared normal-path CFG and
+accepted CPython local take/restore and exception-table continuation. `MAP_ADD`
+consumes key and value via `_PyDict_SetItem_Take2`, promoting borrowed inputs
+before hash/equality callbacks and retaining the untouched owner stack prefix.
+Original protected cleanup restores shadowed locals; errors resume CPython's
+original handler. Actual compiler `constant_strings` and `written_set` run on
+their original functions and frames; recursive/helper calls still use CPython's
+canonical child path. Observer hooks include merged local deletion, unary and
+intrinsic/special-method/class-boundary operations. Coverage is distinct from
+speed or public measured installation.
+
 Generic global writes use the original frame's live globals dictionary, and
 DELETE_GLOBAL preserves the interpreter's NameError name and original offset.
 DICT_UPDATE/MERGE use CPython's mapping routines and keyword-error formatter,
@@ -367,3 +380,51 @@ Prepared-to-installed promotion preserves the same handle object that a watcher
 subscription bound. Native installation revalidates its function, code, body,
 owner and live flag before seeding and immediately before publication. A stale
 or invalidated snapshot cannot create a fresh enabled entry from old assumptions.
+
+
+List append steals through a thin export of CPython's own inline helper; list
+expansion retains the interpreter's non-iterable TypeError formatting. Set add
+and update use the consuming `_PySet_AddTakeRef` and `_PySet_Update` APIs. Attribute
+and subscript deletion preserve original callback/error and input retirement.
+The shared post-callback observer check covers these operations, fused local
+stores, unpacking, super/formatting and iterator entry/advance/retirement. The
+exhausted iterator edge publishes no next value and resumes its actual successor.
+FOR_ITER observes a raised StopIteration before clearing it, including tracing
+enabled inside __next__. The diagnostic frame fixture hands observed returns to
+Tier 1, matching the actual executor's ownership of original RETURN_VALUE.
+Native generator producers remain explicitly declined.
+
+The direct `EvalFrameDefault` diagnostic restart has a narrower observer scope:
+its previous and next PCs collapse at the first new line. Deletion transitions
+are validated on genuine original-function executors instead (two counted native
+entries and exact trace events), rather than synthesizing events in the fixture.
+
+
+## Factories across protected CFG boundaries
+
+Fresh-function attribute proofs follow exact normal-edge stack parameters and
+retain every earlier field flag. Unknown producers, cyclic provenance and
+repeated fields remain declined. Exception-only paths do not establish native
+freshness. MAKE_CELL inside an inlined comprehension now calls PyCell_New on
+the actual saved/cleared local and replaces that slot before retiring its old
+word; pre-RESUME initialization stays with CPython. Comprehension closures share
+their new cell and restore the outer local, with distinct cells on later calls.
+Generic power and in-place power use the original numeric protocols with None
+as the modulus, preserving arbitrary object results and canonical errors.
+
+
+## Real generator entry seeding
+
+The low-level installer accepts original ordinary-generator RESUME offsets.
+It validates the creation prelude, creates a real PyGenObject with standard
+vectorcall, and passes that object's actual frame to CPython's optimizer without
+sending to or executing the application body. Post-yield seed stack depth comes
+from the verified original CFG; temporary None words and all frame/thread/error
+links are restored before discarding the still-created private seed object.
+CPython may decline a no-progress trace; the installer preserves that refusal.
+Different RESUME offsets have independent handles. Actual next/send/throw/close,
+exception state, finalization and suspension remain owned by CPython. This entry
+plumbing alone does not admit partial producer lowering to the public census.
+NativeEntry supports weak references so dependency subscriptions need not retain
+an entry that already owns its subscription; weak targets clear before the
+entry retires its source function and executable owner.

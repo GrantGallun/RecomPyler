@@ -15,9 +15,10 @@
 #include "internal/pycore_cell.h"
 #include "internal/pycore_dict.h"
 #include "internal/pycore_function.h"
+#include "internal/pycore_list.h"
+#include "internal/pycore_instruments.h"
 #include "internal/pycore_object.h"
 #include "internal/pycore_intrinsics.h"
-#include "internal/pycore_instruments.h"
 #include "opcode_ids.h"
 
 #define MAX_NATIVE_DEPTH 1024
@@ -463,6 +464,22 @@ static PyObject *resume_python(_PyInterpreterFrame *frame) {
     return _PyEval_EvalFrameDefault(thread,frame,0);
 }
 static vectorcallfunc standard_function_vectorcall=NULL;
+static int list_append_take_ref(PyObject *list, PyObject *value) {
+    return _PyList_AppendTakeRef((PyListObject *)list,value);
+}
+static int list_extend(PyObject *list, PyObject *iterable) {
+    PyObject *result=_PyList_Extend((PyListObject *)list,iterable);
+    if (result==NULL) {
+        if (PyErr_ExceptionMatches(PyExc_TypeError) &&
+                Py_TYPE(iterable)->tp_iter==NULL && !PySequence_Check(iterable)) {
+            PyErr_Clear();
+            PyErr_Format(PyExc_TypeError,"Value after * must be an iterable, not %.200s",Py_TYPE(iterable)->tp_name);
+        }
+        return -1;
+    }
+    assert(result==Py_None);
+    return 0;
+}
 static uintptr_t common_constant(Py_ssize_t index) {
     return PyStackRef_FromPyObjectNew(PyThreadState_Get()->interp->common_consts[index]).bits;
 }
@@ -718,6 +735,12 @@ static PyObject *addresses(PyObject *self, PyObject *unused) {
      Py_DECREF(address);}
     {PyObject *address=PyLong_FromVoidPtr((void *)(uintptr_t)resume_python);
      if (!address || PyDict_SetItemString(result,"resume_python",address)<0) {Py_XDECREF(address);Py_DECREF(result);return NULL;}
+     Py_DECREF(address);}
+    {PyObject *address=PyLong_FromVoidPtr((void *)(uintptr_t)list_append_take_ref);
+     if (!address || PyDict_SetItemString(result,"list_append_take_ref",address)<0) {Py_XDECREF(address);Py_DECREF(result);return NULL;}
+     Py_DECREF(address);}
+    {PyObject *address=PyLong_FromVoidPtr((void *)(uintptr_t)list_extend);
+     if (!address || PyDict_SetItemString(result,"list_extend",address)<0) {Py_XDECREF(address);Py_DECREF(result);return NULL;}
      Py_DECREF(address);}
     {PyObject *address=PyLong_FromVoidPtr((void *)(uintptr_t)common_constant);
      if (!address || PyDict_SetItemString(result,"common_constant",address)<0) {Py_XDECREF(address);Py_DECREF(result);return NULL;}
