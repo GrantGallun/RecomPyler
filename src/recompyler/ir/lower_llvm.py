@@ -15,13 +15,13 @@ from .semantics import contract
 from .symbols import CPythonSymbols
 from .. import _source_frames_native as provider
 
-SUPPORTED={'load_build_class','frame.take','frame.delete','raise','reraise','unary','intrinsic_unary','intrinsic_binary','load_special','resume','nop','frame.borrow','frame.load','frame.load_check','frame.borrow_borrow',
+SUPPORTED={'list_append','set_add','list_extend','set_update','delete_attr','delete_subscr','load_build_class','frame.take','frame.delete','raise','reraise','unary','intrinsic_unary','intrinsic_binary','load_special','resume','nop','frame.borrow','frame.load','frame.load_check','frame.borrow_borrow',
            'frame.load_load','frame.store','frame.store_load','frame.store_store','load_attr','store_attr','store_subscr','contains','binary','branch','jump','return',
            'constant','small_int','null','is','pop','pop_iter','get_iter','for_iter','build_map','build_set','build_list',
            'cell.new','cell.copy_free','cell.get','cell.set','cell.delete',
            'build_tuple','make_function','set_function_attribute',
            'global.load','global.store','global.delete','dict_update','dict_merge','call_ex','call','call_kw','unpack','unpack_ex','load_super_attr','format_simple','format_spec','convert','build_string','common_constant','copy','swap','to_bool','compare','import_name','import_from'}
-BINARY={0:'PyNumber_Add',1:'PyNumber_And',2:'PyNumber_FloorDivide',3:'PyNumber_Lshift',
+BINARY={8:'PyNumber_Power',21:'PyNumber_InPlacePower',0:'PyNumber_Add',1:'PyNumber_And',2:'PyNumber_FloorDivide',3:'PyNumber_Lshift',
         4:'PyNumber_MatrixMultiply',5:'PyNumber_Multiply',6:'PyNumber_Remainder',7:'PyNumber_Or',
         9:'PyNumber_Rshift',10:'PyNumber_Subtract',11:'PyNumber_TrueDivide',12:'PyNumber_Xor',
         13:'PyNumber_InPlaceAdd',14:'PyNumber_InPlaceAnd',15:'PyNumber_InPlaceFloorDivide',
@@ -108,18 +108,40 @@ def lower(graph,*,structure_calls=None,readonly_loops=False,frame_entry=False,en
         if start not in blocks:
             raise UnsupportedBytecode('native entry must reach a normal CFG path')
     producers={value.id:op for block in blocks.values() for op in block.operations for value in op.results}
+    parameters={value.id:(offset,index) for offset,block in blocks.items() for index,value in enumerate(block.parameters)}
+    def function_sources(value):
+        # Normal CFG parameters transfer the exact object; protected operations
+        # commonly split MAKE_FUNCTION and its attributes across such edges.
+        pending=[(value,frozenset(),frozenset())];sources=set()
+        while pending:
+            current,flags,path=pending.pop()
+            if current.id in path:return None  # Unknown cyclic provenance stays closed.
+            path=path|{current.id};producer=producers.get(current.id)
+            if producer is not None:
+                if producer.name=='make_function':sources.add((current.id,flags))
+                elif producer.name=='set_function_attribute':
+                    flag=producer.attributes['oparg']
+                    if flag not in (1,2,4,8,16) or flag in flags:return None
+                    pending.append((producer.arguments[1],flags|{flag},path))
+                else:return None
+            elif current.id in parameters:
+                target,index=parameters[current.id]
+                incoming=[edge.arguments[index] for block in blocks.values() for edge in block.edges
+                          if edge.target==target and edge.kind!='exception']
+                if not incoming:return None
+                pending.extend((argument,flags,path) for argument in incoming)
+            else:return None
+        return sources or None
     for block in blocks.values():
         for op in block.operations:
             if op.name=='exception_state':continue
-            if op.name in ('cell.new','cell.copy_free') and op.offset>=resume:
+            if op.name=='cell.copy_free' and op.offset>=resume:
                 raise UnsupportedBytecode('cell initialization must precede native RESUME')
             if op.name=='make_function' and op.arguments[0].type.exact is not types.CodeType:
                 raise UnsupportedBytecode('MAKE_FUNCTION requires a proven original code object')
             if op.name=='set_function_attribute':
-                flag=op.attributes['oparg'];producer=producers.get(op.arguments[1].id);seen=set()
-                while producer is not None and producer.name=='set_function_attribute':
-                    seen.add(producer.attributes['oparg']);producer=producers.get(producer.arguments[1].id)
-                if flag not in (1,2,4,8,16) or flag in seen or producer is None or producer.name!='make_function':
+                flag=op.attributes['oparg'];sources=function_sources(op.arguments[1])
+                if flag not in (1,2,4,8,16) or sources is None or any(flag in flags for origin,flags in sources):
                     raise UnsupportedBytecode('function attributes require a fresh original-code function')
             if op.name=='call_ex' and not frame_entry:
                 raise UnsupportedBytecode('expanded calls require the original existing-frame boundary')
@@ -314,7 +336,15 @@ def lower(graph,*,structure_calls=None,readonly_loops=False,frame_entry=False,en
             operands=[values[v.id] for v in op.arguments]
             results=[]
             name=op.name;arg=op.attributes['oparg'] or 0
-            if name in ('cell.new','cell.copy_free'):pass  # Original CPython-owned pre-RESUME initialization.
+            if name=='cell.copy_free' or name=='cell.new' and pc<resume:pass
+            elif name=='cell.new':
+                # Inlined comprehensions create a fresh cell after saving the
+                # outer local. Prelude cells still belong to original CPython.
+                slot=builder.gep(locals_pointer,[integer(arg)]);prior=builder.load(slot)
+                result=call('PyCell_New',p,[raw(prior)])
+                fail_if(builder.icmp_unsigned('==',result,null_pointer),before,pc)
+                builder.store(helper('word_from_owned',word,[result]),slot)
+                sync(before);close(prior)
             elif name in ('resume','nop','jump'):
                 if name=='resume' or op.instruction.opname=='JUMP_BACKWARD':
                     continuation=next_instruction[pc] if name=='resume' else next(edge.target for edge in block.edges if edge.kind!='exception')
@@ -484,6 +514,31 @@ def lower(graph,*,structure_calls=None,readonly_loops=False,frame_entry=False,en
                 condition=builder.icmp_signed('==',status,ir.Constant(i32,0))
                 result=builder.load(next_slot)
                 results=[helper('word_from_owned',word,[result])]
+            elif name in ('list_append','set_add'):
+                value=raw(operands[1])
+                with builder.if_then(builder.icmp_unsigned('!=',builder.and_(operands[1],tag),zero)):
+                    call('Py_IncRef',void,[value])
+                if name=='list_append':status=helper('list_append_take_ref',i32,[raw(operands[0]),value])
+                else:status=call('_PySet_AddTakeRef',i32,[raw(operands[0]),value])
+                sync(prefix)
+                fail_if(builder.icmp_signed('<',status,ir.Constant(i32,0)),prefix,pc)
+            elif name in ('list_extend','set_update'):
+                if name=='list_extend':status=helper('list_extend',i32,[raw(operands[0]),raw(operands[1])])
+                else:status=call('_PySet_Update',i32,[raw(operands[0]),raw(operands[1])])
+                sync(prefix);close(operands[1])
+                fail_if(builder.icmp_signed('<',status,ir.Constant(i32,0)),prefix,pc)
+            elif name in ('delete_attr','delete_subscr'):
+                if name=='delete_attr':
+                    status=call('PyObject_SetAttr',i32,[raw(operands[0]),pointer(code.co_names[arg]),null_pointer])
+                    sync(prefix);close(operands[0])
+                else:
+                    status=call('PyObject_DelItem',i32,[raw(operands[0]),raw(operands[1])])
+                    retiring=list(before)
+                    for index in (1,0):
+                        retiring[len(prefix)+index]=null_word
+                        sync(retiring);close(operands[index])
+                    sync(prefix)
+                fail_if(builder.icmp_signed('<',status,ir.Constant(i32,0)),prefix,pc)
             elif name in ('unpack','unpack_ex'):
                 count=len(op.results)
                 # AsPyObjectSteal converts borrowed words to a real owner before
@@ -636,7 +691,8 @@ def lower(graph,*,structure_calls=None,readonly_loops=False,frame_entry=False,en
                 if op.attributes.get('lowering')=='structure.getitem':
                     result=structure_calls.getitem(builder,raw(operands[0]),raw(operands[1]))
                 else:
-                    result=call(BINARY[arg],p,[raw(operands[0]),raw(operands[1])])
+                    arguments=[raw(operands[0]),raw(operands[1])]+([pointer(None)] if arg in (8,21) else [])
+                    result=call(BINARY[arg],p,arguments)
                 fail_if(builder.icmp_unsigned('==',result,null_pointer),before,pc)
                 value=helper('word_from_owned',word,[result])
                 sync(prefix+[value,operands[1]]);close(operands[0])
@@ -702,7 +758,7 @@ def lower(graph,*,structure_calls=None,readonly_loops=False,frame_entry=False,en
                 fall=next(edge.target for edge in block.edges if edge.kind=='next')
                 with builder.if_then(condition):observer_resume(prefix,taken)
                 with builder.if_then(builder.not_(condition)):observer_resume(stack,fall)
-            if name in {'frame.delete','unary','intrinsic_unary','intrinsic_binary','load_special','load_build_class','frame.store','cell.set','cell.delete','make_function','set_function_attribute',
+            if name in {'cell.new','list_append','set_add','list_extend','set_update','delete_attr','delete_subscr','build_string','frame.delete','unary','intrinsic_unary','intrinsic_binary','load_special','load_build_class','frame.store','cell.set','cell.delete','make_function','set_function_attribute',
                         'build_tuple','build_list','build_map','build_set','global.load','call','call_kw',
                         'load_attr','store_attr','store_subscr','binary','contains','is','pop','branch','import_name','import_from','to_bool','compare','global.store','global.delete','dict_update','dict_merge','get_iter','unpack','unpack_ex',
                         'frame.store_load','frame.store_store','pop_iter','load_super_attr','format_simple','format_spec','convert'}:
@@ -711,7 +767,7 @@ def lower(graph,*,structure_calls=None,readonly_loops=False,frame_entry=False,en
                     fall=next(edge.target for edge in block.edges if edge.kind=='fallthrough')
                     continuation=builder.select(condition,integer(taken),integer(fall))
                 else:continuation=next_instruction[pc]
-                observer_resume(stack,continuation)
+                if name!='for_iter':observer_resume(stack,continuation)
         if builder.block.is_terminated:continue
         normal=[e for e in block.edges if e.kind!='exception']
         if len(normal)==2:

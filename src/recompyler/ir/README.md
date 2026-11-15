@@ -368,3 +368,34 @@ Callback-capable generic operations check for newly enabled tracing, profiling
 or monitoring before the next opcode. Iterator exhaustion also performs the
 interpreter's StopIteration notification before clearing the exception; observer
 continuations publish the actual exhausted/next successor stack separately.
+
+
+List append steals through a thin export of CPython's own inline helper; list
+expansion retains the interpreter's non-iterable TypeError formatting. Set add
+and update use the consuming `_PySet_AddTakeRef` and `_PySet_Update` APIs. Attribute
+and subscript deletion preserve original callback/error and input retirement.
+The shared post-callback observer check covers these operations, fused local
+stores, unpacking, super/formatting and iterator entry/advance/retirement. The
+exhausted iterator edge publishes no next value and resumes its actual successor.
+FOR_ITER observes a raised StopIteration before clearing it, including tracing
+enabled inside __next__. The diagnostic frame fixture hands observed returns to
+Tier 1, matching the actual executor's ownership of original RETURN_VALUE.
+Native producers and unsupported comprehension local scopes remain declined.
+
+The direct `EvalFrameDefault` diagnostic restart has a narrower observer scope:
+its previous and next PCs collapse at the first new line. Deletion transitions
+are validated on genuine original-function executors instead (two counted native
+entries and exact trace events), rather than synthesizing events in the fixture.
+
+
+## Factories across protected CFG boundaries
+
+Fresh-function attribute proofs follow exact normal-edge stack parameters and
+retain every earlier field flag. Unknown producers, cyclic provenance and
+repeated fields remain declined. Exception-only paths do not establish native
+freshness. MAKE_CELL inside an inlined comprehension now calls PyCell_New on
+the actual saved/cleared local and replaces that slot before retiring its old
+word; pre-RESUME initialization stays with CPython. Comprehension closures share
+their new cell and restore the outer local, with distinct cells on later calls.
+Generic power and in-place power use the original numeric protocols with None
+as the modulus, preserving arbitrary object results and canonical errors.
