@@ -176,3 +176,43 @@ def test_class_mangled_keyword_default_name_matches_original():
     expected=obj.maker();actual=fast(obj)
     assert actual.__kwdefaults__.keys()==expected.__kwdefaults__.keys()
     assert actual() is obj
+
+
+def ordered_plain_locals(factory,flag):
+    if flag:
+        a=factory('a');b=factory('b')
+    else:
+        b=factory('b');a=factory('a')
+    def inner():return 0
+    return 0
+
+
+@pytest.mark.parametrize('flag',[False,True])
+def test_function_frame_clears_source_locals_in_original_slot_order(flag):
+    events=[]
+    class Item:
+        def __init__(self,name):self.name=name
+        def __del__(self):events.append(self.name)
+    expected=ordered_plain_locals(Item,flag);reference=list(events);events.clear()
+    fast=heap.lift_structures(ordered_plain_locals)
+    assert fast(Item,flag)==expected
+    assert events==reference==['b','a']
+    assert fast.compiled_calls==1 and fast.fallback_calls==0
+
+
+def ordered_cell_locals(factory):
+    a=factory('a');b=factory('b')
+    def inner():return a
+    return 0
+
+
+def test_function_frame_clears_cells_and_fast_locals_in_original_slot_order():
+    events=[]
+    class Item:
+        def __init__(self,name):self.name=name
+        def __del__(self):events.append(self.name)
+    expected=ordered_cell_locals(Item);reference=list(events);events.clear()
+    fast=heap.lift_structures(ordered_cell_locals)
+    assert fast(Item)==expected
+    assert events==reference==['a','b']
+    assert fast.compiled_calls==1 and fast.fallback_calls==0
