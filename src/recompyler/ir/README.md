@@ -156,6 +156,31 @@ records the selected block. The caller must already have executed the prefix and
 supply the exact frame state for that point; prefix effects are never replayed.
 This is an entry contract, not automatic executor attachment or deoptimization.
 
+The common generic emitter uses the header-derived thread event field and mask
+at original `RESUME` and interruptible `JUMP_BACKWARD` sites. A relaxed atomic
+read guards `_Py_HandlePending`; the stack and source PC are published before
+that call so callbacks observe the active original frame and can update locals.
+An interrupt/error uses the same original-PC error handoff as other operations.
+Non-interruptible backedges retain their original behavior. These checks do not
+establish tracing/instrumentation invalidation or general executor admission.
+
+
+`owned_readonly_loops=True` is a separate opt-in for the existing-frame ABI.
+It uses the same callback-free SSA traversal loop as the borrowed-vectorcall
+lane. Attribute traversal requires another strong reference to the initial
+object; with no callbacks/GIL handoff that reference anchors its reachable graph.
+A dictionary traversal instead relies on the unchanged owner local and proved
+exact identity-key dictionary to pin keys/values. Missing locals or pending work
+at entry continue directly through the generic CFG.
+
+The current original local is published before a guard/chunk transition and on
+completion. Cold execution branches to the same frame's generic header/exit,
+without replaying the entry or calling the original through another frame.
+Each fast backedge checks pending event bits; before servicing events it
+materializes the current local/PC and then continues generically, discarding all
+borrowed assumptions. The flag is disabled by default. Entry observation guards,
+executor installation/invalidation and whole-family speed/admission remain open.
+
 
 ## Attribute and subscript stores
 
@@ -171,3 +196,16 @@ original stack depth until all inputs are retired. The same opcode cases serve
 the vectorcall diagnostic and existing-frame ABI. Fixed ordinary unprotected
 scope remains the admission bound; this adds no entry installation or public
 admission by itself.
+
+
+## Container construction
+
+`build_map`, `build_set` and `build_list` use the pinned CPython runtime's
+`_PyDict_FromItems`, `_PySet_AddTakeRef` and
+`_PyList_FromStackRefStealOnSuccess` paths in the common emitter. Dictionary
+construction retains CPython table sizing and collision callbacks. Set inputs
+are consumed in forward order, including cleanup after an insertion fails;
+this preserves finalizers that affect later hashes. List construction steals
+stack references only on success. Original source PC, stack publication and
+error cleanup stay with the shared frame machinery. No Numba/NRT owner or
+separate container representation is introduced.

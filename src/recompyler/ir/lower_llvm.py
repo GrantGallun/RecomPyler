@@ -16,7 +16,7 @@ from .. import _source_frames_native as provider
 
 SUPPORTED={'resume','nop','frame.borrow','frame.load','frame.load_check','frame.borrow_borrow',
            'frame.load_load','frame.store','load_attr','store_attr','store_subscr','contains','binary','branch','jump','return',
-           'constant','small_int','null','is','pop'}
+           'constant','small_int','null','is','pop','build_map','build_set','build_list'}
 BINARY={0:'PyNumber_Add',1:'PyNumber_And',2:'PyNumber_FloorDivide',3:'PyNumber_Lshift',
         4:'PyNumber_MatrixMultiply',5:'PyNumber_Multiply',6:'PyNumber_Remainder',7:'PyNumber_Or',
         9:'PyNumber_Rshift',10:'PyNumber_Subtract',11:'PyNumber_TrueDivide',12:'PyNumber_Xor',
@@ -43,7 +43,7 @@ class LoweredFunction:
         return (self,)
 
 
-def lower(graph,*,structure_calls=None,readonly_loops=False,frame_entry=False,entry_offset=None):
+def lower(graph,*,structure_calls=None,readonly_loops=False,frame_entry=False,entry_offset=None,owned_readonly_loops=False):
     """Generate code; callers separately establish semantic entry admission."""
     verify(graph)
     start=graph.entry if entry_offset is None else entry_offset
@@ -55,6 +55,8 @@ def lower(graph,*,structure_calls=None,readonly_loops=False,frame_entry=False,en
         raise UnsupportedBytecode('existing-frame block entry requires an empty stack')
     if frame_entry and readonly_loops:
         raise UnsupportedBytecode('borrowed readonly traversal needs an independent owned-frame lifetime proof')
+    if owned_readonly_loops and not frame_entry:
+        raise UnsupportedBytecode('owned readonly traversal requires the existing-frame ABI')
     code=graph.code
     if graph.exceptions or code.co_cellvars or code.co_freevars or code.co_kwonlyargcount or code.co_flags & (inspect.CO_VARARGS|inspect.CO_VARKEYWORDS):
         raise UnsupportedBytecode('probe requires fixed ordinary unprotected scope')
@@ -72,6 +74,14 @@ def lower(graph,*,structure_calls=None,readonly_loops=False,frame_entry=False,en
                 raise UnsupportedBytecode('probe missing binary operation')
             if op.name=='branch' and op.instruction.opname not in ('POP_JUMP_IF_NONE','POP_JUMP_IF_NOT_NONE','POP_JUMP_IF_TRUE','POP_JUMP_IF_FALSE'):
                 raise UnsupportedBytecode('probe missing branch')
+    frame_plan=None
+    if owned_readonly_loops:
+        from .readonly import plan_readonly_loop
+        candidate=plan_readonly_loop(graph)
+        if candidate is not None and start in (graph.entry,candidate.loop_offset):
+            if structure_calls is None:
+                raise UnsupportedBytecode('owned readonly loop requires guarded structure primitives')
+            frame_plan=candidate
     binding.initialize_native_target();binding.initialize_native_asmprinter()
     symbols=CPythonSymbols()
     for name,address in provider.addresses().items():symbols.register_external('rc_ir_frame_'+name,address,provider)
@@ -123,6 +133,8 @@ def lower(graph,*,structure_calls=None,readonly_loops=False,frame_entry=False,en
         frame=helper('enter',p,[original,pointer(code),args,count,integer(resume)])
         with builder.if_then(builder.icmp_unsigned('==',frame,null_pointer)):
             builder.ret(null_pointer)
+    if not frame_entry:
+        thread=call('PyThreadState_Get',p,[])
     locals_pointer=builder.bitcast(builder.gep(frame,[integer(layout['locals_offset'])]),word.as_pointer())
     stack_base=builder.gep(locals_pointer,[integer(code.co_nlocals)])
     stack_pointer=builder.bitcast(builder.gep(frame,[integer(layout['stackpointer_offset'])]),word.as_pointer().as_pointer())
@@ -154,8 +166,64 @@ def lower(graph,*,structure_calls=None,readonly_loops=False,frame_entry=False,en
             if frame_entry:clear_executor()
             else:helper('leave_raw',i32,[frame,ir.Constant(i32,0),integer(pc)])
             builder.ret(null_pointer)
+    def periodic(stack,pc):
+        # Match CPython's relaxed event-bit read at RESUME/JUMP_BACKWARD.
+        # The source stack/PC are already published before pending Python work.
+        breaker=builder.bitcast(builder.gep(thread,[integer(layout['thread_eval_breaker_offset'])]),word.as_pointer())
+        events=builder.and_(builder.load_atomic(breaker,'monotonic',8),integer(layout['eval_events_mask']))
+        with builder.if_then(builder.icmp_unsigned('!=',events,zero)):
+            status=call('_Py_HandlePending',i32,[thread])
+            fail_if(builder.icmp_signed('<',status,ir.Constant(i32,0)),stack,pc)
     def close(value):helper('word_close',void,[value])
-    builder.branch(llvm_blocks[start])
+    if frame_plan is None:
+        builder.branch(llvm_blocks[start])
+    else:
+        plan=frame_plan
+        state_slot=builder.gep(locals_pointer,[integer(plan.state_slot)])
+        owner_slot=builder.gep(locals_pointer,[integer(plan.owner_slot)])
+        initial=builder.load(state_slot);owner_word=builder.load(owner_slot)
+        breaker=builder.bitcast(builder.gep(thread,[integer(layout['thread_eval_breaker_offset'])]),word.as_pointer())
+        events=builder.and_(builder.load_atomic(breaker,'monotonic',8),integer(layout['eval_events_mask']))
+        ready=builder.and_(builder.icmp_unsigned('!=',initial,null_word),builder.icmp_unsigned('!=',owner_word,null_word))
+        ready=builder.and_(ready,builder.icmp_unsigned('==',events,zero))
+        hot=body.append_basic_block('owned_readonly_anchor')
+        builder.cbranch(ready,hot,llvm_blocks[start]);builder.position_at_end(hot)
+        current=raw(initial);owner=raw(owner_word)
+        if plan.kind=='attribute':
+            # No application callbacks/GIL handoff occur while borrowed. One
+            # additional strong ref anchors the initial object and its graph.
+            ref_type=ir.IntType(layout['object_refcount_size']*8)
+            ref_pointer=builder.bitcast(builder.gep(current,[integer(layout['object_refcount_offset'])]),ref_type.as_pointer())
+            count=builder.load(ref_pointer,name='owned_readonly_refcount')
+            with builder.if_then(builder.icmp_unsigned('<=',count,ir.Constant(ref_type,1))):
+                builder.branch(llvm_blocks[start])
+        header=graph.blocks[plan.loop_offset]
+        exit_offset=next(edge.target for edge in header.edges if edge.kind=='taken')
+        body_offset=next(edge.target for edge in header.edges if edge.kind=='fallthrough')
+        backward=graph.blocks[body_offset].operations[-1].offset
+        def materialize(value):
+            prior=builder.load(state_slot)
+            with builder.if_then(builder.icmp_unsigned('!=',raw(prior),value)):
+                replacement=helper('word_newref',word,[value])
+                builder.store(replacement,state_slot)
+                close(prior)
+        def miss(value):
+            materialize(value);builder.branch(llvm_blocks[plan.loop_offset])
+        def done(value):
+            materialize(value);builder.branch(llvm_blocks[exit_offset])
+        def backedge(value):
+            flags=builder.and_(builder.load_atomic(breaker,'monotonic',8),integer(layout['eval_events_mask']))
+            with builder.if_then(builder.icmp_unsigned('!=',flags,zero)):
+                materialize(value);sync([])
+                builder.store(builder.gep(pointer(code),[integer(layout['code_data_offset']+backward)]),instruction_pointer)
+                periodic([],backward)
+                # Pending work may invalidate any borrowed graph or local.
+                builder.branch(llvm_blocks[plan.loop_offset])
+        feedback=next((op.attributes.get('attribute_plan') for op in header.operations
+                       if op.name=='load_attr' and op.attributes.get('argval')==plan.attribute),None)
+        _emit_borrowed_loop(builder,code,plan,structure_calls,symbols,current,owner,miss,done,
+                            backedge=backedge,attribute_feedback=feedback)
+
     for offset,block in graph.blocks.items():
         builder.position_at_end(llvm_blocks[offset])
         for param in block.parameters:values[param.id]=builder.phi(word,name='stack_'+str(param.id))
@@ -173,7 +241,9 @@ def lower(graph,*,structure_calls=None,readonly_loops=False,frame_entry=False,en
             operands=[values[v.id] for v in op.arguments]
             results=[]
             name=op.name;arg=op.attributes['oparg'] or 0
-            if name in ('resume','nop','jump'):pass
+            if name in ('resume','nop','jump'):
+                if name=='resume' or op.instruction.opname=='JUMP_BACKWARD':
+                    periodic(before,pc)
             elif name.startswith('frame.') and name!='frame.store':
                 slots=op.attributes.get('slots',(arg,))
                 for index in slots:
@@ -220,6 +290,55 @@ def lower(graph,*,structure_calls=None,readonly_loops=False,frame_entry=False,en
                     sync(retiring);close(operands[index])
                 sync(prefix)
                 fail_if(builder.icmp_signed('!=',status,ir.Constant(i32,0)),prefix,pc)
+            elif name=='build_map':
+                # The interpreter's own constructor preserves table sizing and
+                # equality effects; repeated PyDict_SetItem is not equivalent.
+                with builder.goto_entry_block():
+                    packed=builder.alloca(p,integer(len(operands)),name='map_items')
+                for index,value in enumerate(operands):
+                    builder.store(raw(value),builder.gep(packed,[integer(index)]))
+                result=call('_PyDict_FromItems',p,[packed,integer(2),builder.gep(packed,[integer(1)]),integer(2),integer(arg)])
+                retiring=list(before)
+                for index in range(len(operands)-1,-1,-1):
+                    retiring[len(prefix)+index]=null_word
+                    sync(retiring);close(operands[index])
+                sync(prefix)
+                fail_if(builder.icmp_unsigned('==',result,null_pointer),prefix,pc)
+                results=[helper('word_from_owned',word,[result])]
+            elif name=='build_list':
+                # Steal on success, leave original words for error cleanup on
+                # allocation failure, exactly like BUILD_LIST.
+                source=builder.gep(stack_base,[integer(len(prefix))])
+                result=call('_PyList_FromStackRefStealOnSuccess',p,[source,integer(arg)])
+                fail_if(builder.icmp_unsigned('==',result,null_pointer),before,pc)
+                results=[helper('word_from_owned',word,[result])]
+            elif name=='build_set':
+                result=call('PySet_New',p,[null_pointer])
+                with builder.if_then(builder.icmp_unsigned('==',result,null_pointer)):
+                    retiring=list(before)
+                    for index in range(len(operands)-1,-1,-1):
+                        retiring[len(prefix)+index]=null_word
+                        sync(retiring);close(operands[index])
+                    sync(prefix)
+                    fail_if(builder.icmp_unsigned('==',result,null_pointer),prefix,pc)
+                status=ir.Constant(i32,0);retiring=list(before)
+                for index,value in enumerate(operands):
+                    retiring[len(prefix)+index]=null_word;sync(retiring)
+                    prior=status
+                    with builder.if_else(builder.icmp_signed('==',prior,ir.Constant(i32,0))) as (insert,cleanup):
+                        with insert:
+                            # AsPyObjectSteal promotes only borrowed words.
+                            borrowed=builder.icmp_unsigned('!=',builder.and_(value,tag),zero)
+                            with builder.if_then(borrowed):call('Py_IncRef',void,[raw(value)])
+                            added=call('_PySet_AddTakeRef',i32,[result,raw(value)])
+                            insert_end=builder.block
+                        with cleanup:
+                            close(value);cleanup_end=builder.block
+                    status=builder.phi(i32);status.add_incoming(added,insert_end);status.add_incoming(prior,cleanup_end)
+                with builder.if_then(builder.icmp_signed('!=',status,ir.Constant(i32,0))):
+                    sync(prefix);call('Py_DecRef',void,[result])
+                fail_if(builder.icmp_signed('!=',status,ir.Constant(i32,0)),prefix,pc)
+                results=[helper('word_from_owned',word,[result])]
             elif name=='binary':
                 if op.attributes.get('lowering')=='structure.getitem':
                     result=structure_calls.getitem(builder,raw(operands[0]),raw(operands[1]))
@@ -296,31 +415,41 @@ def _finish(graph,module,structure_calls,symbols,*,frame_entry=False,entry_offse
 
 
 def _emit_readonly(builder,original,args,code,plan,calls,symbols,attribute_feedback=None):
-    """Emit a guarded SSA loop under the borrowed-vectorcall input ABI.
+    """Borrowed-vectorcall envelope around the shared callback-free loop."""
+    pointer=ir.IntType(8).as_pointer();size=ir.IntType(64)
+    null=ir.Constant(pointer,None)
+    def integer(value):return ir.Constant(size,value)
+    def capi(name,result,arguments):
+        return builder.call(symbols.declare(builder.module,name,result,[v.type for v in arguments]),arguments)
+    current=builder.load(builder.gep(args,[integer(plan.state_slot)]))
+    owner=builder.load(builder.gep(args,[integer(plan.owner_slot)]))
+    with builder.goto_entry_block():
+        packed=builder.alloca(pointer,integer(code.co_argcount),name='resume_arguments')
+    def done(value):builder.ret(capi('Py_NewRef',pointer,[value]))
+    def miss(value):
+        for index in range(code.co_argcount):
+            builder.store(builder.load(builder.gep(args,[integer(index)])),builder.gep(packed,[integer(index)]))
+        builder.store(value,builder.gep(packed,[integer(plan.state_slot)]))
+        builder.ret(capi('PyObject_Vectorcall',pointer,[original,packed,integer(code.co_argcount),null]))
+    _emit_borrowed_loop(builder,code,plan,calls,symbols,current,owner,miss,done,
+                        attribute_feedback=attribute_feedback,fallback_name='readonly_original_current_state')
 
-    Input objects remain borrowed from the caller for this body invocation.
-    This is code generation, not direct-Python-CALL ownership admission. Every
-    traversed object is pinned by an input's plain attribute/dictionary graph;
-    a guard miss calls the original with the current loop local before effects.
-    Bounded chunks return to CPython for pending-work/recursion handling.
-    """
+
+def _emit_borrowed_loop(builder,code,plan,calls,symbols,current,owner,on_miss,on_done,
+                        *,backedge=None,attribute_feedback=None,fallback_name='readonly_generic_current_state'):
+    """One guarded SSA traversal for both separately proved lifetime envelopes."""
     pointer=ir.IntType(8).as_pointer();size=ir.IntType(64);status=ir.IntType(32)
-    module=builder.module;function=builder.function;null=ir.Constant(pointer,None)
+    function=builder.function;null=ir.Constant(pointer,None)
     def integer(value):return ir.Constant(size,value)
     def address(value):return integer(id(value)).inttoptr(pointer)
     def capi(name,result,arguments):
-        return builder.call(symbols.declare(module,name,result,[value.type for value in arguments]),arguments)
-    def guarded_attribute(owner):
+        return builder.call(symbols.declare(builder.module,name,result,[v.type for v in arguments]),arguments)
+    def guarded_attribute(value):
         if attribute_feedback is not None and hasattr(calls,'try_load_attr_cached'):
-            return calls.try_load_attr_cached(builder,owner,address(plan.attribute),attribute_feedback)
-        return calls.try_load_attr(builder,owner,address(plan.attribute))
-    current=builder.load(builder.gep(args,[integer(plan.state_slot)]))
-    owner=builder.load(builder.gep(args,[integer(plan.owner_slot)]))
-    # Scratch storage is fixed in the entry block, never inside a loop.
-    with builder.goto_entry_block():
-        packed=builder.alloca(pointer,integer(code.co_argcount),name='resume_arguments')
+            return calls.try_load_attr_cached(builder,value,address(plan.attribute),attribute_feedback)
+        return calls.try_load_attr(builder,value,address(plan.attribute))
     loop=function.append_basic_block('readonly_loop')
-    fallback=function.append_basic_block('readonly_original_current_state')
+    fallback=function.append_basic_block(fallback_name)
     done=function.append_basic_block('readonly_return')
     misses=[]
     def miss_if(condition,value):
@@ -332,8 +461,7 @@ def _emit_readonly(builder,original,args,code,plan,calls,symbols,attribute_feedb
         miss_if(builder.icmp_unsigned('==',mapping,null),current)
         proof=calls.identity_dict_guard(builder,mapping)
         miss_if(builder.icmp_signed('==',proof,ir.Constant(status,0)),current)
-    origin=builder.block;builder.branch(loop)
-    builder.position_at_end(loop)
+    origin=builder.block;builder.branch(loop);builder.position_at_end(loop)
     state=builder.phi(pointer,name='current');state.add_incoming(current,origin)
     count=builder.phi(size,name='chunk');count.add_incoming(integer(0),origin)
     miss_if(builder.icmp_unsigned('>=',count,integer(128)),state)
@@ -344,23 +472,17 @@ def _emit_readonly(builder,original,args,code,plan,calls,symbols,attribute_feedb
     else:
         key_proof=calls.identity_key_guard(builder,state)
         miss_if(builder.icmp_signed('==',key_proof,ir.Constant(status,0)),state)
-        # Exact type keys AND resident keys have immutable identity hashing/
-        # equality. Lookup cannot allocate or execute Python, so it cannot set
-        # an exception here. The unchanged exact dict pins each borrowed value.
+        # Exact identity-hash/equality keys and resident domain: no allocation,
+        # callbacks or exceptions. The unchanged dictionary pins the value.
         next_value=capi('PyDict_GetItemWithError',pointer,[mapping,state])
         exhausted=builder.icmp_unsigned('==',next_value,null)
     advance=function.append_basic_block('readonly_advance')
-    builder.cbranch(exhausted,done,advance)
-    builder.position_at_end(advance)
+    builder.cbranch(exhausted,done,advance);builder.position_at_end(advance)
+    if backedge is not None:backedge(next_value)
     next_count=builder.add(count,integer(1));back=builder.block;builder.branch(loop)
     state.add_incoming(next_value,back);count.add_incoming(next_count,back)
-    builder.position_at_end(done)
-    builder.ret(capi('Py_NewRef',pointer,[state]))
+    builder.position_at_end(done);on_done(state)
     builder.position_at_end(fallback)
     resume=builder.phi(pointer,name='resume_local')
     for value,block in misses:resume.add_incoming(value,block)
-    # Copy original arguments only when a guard or chunk actually falls back.
-    for index in range(code.co_argcount):
-        builder.store(builder.load(builder.gep(args,[integer(index)])),builder.gep(packed,[integer(index)]))
-    builder.store(resume,builder.gep(packed,[integer(plan.state_slot)]))
-    builder.ret(capi('PyObject_Vectorcall',pointer,[original,packed,integer(code.co_argcount),null]))
+    on_miss(resume)

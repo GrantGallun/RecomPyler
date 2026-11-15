@@ -52,3 +52,15 @@ S74 exempts raw sys.getrefcount / gc.get_referrers cardinality values while reta
 - [ ] Validate M0.5 with bounded 1-2 minute dev fuzz; report matched CPython/plain/native/warm-PyPy timings and allocations under TIMING.lock. Native IR census stays0 until admission passes.
 
 S76 continuation validated: optional graph-derived attribute/mapping traversal lane (9tests), canonical claim_call_args and six-argument owned runner/current_callable context (8tests), accepted wave16 guard merge6e388aecd292ea04e1ade1a15955e9a71ff66252. Affected56PASS; one review each0concrete; bounded60s7835094native0wrong. Fast3480PASS129subtests5xfail185slow deselected401.59s3workers. Locked3pair component readonly ns find0/4=51.35/68.00,canon0/4=60.06/117.90 vsCPython66.58/121.66/70.19/200.99, zero NRT; PyPy2million warmup. PublicIR0, default readonly disabled; no M0 visitor-family or general CALL-lifetime admission. Next integrate owner18 actual-callable hook and owner16 immutable offsets through git; diagnose standard-vectorcall post-frame entry for bound-self exactness.
+
+
+S76 existing-frame continuation: accepted995478d9 adds the canonical existing
+frame ABI and accepteda7fb49a6 adds explicit empty-stack CFG entry, merging
+integratione468207c and descriptor correction58cd2447. Next pending-work RED
+was confirmed (callback after original source frame popped);5focused cases and
+50affected now pass with guarded CPython event polling, fast gate in flight.
+Next ownership proof will use the same traversal loop/emitter and same generic
+cold CFG: callback-free attribute traversal requires a stable external anchor;
+mapping traversal can use the unchanged owner/dictionary graph. Before any
+callback/pending-work/cold transition publish the current original local.
+No second binder, frontend or original-function replay; public IR stays0.
