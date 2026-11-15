@@ -252,17 +252,129 @@ static int leave(_PyInterpreterFrame *frame, PyObject *errors, int success, Py_s
     pop_frame(frame);
     return result;
 }
+/* Raw IR ABI: the same canonical frame provider, without Numba error packets. */
+static int leave_raw(_PyInterpreterFrame *frame, int success, Py_ssize_t pc) {
+    if (!current(frame)) return -1;
+    int status=0;
+    if (success) {
+        status=mark(frame,pc);
+        if (!status && frame->stackpointer != _PyFrame_Stackbase(frame)) {
+            PyErr_SetString(PyExc_SystemError,"source return has live operands");status=-1;
+        }
+    } else {
+        if (!PyErr_Occurred()) PyErr_SetString(PyExc_SystemError,"source unwind missing error");
+        status=attach_error();
+    }
+    /* Keep the raised error alive independently while operand/local retirement
+       can invoke arbitrary Python finalizers. */
+    PyObject *error=PyErr_GetRaisedException();
+    if (!success || status<0) clear_stack(frame);
+    pop_frame(frame);
+    if (error) PyErr_SetRaisedException(error);
+    return status;
+}
+typedef PyObject *(*RawBody)(PyObject *,PyObject *const *,size_t,PyObject *);
+static PyObject *run_vectorcall(void *body, PyObject *original,
+        PyObject *const *args, size_t nargsf, PyObject *kwnames) {
+    Boundary active={boundary,PyThreadState_Get(),depth};
+    boundary=&active;
+    PyObject *result=((RawBody)body)(original,args,nargsf,kwnames);
+    while (depth>active.depth) {
+        _PyInterpreterFrame *frame=records[depth-1].frame;
+        if (result) {Py_DECREF(result);result=NULL;
+            PyErr_SetString(PyExc_SystemError,"native body left active source frame");}
+        leave_raw(frame,0,0);
+    }
+    boundary=active.previous;
+    return result;
+}
+/* IR values are the actual CPython stack-reference words. No NRT owner or
+   second application-value representation is introduced. */
+static uintptr_t word_newref(PyObject *value) {
+    return PyStackRef_FromPyObjectNew(value).bits;
+}
+static uintptr_t word_from_owned(PyObject *value) {
+    return value ? PyStackRef_FromPyObjectSteal(value).bits : PyStackRef_NULL.bits;
+}
+static uintptr_t word_dup(uintptr_t value) {
+    _PyStackRef ref={.bits=value};
+    return PyStackRef_DUP(ref).bits;
+}
+static void word_close(uintptr_t value) {
+    _PyStackRef ref={.bits=value};
+    PyStackRef_XCLOSE(ref);
+}
+static PyObject *word_return(_PyInterpreterFrame *frame, uintptr_t value, Py_ssize_t pc) {
+    _PyStackRef ref={.bits=value};
+    ref=PyStackRef_MakeHeapSafe(ref);
+    PyObject *result=PyStackRef_AsPyObjectSteal(ref);
+    if (leave_raw(frame,1,pc)<0) {Py_DECREF(result);return NULL;}
+    return result;
+}
+static PyObject *layout(PyObject *self, PyObject *unused) {
+    return Py_BuildValue("{s:n,s:n,s:n,s:n,s:K,s:K}",
+        "locals_offset",(Py_ssize_t)offsetof(_PyInterpreterFrame,localsplus),
+        "stackpointer_offset",(Py_ssize_t)offsetof(_PyInterpreterFrame,stackpointer),
+        "instrptr_offset",(Py_ssize_t)offsetof(_PyInterpreterFrame,instr_ptr),
+        "code_data_offset",(Py_ssize_t)offsetof(PyCodeObject,co_code_adaptive),
+        "null_bits",(unsigned long long)PyStackRef_NULL.bits,
+        "tag_refcnt",(unsigned long long)Py_TAG_REFCNT);
+}
 static PyObject *addresses(PyObject *self, PyObject *unused) {
-    return Py_BuildValue("{s:K,s:K,s:K,s:K,s:K,s:K,s:K,s:K,s:K}",
-        "enter",(unsigned long long)(uintptr_t)enter,
-        "mark",(unsigned long long)(uintptr_t)mark,
-        "load",(unsigned long long)(uintptr_t)load,
-        "store",(unsigned long long)(uintptr_t)store,
-        "delete",(unsigned long long)(uintptr_t)delete_local,
-        "cell",(unsigned long long)(uintptr_t)cell,
-        "push",(unsigned long long)(uintptr_t)push,
-        "pop",(unsigned long long)(uintptr_t)pop,
-        "leave",(unsigned long long)(uintptr_t)leave);
+    PyObject *result=PyDict_New();
+    if (!result)return NULL;
+    {PyObject *address=PyLong_FromVoidPtr((void *)(uintptr_t)enter);
+     if (!address || PyDict_SetItemString(result,"enter",address)<0) {Py_XDECREF(address);Py_DECREF(result);return NULL;}
+     Py_DECREF(address);}
+    {PyObject *address=PyLong_FromVoidPtr((void *)(uintptr_t)mark);
+     if (!address || PyDict_SetItemString(result,"mark",address)<0) {Py_XDECREF(address);Py_DECREF(result);return NULL;}
+     Py_DECREF(address);}
+    {PyObject *address=PyLong_FromVoidPtr((void *)(uintptr_t)load);
+     if (!address || PyDict_SetItemString(result,"load",address)<0) {Py_XDECREF(address);Py_DECREF(result);return NULL;}
+     Py_DECREF(address);}
+    {PyObject *address=PyLong_FromVoidPtr((void *)(uintptr_t)store);
+     if (!address || PyDict_SetItemString(result,"store",address)<0) {Py_XDECREF(address);Py_DECREF(result);return NULL;}
+     Py_DECREF(address);}
+    {PyObject *address=PyLong_FromVoidPtr((void *)(uintptr_t)delete_local);
+     if (!address || PyDict_SetItemString(result,"delete",address)<0) {Py_XDECREF(address);Py_DECREF(result);return NULL;}
+     Py_DECREF(address);}
+    {PyObject *address=PyLong_FromVoidPtr((void *)(uintptr_t)cell);
+     if (!address || PyDict_SetItemString(result,"cell",address)<0) {Py_XDECREF(address);Py_DECREF(result);return NULL;}
+     Py_DECREF(address);}
+    {PyObject *address=PyLong_FromVoidPtr((void *)(uintptr_t)push);
+     if (!address || PyDict_SetItemString(result,"push",address)<0) {Py_XDECREF(address);Py_DECREF(result);return NULL;}
+     Py_DECREF(address);}
+    {PyObject *address=PyLong_FromVoidPtr((void *)(uintptr_t)pop);
+     if (!address || PyDict_SetItemString(result,"pop",address)<0) {Py_XDECREF(address);Py_DECREF(result);return NULL;}
+     Py_DECREF(address);}
+    {PyObject *address=PyLong_FromVoidPtr((void *)(uintptr_t)leave);
+     if (!address || PyDict_SetItemString(result,"leave",address)<0) {Py_XDECREF(address);Py_DECREF(result);return NULL;}
+     Py_DECREF(address);}
+    {PyObject *address=PyLong_FromVoidPtr((void *)(uintptr_t)leave_raw);
+     if (!address || PyDict_SetItemString(result,"leave_raw",address)<0) {Py_XDECREF(address);Py_DECREF(result);return NULL;}
+     Py_DECREF(address);}
+    {PyObject *address=PyLong_FromVoidPtr((void *)(uintptr_t)run_vectorcall);
+     if (!address || PyDict_SetItemString(result,"run_vectorcall",address)<0) {Py_XDECREF(address);Py_DECREF(result);return NULL;}
+     Py_DECREF(address);}
+    {PyObject *address=PyLong_FromVoidPtr((void *)(uintptr_t)word_newref);
+     if (!address || PyDict_SetItemString(result,"word_newref",address)<0) {Py_XDECREF(address);Py_DECREF(result);return NULL;}
+     Py_DECREF(address);}
+    {PyObject *address=PyLong_FromVoidPtr((void *)(uintptr_t)word_from_owned);
+     if (!address || PyDict_SetItemString(result,"word_from_owned",address)<0) {Py_XDECREF(address);Py_DECREF(result);return NULL;}
+     Py_DECREF(address);}
+    {PyObject *address=PyLong_FromVoidPtr((void *)(uintptr_t)word_dup);
+     if (!address || PyDict_SetItemString(result,"word_dup",address)<0) {Py_XDECREF(address);Py_DECREF(result);return NULL;}
+     Py_DECREF(address);}
+    {PyObject *address=PyLong_FromVoidPtr((void *)(uintptr_t)word_close);
+     if (!address || PyDict_SetItemString(result,"word_close",address)<0) {Py_XDECREF(address);Py_DECREF(result);return NULL;}
+     Py_DECREF(address);}
+    {PyObject *address=PyLong_FromVoidPtr((void *)(uintptr_t)word_return);
+     if (!address || PyDict_SetItemString(result,"word_return",address)<0) {Py_XDECREF(address);Py_DECREF(result);return NULL;}
+     Py_DECREF(address);}
+    {PyObject *address=PyLong_FromVoidPtr((void *)(uintptr_t)unbound);
+     if (!address || PyDict_SetItemString(result,"unbound",address)<0) {Py_XDECREF(address);Py_DECREF(result);return NULL;}
+     Py_DECREF(address);}
+    return result;
 }
 static PyObject *run_entry(PyObject *self, PyObject *args) {
     PyObject *callable,*arguments;
@@ -290,6 +402,7 @@ static PyObject *state(PyObject *self, PyObject *unused) {
 }
 static PyMethodDef methods[]={
     {"addresses",addresses,METH_NOARGS,NULL},
+    {"layout",layout,METH_NOARGS,NULL},
     {"run_entry",run_entry,METH_VARARGS,NULL},
     {"active_depth",state,METH_NOARGS,NULL},
     {NULL}
