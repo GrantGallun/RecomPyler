@@ -65,3 +65,15 @@ def call_in_frame(typing_context, callee, positional, keywords, frame, namespace
                 builder.store(py.call(actual, positional, keywords), slot)
         return adopt_owned(context, builder, py, builder.load(slot))
     return signature, codegen
+
+@intrinsic
+def slice_object(typing_context, lower, upper, step):
+    if any(value != managed for value in (lower, upper, step)):
+        return
+    signature = types.Tuple((managed, types.boolean))(lower, upper, step)
+    def codegen(context, builder, signature, args):
+        py = context.get_python_api(builder)
+        fn = cgutils.get_or_insert_function(builder.module, ir.FunctionType(py.pyobj, [py.pyobj] * 3), 'PySlice_New')
+        result = builder.call(fn, [borrowed_object(context, builder, value) for value in args])
+        return adopt_owned(context, builder, py, result)
+    return signature, codegen

@@ -8,6 +8,7 @@ import __future__
 import builtins
 import operator
 import struct
+import sys
 from types import FunctionType, BuiltinFunctionType
 
 from .provenance import bind_source, site, resolve_origin, _inert_namespaces
@@ -18,6 +19,20 @@ class UnsupportedCall(Exception):
 
 
 _MISSING = object()
+
+# Keep the original inert probe when the application later rebinds sys.exception.
+_exception_probe = sys.exception
+if not (type(_exception_probe) is BuiltinFunctionType
+        and _exception_probe.__self__ is sys
+        and _exception_probe.__name__ == 'exception'
+        and _exception_probe.__module__ == 'sys'):
+    _exception_probe = None
+
+
+def handled_exception_clear():
+    # Raising the captured native error from a Python wrapper would otherwise
+    # replace its inner __context__ with the caller's currently handled error.
+    return _exception_probe is not None and _exception_probe() is None
 
 
 def _read_name(frame, namespace, builtins, name, local):
@@ -226,11 +241,16 @@ class _Compiler:
         if isinstance(node, (ast.Tuple, ast.List)):
             operation = '_tuple_object' if isinstance(node, ast.Tuple) else '_list_object'
             return self.operation(operation, *[self.expression(item) for item in node.elts])
+        if isinstance(node, ast.Slice):
+            bounds = [self.expression(bound) if bound is not None else self.pooled(None)
+                      for bound in (node.lower, node.upper, node.step)]
+            return self.operation('_slice_object', *bounds)
         if isinstance(node, ast.Subscript):
             return self.operation('_getitem_object', self.expression(node.value), self.expression(node.slice))
         if isinstance(node, ast.BinOp):
             operations = {ast.Div: operator.truediv, ast.Add: operator.add, ast.Sub: operator.sub,
-                          ast.Mult: operator.mul, ast.Mod: operator.mod, ast.FloorDiv: operator.floordiv}
+                          ast.Mult: operator.mul, ast.Mod: operator.mod, ast.FloorDiv: operator.floordiv,
+                          ast.BitAnd: operator.and_, ast.BitOr: operator.or_, ast.BitXor: operator.xor}
             op = operations.get(type(node.op))
             if op is None:
                 raise UnsupportedCall('binary operator is unsupported')
@@ -278,7 +298,8 @@ class _Compiler:
         from . import _managed_native as refs
         from . import _managed_calls as calls
         namespace = {'_capture_error': calls.capture_error, '_call_object': calls.call_object,
-                     '_dict_object': calls.dict_object, '_call_in_frame': calls.call_in_frame}
+                     '_dict_object': calls.dict_object, '_call_in_frame': calls.call_in_frame,
+                     '_slice_object': calls.slice_object}
         for name in ('pool_item', 'tuple_object', 'list_object', 'getattr_object', 'getitem_object',
                      'getiter_object', 'next_object', 'truth_object'):
             namespace['_' + name] = getattr(refs, name)
@@ -318,7 +339,7 @@ class CallRegion:
             self.problem = str(exc)
 
     def __call__(self, *args, **kwargs):
-        if self.run is None or self.original.__code__ is not self.code:
+        if not handled_exception_clear() or self.run is None or self.original.__code__ is not self.code:
             self.fallback_calls += 1
             return self.original(*args, **kwargs)
         from .heap import _bind_entry, _signature_names

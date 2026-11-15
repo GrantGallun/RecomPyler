@@ -45,3 +45,5 @@
 - Managed AST: general external managed-call counts exclude field/type/iterator/list intrinsics, which still use CPython objects and protocols.
 
 Managed library calls: functions carrying future compiler flags decline before entry until compile/eval/exec inherit the original frame flags. Concrete annotations flag regression returns16777216 in CPython versus0 without this refusal.
+
+- Managed call/structure entries decline before effects while a caller exception is actively handled, preserving CPython exception context until native handled-exception propagation is supported.

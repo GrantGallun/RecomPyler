@@ -460,3 +460,28 @@ def test_future_compilation_context_declines_before_effects(tmp_path):
     lifted=heap.lift_calls(original)
     assert lifted()==original()
     assert lifted.compiled_calls==0 and lifted.fallback_calls==1
+
+
+def invoke_under_exception(action):
+    return action()
+
+
+@pytest.mark.parametrize('lift', [heap.lift_calls, heap.lift_structures])
+def test_active_caller_exception_keeps_inner_context_and_effects(lift):
+    events = []
+    def action():
+        events.append('once')
+        try:
+            raise ValueError('inner')
+        except ValueError:
+            raise RuntimeError('result')
+    lifted = lift(invoke_under_exception)
+    assert lifted.run is not None, lifted.problem
+    try:
+        raise KeyError('outer')
+    except KeyError:
+        with pytest.raises(RuntimeError) as caught:
+            lifted(action)
+    assert type(caught.value.__context__) is ValueError
+    assert str(caught.value.__context__) == 'inner'
+    assert events == ['once']

@@ -123,6 +123,8 @@ def _code_key(code):
             return ('float', struct.pack('!d', value))
         if t is complex:
             return ('complex', struct.pack('!dd', value.real, value.imag))
+        if t is slice:
+            return ('slice', key(value.start), key(value.stop), key(value.step))
         if t is tuple:
             return ('tuple', tuple(map(key, value)))
         if t is frozenset:
@@ -346,6 +348,7 @@ def bind_source(fn):
     def foldable(n):
         if isinstance(n,ast.Constant):return True
         if isinstance(n,ast.Tuple):return all(foldable(x) for x in n.elts)
+        if isinstance(n,ast.Slice):return all(x is None or foldable(x) for x in (n.lower,n.upper,n.step))
         if isinstance(n,ast.BinOp):return foldable(n.left) and foldable(n.right)
         if isinstance(n,ast.UnaryOp):return foldable(n.operand)
         return False
