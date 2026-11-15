@@ -22,6 +22,30 @@ def _unpacker(count):
 
 
 class _StructureCompiler(_Compiler):
+    def __init__(self, fn):
+        super().__init__(fn)
+        class Bindings(ast.NodeVisitor):
+            def __init__(self):self.names = set()
+            def visit_Name(self, node):
+                if isinstance(node.ctx, ast.Store):self.names.add(node.id)
+            def visit_FunctionDef(self, node):self.names.add(node.name)
+            def visit_AsyncFunctionDef(self, node):self.names.add(node.name)
+            def visit_ClassDef(self, node):self.names.add(node.name)
+            def visit_Lambda(self, node):pass
+            def visit_ListComp(self, node):pass
+            def visit_SetComp(self, node):pass
+            def visit_DictComp(self, node):pass
+            def visit_GeneratorExp(self, node):pass
+        bindings = Bindings()
+        for statement in self.node.body:bindings.visit(statement)
+        temporary = {name.id for node in ast.walk(self.node)
+                     if isinstance(node, (ast.ListComp, ast.SetComp, ast.DictComp, ast.GeneratorExp))
+                     for gen in node.generators for name in ast.walk(gen.target) if isinstance(name, ast.Name)}
+        parameters = {arg.arg for arg in self.node.args.posonlyargs + self.node.args.args + self.node.args.kwonlyargs}
+        # PEP 709 gives comprehension temporaries slots in co_varnames without
+        # making them function locals outside that comprehension's scope.
+        self.locals = (self.locals - temporary) | bindings.names | parameters
+
     def assign(self, target, value):
         if isinstance(target, ast.Name):
             return super().assign(target, value)
@@ -118,6 +142,13 @@ class _StructureCompiler(_Compiler):
         return result, known, truth
 
     def expression(self, node):
+        if isinstance(node, ast.Dict) and not node.keys:
+            return self.operation('_dict_object')
+        if isinstance(node, ast.BinOp) and isinstance(node.op, (ast.BitAnd, ast.BitOr, ast.BitXor)):
+            operation = {ast.BitAnd: operator.and_, ast.BitOr: operator.or_, ast.BitXor: operator.xor}[type(node.op)]
+            return self.runtime_call(self.pooled(operation), [self.expression(node.left), self.expression(node.right)])
+        if isinstance(node, ast.SetComp):
+            return self.set_comprehension(node)
         if isinstance(node, (ast.BoolOp, ast.Compare)):
             return self.logical(node)[0]
         if isinstance(node, ast.UnaryOp) and isinstance(node.op, ast.Not):
@@ -125,6 +156,51 @@ class _StructureCompiler(_Compiler):
             # conditional jump contexts thread the earlier truth decision.
             return self.runtime_call(self.pooled(operator.not_), [self.expression(node.operand)])
         return super().expression(node)
+
+    def set_comprehension(self, node):
+        if any(gen.is_async for gen in node.generators):
+            raise UnsupportedCall('async set comprehension')
+        # The outer iterable is evaluated in the enclosing scope, before the
+        # temporary induction bindings are installed or its iterator advances.
+        outer = self.operation('_getiter_object', self.expression(node.generators[0].iter))
+        saved = self.fresh()
+        self.line(saved + ' = _frame')
+        copied = self.runtime_call(self.pooled(dict), ['_frame'])
+        bound = {name.id for gen in node.generators for name in ast.walk(gen.target) if isinstance(name, ast.Name)}
+        for name in sorted(bound):
+            self.runtime_call(self.pooled(dict.pop), [copied, self.constant(name), self.pooled(None)])
+        self.line('_frame = ' + copied)
+        enclosing_locals = self.locals
+        self.locals = enclosing_locals | bound
+        result = self.runtime_call(self.pooled(set), [])
+        def generate(index):
+            if index == len(node.generators):
+                item = self.expression(node.elt)
+                add = self.operation('_getattr_object', result, self.pooled('add'))
+                self.runtime_call(add, [item], counted=True)
+                return
+            gen = node.generators[index]
+            iterator = outer if index == 0 else self.operation('_getiter_object', self.expression(gen.iter))
+            self.line('while True:')
+            self.indent += 1
+            item = self.fresh()
+            self.line(item + ', _ended, _ok = _next_object(' + iterator + ')')
+            self.line('if not _ok:')
+            self.indent += 1
+            self.line('_capture_error(_errors)')
+            self.line('return _errors, False')
+            self.indent -= 1
+            self.line('if _ended: break')
+            self.assign(gen.target, item)
+            for condition in gen.ifs:
+                truth = self.condition(condition)
+                self.line('if not ' + truth + ': continue')
+            generate(index + 1)
+            self.indent -= 1
+        generate(0)
+        self.locals = enclosing_locals
+        self.line('_frame = ' + saved)
+        return result
 
     def statements(self, body):
         for statement in body:
@@ -145,6 +221,10 @@ class _StructureCompiler(_Compiler):
                     self.indent += 1
                     self.statements(statement.orelse)
                     self.indent -= 1
+            elif isinstance(statement, ast.Raise) and statement.exc is not None and statement.cause is None:
+                value = self.expression(statement.exc)
+                self.runtime_call(self.pooled(operator.setitem), ['_errors', self.pooled(0), value])
+                self.line('return _errors, False')
             elif isinstance(statement, ast.Break):self.line('break')
             elif isinstance(statement, ast.Continue):self.line('continue')
             else:super().statements([statement])
