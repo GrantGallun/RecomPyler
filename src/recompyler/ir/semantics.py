@@ -14,6 +14,8 @@ SIMPLE = {
     'NOT_TAKEN': (0,0,'nop'), 'EXTENDED_ARG': (0,0,'nop'),
     'POP_TOP': (1,0,'pop'), 'POP_ITER': (1,0,'pop_iter'),
     'END_FOR': (1,0,'end_for'),
+    'END_SEND': (2,1,'end_send'),
+    'CLEANUP_THROW': (3,2,'cleanup_throw'),
     'STORE_FAST': (1,0,'frame.store'), 'DELETE_FAST': (0,0,'frame.delete'),
     'STORE_FAST_LOAD_FAST': (1,1,'frame.store_load'),
     'STORE_FAST_STORE_FAST': (2,0,'frame.store_store'),
@@ -110,6 +112,8 @@ def contract(instruction):
     if name in UNCONDITIONAL: return 0, (), 'jump', attrs
     if name in CONDITIONAL: return 1, (), 'branch', attrs
     if name == 'FOR_ITER': return 0, (PYOBJECT,), 'for_iter', attrs
+    if name == 'SEND': return 1, (PYOBJECT,), 'send', attrs
+    if name == 'CLEANUP_THROW': return 3, (exact_type(type(None)),PYOBJECT), 'cleanup_throw', attrs
     if name == 'COPY': return 0, (PYOBJECT,), 'copy', attrs
     if name == 'SWAP': return 0, (), 'swap', attrs
     if name == 'GET_LEN': return 0, (PYOBJECT,), 'get_len', attrs

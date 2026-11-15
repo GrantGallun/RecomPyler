@@ -15,11 +15,11 @@ from .semantics import contract
 from .symbols import CPythonSymbols
 from .. import _source_frames_native as provider
 
-SUPPORTED={'list_append','set_add','list_extend','set_update','delete_attr','delete_subscr','map_add','load_build_class','frame.take','frame.delete','raise','reraise','unary','intrinsic_unary','intrinsic_binary','load_special','resume','nop','frame.borrow','frame.load','frame.load_check','frame.borrow_borrow',
+SUPPORTED={'yield','list_append','set_add','list_extend','set_update','delete_attr','delete_subscr','map_add','load_build_class','frame.take','frame.delete','raise','reraise','unary','intrinsic_unary','intrinsic_binary','load_special','resume','nop','frame.borrow','frame.load','frame.load_check','frame.borrow_borrow',
            'frame.load_load','frame.store','frame.store_load','frame.store_store','load_attr','store_attr','store_subscr','contains','binary','branch','jump','return',
            'constant','small_int','null','is','pop','pop_iter','get_iter','for_iter','build_map','build_set','build_list',
            'cell.new','cell.copy_free','cell.get','cell.set','cell.delete',
-           'build_tuple','make_function','set_function_attribute',
+           'build_slice','binary_slice','store_slice','build_tuple','make_function','set_function_attribute',
            'global.load','global.store','global.delete','dict_update','dict_merge','call_ex','call','call_kw','unpack','unpack_ex','load_super_attr','format_simple','format_spec','convert','build_string','common_constant','copy','swap','to_bool','compare','import_name','import_from'}
 BINARY={8:'PyNumber_Power',21:'PyNumber_InPlacePower',0:'PyNumber_Add',1:'PyNumber_And',2:'PyNumber_FloorDivide',3:'PyNumber_Lshift',
         4:'PyNumber_MatrixMultiply',5:'PyNumber_Multiply',6:'PyNumber_Remainder',7:'PyNumber_Or',
@@ -76,15 +76,20 @@ def lower(graph,*,structure_calls=None,readonly_loops=False,frame_entry=False,en
     code=graph.code
     instructions=list(dis.get_instructions(code))
     next_instruction={left.offset:right.offset for left,right in zip(instructions,instructions[1:])}
-    if code.co_flags & (inspect.CO_GENERATOR|inspect.CO_COROUTINE|inspect.CO_ASYNC_GENERATOR):
+    generator=bool(code.co_flags & inspect.CO_GENERATOR)
+    if code.co_flags & (inspect.CO_COROUTINE|inspect.CO_ASYNC_GENERATOR):
         raise UnsupportedBytecode('suspended generator producer requires native resume lowering')
+    if generator and (not frame_entry or entry_offset is None):
+        raise UnsupportedBytecode('generator lowering requires an explicit existing-frame resume slice')
     resume=next(i.offset for i in dis.get_instructions(code) if i.opname=='RESUME')
     start=resume if entry_offset is None else entry_offset
     if entry_offset is not None and not frame_entry:
         raise UnsupportedBytecode('explicit block entry requires the existing-frame ABI')
     if type(start) is not int or start not in graph.blocks:
         raise UnsupportedBytecode('entry offset must identify an original CFG block')
-    if graph.blocks[start].parameters:
+    if generator and not any(i.offset==start and i.opname=='RESUME' for i in instructions):
+        raise UnsupportedBytecode('generator entry must identify an original RESUME')
+    if graph.blocks[start].parameters and not generator:
         raise UnsupportedBytecode('existing-frame block entry requires an empty stack')
     if frame_entry and readonly_loops:
         raise UnsupportedBytecode('borrowed readonly traversal needs an independent owned-frame lifetime proof')
@@ -98,11 +103,12 @@ def lower(graph,*,structure_calls=None,readonly_loops=False,frame_entry=False,en
     # exception table. Native code covers the normal CFG; exception-only
     # handler blocks execute in the interpreter after that error handoff.
     blocks=graph.blocks
-    if graph.exceptions:
-        reachable={graph.entry};pending=[graph.entry]
+    if graph.exceptions or generator:
+        root=start if generator else graph.entry
+        reachable={root};pending=[root]
         while pending:
             for edge in graph.blocks[pending.pop()].edges:
-                if edge.kind!='exception' and edge.target not in reachable:
+                if edge.kind not in ('exception','resume') and edge.target not in reachable:
                     reachable.add(edge.target);pending.append(edge.target)
         blocks={offset:block for offset,block in graph.blocks.items() if offset in reachable}
         if start not in blocks:
@@ -143,6 +149,8 @@ def lower(graph,*,structure_calls=None,readonly_loops=False,frame_entry=False,en
                 flag=op.attributes['oparg'];sources=function_sources(op.arguments[1])
                 if flag not in (1,2,4,8,16) or sources is None or any(flag in flags for origin,flags in sources):
                     raise UnsupportedBytecode('function attributes require a fresh original-code function')
+            if op.name=='build_slice' and op.attributes['oparg'] not in (2,3):
+                raise UnsupportedBytecode('slice construction requires two or three operands')
             if op.name=='call_ex' and not frame_entry:
                 raise UnsupportedBytecode('expanded calls require the original existing-frame boundary')
             selected=op.attributes.get('lowering')
@@ -236,7 +244,8 @@ def lower(graph,*,structure_calls=None,readonly_loops=False,frame_entry=False,en
         active=builder.load(builder.bitcast(builder.gep(thread,[integer(layout['thread_frame_offset'])]),p.as_pointer()))
         valid=builder.and_(builder.icmp_unsigned('==',raw(executable),pointer(code)),
                            builder.icmp_unsigned('==',active,frame))
-        valid=builder.and_(valid,builder.icmp_unsigned('==',incoming_stack,stack_base))
+        expected_stack=builder.gep(stack_base,[integer(len(graph.blocks[start].parameters))])
+        valid=builder.and_(valid,builder.icmp_unsigned('==',incoming_stack,expected_stack))
         with builder.if_then(builder.not_(valid)):
             message=b'invalid existing source frame\0'
             storage=ir.GlobalVariable(module,ir.ArrayType(ir.IntType(8),len(message)),'frame_error')
@@ -269,6 +278,9 @@ def lower(graph,*,structure_calls=None,readonly_loops=False,frame_entry=False,en
             fail_if(builder.icmp_signed('<',status,ir.Constant(i32,0)),stack,pc)
             observer_resume(stack,continuation)
     def close(value):helper('word_close',void,[value])
+    entry_predecessor=builder.block
+    entry_words=[builder.load(builder.gep(stack_base,[integer(n)]))
+                 for n in range(len(graph.blocks[start].parameters))]
     if frame_plan is None:
         builder.branch(llvm_blocks[start])
     else:
@@ -321,6 +333,8 @@ def lower(graph,*,structure_calls=None,readonly_loops=False,frame_entry=False,en
     for offset,block in blocks.items():
         builder.position_at_end(llvm_blocks[offset])
         for param in block.parameters:values[param.id]=builder.phi(word,name='stack_'+str(param.id))
+    for param,value in zip(graph.blocks[start].parameters,entry_words):
+        values[param.id].add_incoming(value,entry_predecessor)
     incoming=[]
     for offset,block in blocks.items():
         builder.position_at_end(llvm_blocks[offset])
@@ -487,6 +501,25 @@ def lower(graph,*,structure_calls=None,readonly_loops=False,frame_entry=False,en
             elif name=='cell.delete':
                 status=helper('cell_delete',i32,[frame,integer(arg)])
                 fail_if(builder.icmp_signed('<',status,ir.Constant(i32,0)),before,pc)
+            elif name=='build_slice':
+                step=raw(operands[2]) if arg==3 else null_pointer
+                result=call('PySlice_New',p,[raw(operands[0]),raw(operands[1]),step])
+                retiring=list(before)
+                for index in range(len(operands)-1,-1,-1):
+                    retiring[len(prefix)+index]=null_word
+                    sync(retiring);close(operands[index])
+                sync(prefix)
+                fail_if(builder.icmp_unsigned('==',result,null_pointer),prefix,pc)
+                results=[helper('word_from_owned',word,[result])]
+            elif name=='binary_slice':
+                result=helper('slice_get',p,[frame,builder.gep(stack_base,[integer(len(prefix))])])
+                sync(prefix)
+                fail_if(builder.icmp_unsigned('==',result,null_pointer),prefix,pc)
+                results=[helper('word_from_owned',word,[result])]
+            elif name=='store_slice':
+                status=helper('slice_set',i32,[frame,builder.gep(stack_base,[integer(len(prefix))])])
+                sync(prefix)
+                fail_if(builder.icmp_signed('!=',status,ir.Constant(i32,0)),prefix,pc)
             elif name=='build_tuple':
                 result=call('_PyTuple_FromStackRefStealOnSuccess',p,[builder.gep(stack_base,[integer(len(prefix))]),integer(arg)])
                 fail_if(builder.icmp_unsigned('==',result,null_pointer),before,pc)
@@ -752,6 +785,11 @@ def lower(graph,*,structure_calls=None,readonly_loops=False,frame_entry=False,en
                 condition=builder.icmp_unsigned('==',raw(operands[0]),pointer(target_object))
                 if spelling in ('POP_JUMP_IF_NOT_NONE','POP_JUMP_IF_FALSE'):condition=builder.not_(condition)
                 sync(prefix);close(operands[0])
+            elif name=='yield':
+                # CPython executes the original suspension instruction on its
+                # real PyGenObject frame, retaining stack ownership unchanged.
+                sync(before);clear_executor()
+                builder.ret(builder.gep(pointer(code),[integer(layout['code_data_offset']+pc)]))
             elif name=='return':
                 if frame_entry:
                     # Tier 1 RETURN_VALUE promotes borrowed refs and pops the
@@ -764,6 +802,11 @@ def lower(graph,*,structure_calls=None,readonly_loops=False,frame_entry=False,en
             else:raise AssertionError(name)
             for result,value in zip(op.results,results):values[result.id]=value
             stack=prefix+results
+            if name=='for_iter':
+                taken=next(edge.target for edge in block.edges if edge.kind=='exhausted')
+                fall=next(edge.target for edge in block.edges if edge.kind=='next')
+                with builder.if_then(condition):observer_resume(prefix,taken)
+                with builder.if_then(builder.not_(condition)):observer_resume(stack,fall)
             if name in {'cell.new','map_add','frame.delete','unary','intrinsic_unary','intrinsic_binary','load_special','load_build_class',
                         'list_append','set_add','list_extend','set_update','delete_attr','delete_subscr',
                         'frame.store_load','frame.store_store','get_iter','for_iter','pop_iter','unpack','unpack_ex',
@@ -771,14 +814,8 @@ def lower(graph,*,structure_calls=None,readonly_loops=False,frame_entry=False,en
                         'frame.store','cell.set','cell.delete','make_function','set_function_attribute',
                         'build_tuple','build_list','build_map','build_set','global.load','call','call_kw',
                         'load_attr','store_attr','store_subscr','binary','contains','is','pop','branch','import_name','import_from','to_bool','compare','global.store','global.delete','dict_update','dict_merge','get_iter','unpack','unpack_ex',
-                        'frame.store_load','frame.store_store','pop_iter','load_super_attr','format_simple','format_spec','convert'}:
-                if name=='for_iter':
-                    exhausted=next(edge.target for edge in block.edges if edge.kind=='exhausted')
-                    following=next(edge.target for edge in block.edges if edge.kind=='next')
-                    with builder.if_else(condition) as (done,more):
-                        with done:observer_resume(before,exhausted)
-                        with more:observer_resume(stack,following)
-                elif name=='branch':
+                        'frame.store_load','frame.store_store','pop_iter','load_super_attr','format_simple','format_spec','convert','build_slice','binary_slice','store_slice'}:
+                if name=='branch':
                     taken=next(edge.target for edge in block.edges if edge.kind=='taken')
                     fall=next(edge.target for edge in block.edges if edge.kind=='fallthrough')
                     continuation=builder.select(condition,integer(taken),integer(fall))
