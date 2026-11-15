@@ -4,6 +4,7 @@ This opt-in path never converts an application heap and never retries an entry
 once native execution begins. The shared managed-reference ABI owns all values.
 """
 import ast
+import __future__
 import builtins
 import operator
 import struct
@@ -76,12 +77,18 @@ def _context_call(callee, args, keywords, frame, namespace):
     return callee(*args, **keywords)
 
 
+_FUTURE_FLAGS = sum(getattr(__future__, name).compiler_flag for name in __future__.all_feature_names
+                    if getattr(__future__, name).compiler_flag >= (1 << 17))
+
+
 class _Compiler:
     allow_closure_cells = False
 
     def __init__(self, fn):
         if type(fn) is not FunctionType or not _inert_namespaces(fn):
             raise UnsupportedCall('requires a plain function with inert namespaces')
+        if fn.__code__.co_flags & _FUTURE_FLAGS:
+            raise UnsupportedCall('future compilation context requires interpreter fallback')
         if (fn.__code__.co_flags & (0x20 | 0x80 | 0x200) or
                 (fn.__code__.co_freevars or fn.__code__.co_cellvars) and not self.allow_closure_cells):
             raise UnsupportedCall('closures and suspended frames are not supported')
