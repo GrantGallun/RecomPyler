@@ -1,7 +1,8 @@
 """Compile explicit caller/callee catalogues with source-lived native slots.
 
 This experimental entry preserves managed CPython values and never replays an
-entered body. Calls that miss their function/code/receiver guard run the current
+entered body. Calls without the canonical source-activation proof, or that miss their
+function/code/receiver guard, run the current
 Python callable at that site; small admitted children inline by syntax size.
 """
 import ast
@@ -10,6 +11,7 @@ from numba.core import types
 from . import _managed_native as refs
 from ._structures import _StructureCompiler
 from ._call_bridge import CallRegion, UnsupportedCall, _CONTEXT_FUNCTIONS, _read_name
+from ._managed_frames import native_activation_available
 from ._structure_ops import (ops, same_object, callee_matches, context_matches,
     set_attribute, cached_load, cached_store, keep_alive, fast_getitem,
     fast_setitem, contains_value, compare_value,
@@ -67,7 +69,12 @@ class ChainCompiler(_StructureCompiler):
     def name(self,name):
         if name not in self.locals:
             from ._call_kinds import named_kind
-            result=self.operation('_read_name_native','_namespace','_namespace','_builtins',self.constant(name),'False')
+            expected = self.fn.__globals__.get(name)
+            if type(expected) is pytypes.FunctionType and expected in self.shared['functions']:
+                result = self.operation('_read_global_owned', '_namespace', '_builtins',
+                                        self.constant(name), self.pooled(expected))
+            else:
+                result=self.operation('_read_name_native','_namespace','_namespace','_builtins',self.constant(name),'False')
             return self.register_call_kind(result,named_kind(name))
         value=self.slots[name]
         self.line('if not '+self.flags[name]+':');self.indent+=1
@@ -86,14 +93,19 @@ class ChainCompiler(_StructureCompiler):
             self.line('else:');self.indent+=1
             actual=self.runtime_call(self.pooled(_unpacker(len(target.elts))),[value])
             self.line(unpacked+' = '+actual);self.indent-=1
-            # UNPACK_SEQUENCE consumes the container before target callbacks.
+            # Consume the temporary container before target callbacks execute.
             parts=[self.operation('_getitem_object',unpacked,self.pooled(index))
                    for index in range(len(target.elts))]
             for item,part in zip(target.elts,parts):
                 self.assign(item,part)
             return
         if isinstance(target,ast.Name):
-            self.line(self.slots[target.id]+' = '+value);self.line(self.flags[target.id]+' = True');return
+            self.line(self.slots[target.id]+' = '+value);self.line(self.flags[target.id]+' = True')
+            if not self.child:
+                # The Python carrier owns this original-order Frame through
+                # escaped callback/child tracebacks after native SSA is gone.
+                self.effect('_store_name_native','_root_frame',self.constant(target.id),value)
+            return
         if isinstance(target,ast.Attribute):
             owner=self.expression(target.value);self.effect('_cached_store',owner,self.constant(target.attr),value,self.cache_address());return
         if isinstance(target,ast.Subscript):
@@ -174,7 +186,10 @@ class ChainCompiler(_StructureCompiler):
             candidates=[expected] if type(expected) is pytypes.FunctionType and expected in self.shared['functions'] and expected is not self.fn else []
         args=[self.expression(a) for a in node.args]
         keywords=[(self.constant(k.arg),self.expression(k.value)) for k in node.keywords]
-        candidates=[(f, owner is not None and len(args)+1==len(self.shared['functions'][f].params)) for f in candidates if not keywords and len(self.shared['functions'][f].params) in ((len(args),len(args)+1) if owner is not None else (len(args),))]
+        # A catalogue/code match does not establish an observable CPython frame.
+        # Refuse unproved source activations before entering their body; the
+        # current callable still executes once at this site with the parent native.
+        candidates=[(f, owner is not None and len(args)+1==len(self.shared['functions'][f].params)) for f in candidates if native_activation_available(f) and not keywords and len(self.shared['functions'][f].params) in ((len(args),len(args)+1) if owner is not None else (len(args),))]
         if not candidates:return self.runtime_call(callee,args,keywords,counted=True)
         result=self.fresh()
         for index,(fn,bound) in enumerate(candidates):
@@ -192,6 +207,7 @@ class ChainCompiler(_StructureCompiler):
         return result
 
     def generate(self):
+        if not self.child:self.line('_root_frame = _frame')
         none=self.pooled(None)
         for name in self.local_order:
             self.line(self.slots[name]+' = '+none);self.line(self.flags[name]+' = False');self.live_slots.append(self.slots[name])

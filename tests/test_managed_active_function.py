@@ -27,3 +27,26 @@ def test_native_entry_pins_active_original_function_like_a_cpython_frame():
     assert region(compiled_action) is None
     assert region.compiled_calls==1 and region.fallback_calls==0
     assert reference() is None and actual==expected
+
+
+def test_active_function_owner_survives_in_its_exception_traceback():
+    import pytest
+    for native in (False,True):
+        events=[]
+        function=FunctionType(active_function.__code__,globals())
+        subject=heap.lift_calls(function) if native else SimpleNamespace(original=function)
+        reference=weakref.ref(function,lambda _:events.append('drop'))
+        del function
+        error=ValueError('original')
+        def action():
+            subject.original=None
+            events.append('inside')
+            raise error
+        with pytest.raises(ValueError) as caught:
+            if native:subject(action)
+            else:subject.original(action)
+        assert caught.value is error
+        assert reference() is not None and events==['inside']
+        error.__traceback__=None
+        del caught
+        assert reference() is None and events==['inside','drop']

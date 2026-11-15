@@ -31,7 +31,7 @@ def attach_and_follow(operations, first, second):
     operations.attach(first, second)
     return follow(second)
 
-def test_actual_inference_chain_has_native_children_and_exact_owners():
+def test_actual_inference_chain_interprets_unproved_children_with_exact_owners():
     region = compile_chain(inference_chain, callees=(heap._Program.unify, heap._Program.widen_cell, heap._find))
     assert region.run is not None, region.problem
     program = heap._Program(entry)
@@ -40,7 +40,7 @@ def test_actual_inference_chain_has_native_children_and_exact_owners():
     assert region(program, first, second, heap.INT) is first
     assert second.parent is first and first.elem is heap.INT and first.mutated is True
     assert region.compiled_calls == 1 and region.fallback_calls == 0
-    assert region.native_helper_calls >= 6
+    assert region.native_helper_calls == 0 and region.managed_calls == 3
 
 def test_unrelated_method_and_record_chain_compiles_same_family():
     region = compile_chain(attach_and_follow, callees=(Operations.attach, follow))
@@ -50,7 +50,7 @@ def test_unrelated_method_and_record_chain_compiles_same_family():
     assert region(Operations(), first, second) is first
     assert second.link is first and first.value is marker
     assert region.compiled_calls == 1 and region.fallback_calls == 0
-    assert region.native_helper_calls >= 3
+    assert region.native_helper_calls == 0 and region.managed_calls == 2
 
 def test_replaced_method_runs_once_after_native_entry():
     region = compile_chain(attach_and_follow, callees=(Operations.attach, follow))
@@ -269,7 +269,7 @@ def inference_pass(program, pairs, kind):
         program.widen_cell(first, kind)
     return heap._find(first)
 
-def test_inference_loop_keeps_one_parent_entry_and_native_children():
+def test_inference_loop_keeps_one_parent_entry_and_interprets_children():
     region = compile_chain(inference_pass, callees=(heap._Program.unify, heap._Program.widen_cell, heap._find))
     assert region.run is not None, region.problem
     program = heap._Program(entry)
@@ -279,7 +279,7 @@ def test_inference_loop_keeps_one_parent_entry_and_native_children():
     assert region(program, pairs, heap.INT) is pairs[-1][0]
     assert all(second.parent is first and first.elem is heap.INT and first.mutated is True for first, second in pairs)
     assert region.compiled_calls == 1 and region.fallback_calls == 0
-    assert region.native_helper_calls >= 41
+    assert region.native_helper_calls == 0 and region.managed_calls == 17
 
 def test_contains_unhashable_set_key_uses_language_conversion():
     region = compile_chain(dict_set_chain)
@@ -350,7 +350,7 @@ def test_native_child_releases_its_locals_before_parent_continues():
     assert region.run is not None, region.problem
     region(action)
     assert events == ['inside', 'drop', 'after']
-    assert region.native_helper_calls == 1 and region.fallback_calls == 0
+    assert region.native_helper_calls == 0 and region.fallback_calls == 0
 
 
 def fresh_record(source, value):
@@ -410,4 +410,4 @@ def test_native_child_cleanup_matches_cpython_three_local_order():
     assert region.run is not None,region.problem
     region(make)
     assert events==['third','second','first']
-    assert region.compiled_calls==1 and region.native_helper_calls==1 and region.fallback_calls==0
+    assert region.compiled_calls==1 and region.native_helper_calls==0 and region.fallback_calls==0

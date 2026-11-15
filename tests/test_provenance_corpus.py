@@ -10,8 +10,8 @@ assert ROOT.is_dir(), 'explicit provenance snapshot missing'
 
 def modules():
     for path in sorted(ROOT.glob('*.py')):
-        module=types.ModuleType(path.stem)
-        exec(compile(path.read_text(encoding='utf-8-sig'),str(path),'exec'),module.__dict__)
+        from corpus_loader import load_corpus_module
+        module=load_corpus_module(path)
         yield path,module
 
 def functions():

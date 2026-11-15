@@ -11,7 +11,6 @@ def child(action):
 def parent(action):
     return child(action)
 
-@pytest.mark.xfail(strict=True,reason='Native child source activation is not retained by traceback')
 def test_native_child_error_traceback_keeps_its_local_owner():
     for native in (False,True):
         events=[];references=[];error=ValueError('original')
@@ -43,7 +42,6 @@ def success_parent(action):
     action('after')
     return None
 
-@pytest.mark.xfail(strict=True,reason='Successful native activation captured by a callback is not materialized')
 def test_native_child_return_keeps_locals_if_callback_traceback_captured_its_caller():
     for native in (False,True):
         events=[];state={}

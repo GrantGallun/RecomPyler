@@ -129,8 +129,8 @@ def test_corpus_all_facts_or_decline():
     if not root.exists() and 'PROVENANCE_CORPUS' not in os.environ and 'RECOMPYLER_PROVENANCE_CORPUS' not in os.environ:root=Path(__file__).parent/'provenance_cases'
     assert root.is_dir(), 'explicit provenance snapshot missing'
     for path in sorted(root.glob('*.py')):
-        spec=importlib.util.spec_from_file_location(path.stem,path)
-        module=importlib.util.module_from_spec(spec);spec.loader.exec_module(module)
+        from corpus_loader import load_corpus_module
+        module=load_corpus_module(path)
         for name,fn in vars(module).items():
             if inspect.isfunction(fn) and fn.__module__==module.__name__:
                 total+=1;s=p.analyze(fn)
