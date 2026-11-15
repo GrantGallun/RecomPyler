@@ -1,15 +1,17 @@
 # wave16-inplace status report
 
-**The private flat candidate f8a2177f cuts measured spectral_norm 20-loop time from 0.557s to 0.345s and FFT from 0.0288s to 0.0249s. Default deployment is unchanged.**
+**Merged accepted wave19 whole-region support as02a02882 and guarded field/array-member primitive as62d80170. Combined full suite:2812passed,131subtests,2expected xfails.**
 
-| New target,20 loops | Current Lifted s | Flat s | Measured change |
-|---|---:|---:|---:|
-| spectral_norm | 0.5567295 | 0.3445062 | -38.1% |
-| FFT | 0.0287759 | 0.0249037 | -13.5% |
+| Whole process,20 loops | CPython median s | RecomPyler median s | Observed speedup | Recorded PyPy speedup |
+|---|---:|---:|---:|---:|
+| scimark | 10.4727483 | 1.1875787 | 8.82x | 11.91x |
+| spectral_norm | 1.9313585 | 0.6807206 | 2.84x | 3.40x |
 
-One alternating three-pair development cohort with overlapping peer workloads; exact104,000/2,000 boundary traces and zero fallback. Native argument-shape selection removes most Python shape work; complete calls are 3.25/3.19us for the spectral parts and10.14/10.72us for FFT transform/inverse, below their Python calls. The synthetic one-item entry remains3.17us versus0.056us Python. Full suite2668passed/131subtests/2expected xfails; ten-minute shared fuzz159270checked/0wrong. [Full result](inplace/S56-FLAT-RESULT.md), [raw output](inplace/s56-native-shape-three-pair.txt), [known gaps](KNOWN-GAPS.md).
+Fresh cache/profile, one alternating three-pair cohort, identical stdout and zero selected-function fallback/JIT; all executed selected calls are AOT. Concurrent peer test workloads were recorded and the disturbed samples are retained underS58. scimark executes20each SOR/MonteCarlo/LU and1000each FFT transform/inverse; spectral executes400eval_AtA_times_u calls. Empty benchmark stdout is not an independent numeric correctness certificate; the full union and exact numeric/array regressions provide separate behavioral evidence. [Raw cohort](inplace/s59-merge-programs.txt), [program summaries](inplace/S59-MEMBER-MERGE-RESULT.md), recorded PyPy figures from root pypy-compare/JOINED.md (not rerun).
 
-Private JIT only: default/AOT routing, fields, list-reference stores and4b remain open. Default-route report after preceding f28c7bb2:243native/773declined/0wrong/0crash matrix;194captured/60verified complete-native functions of375. Last accepted deployment remains2/33programs; [count report](inplace/S56-DEFAULT-COUNTS.md). Array members are next, with original Array2D helpers still refused by shared source binding and assigned S57.
+These program gains come from wave19, including accepted guarded ranges, callable/class values and typed arrays. PerS59, spectral/SOR/LU/MonteCarlo are no longer in-place targets. Field-only member access is still a private JIT primitive: exact ordinary scalar reads and one array-d buffer with raw byte undo, no application classes in compiler metadata, no methods/reference stores/default deployment attribution. Its67focused tests and ten-minute164799-case shared-oracle run pass with zero wrong/unchecked; one independent implementation review found no concrete defect.
+
+Next: consume newly accepted wave17 Unicode/source guards and add saved flat AOT access for remaining boundary targets, first FFT. Fail-first saved-entry tests already show4missing-API failures. The current private flat argument cohort remains historical evidence below, not a spectral target to rebuild: [S56 complete-call result](inplace/S56-FLAT-RESULT.md). Array/member/flat default routing, general record/reference journals and native vectorcall4b remain open.
 
 ## Historical default-route comparison
 
