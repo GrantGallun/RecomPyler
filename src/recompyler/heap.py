@@ -41,6 +41,7 @@ import re
 import struct
 import sys
 import textwrap
+import time as _time
 import types as pytypes
 import weakref
 from types import FunctionType, MethodType
@@ -61,6 +62,31 @@ except ImportError:
 
 # Ints up to this size are exact as floats.
 EXACT = 2 ** 53
+def _performance_clock():
+    # Metadata alone can be copied by a replacement PyCFunction. Compare its
+    # actual C entry and flags with a fresh builtin time module (not sys.modules).
+    target = _time.perf_counter
+    if not (type(target) is pytypes.BuiltinFunctionType
+            and target.__self__ is _time and target.__name__ == "perf_counter"):
+        return None
+    try:
+        import ctypes
+        from importlib.machinery import BuiltinImporter, ModuleSpec
+        spec = ModuleSpec("time", BuiltinImporter)
+        pristine = importlib.util.module_from_spec(spec)
+        BuiltinImporter.exec_module(pristine)
+        entry = ctypes.PYFUNCTYPE(ctypes.c_void_p, ctypes.py_object)(
+            ("PyCFunction_GetFunction", ctypes.pythonapi))
+        flags = ctypes.PYFUNCTYPE(ctypes.c_int, ctypes.py_object)(
+            ("PyCFunction_GetFlags", ctypes.pythonapi))
+        if entry(target) == entry(pristine.perf_counter) and flags(target) == flags(pristine.perf_counter):
+            return target
+    except (AttributeError, ImportError, TypeError):
+        pass
+    return None
+
+
+_PERF_COUNTER = _performance_clock()
 MAX_SIGNATURES = 8
 MAX_SPECIALIZATIONS = 6
 START_SLOTS = 1 << 16
@@ -1145,6 +1171,9 @@ class _Program:
         """Helpers the generated code needs beyond _RUNTIME: the Mersenne Twister
         when a random.Random is used."""
         extra = ""
+        if getattr(self, "clock_used", False):
+            # Keep prepared reconstruction free of Numba imports.
+            extra += "from recompyler._clock import perf_counter as scalar_perf_counter\n"
         if getattr(self, "arrays_used", False):
             from ._nd import IMPORT
             extra += IMPORT
@@ -5845,6 +5874,18 @@ class _Gen(_ContainerGen):
         """A call of ``target``, a module global or module attribute the caller has
         guarded: a function, a class, a math or operator function, or a method of a
         random.Random generator held by a module (``random.random``)."""
+        if target is _PERF_COUNTER and target is not None:
+            if node.args or node.keywords:
+                self.unsupported("perf_counter() with arguments", node)
+            import ctypes
+            if (sys.implementation.name != "cpython" or not all(hasattr(ctypes.pythonapi, name)
+                    for name in ("PyTime_PerfCounterRaw", "PyTime_AsSecondsDouble"))):
+                self.unsupported("CPython scalar performance clock API unavailable", node)
+            self.program.clock_used = True
+            status, value = self.temp("0"), self.temp("0.0")
+            self.emit(f"{status}, {value} = scalar_perf_counter()")
+            self.fail(f"{status} != 0")
+            return FLOAT, [value]
         known = getattr(target, "__name__", None)
         if known in MATH and target is MATH[known]:
             return self.math_call(known, node)
@@ -8172,7 +8213,7 @@ def _source_digest(source):
     """A hash of a region's generated code (constants included) and of the code that
     generates and runs it, computed without loading Numba."""
     digest = hashlib.sha256(source.encode())
-    for name in ("heap.py", "escape.py", "scalar.py", "numeric_versions.py", "lift.py", "_region_seed.py"):
+    for name in ("heap.py", "escape.py", "scalar.py", "numeric_versions.py", "lift.py", "_region_seed.py", "_clock.py"):
         digest.update(hashlib.sha256((Path(__file__).parent / name).read_bytes()).digest())
     digest.update(sys.version.encode())
     return digest.hexdigest()
