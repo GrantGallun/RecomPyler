@@ -4,14 +4,14 @@ The compiler is a black box: a rejected result is a wrong row, internal compiler
 exceptions remain crashes even when a public wrapper would silently use Python.
 """
 import argparse, ast, asyncio, contextlib, copy, hashlib, importlib.util, inspect
-import io, json, math, os, struct, sys, traceback, types, warnings
+import functools, io, json, math, os, re, struct, sys, traceback, types, warnings
 from pathlib import Path
 R=Path(__file__).resolve().parents[1]
 sys.path.insert(0,os.environ.get('MATRIX_PRODUCT_SOURCE',str(R/'src')));sys.path.insert(0,str(R/'matrix'))
 from catalogue import cases, source, inventory
 from recompyler import profiler
 from recompyler.monitor import CallMonitor, Yielded
-from recompyler.lift import Unsupported, lift
+from recompyler.lift import Lifted, Unsupported, lift
 from recompyler.heap import lift_region
 
 T=R/'matrix'/'temp';T.mkdir(exist_ok=True)
@@ -20,7 +20,7 @@ def freeze(value, seen=None):
     if seen is None:seen={}
     kind=type(value)
     if kind in (type(None),bool,int,str):return [kind.__name__,value]
-    if kind is float:return ['float',struct.pack('>d',value).hex() if not math.isnan(value) else 'nan']
+    if kind is float:return ['float',struct.pack('>d',value).hex()]
     if kind is complex:return ['complex',freeze(value.real),freeze(value.imag)]
     if kind in (bytes,bytearray):return [kind.__name__,bytes(value).hex()]
     if kind is memoryview:return ['memoryview',value.format,value.itemsize,value.ndim,freeze(value.shape),freeze(value.strides),value.readonly,value.tobytes().hex()]
@@ -189,26 +189,52 @@ def _run_case(case):
 
 @contextlib.contextmanager
 def observe_failures():
-    failures=[];previous=sys.gettrace()
-    def trace(frame,event,arg):
-        if frame.f_code.co_filename.endswith('recompyler'+os.sep+'profiler.py') and frame.f_code.co_name in ('test_lifted','_test_region'):
-            if event=='exception':
-                kind,value,_=arg
-                if kind not in (StopIteration,GeneratorExit) and not isinstance(value,Unsupported):failures.append((None,'verification:'+frame.f_code.co_name,kind.__name__,str(value)))
-            return trace
-        if frame.f_code.co_filename.endswith('recompyler'+os.sep+'lift.py') and frame.f_code.co_name in ('_prepare','_run'):
-            if event=='exception':
-                kind,value,_=arg;owner=frame.f_locals.get('self')
-                if kind not in (StopIteration,GeneratorExit) and not isinstance(value,Unsupported):failures.append((owner,frame.f_code.co_name,kind.__name__,str(value)))
-            return trace
-        return None
-    sys.settrace(trace)
+    # Scoped ordinary call wrappers preserve the product's observer policy.
+    # Serial isolated workers own these bindings for the duration of one row.
+    failures=[]
+    saved=(Lifted._run,profiler.test_lifted,profiler._test_region)
+    controls=(StopIteration,GeneratorExit,Unsupported)
+    def record(owner,phase,error):
+        if not isinstance(error,controls):
+            failures.append((owner,phase,type(error).__name__,str(error),getattr(owner,'compiled_calls',0)))
+    @functools.wraps(saved[0])
+    def run(owner,*args,**kwargs):
+        try:return saved[0](owner,*args,**kwargs)
+        except BaseException as error:
+            record(owner,'_run',error)
+            raise
+    def verifier(original,name):
+        @functools.wraps(original)
+        def checked(*args,**kwargs):
+            try:result=original(*args,**kwargs)
+            except BaseException as error:
+                record(None,'verification:'+name,error)
+                raise
+            if isinstance(result,dict) and result.get('status')=='rejected':
+                reason=result.get('reason','')
+                match=re.fullmatch(r'a captured call raised ([A-Za-z_][A-Za-z_0-9]*) when replayed',reason)
+                if match and match[1] not in ('StopIteration','GeneratorExit','Unsupported'):
+                    failures.append((None,'verification:'+name,match[1],reason,0))
+            return result
+        return checked
+    Lifted._run=run
+    profiler.test_lifted=verifier(saved[1],'test_lifted')
+    profiler._test_region=verifier(saved[2],'_test_region')
     try:yield failures
-    finally:sys.settrace(previous)
+    finally:Lifted._run,profiler.test_lifted,profiler._test_region=saved
+
+
+def unresolved_failures(failures):
+    # A subsequent successful specialization can recover; earlier native work
+    # does not erase a compilation failure on a new warm-call shape.
+    return [{'phase':phase,'type':kind,'message':message}
+            for owner,phase,kind,message,count in failures
+            if owner is None or owner.compiled_calls<=count]
+
 
 def run_case(case):
     with observe_failures() as failures:row=_run_case(case)
-    unresolved=[{'phase':phase,'type':kind,'message':message} for owner,phase,kind,message in failures if owner is None or not owner.compiled_calls]
+    unresolved=unresolved_failures(failures)
     if unresolved:
         row['internal_errors']=unresolved
         if row.get('harness_error') and any(x['phase'].startswith('verification:') for x in unresolved):row.pop('harness_error')

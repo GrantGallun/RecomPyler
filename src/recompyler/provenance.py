@@ -7,6 +7,9 @@ Summaries retain only primitive descriptors and weak dependency witnesses.
 import ast
 import dis
 import inspect
+import io
+import linecache
+import tokenize
 import struct
 import textwrap
 import types
@@ -242,6 +245,53 @@ def _inert_namespaces(fn):
             and all(type(k) is str for ns in (fn.__globals__,fn.__builtins__) for k in ns))
 
 
+# Source acquisition happens during explicit analysis/compilation. Public text
+# entrypoints retain the resulting certificate and do not re-read source.
+_RAW_OPEN = io.open
+_SOURCE_ENCODING = tokenize.detect_encoding
+_LINECACHE_NAMESPACE = linecache.__dict__
+_MISSING_SOURCE = object()
+
+
+def _source_lines(code):
+    """Read inert cached lines or a local file, never an application loader."""
+    filename=code.co_filename
+    if type(filename) is not str:raise ValueError('non-inert source filename')
+    namespace=dict.copy(_LINECACHE_NAMESPACE)
+    if any(type(key) is not str for key in namespace):raise ValueError('non-inert linecache namespace')
+    cache=namespace.get('cache')
+    if type(cache) is not dict:raise ValueError('non-inert source cache')
+    # Copy before checking keys: subsequent application mutations cannot insert
+    # a colliding __eq__ callback between validation and the filename lookup.
+    snapshot=dict.copy(cache)
+    if any(type(key) is not str for key in snapshot):raise ValueError('non-inert source cache key')
+    entry=snapshot.get(filename,_MISSING_SOURCE)
+    if entry is not _MISSING_SOURCE:
+        if (type(entry) is not tuple or len(entry)!=4
+                or type(entry[0]) is not int
+                or not (entry[1] is None or type(entry[1]) is int or type(entry[1]) is float)
+                or type(entry[2]) is not list or type(entry[3]) is not str):
+            raise ValueError('lazy or non-inert source cache entry')
+        lines=list.copy(entry[2])
+        if any(type(line) is not str for line in lines):raise ValueError('non-inert source line')
+    else:
+        if not filename or filename.startswith(('<','\\\\','//')) or '\x00' in filename:
+            raise ValueError('source is not an ordinary local file')
+        with _RAW_OPEN(filename,'rb') as stream:
+            encoding,_=_SOURCE_ENCODING(stream.readline)
+            stream.seek(0)
+            lines=stream.read().decode(encoding).splitlines(keepends=True)
+    tree=ast.parse(''.join(lines),filename=filename)
+    candidates=[]
+    for node in ast.walk(tree):
+        if isinstance(node,(ast.FunctionDef,ast.AsyncFunctionDef)) and node.name==code.co_name:
+            first=min([node.lineno]+[part.lineno for part in node.decorator_list])
+            if first==code.co_firstlineno:candidates.append((node,first))
+    if len(candidates)!=1:raise ValueError('original function span is not unique')
+    node,first=candidates[0]
+    return lines[first-1:node.end_lineno],first
+
+
 def analyze(fn, node=None, *, pure_sites=frozenset()):
     """Analyze original source. pure_sites are explicit consumer proof obligations.
 
@@ -254,7 +304,7 @@ def analyze(fn, node=None, *, pure_sites=frozenset()):
         out.reason = 'requires an exact function with inert namespaces'
         return out
     try:
-        lines, first = inspect.getsourcelines(fn.__code__)
+        lines, first = _source_lines(fn.__code__)
         source = textwrap.dedent(''.join(lines))
         original = ast.parse(source).body[0]
         if not isinstance(original, ast.FunctionDef):

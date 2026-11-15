@@ -1,4 +1,4 @@
-﻿"""Lift a function and everything it calls into one compiled region with its own heap.
+"""Lift a function and everything it calls into one compiled region with its own heap.
 
 ``lift_region(fn)`` compiles ``fn`` together with the functions, methods and
 constructors it reaches. Inside the region every object lives in one preallocated
@@ -29,6 +29,7 @@ import array
 import ast
 import builtins
 import copy
+import dis
 import functools
 import hashlib
 import importlib.util
@@ -50,6 +51,7 @@ from . import escape as _escape
 from . import scalar as _scalar
 from . import numeric_versions as _numeric_versions
 from . import flow as _flow
+from .provenance import _source_lines
 from .lift import (INT_MAX, INT_MIN, MATH, MATH_CONSTANTS, TRANSCENDENTAL, Unsupported, _check_flow, _init_fields,
                    _cache_dir, _local_names, _math_agrees, _record_problem, _runtime_key, _start_numba, _unwrap,
                    _target_names, _write_once)
@@ -499,8 +501,9 @@ class _Function:
             raise Unsupported(f"'{fn.__qualname__}' takes **kwargs")
         try:
             # The code object names the actual body without following __wrapped__.
-            tree = ast.parse(textwrap.dedent(inspect.getsource(code)))
-        except (OSError, TypeError, SyntaxError) as exc:
+            lines, first = _source_lines(code)
+            tree = ast.parse(textwrap.dedent("".join(lines)))
+        except (OSError, TypeError, SyntaxError, ValueError, UnicodeError) as exc:
             raise Unsupported(f"no source for '{fn.__qualname__}'") from exc
         node = tree.body[0]
         expected = ast.AsyncFunctionDef if self.coroutine or code.co_flags & 0x200 else ast.FunctionDef
@@ -991,7 +994,10 @@ class _Program:
         self.mixed_kind_used = False
         self.zero_vars, self.zero_returns = {}, {}
         self.zero_collect = self.zero_optimized = False
+        self.__dict__.pop('_text_ownership_issue',None)
         self.settle()
+        text_problem=self.text_ownership_problem()
+        if text_problem:raise Unsupported(text_problem)
         if self.saw_mixed and self.floats_unseen() and not _numeric_versions.possible(self, sys.modules[__name__]):
             # Generate again with int-or-float arithmetic as plain floats; the types
             # stay as they are.
@@ -1056,6 +1062,48 @@ class _Program:
             exec(compile(_plain(self.source), f"<recompyler region:{self.entry_fn.__name__}>", "exec"), module.__dict__)
         self.module = module
         self.run = module.__dict__[self.entry.name]
+
+    def text_ownership_problem(self):
+        """Unknown heap text owners decline; value equality is not an owner token."""
+        if 'entry' not in self.__dict__:return None
+        if '_text_ownership_issue' in self.__dict__:
+            return self._text_ownership_issue
+        def contains(kind,seen=None):
+            if seen is None:seen=set()
+            if isinstance(kind,StrT):return True
+            if isinstance(kind,OptT):return contains(kind.base,seen)
+            if isinstance(kind,TupT):return any(contains(item,seen) for item in kind.items)
+            if isinstance(kind,ListT):
+                root=_find(kind.cell)
+                if id(root) in seen:return False
+                seen.add(id(root));return contains(root.elem,seen)
+            if isinstance(kind,(DictT,SetT)):
+                return any(contains(item,seen) for item in _contained(kind,seen))
+            if isinstance(kind,ObjT):
+                for cls in kind.classes:
+                    if id(cls) in seen:continue
+                    seen.add(id(cls))
+                    fields=self.fields[self.family(cls)]
+                    if any(contains(fields[name],seen) for name in self.class_fields[cls]):return True
+            return False
+        inputs=[self.entry.vars.get(name,BOTTOM) for name in self.entry.params]
+        inputs += [kind for _,_,kind in self.global_objects]
+        problem=None
+        if contains(self.entry.ret):
+            problem='heap str/bytes result ownership is not proved'
+        elif any(not isinstance(kind,StrT) and contains(kind) for kind in inputs):
+            problem='heap converted str/bytes graph ownership is not proved'
+        elif any(contains(kind) for info in self.order for kind in (*info.vars.values(),info.ret)):
+            def observes_text_identity(node):
+                if not isinstance(node,ast.Compare):return False
+                values=[node.left,*node.comparators]
+                return any(isinstance(op,(ast.Is,ast.IsNot)) and not any(
+                    isinstance(value,ast.Constant) and value.value is None
+                    for value in values[index:index+2]) for index,op in enumerate(node.ops))
+            if any(observes_text_identity(node) for info in self.order for node in ast.walk(info.node)):
+                problem='heap str/bytes identity observation is not proved'
+        self._text_ownership_issue=problem
+        return problem
 
     def prepare_boundary(self):
         """Hoist only costs excluded by settled checked types and effects."""
@@ -1296,6 +1344,7 @@ class _Program:
         return changed
 
     def guards_hold(self):
+        if self.text_ownership_problem():return False
         if NATIVE and _native is not None and getattr(_native, "GUARD_CHECKS_VERSION", 0) == 1:
             answer = _native.check_heap_guards(self.guards)
             if answer is not None:
@@ -7621,6 +7670,37 @@ def _signature(program, kinds):
     return signature
 
 
+_TEXT_PREDICATE_NAMES=frozenset(('isidentifier','islower','isnumeric',
+    'isprintable','isspace','istitle','isupper','isascii','isalnum','isalpha','isdecimal','isdigit'))
+
+
+def _direct_text(value):
+    pending=[(value,0)];seen=set()
+    while pending:
+        value,depth=pending.pop()
+        if type(value) is str or type(value) is bytes:return True
+        if type(value) is tuple:
+            # Deep or huge immutable graphs are unknown, never a recursion error.
+            if depth>=128 or len(seen)>=4096:return True
+            if id(value) in seen:continue
+            seen.add(id(value))
+            pending.extend((item,depth+1) for item in value)
+    return False
+
+
+def _known_text_source(fn):
+    if any(type(name) is not str for name in fn.__code__.co_names):return True
+    if any(name in _TEXT_PREDICATE_NAMES for name in fn.__code__.co_names):return True
+    instructions=list(dis.get_instructions(fn))
+    if any(ins.opname=='RETURN_CONST' and _direct_text(ins.argval)
+           or ins.opname=='LOAD_CONST' and _direct_text(ins.argval) and index+1<len(instructions)
+           and instructions[index+1].opname=='RETURN_VALUE' for index,ins in enumerate(instructions)):return True
+    namespace=fn.__globals__
+    if type(namespace) is not dict:return True
+    namespace=dict.copy(namespace)
+    if any(type(key) is not str for key in namespace):return True
+    return any(_direct_text(namespace.get(name)) for name in fn.__code__.co_names)
+
 def _primitive_result(kind, codes):
     """The existing numeric result conversion without an object identity map."""
     if kind in (NONE, BOTTOM):
@@ -7643,6 +7723,7 @@ class Region:
         if not isinstance(fn, FunctionType):
             raise Unsupported("only plain Python functions can be lifted")
         self.original = fn
+        self._known_text_source = _known_text_source(fn)
         # Source digest -> function exported by an ahead-of-time module.
         self.ahead_of_time = ahead_of_time or {}
         self.seeds = seeds if type(seeds) is dict else {}
@@ -7904,6 +7985,9 @@ class Region:
                     return False, None
                 if len(args) < entry_params:
                     args = args + defaults[len(defaults) - (entry_params - len(args)):]
+        if self._known_text_source:
+            self.problem='heap str/bytes ownership is not proved; use the immutable lifter'
+            return False,None
         generator = self.original.__code__.co_flags & _GENERATOR_FLAGS
         if generator:
             # A generator compiles as a function that appends what it yields to a

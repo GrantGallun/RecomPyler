@@ -21,3 +21,5 @@
 - Member entry bounds class/instance name-table scans (8 MRO,64keys,8fields); method binding, slots, descriptors/custom getters, non-string keys and larger name tables decline. No broader owner graph is admitted.
 - The installed-runtime signature is checked before private member layout access; other Python builds are outside this candidate and decline. No alternate-build portability claim.
 - S59 replaces spectral/SOR/LU/MonteCarlo as in-place targets after wave19 merge; member primitives have no default/AOT program gain until routing is integrated.
+- Unicode: heap-produced or converted str/bytes graphs decline until their exact owners can be preserved; scalar comparisons can remain native. This deliberately withdraws unsupported text production rather than reconstructing owners by value.
+- Source acquisition: the heap constructor-field helper remains on its pre-existing inspect path, outside this frontend change; arbitrary audit/read observers require dedicated controls.

@@ -4,7 +4,7 @@ import copy
 import importlib.util
 from pathlib import Path
 
-SAFE_IMPORTS={'math','cmath','struct','operator','itertools','functools','collections','re','decimal','array','random','copy','types','typing','dataclasses','unittest','pytest','string','enum'}
+SAFE_IMPORTS={'time','math','cmath','struct','operator','itertools','functools','collections','re','decimal','array','random','copy','types','typing','dataclasses','unittest','pytest','string','enum'}
 
 
 def literal(node):
@@ -36,9 +36,13 @@ def discover(root,sources=('matrix','tests','corpus'),files=()):
     if 'matrix' in sources:
         spec=importlib.util.spec_from_file_location('difffuzz_catalogue',root/'matrix/catalogue.py')
         import sys
-        module=importlib.util.module_from_spec(spec);sys.modules[spec.name]=module;spec.loader.exec_module(module)
-        for case in module.cases():
-            descriptors.append(dict(id='matrix:'+case.id,source=module.source(case),name='construct',args=case.args,kwargs=case.kwargs,origin='matrix',owner='lift/heap',path=str(root/'matrix/catalogue.py')))
+        oldpath=sys.path[:]
+        try:
+            sys.path.insert(0,str(root/'matrix'))
+            module=importlib.util.module_from_spec(spec);sys.modules[spec.name]=module;spec.loader.exec_module(module)
+            for case in module.cases():
+                descriptors.append(dict(id='matrix:'+case.id,source=module.source(case),name='construct',args=case.args,kwargs=case.kwargs,origin='matrix',owner='lift/heap',path=str(root/'matrix/catalogue.py')))
+        finally:sys.path[:]=oldpath
     paths=[]
     if 'tests' in sources:paths+=sorted((root/'tests').glob('test_*.py'))
     if 'corpus' in sources:

@@ -6,27 +6,27 @@ Installed interpreter: `3.14.4 (tags/v3.14.4:23116f9, Apr  7 2026, 14:10:54) [MS
 |---|---:|---:|---:|---:|
 | aliases | 2 | 0 | 0 | 0 |
 | async | 3 | 5 | 0 | 0 |
-| augmented | 29 | 114 | 0 | 0 |
+| augmented | 28 | 115 | 0 | 0 |
 | boolean | 4 | 18 | 0 | 0 |
 | boundaries | 0 | 5 | 0 | 0 |
-| builtins | 15 | 133 | 0 | 0 |
-| calls | 7 | 8 | 0 | 0 |
+| builtins | 14 | 134 | 0 | 0 |
+| calls | 8 | 7 | 0 | 0 |
 | comparisons | 56 | 66 | 0 | 0 |
 | comprehensions | 4 | 4 | 0 | 0 |
 | evaluation_order | 5 | 3 | 0 | 0 |
 | identity | 0 | 4 | 0 | 0 |
-| literals | 12 | 19 | 0 | 0 |
-| methods | 32 | 170 | 0 | 0 |
-| operators | 30 | 114 | 0 | 0 |
+| literals | 10 | 21 | 0 | 0 |
+| methods | 39 | 163 | 0 | 0 |
+| operators | 29 | 115 | 0 | 0 |
 | patterns | 0 | 10 | 0 | 0 |
 | range_values | 8 | 2 | 0 | 0 |
 | review | 3 | 9 | 0 | 0 |
 | statements | 21 | 34 | 0 | 0 |
 | stdlib | 3 | 30 | 0 | 0 |
 | unary | 17 | 27 | 0 | 0 |
-| **Total** | 251 | 775 | 0 | 0 |
+| **Total** | 254 | 772 | 0 | 0 |
 
-Native requires an observed successful native counter increment and matching value/type, exception/chaining, argument poststate, alias relationships, fixture events, stdout and stderr. Declined requires identical Python behavior with an observed decline/guard; hidden compiler failures remain crashes. The full source, input, reference, compiled outcome, reason and raw receipt path of each row are in [matrix.json](matrix.json).
+Native requires an observed successful native counter increment and matching value/type, exception/chaining, argument poststate, alias relationships, fixture events, stdout and stderr. Declined requires identical Python behavior with an observed decline/guard; hidden compiler failures remain crashes. The full source, input, reference, compiled outcome, reason and raw output path of each row are in [matrix.json](matrix.json).
 
 ## Every row
 
@@ -269,8 +269,8 @@ Native requires an observed successful native counter increment and matching val
 | operator.complex.chain | declined | as a region: an argument of type complex | unknown |
 | operator.complex.and | declined | as a region: an argument of type complex | unknown |
 | operator.complex.or | declined | as a region: an argument of type complex | unknown |
-| operator.str.binary0 | native |  | unknown |
-| operator.str.augmented0 | native |  | unknown |
+| operator.str.binary0 | declined | as a region: heap str/bytes result ownership is not proved | unknown |
+| operator.str.augmented0 | declined | as a region: heap str/bytes result ownership is not proved | unknown |
 | operator.str.binary1 | declined | operator Sub on str and str at line 2 of 'construct' | unknown |
 | operator.str.augmented1 | declined | operator Sub on str and str at line 2 of 'construct' | unknown |
 | operator.str.binary2 | declined | operator Mult on str and str at line 2 of 'construct' | unknown |
@@ -591,8 +591,8 @@ Native requires an observed successful native counter increment and matching val
 | literal.slice_step | native |  | unknown |
 | literal.slice_negative | native |  | unknown |
 | literal.slice_store | native |  | unknown |
-| literal.fstring | native |  | unknown |
-| literal.fstring_s | native |  | unknown |
+| literal.fstring | declined | as a region: heap str/bytes result ownership is not proved | 0.000106518 |
+| literal.fstring_s | declined | as a region: heap str/bytes result ownership is not proved | 0.000106518 |
 | literal.fstring_r | declined | as a region: an f-string field with a format or conversion at line 2 of 'construct' | 0.000106518 |
 | literal.fstring_a | declined | as a region: an f-string field with a format or conversion at line 2 of 'construct' | 0.000106518 |
 | literal.fstring_spec | declined | as a region: an f-string field with a format or conversion at line 2 of 'construct' | 0.000106518 |
@@ -620,81 +620,81 @@ Native requires an observed successful native counter increment and matching val
 | call.double_star | declined | as a region: ** in a call at line 2 of 'construct' | unknown |
 | call.method | native |  | unknown |
 | call.bound_value | declined | as a region: 'Box.read', which __init__ does not set at line 2 of 'construct' | unknown |
-| call.function_value | declined | as a region: name 'helper' used as a value at line 2 of 'construct' | unknown |
+| call.function_value | native |  | unknown |
 | call.closure | declined | as a region: 'construct' declares globals or defines functions inside itself | unknown |
 | call.recursion | native |  | unknown |
 | call.decorator | declined | as a region: 'construct' declares globals or defines functions inside itself | unknown |
-| builtin.ArithmeticError | declined | constant 'matrix' at line 2; ArithmeticError() on str at line 2 of 'construct' | unknown |
-| builtin.AssertionError | declined | constant 'matrix' at line 2; AssertionError() on str at line 2 of 'construct' | unknown |
-| builtin.AttributeError | declined | constant 'matrix' at line 2; AttributeError() on str at line 2 of 'construct' | unknown |
-| builtin.BaseException | declined | constant 'matrix' at line 2; BaseException() on str at line 2 of 'construct' | unknown |
-| builtin.BaseExceptionGroup | declined | constant 'matrix' at line 2; ValueError() on str at line 2 of 'construct' | unknown |
-| builtin.BlockingIOError | declined | constant 'matrix' at line 2; BlockingIOError() on str at line 2 of 'construct' | unknown |
-| builtin.BrokenPipeError | declined | constant 'matrix' at line 2; BrokenPipeError() on str at line 2 of 'construct' | unknown |
-| builtin.BufferError | declined | constant 'matrix' at line 2; BufferError() on str at line 2 of 'construct' | unknown |
-| builtin.BytesWarning | declined | constant 'matrix' at line 2; BytesWarning() on str at line 2 of 'construct' | unknown |
-| builtin.ChildProcessError | declined | constant 'matrix' at line 2; ChildProcessError() on str at line 2 of 'construct' | unknown |
-| builtin.ConnectionAbortedError | declined | constant 'matrix' at line 2; ConnectionAbortedError() on str at line 2 of 'construct' | unknown |
-| builtin.ConnectionError | declined | constant 'matrix' at line 2; ConnectionError() on str at line 2 of 'construct' | unknown |
-| builtin.ConnectionRefusedError | declined | constant 'matrix' at line 2; ConnectionRefusedError() on str at line 2 of 'construct' | unknown |
-| builtin.ConnectionResetError | declined | constant 'matrix' at line 2; ConnectionResetError() on str at line 2 of 'construct' | unknown |
-| builtin.DeprecationWarning | declined | constant 'matrix' at line 2; DeprecationWarning() on str at line 2 of 'construct' | unknown |
-| builtin.EOFError | declined | constant 'matrix' at line 2; EOFError() on str at line 2 of 'construct' | unknown |
-| builtin.EncodingWarning | declined | constant 'matrix' at line 2; EncodingWarning() on str at line 2 of 'construct' | unknown |
-| builtin.EnvironmentError | declined | constant 'matrix' at line 2; EnvironmentError() on str at line 2 of 'construct' | unknown |
-| builtin.Exception | declined | constant 'matrix' at line 2; Exception() on str at line 2 of 'construct' | unknown |
-| builtin.ExceptionGroup | declined | constant 'matrix' at line 2; ValueError() on str at line 2 of 'construct' | unknown |
-| builtin.FileExistsError | declined | constant 'matrix' at line 2; FileExistsError() on str at line 2 of 'construct' | unknown |
-| builtin.FileNotFoundError | declined | constant 'matrix' at line 2; FileNotFoundError() on str at line 2 of 'construct' | unknown |
-| builtin.FloatingPointError | declined | constant 'matrix' at line 2; FloatingPointError() on str at line 2 of 'construct' | unknown |
-| builtin.FutureWarning | declined | constant 'matrix' at line 2; FutureWarning() on str at line 2 of 'construct' | unknown |
-| builtin.GeneratorExit | declined | constant 'matrix' at line 2; GeneratorExit() on str at line 2 of 'construct' | unknown |
-| builtin.IOError | declined | constant 'matrix' at line 2; IOError() on str at line 2 of 'construct' | unknown |
-| builtin.ImportError | declined | constant 'matrix' at line 2; ImportError() on str at line 2 of 'construct' | unknown |
-| builtin.ImportWarning | declined | constant 'matrix' at line 2; ImportWarning() on str at line 2 of 'construct' | unknown |
-| builtin.IndentationError | declined | constant 'matrix' at line 2; IndentationError() on str at line 2 of 'construct' | unknown |
-| builtin.IndexError | declined | constant 'matrix' at line 2; IndexError() on str at line 2 of 'construct' | unknown |
-| builtin.InterruptedError | declined | constant 'matrix' at line 2; InterruptedError() on str at line 2 of 'construct' | unknown |
-| builtin.IsADirectoryError | declined | constant 'matrix' at line 2; IsADirectoryError() on str at line 2 of 'construct' | unknown |
-| builtin.KeyError | declined | constant 'matrix' at line 2; KeyError() on str at line 2 of 'construct' | unknown |
-| builtin.KeyboardInterrupt | declined | constant 'matrix' at line 2; KeyboardInterrupt() on str at line 2 of 'construct' | unknown |
-| builtin.LookupError | declined | constant 'matrix' at line 2; LookupError() on str at line 2 of 'construct' | unknown |
-| builtin.MemoryError | declined | constant 'matrix' at line 2; MemoryError() on str at line 2 of 'construct' | unknown |
-| builtin.ModuleNotFoundError | declined | constant 'matrix' at line 2; ModuleNotFoundError() on str at line 2 of 'construct' | unknown |
-| builtin.NameError | declined | constant 'matrix' at line 2; NameError() on str at line 2 of 'construct' | unknown |
-| builtin.NotADirectoryError | declined | constant 'matrix' at line 2; NotADirectoryError() on str at line 2 of 'construct' | unknown |
-| builtin.NotImplementedError | declined | constant 'matrix' at line 2; NotImplementedError() on str at line 2 of 'construct' | unknown |
-| builtin.OSError | declined | constant 'matrix' at line 2; OSError() on str at line 2 of 'construct' | unknown |
-| builtin.OverflowError | declined | constant 'matrix' at line 2; OverflowError() on str at line 2 of 'construct' | unknown |
-| builtin.PendingDeprecationWarning | declined | constant 'matrix' at line 2; PendingDeprecationWarning() on str at line 2 of 'construct' | unknown |
-| builtin.PermissionError | declined | constant 'matrix' at line 2; PermissionError() on str at line 2 of 'construct' | unknown |
-| builtin.ProcessLookupError | declined | constant 'matrix' at line 2; ProcessLookupError() on str at line 2 of 'construct' | unknown |
-| builtin.PythonFinalizationError | declined | constant 'matrix' at line 2; PythonFinalizationError() on str at line 2 of 'construct' | unknown |
-| builtin.RecursionError | declined | constant 'matrix' at line 2; RecursionError() on str at line 2 of 'construct' | unknown |
-| builtin.ReferenceError | declined | constant 'matrix' at line 2; ReferenceError() on str at line 2 of 'construct' | unknown |
-| builtin.ResourceWarning | declined | constant 'matrix' at line 2; ResourceWarning() on str at line 2 of 'construct' | unknown |
-| builtin.RuntimeError | declined | constant 'matrix' at line 2; RuntimeError() on str at line 2 of 'construct' | unknown |
-| builtin.RuntimeWarning | declined | constant 'matrix' at line 2; RuntimeWarning() on str at line 2 of 'construct' | unknown |
-| builtin.StopAsyncIteration | declined | constant 'matrix' at line 2; StopAsyncIteration() on str at line 2 of 'construct' | unknown |
-| builtin.StopIteration | declined | constant 'matrix' at line 2; StopIteration() on str at line 2 of 'construct' | unknown |
-| builtin.SyntaxError | declined | constant 'matrix' at line 2; SyntaxError() on str at line 2 of 'construct' | unknown |
-| builtin.SyntaxWarning | declined | constant 'matrix' at line 2; SyntaxWarning() on str at line 2 of 'construct' | unknown |
-| builtin.SystemError | declined | constant 'matrix' at line 2; SystemError() on str at line 2 of 'construct' | unknown |
-| builtin.SystemExit | declined | constant 'matrix' at line 2; SystemExit() on str at line 2 of 'construct' | unknown |
-| builtin.TabError | declined | constant 'matrix' at line 2; TabError() on str at line 2 of 'construct' | unknown |
-| builtin.TimeoutError | declined | constant 'matrix' at line 2; TimeoutError() on str at line 2 of 'construct' | unknown |
-| builtin.TypeError | declined | constant 'matrix' at line 2; TypeError() on str at line 2 of 'construct' | unknown |
-| builtin.UnboundLocalError | declined | constant 'matrix' at line 2; UnboundLocalError() on str at line 2 of 'construct' | unknown |
-| builtin.UnicodeDecodeError | declined | constant 'utf-8' at line 2; constant b'x' at line 2 of 'construct' | unknown |
-| builtin.UnicodeEncodeError | declined | constant 'ascii' at line 2; UnicodeEncodeError() on str, str, int, int, str at line 2 of 'construct' | unknown |
-| builtin.UnicodeError | declined | constant 'matrix' at line 2; UnicodeError() on str at line 2 of 'construct' | unknown |
-| builtin.UnicodeTranslateError | declined | constant '?' at line 2; UnicodeTranslateError() on str, int, int, str at line 2 of 'construct' | unknown |
-| builtin.UnicodeWarning | declined | constant 'matrix' at line 2; UnicodeWarning() on str at line 2 of 'construct' | unknown |
-| builtin.UserWarning | declined | constant 'matrix' at line 2; UserWarning() on str at line 2 of 'construct' | unknown |
-| builtin.ValueError | declined | constant 'matrix' at line 2; ValueError() on str at line 2 of 'construct' | unknown |
-| builtin.Warning | declined | constant 'matrix' at line 2; Warning() on str at line 2 of 'construct' | unknown |
-| builtin.WindowsError | declined | constant 'matrix' at line 2; WindowsError() on str at line 2 of 'construct' | unknown |
-| builtin.ZeroDivisionError | declined | constant 'matrix' at line 2; ZeroDivisionError() on str at line 2 of 'construct' | unknown |
+| builtin.ArithmeticError | declined | call at line 2; ArithmeticError() on str at line 2 of 'construct' | unknown |
+| builtin.AssertionError | declined | call at line 2; AssertionError() on str at line 2 of 'construct' | unknown |
+| builtin.AttributeError | declined | call at line 2; AttributeError() on str at line 2 of 'construct' | unknown |
+| builtin.BaseException | declined | call at line 2; BaseException() on str at line 2 of 'construct' | unknown |
+| builtin.BaseExceptionGroup | declined | call at line 2; ValueError() on str at line 2 of 'construct' | unknown |
+| builtin.BlockingIOError | declined | call at line 2; BlockingIOError() on str at line 2 of 'construct' | unknown |
+| builtin.BrokenPipeError | declined | call at line 2; BrokenPipeError() on str at line 2 of 'construct' | unknown |
+| builtin.BufferError | declined | call at line 2; BufferError() on str at line 2 of 'construct' | unknown |
+| builtin.BytesWarning | declined | call at line 2; BytesWarning() on str at line 2 of 'construct' | unknown |
+| builtin.ChildProcessError | declined | call at line 2; ChildProcessError() on str at line 2 of 'construct' | unknown |
+| builtin.ConnectionAbortedError | declined | call at line 2; ConnectionAbortedError() on str at line 2 of 'construct' | unknown |
+| builtin.ConnectionError | declined | call at line 2; ConnectionError() on str at line 2 of 'construct' | unknown |
+| builtin.ConnectionRefusedError | declined | call at line 2; ConnectionRefusedError() on str at line 2 of 'construct' | unknown |
+| builtin.ConnectionResetError | declined | call at line 2; ConnectionResetError() on str at line 2 of 'construct' | unknown |
+| builtin.DeprecationWarning | declined | call at line 2; DeprecationWarning() on str at line 2 of 'construct' | unknown |
+| builtin.EOFError | declined | call at line 2; EOFError() on str at line 2 of 'construct' | unknown |
+| builtin.EncodingWarning | declined | call at line 2; EncodingWarning() on str at line 2 of 'construct' | unknown |
+| builtin.EnvironmentError | declined | call at line 2; EnvironmentError() on str at line 2 of 'construct' | unknown |
+| builtin.Exception | declined | call at line 2; Exception() on str at line 2 of 'construct' | unknown |
+| builtin.ExceptionGroup | declined | call at line 2; ValueError() on str at line 2 of 'construct' | unknown |
+| builtin.FileExistsError | declined | call at line 2; FileExistsError() on str at line 2 of 'construct' | unknown |
+| builtin.FileNotFoundError | declined | call at line 2; FileNotFoundError() on str at line 2 of 'construct' | unknown |
+| builtin.FloatingPointError | declined | call at line 2; FloatingPointError() on str at line 2 of 'construct' | unknown |
+| builtin.FutureWarning | declined | call at line 2; FutureWarning() on str at line 2 of 'construct' | unknown |
+| builtin.GeneratorExit | declined | call at line 2; GeneratorExit() on str at line 2 of 'construct' | unknown |
+| builtin.IOError | declined | call at line 2; IOError() on str at line 2 of 'construct' | unknown |
+| builtin.ImportError | declined | call at line 2; ImportError() on str at line 2 of 'construct' | unknown |
+| builtin.ImportWarning | declined | call at line 2; ImportWarning() on str at line 2 of 'construct' | unknown |
+| builtin.IndentationError | declined | call at line 2; IndentationError() on str at line 2 of 'construct' | unknown |
+| builtin.IndexError | declined | call at line 2; IndexError() on str at line 2 of 'construct' | unknown |
+| builtin.InterruptedError | declined | call at line 2; InterruptedError() on str at line 2 of 'construct' | unknown |
+| builtin.IsADirectoryError | declined | call at line 2; IsADirectoryError() on str at line 2 of 'construct' | unknown |
+| builtin.KeyError | declined | call at line 2; KeyError() on str at line 2 of 'construct' | unknown |
+| builtin.KeyboardInterrupt | declined | call at line 2; KeyboardInterrupt() on str at line 2 of 'construct' | unknown |
+| builtin.LookupError | declined | call at line 2; LookupError() on str at line 2 of 'construct' | unknown |
+| builtin.MemoryError | declined | call at line 2; MemoryError() on str at line 2 of 'construct' | unknown |
+| builtin.ModuleNotFoundError | declined | call at line 2; ModuleNotFoundError() on str at line 2 of 'construct' | unknown |
+| builtin.NameError | declined | call at line 2; NameError() on str at line 2 of 'construct' | unknown |
+| builtin.NotADirectoryError | declined | call at line 2; NotADirectoryError() on str at line 2 of 'construct' | unknown |
+| builtin.NotImplementedError | declined | call at line 2; NotImplementedError() on str at line 2 of 'construct' | unknown |
+| builtin.OSError | declined | call at line 2; OSError() on str at line 2 of 'construct' | unknown |
+| builtin.OverflowError | declined | call at line 2; OverflowError() on str at line 2 of 'construct' | unknown |
+| builtin.PendingDeprecationWarning | declined | call at line 2; PendingDeprecationWarning() on str at line 2 of 'construct' | unknown |
+| builtin.PermissionError | declined | call at line 2; PermissionError() on str at line 2 of 'construct' | unknown |
+| builtin.ProcessLookupError | declined | call at line 2; ProcessLookupError() on str at line 2 of 'construct' | unknown |
+| builtin.PythonFinalizationError | declined | call at line 2; PythonFinalizationError() on str at line 2 of 'construct' | unknown |
+| builtin.RecursionError | declined | call at line 2; RecursionError() on str at line 2 of 'construct' | unknown |
+| builtin.ReferenceError | declined | call at line 2; ReferenceError() on str at line 2 of 'construct' | unknown |
+| builtin.ResourceWarning | declined | call at line 2; ResourceWarning() on str at line 2 of 'construct' | unknown |
+| builtin.RuntimeError | declined | call at line 2; RuntimeError() on str at line 2 of 'construct' | unknown |
+| builtin.RuntimeWarning | declined | call at line 2; RuntimeWarning() on str at line 2 of 'construct' | unknown |
+| builtin.StopAsyncIteration | declined | call at line 2; StopAsyncIteration() on str at line 2 of 'construct' | unknown |
+| builtin.StopIteration | declined | call at line 2; StopIteration() on str at line 2 of 'construct' | unknown |
+| builtin.SyntaxError | declined | call at line 2; SyntaxError() on str at line 2 of 'construct' | unknown |
+| builtin.SyntaxWarning | declined | call at line 2; SyntaxWarning() on str at line 2 of 'construct' | unknown |
+| builtin.SystemError | declined | call at line 2; SystemError() on str at line 2 of 'construct' | unknown |
+| builtin.SystemExit | declined | call at line 2; SystemExit() on str at line 2 of 'construct' | unknown |
+| builtin.TabError | declined | call at line 2; TabError() on str at line 2 of 'construct' | unknown |
+| builtin.TimeoutError | declined | call at line 2; TimeoutError() on str at line 2 of 'construct' | unknown |
+| builtin.TypeError | declined | call at line 2; TypeError() on str at line 2 of 'construct' | unknown |
+| builtin.UnboundLocalError | declined | call at line 2; UnboundLocalError() on str at line 2 of 'construct' | unknown |
+| builtin.UnicodeDecodeError | declined | constant b'x' at line 2; constant b'x' at line 2 of 'construct' | unknown |
+| builtin.UnicodeEncodeError | declined | call at line 2; UnicodeEncodeError() on str, str, int, int, str at line 2 of 'construct' | unknown |
+| builtin.UnicodeError | declined | call at line 2; UnicodeError() on str at line 2 of 'construct' | unknown |
+| builtin.UnicodeTranslateError | declined | call at line 2; UnicodeTranslateError() on str, int, int, str at line 2 of 'construct' | unknown |
+| builtin.UnicodeWarning | declined | call at line 2; UnicodeWarning() on str at line 2 of 'construct' | unknown |
+| builtin.UserWarning | declined | call at line 2; UserWarning() on str at line 2 of 'construct' | unknown |
+| builtin.ValueError | declined | call at line 2; ValueError() on str at line 2 of 'construct' | unknown |
+| builtin.Warning | declined | call at line 2; Warning() on str at line 2 of 'construct' | unknown |
+| builtin.WindowsError | declined | call at line 2; WindowsError() on str at line 2 of 'construct' | unknown |
+| builtin.ZeroDivisionError | declined | call at line 2; ZeroDivisionError() on str at line 2 of 'construct' | unknown |
 | builtin.abs | native |  | unknown |
 | builtin.aiter | declined | as a region: aiter() on AsyncRange at line 2 of 'construct' | unknown |
 | builtin.all | native |  | unknown |
@@ -707,7 +707,7 @@ Native requires an observed successful native counter increment and matching val
 | builtin.bytearray | declined | constant b'abc' at line 2; constant b'abc' at line 2 of 'construct' | unknown |
 | builtin.bytes | declined | as a region: bytes() on list[int] at line 2 of 'construct' | 1.255327471 |
 | builtin.callable | declined | as a region: name 'helper' used as a value at line 2 of 'construct' | unknown |
-| builtin.chr | native |  | unknown |
+| builtin.chr | declined | as a region: heap str/bytes result ownership is not proved | unknown |
 | builtin.classmethod | declined | as a region: 'construct' declares globals or defines functions inside itself | unknown |
 | builtin.compile | declined | as a region: compile() on str, str, str at line 2 of 'construct' | unknown |
 | builtin.complex | declined | as a region: complex() on int, int at line 2 of 'construct' | unknown |
@@ -734,7 +734,7 @@ Native requires an observed successful native counter increment and matching val
 | builtin.id | declined | as a region: id() on Box at line 2 of 'construct' | unknown |
 | builtin.input | declined | as a region: input() on str at line 2 of 'construct' | unknown |
 | builtin.int | declined | as a region: int() on str at line 2 of 'construct' | unknown |
-| builtin.isinstance | declined | as a region: isinstance() with something other than one class at line 2 of 'construct' | unknown |
+| builtin.isinstance | native |  | unknown |
 | builtin.issubclass | declined | as a region: name 'bool' used as a value at line 2 of 'construct' | unknown |
 | builtin.iter | declined | as a region: iter() on list[int] at line 2 of 'construct' | unknown |
 | builtin.len | native |  | unknown |
@@ -763,7 +763,7 @@ Native requires an observed successful native counter increment and matching val
 | builtin.slice | declined | call at line 2; slice() on int, int, int at line 2 of 'construct' | unknown |
 | builtin.sorted | declined | as a region: sorted() on list[int] at line 2 of 'construct' | unknown |
 | builtin.staticmethod | declined | as a region: 'construct' declares globals or defines functions inside itself | unknown |
-| builtin.str | native |  | unknown |
+| builtin.str | declined | as a region: heap str/bytes ownership is not proved; use the immutable lifter | unknown |
 | builtin.sum | native |  | unknown |
 | builtin.super | declined | as a region: 'construct' declares globals or defines functions inside itself | unknown |
 | builtin.tuple | declined | as a region: tuple() on list[int] at line 2 of 'construct' | unknown |
@@ -780,42 +780,42 @@ Native requires an observed successful native counter increment and matching val
 | method.str.find | native |  | unknown |
 | method.str.format | declined | as a region: str method 'format' at line 3 of 'construct' | unknown |
 | method.str.format_map | declined | as a region: str method 'format_map' at line 3 of 'construct' | unknown |
-| method.str.index | declined | as a region: str method 'index' at line 3 of 'construct' | unknown |
-| method.str.isalnum | declined | as a region: str method 'isalnum' at line 3 of 'construct' | unknown |
-| method.str.isalpha | declined | as a region: str method 'isalpha' at line 3 of 'construct' | unknown |
-| method.str.isascii | declined | as a region: str method 'isascii' at line 3 of 'construct' | unknown |
-| method.str.isdecimal | declined | as a region: str method 'isdecimal' at line 3 of 'construct' | unknown |
-| method.str.isdigit | declined | as a region: str method 'isdigit' at line 3 of 'construct' | unknown |
-| method.str.isidentifier | declined | as a region: str method 'isidentifier' at line 3 of 'construct' | unknown |
-| method.str.islower | declined | as a region: str method 'islower' at line 3 of 'construct' | unknown |
-| method.str.isnumeric | declined | as a region: str method 'isnumeric' at line 3 of 'construct' | unknown |
-| method.str.isprintable | declined | as a region: str method 'isprintable' at line 3 of 'construct' | unknown |
-| method.str.isspace | declined | as a region: str method 'isspace' at line 3 of 'construct' | 0.000544148 |
-| method.str.istitle | declined | as a region: str method 'istitle' at line 3 of 'construct' | unknown |
-| method.str.isupper | declined | as a region: str method 'isupper' at line 3 of 'construct' | unknown |
-| method.str.join | native |  | unknown |
+| method.str.index | native |  | unknown |
+| method.str.isalnum | native |  | unknown |
+| method.str.isalpha | native |  | unknown |
+| method.str.isascii | native |  | unknown |
+| method.str.isdecimal | native |  | unknown |
+| method.str.isdigit | native |  | unknown |
+| method.str.isidentifier | native |  | unknown |
+| method.str.islower | native |  | unknown |
+| method.str.isnumeric | native |  | unknown |
+| method.str.isprintable | native |  | unknown |
+| method.str.isspace | native |  | unknown |
+| method.str.istitle | native |  | unknown |
+| method.str.isupper | native |  | unknown |
+| method.str.join | declined | as a region: heap str/bytes result ownership is not proved | unknown |
 | method.str.ljust | declined | as a region: str method 'ljust' at line 3 of 'construct' | unknown |
-| method.str.lower | native |  | unknown |
-| method.str.lstrip | native |  | unknown |
+| method.str.lower | declined | as a region: heap str/bytes result ownership is not proved | unknown |
+| method.str.lstrip | declined | as a region: heap str/bytes result ownership is not proved | unknown |
 | method.str.maketrans | declined | as a region: str method 'maketrans' at line 3 of 'construct' | unknown |
 | method.str.partition | declined | as a region: str method 'partition' at line 3 of 'construct' | unknown |
 | method.str.removeprefix | declined | as a region: str method 'removeprefix' at line 3 of 'construct' | unknown |
 | method.str.removesuffix | declined | as a region: str method 'removesuffix' at line 3 of 'construct' | unknown |
-| method.str.replace | native |  | unknown |
-| method.str.rfind | declined | as a region: str method 'rfind' at line 3 of 'construct' | unknown |
-| method.str.rindex | declined | as a region: str method 'rindex' at line 3 of 'construct' | unknown |
+| method.str.replace | declined | as a region: heap str/bytes result ownership is not proved | unknown |
+| method.str.rfind | native |  | unknown |
+| method.str.rindex | native |  | unknown |
 | method.str.rjust | declined | as a region: str method 'rjust' at line 3 of 'construct' | unknown |
 | method.str.rpartition | declined | as a region: str method 'rpartition' at line 3 of 'construct' | unknown |
 | method.str.rsplit | declined | as a region: str method 'rsplit' at line 3 of 'construct' | unknown |
-| method.str.rstrip | native |  | unknown |
-| method.str.split | native |  | unknown |
+| method.str.rstrip | declined | as a region: heap str/bytes result ownership is not proved | unknown |
+| method.str.split | declined | as a region: heap str/bytes result ownership is not proved | 0.000245116 |
 | method.str.splitlines | declined | as a region: str method 'splitlines' at line 3 of 'construct' | unknown |
 | method.str.startswith | native |  | unknown |
-| method.str.strip | native |  | unknown |
+| method.str.strip | declined | as a region: heap str/bytes result ownership is not proved | unknown |
 | method.str.swapcase | declined | as a region: str method 'swapcase' at line 3 of 'construct' | unknown |
 | method.str.title | declined | as a region: str method 'title' at line 3 of 'construct' | unknown |
 | method.str.translate | declined | as a region: str method 'translate' at line 3 of 'construct' | unknown |
-| method.str.upper | native |  | unknown |
+| method.str.upper | declined | as a region: heap str/bytes result ownership is not proved | unknown |
 | method.str.zfill | declined | as a region: str method 'zfill' at line 3 of 'construct' | unknown |
 | method.bytes.capitalize | declined | as a region: constant b'Abc abc 12' at line 2 of 'construct' | unknown |
 | method.bytes.center | declined | as a region: constant b'Abc abc 12' at line 2 of 'construct' | unknown |

@@ -557,9 +557,12 @@ class LiftTests(unittest.TestCase):
             del namespace["range"]
 
     def test_unsafe_functions_are_rejected(self):
-        for function in (maybe_unbound, no_return, value_or_none, uses_string, len, lambda x: x):
+        for function in (maybe_unbound, no_return, value_or_none, len, lambda x: x):
             with self.assertRaises(Unsupported):
                 lift(function)
+
+    def test_literal_string_length_is_supported(self):
+        self.check(uses_string, [(3,), (-2,), (1.5,)], expect_compiled=True)
 
     def test_lists_and_arrays_change_in_place(self):
         calls = [([1.5, -2.0, 0.25], 2.0), ([1, 2, 3], 3), ([1, 2], 2.5), (array.array("d", [1.0, 2.0]), 0.5),

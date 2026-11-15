@@ -39,6 +39,7 @@ from time import perf_counter
 from types import FunctionType
 
 from . import facts as _facts
+from . import _text_owners
 
 try:
     from . import _heap as _guard_native
@@ -119,6 +120,7 @@ def _runtime_key():
 
     digest = hashlib.sha256(Path(__file__).read_bytes())
     digest.update(Path(_facts.__file__).read_bytes())
+    digest.update(_text_semantics().encode())
     digest.update(f"{numba.__version__}|{numpy.__version__}|{sys.version}|{platform.machine()}".encode())
     return digest.hexdigest()
 
@@ -156,11 +158,23 @@ class _Fallback(Exception):
 from ._comparison import ComparisonUnsupported, same
 
 
+def _text_semantics():
+    """Bind text typing and owner proofs into generated source and AOT digests."""
+    digest = hashlib.sha256()
+    for name in ("_text_owners.py", "_unicode_native.py", "provenance.py"):
+        digest.update(Path(__file__).with_name(name).read_bytes())
+    return digest.hexdigest()
+
+
+def _contains_text(value):
+    return type(value) is str or type(value) is tuple and any(map(_contains_text, value))
+
+
 def _constant_ok(value):
     kind = type(value)
     if kind is tuple:
         return bool(value) and all(map(_constant_ok, value))
-    return kind in (bool, float) or (kind is int and INT_MIN <= value <= INT_MAX)
+    return kind in (str, bool, float) or (kind is int and INT_MIN <= value <= INT_MAX)
 
 
 # Record type (a generated namedtuple class) -> _RecordInfo, read by the overloads.
@@ -789,6 +803,8 @@ def _pack(value, boundary=None):
         if INT_MIN <= value <= INT_MAX:
             return value, "i"
         raise _Reject
+    if kind is str:
+        return value, ("U",)
     if kind is set:
         if value and all(map(_set_integer, value)):
             # Never execute a preparation probe on the application's mutable set.
@@ -1617,8 +1633,10 @@ class _Rewriter:
         return ast.Name(id=name, ctx=ast.Load())
 
     def visit_Constant(self, node):
-        if type(node.value) is str or not _constant_ok(node.value):
+        if not _constant_ok(node.value):
             raise Unsupported(f"constant {node.value!r} at line {node.lineno}")
+        if _contains_text(node.value):
+            self.unit.native_unicode = True
         return ast.Constant(value=node.value)
 
     def visit_Attribute(self, node):
@@ -1866,6 +1884,33 @@ class _Unit:
         self.local_arrays = True
         self.rule_reports = []
         self.native_sets = False
+        self.native_unicode = False
+        self.owner_sources, self.owner_infos = {}, {}
+        # This literal is metadata, not a native operation. Saved AOT wrappers
+        # regenerate it without importing Numba, invalidating stale text proofs.
+        self.definitions.append(ast.Assign(targets=[ast.Name(id="_rc_text_semantics", ctx=ast.Store())],
+                                           value=ast.Constant(_text_semantics())))
+
+    def owner_info(self, name):
+        if name not in self.owner_infos:
+            self.owner_infos[name] = _text_owners.analyze(*self.owner_sources[name])
+        return self.owner_infos[name]
+
+    def text_ready(self):
+        for name in self.owner_sources:
+            certificate = self.owner_info(name)
+            if not certificate.valid:
+                return False
+            if any(type(key) is not str for namespace in (certificate.globals, certificate.builtins) for key in namespace):
+                return False
+        # Equality does not preserve selected global/default/code owners.
+        return all(namespace.get(name) is value and (code is None or value.__code__ is code)
+                   for namespace, name, value, code in self.guards)
+
+    def text_entry(self, args):
+        return (_text_owners.inert_arguments(args)
+                and _text_owners.observers_clear(tuple(fn for fn, node in self.owner_sources.values()))
+                and self.text_ready())
 
     def named(self, family, name):
         """The module-level name for the overload of one attribute, method or class."""
@@ -1886,6 +1931,7 @@ class _Unit:
         value = namespace[name]
         if not _constant_ok(value):
             raise Unsupported(f"global '{name}' is not a numeric constant")
+        self.native_unicode |= _contains_text(value)
         key = id(namespace), name
         if key not in self.constants:
             self.constants[key] = self.fresh(name), value
@@ -1893,6 +1939,7 @@ class _Unit:
         return self.constants[key][0]
 
     def default(self, fn, index):
+        self.native_unicode |= _contains_text(fn.__defaults__[index])
         key = id(fn), "__defaults__", index
         if key not in self.constants:
             self.constants[key] = self.fresh(f"{fn.__name__}_default{index}"), fn.__defaults__[index]
@@ -2001,6 +2048,7 @@ class _Unit:
         _check_flow(node, params, local_names)
         if keep is not None:
             node.body = node.body[:keep]
+        original_node = copy.deepcopy(node)
         self.building.add(key)
         checked = _Rewriter(self, fn, local_names, node, params)
         proof = _facts.FunctionFacts(node, params, checked.builtin, checked.arrays,
@@ -2029,6 +2077,8 @@ class _Unit:
             body = [ast.If(test=test, body=fast, orelse=body)]
         self.building.discard(key)
         mangled = self.functions[key] = self.fresh(label)
+        self.owner_sources[mangled] = fn, original_node
+        self.owner_info(mangled)
         arguments = ast.arguments(posonlyargs=[], args=[ast.arg(arg=name) for name in (STATUS, *params)],
                                   kwonlyargs=[], kw_defaults=[], defaults=[])
         self.definitions.append(ast.FunctionDef(name=mangled, args=arguments, body=body, decorator_list=[],
@@ -2249,6 +2299,7 @@ def _runtime():
     from numba.core import ir
     from numba.core.errors import NumbaError
     from numba.extending import overload
+    from . import _unicode_native
 
     limit, exact = 2.0**62, 2**53
 
@@ -2751,6 +2802,8 @@ def _runtime():
                     f"    return NT(np.int64(target[0][at]){items})\n", NT=info.nt)
 
     def pick_getitem(st, target, index):
+        if isinstance(target, types.UnicodeType) and integer(index):
+            return _unicode_native.character
         if record_of(target) is not None:
             return record_item(target, "__getitem__", 3)
         if kind(index) != "i":
@@ -2856,6 +2909,8 @@ def _runtime():
         if not isinstance(index, types.IntegerLiteral):
             return None
         position = index.literal_value
+        if isinstance(target, types.UnicodeType):
+            return _unicode_native.character
         if isinstance(target, types.List):
             return defaults.get(kind(target.dtype), list_read)
         if isinstance(target, types.BaseTuple):
@@ -2921,6 +2976,8 @@ def _runtime():
                 target = info.methods.get(method)
                 return made(f"def impl(st, obj, args):\n    return D(st, obj{', ' if spread else ''}{spread})\n",
                             D=target) if target else None
+            if isinstance(obj, types.UnicodeType):
+                return _unicode_native.method(method, args.types)
             if isinstance(obj, types.Set) and kind(obj.dtype) == "i":
                 pure = {("copy", 0), ("difference", 1), ("intersection", 1), ("union", 1),
                         ("symmetric_difference", 1), ("isdisjoint", 1), ("issubset", 1), ("issuperset", 1)}
@@ -3731,6 +3788,10 @@ class Lifted:
         if len(self._shapes) >= MAX_SHAPES:
             return False
         self.problem = None
+        text = self._unit.native_unicode or _has(shape, "U")
+        if text and not self._unit.text_ready():
+            self.problem = "text unit lacks a read-only owner certificate"
+            return False
         before = {(id(item), signature) for item in self._dispatchers for signature in item.overloads}
         try:
             self._run(packed)
@@ -3769,6 +3830,11 @@ class Lifted:
                     verdict = set() if saved == "stable" else set(saved)
                 else:
                     verdict = self._unstable(result)
+                    if text:
+                        from numba import types
+                        if not _text_owners.safe(self._unit.owner_info(name), result.signature,
+                                                 result.type_annotation.typemap, types):
+                            verdict = True
                     self._save_verdict(key, "unstable" if verdict is True else sorted(verdict) if verdict else "stable")
                     self._save_verdict(f"{key}|gpu", bool(self._gpu_unsafe(result)))
                 if verdict is True:
@@ -3809,6 +3875,11 @@ class Lifted:
         return None
 
     def _pack_call(self, args):
+        text = self._unit.native_unicode
+        if text:
+            checked = tuple(None if index in self._unused else value for index, value in enumerate(args)) if self._unused else args
+            if not self._unit.text_entry(checked):
+                return None, None, None
         if self._unit.native_sets:
             # Local sets only consume inert values; their members/table never escape.
             if not all(map(_set_source_safe, args)):
@@ -3824,6 +3895,10 @@ class Lifted:
         shape = _scalar_shape(kinds)
         if shape and (int not in kinds or all(INT_MIN <= value <= INT_MAX for value in args if type(value) is int)):
             return args, shape, _NO_COPIES
+        if not text and any(map(_contains_text, args)):
+            text = True
+            if not self._unit.text_entry(args):
+                return None, None, None
         if list in kinds and tuple not in kinds and 0 < len(args) <= MAX_SEQUENCE:
             # Numbers and lists of numbers: what ``_pack`` gives, without its general walk.
             boundary = _Boundary(self._records, self._list_cache, self._unit.writes)
@@ -3857,6 +3932,9 @@ class Lifted:
                 except Unsupported:
                     return None, None, None
                 continue
+            if not text and _has(shape, "U") and not self._unit.text_entry(args):
+                boundary.discard()
+                return None, None, None
             return packed, shape, boundary
         return None, None, None
 
@@ -3885,6 +3963,8 @@ class Lifted:
                 if ok and ((self._unit.writes and boundary.copies) or boundary.boxes or boundary.columns):
                     ok = boundary.write_back()
                 if ok:
+                    if self._unit.native_unicode or _has(shape, "U"):
+                        result = _text_owners.materialize(self._unit.owner_info(self._root).result, result, full)
                     self.compiled_calls += 1
                     return result
                 # The copies may hold changes that never reached the originals.
@@ -3971,7 +4051,7 @@ class Lifted:
             packed, shape = _pack(tuple(calls[0].tolist()))
         else:
             packed, shape = _pack(calls[0])
-        if _has(shape, "L") or _has(shape, "A") or _has(shape, "O") or _has(shape, "S"):
+        if _has(shape, "L") or _has(shape, "A") or _has(shape, "O") or _has(shape, "S") or _has(shape, "U"):
             raise _Reject
         ready = self._shapes.get(shape)
         if ready is None:

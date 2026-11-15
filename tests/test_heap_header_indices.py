@@ -154,7 +154,7 @@ def test_byte_array_header_predicates_keep_exact_results(loader):
 
 def test_string_mapping_and_set_headers_keep_existing_paths(loader):
     region = heap.lift_region(other_containers)
-    assert region("ab", {"x": 1}, {2}) == (2, True, 1, True, 1, True)
+    assert region("ab", {0: 1}, {2}) == (2, True, 1, True, 1, True)
     assert region("", {}, set()) == (0, False, 0, False, 0, False)
     assert region.compiled_calls == 2, region.problem
 
