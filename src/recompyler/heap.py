@@ -8457,7 +8457,10 @@ def build_regions(entries, folder, *, plan_factory=None):
     return section
 
 
-def lift_structures(fn):
-    """Compile managed compiler-data-structure control flow without entry replay."""
+def lift_structures(fn, *, callees=None):
+    """Compile structures; an explicit callee catalogue enables native chains."""
+    if callees is not None:
+        from ._structure_chain import ChainRegion
+        return ChainRegion(fn, callees)
     from ._structures import lift_structures as create
     return create(fn)

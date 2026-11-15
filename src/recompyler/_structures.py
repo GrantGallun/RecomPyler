@@ -180,7 +180,7 @@ class _StructureCompiler(_Compiler):
         if isinstance(node, ast.BinOp) and isinstance(node.op, (ast.BitAnd, ast.BitOr, ast.BitXor)):
             operation = {ast.BitAnd: operator.and_, ast.BitOr: operator.or_, ast.BitXor: operator.xor}[type(node.op)]
             return self.runtime_call(self.pooled(operation), [self.expression(node.left), self.expression(node.right)])
-        if isinstance(node, ast.SetComp):
+        if isinstance(node, (ast.SetComp, ast.ListComp, ast.DictComp)):
             return self.set_comprehension(node)
         if isinstance(node, (ast.BoolOp, ast.Compare)):
             return self.logical(node)[0]
@@ -205,12 +205,19 @@ class _StructureCompiler(_Compiler):
         self.line('_frame = ' + copied)
         enclosing_locals = self.locals
         self.locals = enclosing_locals | bound
-        result = self.runtime_call(self.pooled(set), [])
+        constructor = dict if isinstance(node, ast.DictComp) else list if isinstance(node, ast.ListComp) else set
+        result = self.runtime_call(self.pooled(constructor), [])
         def generate(index):
             if index == len(node.generators):
-                item = self.expression(node.elt)
-                add = self.operation('_getattr_object', result, self.pooled('add'))
-                self.runtime_call(add, [item], counted=True)
+                if isinstance(node, ast.DictComp):
+                    key = self.expression(node.key)
+                    value = self.expression(node.value)
+                    self.runtime_call(self.pooled(operator.setitem), [result, key, value], counted=True)
+                else:
+                    item = self.expression(node.elt)
+                    method = 'append' if isinstance(node, ast.ListComp) else 'add'
+                    add = self.operation('_getattr_object', result, self.pooled(method))
+                    self.runtime_call(add, [item], counted=True)
                 return
             gen = node.generators[index]
             iterator = outer if index == 0 else self.operation('_getiter_object', self.expression(gen.iter))
