@@ -246,7 +246,7 @@ class _VisitorCompiler(_StructureCompiler):
         root_signature=result_type(*([managed]*5+[array]))
         run=njit(root_signature)(namespace['_run'])
         self.helper_dispatcher=helper
-        return next(iter(run.overloads.values())).entry_point,tuple(self.pool),source
+        return self.root_entry(run,root_signature.args),tuple(self.pool),source
 
     def entry_guard(self, passed):
         if self.recursive and not recursion_budget_clear():return False
@@ -271,10 +271,10 @@ class VisitorRegion(CallRegion):
     compiler_type=_VisitorCompiler
     counter_slots=2
 
-    def __init__(self,fn):
+    def __init__(self,fn,*,call_kinds=False):
         self.native_helper_calls=0
         self.compiler=None
-        super().__init__(fn)
+        super().__init__(fn,call_kinds=call_kinds)
 
     def make_compiler(self,fn):
         self.compiler=self.compiler_type(fn)
@@ -291,5 +291,5 @@ class VisitorRegion(CallRegion):
     def whole_function_fallback_calls(self):return self.fallback_calls
 
 
-def lift_visitors(fn):
-    return VisitorRegion(fn)
+def lift_visitors(fn,*,call_kinds=False):
+    return VisitorRegion(fn,call_kinds=call_kinds)

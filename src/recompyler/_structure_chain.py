@@ -12,7 +12,8 @@ from ._structures import _StructureCompiler
 from ._call_bridge import CallRegion, UnsupportedCall, _CONTEXT_FUNCTIONS, _read_name
 from ._structure_ops import (ops, same_object, callee_matches, context_matches,
     set_attribute, cached_load, cached_store, keep_alive, fast_getitem,
-    fast_setitem, contains_value, compare_value, prepared_pool_item, prepared_pool)
+    fast_setitem, contains_value, compare_value,
+    isinstance_builtin, isinstance_value, method_kind, method_value, sequence_matches, unpack_sequence)
 
 class ChainCompiler(_StructureCompiler):
     def __init__(self,fn,shared,child=False):
@@ -29,7 +30,12 @@ class ChainCompiler(_StructureCompiler):
         self.params=[a.arg for a in self.node.args.posonlyargs+self.node.args.args]
         self.local_order=[name for name in fn.__code__.co_varnames if name in self.locals]
         self.live_slots=[]
-        self.intrinsics.update(_same_object=same_object,_callee_matches=callee_matches,_context_matches=context_matches,_set_attribute=set_attribute,_cached_load=cached_load,_cached_store=cached_store,_keep_alive=keep_alive,_getitem_object=fast_getitem,_set_item=fast_setitem,_contains_value=contains_value,_compare_value=compare_value,_pool_item=prepared_pool_item)
+        self.intrinsics.update(_same_object=same_object,_callee_matches=callee_matches,_context_matches=context_matches,_set_attribute=set_attribute,_cached_load=cached_load,_cached_store=cached_store,_keep_alive=keep_alive,_getitem_object=fast_getitem,_set_item=fast_setitem,_contains_value=contains_value,_compare_value=compare_value,_isinstance_builtin=isinstance_builtin,_isinstance_value=isinstance_value,_method_kind=method_kind,_method_value=method_value,_sequence_matches=sequence_matches,_unpack_sequence=unpack_sequence)
+
+    def set_call_counter_layout(self,layout):
+        super().set_call_counter_layout(layout)
+        for compiler in self.shared['functions'].values():
+            compiler.call_counter_layout=layout
 
     def line(self,text):
         if text.startswith('return ') and self.live_slots:
@@ -46,7 +52,11 @@ class ChainCompiler(_StructureCompiler):
 
     def operation(self,name,*args):
         if name=='_getattr_object':
-            return super().operation('_cached_load',*args,self.cache_address())
+            from ._call_kinds import named_kind
+            result=super().operation('_cached_load',*args,self.cache_address())
+            attribute=self._constant_strings.get(args[1])
+            if attribute is not None:self.register_call_kind(result,named_kind(attribute,method=True))
+            return result
         return super().operation(name,*args)
 
     def effect(self,name,*args):
@@ -56,16 +66,32 @@ class ChainCompiler(_StructureCompiler):
 
     def name(self,name):
         if name not in self.locals:
-            return self.runtime_call(self.pooled(_read_name),[self.pooled(None),'_namespace','_builtins',self.constant(name),self.pooled(False)])
+            from ._call_kinds import named_kind
+            result=self.operation('_read_name_native','_namespace','_namespace','_builtins',self.constant(name),'False')
+            return self.register_call_kind(result,named_kind(name))
         value=self.slots[name]
         self.line('if not '+self.flags[name]+':');self.indent+=1
         frame=self.operation('_dict_object')
-        self.runtime_call(self.pooled(_read_name),[frame,'_namespace','_builtins',self.constant(name),self.pooled(True)])
+        self.operation('_read_name_native',frame,'_namespace','_builtins',self.constant(name),'True')
         self.indent-=1
         result=self.fresh();self.line(result+' = '+value)
         return result
 
     def assign(self,target,value):
+        if isinstance(target,(ast.Tuple,ast.List)) and not any(isinstance(item,ast.Starred) for item in target.elts):
+            from ._structures import _unpacker
+            selected=self.fresh();self.line(selected+' = _sequence_matches('+value+', '+str(len(target.elts))+')')
+            unpacked=self.fresh();self.line('if '+selected+':');self.indent+=1
+            actual=self.operation('_unpack_sequence',value);self.line(unpacked+' = '+actual);self.indent-=1
+            self.line('else:');self.indent+=1
+            actual=self.runtime_call(self.pooled(_unpacker(len(target.elts))),[value])
+            self.line(unpacked+' = '+actual);self.indent-=1
+            # UNPACK_SEQUENCE consumes the container before target callbacks.
+            parts=[self.operation('_getitem_object',unpacked,self.pooled(index))
+                   for index in range(len(target.elts))]
+            for item,part in zip(target.elts,parts):
+                self.assign(item,part)
+            return
         if isinstance(target,ast.Name):
             self.line(self.slots[target.id]+' = '+value);self.line(self.flags[target.id]+' = True');return
         if isinstance(target,ast.Attribute):
@@ -98,13 +124,39 @@ class ChainCompiler(_StructureCompiler):
 
     def runtime_call(self,callee,args,keywords=(),counted=False):
         if not counted:return super().runtime_call(callee,args,keywords,counted=False)
+        if len(args)==2 and not keywords:
+            selected=self.fresh()
+            self.line(selected+' = _isinstance_builtin('+callee+')')
+            result=self.fresh();self.line('if '+selected+':');self.indent+=1
+            actual=self.operation('_isinstance_value',*args,self.pooled(True),self.pooled(False))
+            self.line(result+' = '+actual);self.indent-=1
+            self.line('else:');self.indent+=1
+            actual=self.method_runtime_call(callee,args,keywords)
+            self.line(result+' = '+actual);self.indent-=1
+            return result
+        return self.method_runtime_call(callee,args,keywords)
+
+    def method_runtime_call(self,callee,args,keywords=()):
+        if keywords or len(args) not in (1,2):return self.context_runtime_call(callee,args,keywords)
+        kind=self.fresh();self.line(kind+' = _method_kind('+callee+')')
+        selected=self.fresh();condition=kind+' > 0' if len(args)==1 else kind+' == 3'
+        self.line(selected+' = '+condition)
+        result=self.fresh();self.line('if '+selected+':');self.indent+=1
+        second=args[1] if len(args)==2 else self.pooled(None)
+        actual=self.operation('_method_value',callee,args[0],second,kind)
+        self.line(result+' = '+actual);self.indent-=1
+        self.line('else:');self.indent+=1
+        actual=self.context_runtime_call(callee,args,keywords)
+        self.line(result+' = '+actual);self.indent-=1
+        return result
+
+    def context_runtime_call(self,callee,args,keywords=()):
         selected=self.fresh();self.line(selected+' = _context_matches('+callee+', '+self.pooled(_CONTEXT_FUNCTIONS)+')')
         result=self.fresh();self.line('if '+selected+':');self.indent+=1
         frame=self.snapshot();self.line('_frame = '+frame)
         actual=super().runtime_call(callee,args,keywords,counted=True);self.line(result+' = '+actual);self.indent-=1
         self.line('else:');self.indent+=1
-        self.line('_counts[0] += 1')
-        actual=super().runtime_call(callee,args,keywords,counted=False);self.line(result+' = '+actual);self.indent-=1
+        actual=super().runtime_call_direct(callee,args,keywords,counted=True);self.line(result+' = '+actual);self.indent-=1
         return result
 
     def expression(self,node):
@@ -117,9 +169,12 @@ class ChainCompiler(_StructureCompiler):
             callee=self.operation('_getattr_object',owner,self.constant(node.func.attr))
             candidates=[fn for fn in self.shared['functions'] if fn.__name__==node.func.attr and fn is not self.fn]
         else:
-            callee=self.expression(node.func)
-            expected=self.fn.__globals__.get(node.func.id) if isinstance(node.func,ast.Name) else None
+            expected=self.fn.__globals__.get(node.func.id) if isinstance(node.func,ast.Name) and node.func.id not in self.locals else None
             candidates=[expected] if type(expected) is pytypes.FunctionType and expected in self.shared['functions'] and expected is not self.fn else []
+            if candidates:
+                callee=self.operation('_read_global_owned','_namespace','_builtins',self.constant(node.func.id),self.pooled(expected))
+            else:
+                callee=self.expression(node.func)
         args=[self.expression(a) for a in node.args]
         keywords=[(self.constant(k.arg),self.expression(k.value)) for k in node.keywords]
         candidates=[(f, owner is not None and len(args)+1==len(self.shared['functions'][f].params)) for f in candidates if not keywords and len(self.shared['functions'][f].params) in ((len(args),len(args)+1) if owner is not None else (len(args),))]
@@ -175,13 +230,13 @@ class ChainCompiler(_StructureCompiler):
         for fn in self.dependencies:build(fn)
         run=njit(namespace['_run']);signature=(refs.managed,)*5+(array,);run.compile(signature)
         self.dispatchers=dispatchers+[run]
-        return run.overloads[signature].entry_point,prepared_pool(self.pool),source
+        return self.root_entry(run,signature),tuple(self.pool),source
 
 class ChainRegion(CallRegion):
     counter_slots=2
-    def __init__(self,fn,callees=()):
+    def __init__(self,fn,callees=(),*,call_kinds=False):
         self.native_helper_calls=0;self.catalogue=tuple(callees);self.compiler=None
-        super().__init__(fn)
+        super().__init__(fn,call_kinds=call_kinds)
     def make_compiler(self,fn):
         if any(type(child) is not pytypes.FunctionType for child in self.catalogue):
             raise UnsupportedCall('native callees must be plain Python functions')

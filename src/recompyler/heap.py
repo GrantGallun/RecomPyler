@@ -8279,20 +8279,25 @@ async def _replay(values):
         yield value
 
 
-def lift_calls(fn):
+def lift_calls(fn, *, callees=None, call_kinds=False):
     """Compile control flow with managed CPython library calls (no entry replay)."""
+    if callees is not None:
+        from ._structure_chain import ChainRegion
+        return ChainRegion(fn, callees, call_kinds=call_kinds)
     from ._call_bridge import CallRegion
-    return CallRegion(fn)
+    return CallRegion(fn, call_kinds=call_kinds)
 
 
-def lift_region(fn, ahead_of_time=None, seeds=None, prepared=None, *, backend=None):
+def lift_region(fn, ahead_of_time=None, seeds=None, prepared=None, *, backend=None, callees=None, call_kinds=False):
 
     """Compile ``fn`` and everything it reaches as one region. Compilation happens on
     the first call, when the argument types are known; a region that cannot be
     compiled runs as plain Python, and ``problem`` says why. ``ahead_of_time`` maps
     source digests to functions of a module built by ``build_regions``."""
     if backend == 'managed':
-        return lift_calls(_unwrap(fn))
+        return lift_calls(_unwrap(fn), callees=callees, call_kinds=call_kinds)
+    if call_kinds or callees is not None:
+        raise ValueError('call_kinds and callees require the managed backend')
     if backend is not None:
         raise ValueError("unknown region backend: " + str(backend))
     return Region(_unwrap(fn), ahead_of_time, seeds, prepared)
@@ -8457,10 +8462,10 @@ def build_regions(entries, folder, *, plan_factory=None):
     return section
 
 
-def lift_structures(fn, *, callees=None):
+def lift_structures(fn, *, callees=None, call_kinds=False):
     """Compile structures; an explicit callee catalogue enables native chains."""
     if callees is not None:
         from ._structure_chain import ChainRegion
-        return ChainRegion(fn, callees)
+        return ChainRegion(fn, callees, call_kinds=call_kinds)
     from ._structures import lift_structures as create
-    return create(fn)
+    return create(fn, call_kinds=call_kinds)

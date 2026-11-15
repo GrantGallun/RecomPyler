@@ -2,7 +2,7 @@
 from llvmlite import ir
 from numba.core import cgutils, types
 from numba.extending import intrinsic
-from ._managed_native import managed, borrowed_object, adopt_owned
+from ._managed_native import managed, borrowed_object, adopt_owned, retain_borrowed
 
 
 def _lookup(builder, py, namespace, name):
@@ -29,6 +29,47 @@ def _missing_global(builder, py, name):
                 builder.call(set_error, [error])  # steals the original exception
             with bad:
                 py.decref(error)
+
+
+def _global_value(builder, py, namespace, builtins, name):
+    result = cgutils.alloca_once_value(builder, py.get_null_object())
+    value = _lookup(builder, py, namespace, name)
+    with builder.if_else(cgutils.is_not_null(builder, value)) as (found, absent):
+        with found:
+            builder.store(value, result)
+        with absent:
+            with builder.if_then(cgutils.is_null(builder, py.err_occurred())):
+                fallback = _lookup(builder, py, builtins, name)
+                with builder.if_else(cgutils.is_not_null(builder, fallback)) as (found_builtin, missing):
+                    with found_builtin:
+                        builder.store(fallback, result)
+                    with missing:
+                        with builder.if_then(cgutils.is_null(builder, py.err_occurred())):
+                            _missing_global(builder, py, name)
+    return builder.load(result)
+
+
+@intrinsic
+def read_global_owned(typing_context, namespace, builtins, name, expected):
+    """Reuse the catalogue owner only when the live lookup selects that object."""
+    if any(value != managed for value in (namespace, builtins, name, expected)):
+        return
+    signature = types.Tuple((managed, types.boolean))(namespace, builtins, name, expected)
+    def codegen(context, builder, signature, args):
+        py = context.get_python_api(builder)
+        namespace, builtins, name, expected = [borrowed_object(context, builder, value) for value in args]
+        selected = _global_value(builder, py, namespace, builtins, name)
+        result = cgutils.alloca_once(builder, context.get_value_type(signature.return_type))
+        with builder.if_else(builder.icmp_unsigned('==', selected, expected)) as (known, changed):
+            with known:
+                context.nrt.incref(builder, managed, args[3])
+                answer = context.make_tuple(builder, signature.return_type,
+                    [args[3], ir.Constant(ir.IntType(1), 1)])
+                builder.store(answer, result)
+            with changed:
+                builder.store(retain_borrowed(context, builder, py, selected), result)
+        return builder.load(result)
+    return signature, codegen
 
 
 @intrinsic
@@ -70,21 +111,10 @@ def read_name(typing_context, frame, namespace, builtins, name, local):
                                 py.decref(packed)
                             py.decref(helper)
             with global_read:
-                value = _lookup(builder, py, namespace, name)
-                with builder.if_else(cgutils.is_not_null(builder, value)) as (found, absent):
-                    with found:
-                        py.incref(value)
-                        builder.store(value, result)
-                    with absent:
-                        with builder.if_then(cgutils.is_null(builder, py.err_occurred())):
-                            fallback = _lookup(builder, py, builtins, name)
-                            with builder.if_else(cgutils.is_not_null(builder, fallback)) as (found_builtin, missing):
-                                with found_builtin:
-                                    py.incref(fallback)
-                                    builder.store(fallback, result)
-                                with missing:
-                                    with builder.if_then(cgutils.is_null(builder, py.err_occurred())):
-                                        _missing_global(builder, py, name)
+                value = _global_value(builder, py, namespace, builtins, name)
+                with builder.if_then(cgutils.is_not_null(builder, value)):
+                    py.incref(value)
+                    builder.store(value, result)
         return adopt_owned(context, builder, py, builder.load(result))
     return signature, codegen
 

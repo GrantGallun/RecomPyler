@@ -295,5 +295,5 @@ class StructureRegion(CallRegion):
     compiler_type = _StructureCompiler
 
 
-def lift_structures(fn):
-    return StructureRegion(fn)
+def lift_structures(fn, *, call_kinds=False):
+    return StructureRegion(fn, call_kinds=call_kinds)
