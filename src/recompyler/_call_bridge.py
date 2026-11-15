@@ -7,6 +7,7 @@ import ast
 import __future__
 import builtins
 import ctypes
+from functools import partial
 import operator
 import struct
 import sys
@@ -80,13 +81,16 @@ def _context_functions():
 _CONTEXT_FUNCTIONS = _context_functions()
 
 
-def _context_call(callee, args, keywords, frame, namespace):
+def _context_call(callee, args, keywords, frame, namespace, *, order=()):
+    # Optimized function locals snapshots follow source slots, not assignment order.
+    def snapshot():
+        return {name: frame[name] for name in dict.fromkeys(order + tuple(frame)) if name in frame}
     global_fn, local_fn, vars_fn, dir_fn, exec_fn, eval_fn = _CONTEXT_FUNCTIONS
     if not args and not keywords:
         if callee is global_fn:
             return namespace
         if callee is local_fn or callee is vars_fn:
-            return dict(frame)
+            return snapshot()
         if callee is dir_fn:
             return sorted(frame)
     if (callee is exec_fn or callee is eval_fn) and 1 <= len(args) <= 3:
@@ -98,7 +102,7 @@ def _context_call(callee, args, keywords, frame, namespace):
             if globals_ is None:
                 globals_ = namespace
                 if locals_ is None:
-                    locals_ = dict(frame)
+                    locals_ = snapshot()
                 remaining = {key: value for key, value in keywords.items() if key not in ('globals', 'locals')}
                 return callee(args[0], globals_, locals_, **remaining)
     return callee(*args, **keywords)
@@ -141,7 +145,11 @@ class _Compiler:
                 self.constants.append(value)
                 if type(value) is tuple:
                     collect(value)
-        collect(fn.__code__.co_consts)
+        try:
+            collect(fn.__code__.co_consts)
+        finally:
+            # The recursive helper must not keep self/function in a GC cycle.
+            collect = None
         self.constants += self.names
 
     def fresh(self):
@@ -245,7 +253,7 @@ class _Compiler:
         packed, names = self._vector_arguments(args, keywords)
         self.record_managed_call(self._call_kind_vars.get(callee, 'function'), counted=True)
         return self.operation('_call_vector_in_frame', callee, packed, names, str(len(args)),
-                              '_frame', '_namespace', self.pooled(_context_call), self.pooled(_CONTEXT_FUNCTIONS))
+                              '_frame', '_namespace', self.pooled(partial(_context_call, order=self.fn.__code__.co_varnames + self.fn.__code__.co_cellvars + self.fn.__code__.co_freevars)), self.pooled(_CONTEXT_FUNCTIONS))
 
     def name(self, name):
         from ._call_kinds import named_kind
@@ -399,12 +407,20 @@ class _Compiler:
                      '_slice_object': calls.slice_object, '_import_from_object': calls.import_from_object,
                      '_counts_owner': calls.counts_owner,
                      '_read_name_native': names.read_name, '_store_name_native': names.store_name,
+                     '_read_global_owned': names.read_global_owned,
                      '_call_vector': vector.call_vector, '_call_vector_in_frame': vector.call_vector_in_frame}
         for name in ('pool_item', 'tuple_object', 'list_object', 'getattr_object', 'getitem_object',
                      'getiter_object', 'next_object', 'truth_object'):
             namespace['_' + name] = getattr(refs, name)
         namespace.update(self.intrinsics)
         return namespace
+
+    def root_entry(self, dispatcher, signature):
+        from ._managed_entry import prepare
+        entry, adapter = prepare(dispatcher)
+        self.root_dispatcher = dispatcher
+        self.root_adapter = adapter
+        return entry
 
     def lower(self, lines):
         from numba import njit, types
@@ -415,7 +431,7 @@ class _Compiler:
         run = njit(namespace['_run'])
         signature = (refs.managed,) * 5 + (types.Array(types.int64, 1, 'C'),)
         run.compile(signature)
-        return run.overloads[signature].entry_point, source
+        return self.root_entry(run, signature), source
 
     def compile_block(self, body):
         saved = self.lines, self.indent, self.packet_returns
@@ -473,6 +489,13 @@ class CallRegion:
     def admit_entry(self, passed):
         return True
 
+    def make_frame(self, passed):
+        from ._managed_frames import Frame
+        return Frame(self.original, zip(self.entry.names, passed))
+
+    def native_frame(self, owner):
+        return owner.native_data
+
     def record_counters(self, counts):
         self.managed_calls += int(counts[0])
         layout = self.call_counter_layout
@@ -501,12 +524,16 @@ class CallRegion:
             if passed is None or not self.admit_entry(passed):
                 self.fallback_calls += 1
                 return self.original(*args, **kwargs)
-            frame = dict(zip(self.entry.names, passed))
+            # A CPython call target/frame pins its function through return and
+            # any retained traceback, even if application code replaces original.
+            active_original = self.original
+            frame_owner = self.make_frame(passed)
+            frame = self.native_frame(frame_owner)
             errors = [None]
             self.compiled_calls += 1
             try:
-                scratch.results.extend(self.run(self.pool, frame, self.original.__globals__,
-                                                self.original.__builtins__, errors, scratch.counts))
+                scratch.results.extend(self.run(self.pool, frame, active_original.__globals__,
+                                                active_original.__builtins__, errors, scratch.counts))
             finally:
                 self.record_counters(scratch.counts)
             if not scratch.results.pop():

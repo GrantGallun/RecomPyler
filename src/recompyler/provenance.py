@@ -358,19 +358,23 @@ def bind_source(fn):
         if isinstance(n,ast.Tuple) and type(value) is tuple and len(n.elts)==len(value):
             for index,item in enumerate(n.elts):
                 constant(item,path+(index,))
-    for ins in dis.get_instructions(fn):
-        if ins.opname not in ('LOAD_CONST','LOAD_SMALL_INT'):
-            continue
-        pos = getattr(ins,'positions',None)
-        if pos is None or pos.lineno is None or pos.col_offset is None:
-            raise _PositionsUnavailable('instruction positions unavailable')
-        span = (pos.lineno-first+1,pos.col_offset-indent,pos.end_lineno-first+1,pos.end_col_offset-indent)
-        for n in spans.get(span,()):
-            if not foldable(n):continue
-            if ins.opname == 'LOAD_CONST':
-                constant(n,(ins.arg,))
-            elif type(ins.argval) is int:
-                constants[site(n)] = Value(frozenset((Origin('operation',site(n),scope=id(fn.__code__)),)))
+    try:
+        for ins in dis.get_instructions(fn):
+            if ins.opname not in ('LOAD_CONST','LOAD_SMALL_INT'):
+                continue
+            pos = getattr(ins,'positions',None)
+            if pos is None or pos.lineno is None or pos.col_offset is None:
+                raise _PositionsUnavailable('instruction positions unavailable')
+            span = (pos.lineno-first+1,pos.col_offset-indent,pos.end_lineno-first+1,pos.end_col_offset-indent)
+            for n in spans.get(span,()):
+                if not foldable(n):continue
+                if ins.opname == 'LOAD_CONST':
+                    constant(n,(ins.arg,))
+                elif type(ins.argval) is int:
+                    constants[site(n)] = Value(frozenset((Origin('operation',site(n),scope=id(fn.__code__)),)))
+    finally:
+        # Recursive preparation helpers must release their captured source fn.
+        constant = foldable = None
     return SourceBinding(node, constants, first)
 
 

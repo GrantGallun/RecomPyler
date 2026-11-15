@@ -11,7 +11,7 @@ except ImportError:
     ops=None
 if ops is not None:
     _ops_dll=ctypes.PyDLL(ops.__file__)
-    for _symbol in ('rc_structure_load_attr','rc_structure_store_attr','rc_structure_getitem','rc_structure_setitem','rc_structure_contains'):
+    for _symbol in ('rc_structure_load_attr','rc_structure_store_attr','rc_structure_getitem','rc_structure_setitem','rc_structure_contains','rc_structure_method_kind','rc_structure_method_value','rc_structure_sequence_matches','rc_structure_unpack','rc_structure_isinstance_builtin'):
         llvm.add_symbol(_symbol,ctypes.cast(getattr(_ops_dll,_symbol),ctypes.c_void_p).value)
 from . import _managed_native as refs
 
@@ -162,42 +162,67 @@ def compare_value(tc,left,right,op):
     return signature,codegen
 
 @intrinsic
-def prepared_pool_item(tc,pool,index):
-    if pool!=refs.managed or not isinstance(index,types.Integer):return
-    signature=types.Tuple((refs.managed,types.boolean))(pool,index)
+def isinstance_builtin(tc,callee):
+    if callee!=refs.managed:return
     def codegen(context,builder,sig,args):
-        py=context.get_python_api(builder)
-        addresses=py.tuple_getitem(refs.borrowed_object(context,builder,args[0]),0)
-        index=context.cast(builder,args[1],sig.args[1],types.intp)
-        item=capi(builder,'PyTuple_GetItem',py.pyobj,[addresses,index])
-        pointer=capi(builder,'PyLong_AsVoidPtr',py.pyobj,[item])
-        result=cgutils.alloca_once(builder,context.get_value_type(sig.return_type))
-        with builder.if_else(cgutils.is_not_null(builder,pointer)) as (cached,ordinary):
-            with cached:
-                proxy=cgutils.create_struct_proxy(refs.managed)(context,builder)
-                proxy.meminfo=builder.bitcast(pointer,context.get_value_type(types.MemInfoPointer(refs.opaque)))
-                value=proxy._getvalue();context.nrt.incref(builder,refs.managed,value)
-                builder.store(context.make_tuple(builder,sig.return_type,[value,ir.Constant(ir.IntType(1),1)]),result)
-            with ordinary:
-                values=py.tuple_getitem(refs.borrowed_object(context,builder,args[0]),2)
-                obj=capi(builder,'PyTuple_GetItem',py.pyobj,[values,index])
-                builder.store(refs.retain_borrowed(context,builder,py,obj),result)
-        return builder.load(result)
+        selected=capi(builder,'rc_structure_isinstance_builtin',ir.IntType(32),
+                      [refs.borrowed_object(context,builder,args[0])])
+        return builder.icmp_signed('!=',selected,ir.Constant(selected.type,0))
+    return types.boolean(callee),codegen
+
+@intrinsic
+def isinstance_value(tc,value,classes,true_owner,false_owner):
+    if any(t!=refs.managed for t in (value,classes,true_owner,false_owner)):return
+    signature=types.Tuple((refs.managed,types.boolean))(value,classes,true_owner,false_owner)
+    def codegen(context,builder,sig,args):
+        # CPython3.14.4 abstract.c performs the exact-type test, physical MRO
+        # check and the required __class__/metaclass/tuple/union fallbacks.
+        # Call that C operation directly: no Python dispatcher or arg containers.
+        status=capi(builder,'PyObject_IsInstance',ir.IntType(32),
+                    [refs.borrowed_object(context,builder,a) for a in args[:2]])
+        slot=cgutils.alloca_once_value(builder,args[3])
+        with builder.if_then(builder.icmp_signed('>',status,ir.Constant(status.type,0))):
+            builder.store(args[2],slot)
+        result=builder.load(slot);context.nrt.incref(builder,refs.managed,result)
+        ok=builder.icmp_signed('>=',status,ir.Constant(status.type,0))
+        return context.make_tuple(builder,sig.return_type,[result,ok])
     return signature,codegen
 
-def prepared_pool(values):
-    from numba.core.runtime import _nrt_python as nrt
-    from numba.core.runtime.nrt import MemInfo
-    addresses=[];owners=[]
-    for value in values:
-        # Numba MemInfo wrappers do not expose their Python owner to cyclic GC.
-        # Cache only exact acyclic scalar owners; other references remain visible
-        # through the ordinary Python pool and canonical per-use ownership.
-        if type(value) not in (type(None),bool,int,float,complex,str,bytes):
-            addresses.append(0);continue
-        pointer=nrt.meminfo_new(id(value),value)
-        if not pointer:
-            raise MemoryError('prepared canonical owner allocation failed')
-        owners.append(MemInfo(pointer));addresses.append(pointer)
-    return tuple(addresses),tuple(owners),tuple(values)
 
+@intrinsic
+def method_kind(tc,callee):
+    if callee!=refs.managed:return
+    def codegen(context,builder,sig,args):
+        return capi(builder,'rc_structure_method_kind',ir.IntType(32),[refs.borrowed_object(context,builder,args[0])])
+    return types.int32(callee),codegen
+
+@intrinsic
+def method_value(tc,callee,first,second,kind):
+    if any(t!=refs.managed for t in (callee,first,second)) or not isinstance(kind,types.Integer):return
+    signature=types.Tuple((refs.managed,types.boolean))(callee,first,second,kind)
+    def codegen(context,builder,sig,args):
+        py=context.get_python_api(builder)
+        values=[refs.borrowed_object(context,builder,a) for a in args[:3]]
+        values.append(context.cast(builder,args[3],sig.args[3],types.int32))
+        result=capi(builder,'rc_structure_method_value',py.pyobj,values)
+        return refs.adopt_owned(context,builder,py,result)
+    return signature,codegen
+
+@intrinsic
+def sequence_matches(tc,value,count):
+    if value!=refs.managed or not isinstance(count,types.Integer):return
+    def codegen(context,builder,sig,args):
+        count=context.cast(builder,args[1],sig.args[1],types.intp)
+        result=capi(builder,'rc_structure_sequence_matches',ir.IntType(32),[refs.borrowed_object(context,builder,args[0]),count])
+        return builder.icmp_signed('!=',result,ir.Constant(result.type,0))
+    return types.boolean(value,count),codegen
+
+@intrinsic
+def unpack_sequence(tc,value):
+    if value!=refs.managed:return
+    signature=types.Tuple((refs.managed,types.boolean))(value)
+    def codegen(context,builder,sig,args):
+        py=context.get_python_api(builder)
+        result=capi(builder,'rc_structure_unpack',py.pyobj,[refs.borrowed_object(context,builder,args[0])])
+        return refs.adopt_owned(context,builder,py,result)
+    return signature,codegen

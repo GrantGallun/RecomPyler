@@ -246,7 +246,7 @@ class _VisitorCompiler(_StructureCompiler):
         root_signature=result_type(*([managed]*5+[array]))
         run=njit(root_signature)(namespace['_run'])
         self.helper_dispatcher=helper
-        return next(iter(run.overloads.values())).entry_point,tuple(self.pool),source
+        return self.root_entry(run,root_signature.args),tuple(self.pool),source
 
     def entry_guard(self, passed):
         if self.recursive and not recursion_budget_clear():return False

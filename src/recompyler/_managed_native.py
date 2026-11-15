@@ -13,12 +13,13 @@ managed=ManagedPyObject()
 opaque=types.Opaque('recompyler.OpaquePyObject')
 @register_model(ManagedPyObject)
 class ManagedModel(models.StructModel):
-    def __init__(self,dmm,fe_type):super().__init__(dmm,fe_type,[('meminfo',types.MemInfoPointer(opaque))])
+    def __init__(self,dmm,fe_type):super().__init__(dmm,fe_type,[('meminfo',types.MemInfoPointer(opaque)),('data',types.voidptr)])
 @unbox(ManagedPyObject)
 def unbox_managed(typ,obj,c):
     proxy=cgutils.create_struct_proxy(typ)(c.context,c.builder)
     proxy.meminfo=c.pyapi.nrt_meminfo_new_from_pyobject(obj,obj)
     failed=cgutils.is_null(c.builder,proxy.meminfo)
+    proxy.data=c.builder.select(failed,c.pyapi.get_null_object(),obj)
     with c.builder.if_then(failed,likely=False):
         # Installed NRT increments owner before allocation; undo on NULL.
         c.pyapi.decref(obj);c.pyapi.err_set_string('PyExc_MemoryError','managed object allocation failed')
@@ -26,14 +27,29 @@ def unbox_managed(typ,obj,c):
 @box(ManagedPyObject)
 def box_managed(typ,val,c):
     proxy=cgutils.create_struct_proxy(typ)(c.context,c.builder,value=val)
-    obj=c.context.nrt.meminfo_data(c.builder,proxy.meminfo)
+    obj=proxy.data
     c.pyapi.incref(obj);c.context.nrt.decref(c.builder,typ,val)
     return obj
 
 
 def borrowed_object(context, builder, value):
     proxy = cgutils.create_struct_proxy(managed)(context, builder, value=value)
-    return context.nrt.meminfo_data(builder, proxy.meminfo)
+    return proxy.data
+
+
+def borrow_root(context, builder, reference):
+    """Construct a canonical handle for a non-NULL externally pinned root.
+
+    Only synchronous native entry wrappers may use this constructor. The
+    caller must pin the actual Python object through the complete native call
+    and boxing of its result. Derived handles must not escape in NRT-owned
+    containers or persistent native storage. This does not change ordinary
+    owning unboxing or create an alternate runtime value representation.
+    """
+    proxy=cgutils.create_struct_proxy(managed)(context,builder)
+    proxy.meminfo=ir.Constant(context.get_value_type(types.MemInfoPointer(opaque)),None)
+    proxy.data=reference
+    return proxy._getvalue()
 
 
 def _owned(context, builder, py, obj, borrowed=False):
@@ -41,6 +57,7 @@ def _owned(context, builder, py, obj, borrowed=False):
     result_type = types.Tuple((managed, types.boolean))
     proxy = cgutils.create_struct_proxy(managed)(context, builder)
     proxy.meminfo = ir.Constant(context.get_value_type(types.MemInfoPointer(opaque)), None)
+    proxy.data = py.get_null_object()
     result = cgutils.alloca_once_value(builder, proxy._getvalue())
     ok = cgutils.alloca_once_value(builder, ir.Constant(ir.IntType(1), 0))
     with builder.if_then(cgutils.is_not_null(builder, obj)):
@@ -51,6 +68,7 @@ def _owned(context, builder, py, obj, borrowed=False):
                 py.err_set_string('PyExc_MemoryError', 'managed result allocation failed')
             with good:
                 proxy.meminfo = info
+                proxy.data = obj
                 builder.store(proxy._getvalue(), result)
                 builder.store(ir.Constant(ir.IntType(1), 1), ok)
         if not borrowed:
@@ -90,7 +108,17 @@ def pool_item(typing_context, pool, index):
         fnty=ir.FunctionType(py.pyobj,[py.pyobj,py.py_ssize_t])
         fn=cgutils.get_or_insert_function(builder.module,fnty,'PyTuple_GetItem')
         obj=builder.call(fn,[borrowed_object(context,builder,args[0]),index])
-        return _owned(context, builder, py, obj, borrowed=True)
+        # Tuple contents are immutable. The existing pool owner therefore pins
+        # this selected object too; reuse its sole MemInfo, with no new owner
+        # allocation or persistent Python edge hidden in a native cache.
+        owner=cgutils.create_struct_proxy(managed)(context,builder,value=args[0])
+        selected=cgutils.create_struct_proxy(managed)(context,builder)
+        found=cgutils.is_not_null(builder,obj)
+        null_info=ir.Constant(context.get_value_type(types.MemInfoPointer(opaque)),None)
+        selected.meminfo=builder.select(found,owner.meminfo,null_info)
+        selected.data=obj
+        with builder.if_then(found):context.nrt.incref(builder,managed,args[0])
+        return context.make_tuple(builder,signature.return_type,[selected._getvalue(),found])
     return signature, codegen
 
 
