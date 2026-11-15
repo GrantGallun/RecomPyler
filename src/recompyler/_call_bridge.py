@@ -182,11 +182,23 @@ class _Compiler:
         self.runtime_call(self.pooled(_store_name), ['_frame', self.constant(target.id), value])
 
     def expression(self, node):
+        if isinstance(node, (ast.JoinedStr, ast.FormattedValue)):
+            from ._call_format import emit
+            return emit(self, node)
         facts = self.binding.constants.get(site(node))
         if facts is not None and len(facts.origins) == 1:
             origin = next(iter(facts.origins))
             if origin.kind == 'constant':
                 return self.pooled(resolve_origin(self.fn, origin))
+            if origin.kind == 'operation':
+                try:
+                    value = ast.literal_eval(node)
+                except (ValueError, TypeError):
+                    pass
+                else:
+                    if type(value) is int:
+                        # Shared LOAD_SMALL_INT fact; S49 exempts numeric identity.
+                        return self.pooled(value)
         if isinstance(node, ast.Name):
             return self.name(node.id)
         if isinstance(node, ast.Constant):
