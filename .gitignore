@@ -22,5 +22,4 @@ src/recompyler/*.exp
 *.obj
 
 .worktrees/
-
 .cache/

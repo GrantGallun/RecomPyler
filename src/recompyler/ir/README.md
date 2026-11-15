@@ -123,3 +123,51 @@ Direct temporary-argument lifetime, source-frame/error and rejected-context test
 cover this narrow experiment. Caller-stack GC/publication and the remaining
 entry contexts are still admission obligations; neither calling an original via
 C vectorcall nor this primitive establishes general Python-CALL equivalence.
+
+## Existing-frame body ABI
+
+`lower(graph, frame_entry=True)` uses the same generic opcode emitter with:
+
+    _Py_CODEUNIT *body(_PyInterpreterFrame *frame, _PyStackRef *sp,
+                      PyThreadState *thread);
+
+`LoweredFunction.abi` is `frame` for this form, `vectorcall` otherwise. The caller
+must supply the currently active, already-bound original frame at an empty-stack
+function entry. Code identity, active frame and initial stack depth are checked.
+Header-derived offsets describe the actual pinned CPython frame/thread objects.
+No frame is allocated, linked, rebound, unlinked or popped by this body.
+
+On a return it publishes the original operand stack and returns the original
+RETURN_VALUE instruction address. CPython owns result promotion and frame
+cleanup. On an error it publishes source PC/stack and returns NULL for the
+interpreter's error path. Both exits clear the borrowed current-executor field
+as the tier-switch ABI requires. Entry installation, tracing/monitoring guards,
+executor keepalives and invalidation remain the entry owner's obligations.
+
+The existing borrowed-loop lane is rejected with frame_entry=True: mutable
+owned locals require an independent lifetime proof before borrowed traversal.
+This optional ABI has no automatic installation or general semantic admission.
+
+An optional `entry_offset=<original CFG block offset>` starts an existing-frame
+body at that block using the frame's current locals. It requires a verified
+empty-stack block; unknown/interior offsets, nonempty-stack blocks and use with
+the vectorcall ABI decline before code generation. `LoweredFunction.entry_offset`
+records the selected block. The caller must already have executed the prefix and
+supply the exact frame state for that point; prefix effects are never replayed.
+This is an entry contract, not automatic executor attachment or deoptimization.
+
+
+## Attribute and subscript stores
+
+The common emitter lowers `store_attr` and `store_subscr` through
+`PyObject_SetAttr`/`PyObject_SetItem`, or the selected shared
+`structure.store_attr`/`structure.setitem` primitives. A fallback performs the
+protocol operation at the current original STORE instruction with its original
+operands; it never replays earlier effects or restarts the function.
+
+Both success and failure publish NULL and close each input stack reference in
+CPython order (owner then value; key then container then value), keeping the
+original stack depth until all inputs are retired. The same opcode cases serve
+the vectorcall diagnostic and existing-frame ABI. Fixed ordinary unprotected
+scope remains the admission bound; this adds no entry installation or public
+admission by itself.

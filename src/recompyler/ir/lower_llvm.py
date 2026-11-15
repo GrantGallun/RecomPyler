@@ -15,7 +15,7 @@ from .symbols import CPythonSymbols
 from .. import _source_frames_native as provider
 
 SUPPORTED={'resume','nop','frame.borrow','frame.load','frame.load_check','frame.borrow_borrow',
-           'frame.load_load','frame.store','load_attr','contains','binary','branch','jump','return',
+           'frame.load_load','frame.store','load_attr','store_attr','store_subscr','contains','binary','branch','jump','return',
            'constant','small_int','null','is','pop'}
 BINARY={0:'PyNumber_Add',1:'PyNumber_And',2:'PyNumber_FloorDivide',3:'PyNumber_Lshift',
         4:'PyNumber_MatrixMultiply',5:'PyNumber_Multiply',6:'PyNumber_Remainder',7:'PyNumber_Or',
@@ -35,22 +35,34 @@ class LoweredFunction:
     engine: object
     body_address: int
     providers: tuple
+    abi: str = "vectorcall"
+    entry_offset: int = 0
 
     @property
     def keepalive(self):
         return (self,)
 
 
-def lower(graph,*,structure_calls=None,readonly_loops=False):
+def lower(graph,*,structure_calls=None,readonly_loops=False,frame_entry=False,entry_offset=None):
     """Generate code; callers separately establish semantic entry admission."""
     verify(graph)
+    start=graph.entry if entry_offset is None else entry_offset
+    if entry_offset is not None and not frame_entry:
+        raise UnsupportedBytecode('explicit block entry requires the existing-frame ABI')
+    if type(start) is not int or start not in graph.blocks:
+        raise UnsupportedBytecode('entry offset must identify an original CFG block')
+    if graph.blocks[start].parameters:
+        raise UnsupportedBytecode('existing-frame block entry requires an empty stack')
+    if frame_entry and readonly_loops:
+        raise UnsupportedBytecode('borrowed readonly traversal needs an independent owned-frame lifetime proof')
     code=graph.code
     if graph.exceptions or code.co_cellvars or code.co_freevars or code.co_kwonlyargcount or code.co_flags & (inspect.CO_VARARGS|inspect.CO_VARKEYWORDS):
         raise UnsupportedBytecode('probe requires fixed ordinary unprotected scope')
     for block in graph.blocks.values():
         for op in block.operations:
             selected=op.attributes.get('lowering')
-            expected={'load_attr':'structure.load_attr','contains':'structure.contains',
+            expected={'load_attr':'structure.load_attr','store_attr':'structure.store_attr',
+                      'store_subscr':'structure.setitem','contains':'structure.contains',
                       'binary':'structure.getitem' if op.attributes.get('oparg')==26 else None}.get(op.name)
             if selected is not None and (structure_calls is None or selected!=expected):
                 raise UnsupportedBytecode('selected lowering requires matching primitive provider: '+str(selected))
@@ -67,11 +79,13 @@ def lower(graph,*,structure_calls=None,readonly_loops=False):
     module=ir.Module(name='generic_floor')
     module.triple=binding.get_process_triple()
     p=ir.IntType(8).as_pointer();word=ir.IntType(64);i32=ir.IntType(32);void=ir.VoidType()
-    body=ir.Function(module,ir.FunctionType(p,[p,p.as_pointer(),word,p]),name='body')
-    original,args,nargsf,kwnames=body.args
+    if frame_entry:
+        body=ir.Function(module,ir.FunctionType(p,[p,word.as_pointer(),p]),name='body')
+        frame,incoming_stack,thread=body.args
+    else:
+        body=ir.Function(module,ir.FunctionType(p,[p,p.as_pointer(),word,p]),name='body')
+        original,args,nargsf,kwnames=body.args
     builder=ir.IRBuilder(body.append_basic_block('entry'))
-    native_block=body.append_basic_block('native')
-    fallback_block=body.append_basic_block('original')
     values={}
     null_pointer=ir.Constant(p,None)
     zero=ir.Constant(word,0)
@@ -83,42 +97,65 @@ def lower(graph,*,structure_calls=None,readonly_loops=False):
         return builder.call(symbols.declare(module,name,result,[x.type for x in operands]),operands)
     def helper(name,result,operands):return call('rc_ir_frame_'+name,result,operands)
     def raw(value):return builder.inttoptr(builder.and_(value,integer((1<<64)-1-layout['tag_refcnt'])),p)
-    count=builder.and_(nargsf,integer((1<<63)-1))
-    eligible=builder.and_(builder.icmp_unsigned('==',count,integer(code.co_argcount)),builder.icmp_unsigned('==',kwnames,null_pointer))
-    builder.cbranch(eligible,native_block,fallback_block)
-    builder.position_at_end(fallback_block)
-    builder.ret(call('PyObject_Vectorcall',p,[original,args,nargsf,kwnames]))
-    builder.position_at_end(native_block)
-    if readonly_loops:
-        from .readonly import plan_readonly_loop
-        plan=plan_readonly_loop(graph)
-        if plan is not None:
-            if structure_calls is None:
-                raise UnsupportedBytecode('readonly loop requires guarded structure primitives')
-            feedback=next((op.attributes.get('attribute_plan')
-                           for op in graph.blocks[plan.loop_offset].operations
-                           if op.name=='load_attr' and op.attributes.get('argval')==plan.attribute),None)
-            _emit_readonly(builder,original,args,code,plan,structure_calls,symbols,feedback)
-            return _finish(graph,module,structure_calls,symbols)
+    if not frame_entry:
+        native_block=body.append_basic_block('native')
+        fallback_block=body.append_basic_block('original')
+        count=builder.and_(nargsf,integer((1<<63)-1))
+        eligible=builder.and_(builder.icmp_unsigned('==',count,integer(code.co_argcount)),builder.icmp_unsigned('==',kwnames,null_pointer))
+        builder.cbranch(eligible,native_block,fallback_block)
+        builder.position_at_end(fallback_block)
+        builder.ret(call('PyObject_Vectorcall',p,[original,args,nargsf,kwnames]))
+        builder.position_at_end(native_block)
+        if readonly_loops:
+            from .readonly import plan_readonly_loop
+            plan=plan_readonly_loop(graph)
+            if plan is not None:
+                if structure_calls is None:
+                    raise UnsupportedBytecode('readonly loop requires guarded structure primitives')
+                feedback=next((op.attributes.get('attribute_plan')
+                               for op in graph.blocks[plan.loop_offset].operations
+                               if op.name=='load_attr' and op.attributes.get('argval')==plan.attribute),None)
+                _emit_readonly(builder,original,args,code,plan,structure_calls,symbols,feedback)
+                return _finish(graph,module,structure_calls,symbols)
     llvm_blocks={offset:body.append_basic_block('bytecode_'+str(offset)) for offset in graph.blocks}
-    resume=next(i.offset for i in dis.get_instructions(code) if i.opname=='RESUME')
-    frame=helper('enter',p,[original,pointer(code),args,count,integer(resume)])
-    with builder.if_then(builder.icmp_unsigned('==',frame,null_pointer)):
-        builder.ret(null_pointer)
+    if not frame_entry:
+        resume=next(i.offset for i in dis.get_instructions(code) if i.opname=='RESUME')
+        frame=helper('enter',p,[original,pointer(code),args,count,integer(resume)])
+        with builder.if_then(builder.icmp_unsigned('==',frame,null_pointer)):
+            builder.ret(null_pointer)
     locals_pointer=builder.bitcast(builder.gep(frame,[integer(layout['locals_offset'])]),word.as_pointer())
     stack_base=builder.gep(locals_pointer,[integer(code.co_nlocals)])
     stack_pointer=builder.bitcast(builder.gep(frame,[integer(layout['stackpointer_offset'])]),word.as_pointer().as_pointer())
     instruction_pointer=builder.bitcast(builder.gep(frame,[integer(layout['instrptr_offset'])]),p.as_pointer())
+    def clear_executor():
+        executor_pointer=builder.bitcast(builder.gep(thread,[integer(layout['thread_executor_offset'])]),p.as_pointer())
+        builder.store(null_pointer,executor_pointer)
+    if frame_entry:
+        # The interpreter already bound/owns this actual frame. Do not create,
+        # unlink or clear it; its normal RETURN_VALUE/error path remains owner.
+        builder.store(incoming_stack,stack_pointer)
+        executable=builder.load(builder.bitcast(builder.gep(frame,[integer(layout['frame_executable_offset'])]),word.as_pointer()))
+        active=builder.load(builder.bitcast(builder.gep(thread,[integer(layout['thread_frame_offset'])]),p.as_pointer()))
+        valid=builder.and_(builder.icmp_unsigned('==',raw(executable),pointer(code)),
+                           builder.icmp_unsigned('==',active,frame))
+        valid=builder.and_(valid,builder.icmp_unsigned('==',incoming_stack,stack_base))
+        with builder.if_then(builder.not_(valid)):
+            message=b'invalid existing source frame\0'
+            storage=ir.GlobalVariable(module,ir.ArrayType(ir.IntType(8),len(message)),'frame_error')
+            storage.global_constant=True;storage.initializer=ir.Constant(storage.type.pointee,bytearray(message))
+            call('PyErr_SetString',void,[pointer(SystemError),builder.bitcast(storage,p)])
+            clear_executor();builder.ret(null_pointer)
     def sync(stack):
         for n,value in enumerate(stack):builder.store(value,builder.gep(stack_base,[integer(n)]))
         builder.store(builder.gep(stack_base,[integer(len(stack))]),stack_pointer)
     def fail_if(condition,stack,pc):
         with builder.if_then(condition):
             sync(stack)
-            helper('leave_raw',i32,[frame,ir.Constant(i32,0),integer(pc)])
+            if frame_entry:clear_executor()
+            else:helper('leave_raw',i32,[frame,ir.Constant(i32,0),integer(pc)])
             builder.ret(null_pointer)
     def close(value):helper('word_close',void,[value])
-    builder.branch(llvm_blocks[graph.entry])
+    builder.branch(llvm_blocks[start])
     for offset,block in graph.blocks.items():
         builder.position_at_end(llvm_blocks[offset])
         for param in block.parameters:values[param.id]=builder.phi(word,name='stack_'+str(param.id))
@@ -143,7 +180,8 @@ def lower(graph,*,structure_calls=None,readonly_loops=False):
                     value=builder.load(builder.gep(locals_pointer,[integer(index)]))
                     with builder.if_then(builder.icmp_unsigned('==',value,null_word)):
                         helper('unbound',void,[frame,integer(index)])
-                        helper('leave_raw',i32,[frame,ir.Constant(i32,0),integer(pc)])
+                        if frame_entry:clear_executor()
+                        else:helper('leave_raw',i32,[frame,ir.Constant(i32,0),integer(pc)])
                         builder.ret(null_pointer)
                     value=builder.or_(value,tag) if name in ('frame.borrow','frame.borrow_borrow') else helper('word_dup',word,[value])
                     results.append(value)
@@ -163,6 +201,25 @@ def lower(graph,*,structure_calls=None,readonly_loops=False):
                 sync(prefix);close(operands[0])
                 fail_if(builder.icmp_unsigned('==',result,null_pointer),prefix,pc)
                 results=[helper('word_from_owned',word,[result])]
+            elif name in ('store_attr','store_subscr'):
+                # CPython STORE_* calls the protocol, then clears/closes the
+                # original input words top-to-bottom on BOTH success and error.
+                # Keep the full stack visible until every input is retired.
+                if name=='store_attr':
+                    if op.attributes.get('lowering')=='structure.store_attr':
+                        status=structure_calls.store_attr(builder,raw(operands[1]),pointer(code.co_names[arg]),raw(operands[0]))
+                    else:
+                        status=call('PyObject_SetAttr',i32,[raw(operands[1]),pointer(code.co_names[arg]),raw(operands[0])])
+                elif op.attributes.get('lowering')=='structure.setitem':
+                    status=structure_calls.setitem(builder,raw(operands[1]),raw(operands[2]),raw(operands[0]))
+                else:
+                    status=call('PyObject_SetItem',i32,[raw(operands[1]),raw(operands[2]),raw(operands[0])])
+                retiring=list(before)
+                for index in range(len(operands)-1,-1,-1):
+                    retiring[len(prefix)+index]=null_word
+                    sync(retiring);close(operands[index])
+                sync(prefix)
+                fail_if(builder.icmp_signed('!=',status,ir.Constant(i32,0)),prefix,pc)
             elif name=='binary':
                 if op.attributes.get('lowering')=='structure.getitem':
                     result=structure_calls.getitem(builder,raw(operands[0]),raw(operands[1]))
@@ -198,8 +255,14 @@ def lower(graph,*,structure_calls=None,readonly_loops=False):
                 if spelling in ('POP_JUMP_IF_NOT_NONE','POP_JUMP_IF_FALSE'):condition=builder.not_(condition)
                 sync(prefix);close(operands[0])
             elif name=='return':
-                sync(prefix)
-                builder.ret(helper('word_return',p,[frame,operands[0],integer(pc)]))
+                if frame_entry:
+                    # Tier 1 RETURN_VALUE promotes borrowed refs and pops the
+                    # existing frame. Publish its original operand and PC.
+                    sync(before);clear_executor()
+                    builder.ret(builder.gep(pointer(code),[integer(layout['code_data_offset']+pc)]))
+                else:
+                    sync(prefix)
+                    builder.ret(helper('word_return',p,[frame,operands[0],integer(pc)]))
             else:raise AssertionError(name)
             for result,value in zip(op.results,results):values[result.id]=value
             stack=prefix+results
@@ -217,10 +280,10 @@ def lower(graph,*,structure_calls=None,readonly_loops=False):
     for edge,source in incoming:
         for argument,param in zip(edge.arguments,graph.blocks[edge.target].parameters):
             values[param.id].add_incoming(values[argument.id],source)
-    return _finish(graph,module,structure_calls,symbols)
+    return _finish(graph,module,structure_calls,symbols,frame_entry=frame_entry,entry_offset=start)
 
 
-def _finish(graph,module,structure_calls,symbols):
+def _finish(graph,module,structure_calls,symbols,*,frame_entry=False,entry_offset=None):
     target=binding.Target.from_default_triple().create_target_machine(opt=2)
     module.data_layout=str(target.target_data)
     parsed=binding.parse_assembly(str(module));parsed.verify()
@@ -229,7 +292,7 @@ def _finish(graph,module,structure_calls,symbols):
     providers=(provider,symbols)
     if structure_calls is not None:
         providers+=(structure_calls,structure_calls.keepalive)
-    return LoweredFunction(graph,module,parsed,engine,engine.get_function_address('body'),providers)
+    return LoweredFunction(graph,module,parsed,engine,engine.get_function_address('body'),providers,'frame' if frame_entry else 'vectorcall',graph.entry if entry_offset is None else entry_offset)
 
 
 def _emit_readonly(builder,original,args,code,plan,calls,symbols,attribute_feedback=None):
