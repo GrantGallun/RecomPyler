@@ -2,7 +2,7 @@
 from llvmlite import ir
 from numba.core import cgutils, types
 from numba.extending import intrinsic
-from ._managed_native import managed, borrowed_object, adopt_owned, capture_error_into as capture_error
+from ._managed_native import managed, borrowed_object, adopt_owned, retain_borrowed, capture_error_into as capture_error
 
 
 @intrinsic
@@ -120,4 +120,19 @@ def function_object(typing_context, code, namespace, closure, defaults, keyword_
                     py.decref(value)
                     builder.store(py.get_null_object(), slot)
         return adopt_owned(context, builder, py, builder.load(slot))
+    return signature, codegen
+
+
+@intrinsic
+def counts_owner(typing_context, counts):
+    if counts != types.Array(types.int64, 1, 'C'):
+        return
+    signature = types.Tuple((managed, types.boolean))(counts)
+    def codegen(context, builder, signature, args):
+        py = context.get_python_api(builder)
+        array = context.make_array(signature.args[0])(context, builder, value=args[0])
+        parent = array.parent
+        with builder.if_then(cgutils.is_null(builder, parent)):
+            py.err_set_string('PyExc_SystemError', 'protected call has no Python counter owner')
+        return retain_borrowed(context, builder, py, parent)
     return signature, codegen
