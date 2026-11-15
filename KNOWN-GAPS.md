@@ -15,3 +15,13 @@
 - Fuzzer: portable string literals may merge distinct equal strings; replay validation rejects a recipe when that changes the finding.
 - Fuzzer: module attributes, dunder namespace metadata, and arbitrary callback observer protocols need dedicated fixtures; the initial oracle does not claim to walk their external state.
 - Fuzzer: optional parameters omitted by the fixture are not yet synthesized as extra argument slots; use an explicit fixture argument or keyword to probe those domains.
+
+- Fuzzer: extension objects, arbitrary callback/finalizer observation, async results, recursive tuple fixups and mutable closure factories are currently unchecked; they do not count as passing fuzz cases.
+- Fuzzer: static test extraction omits module setup/imports outside its allow-list and class methods as direct subjects; use a dedicated fixture wrapper for those programs.
+- Fuzzer: resource-risk filtering and per-subject timeouts leave some large-loop/exponent probes unchecked; these results are reported separately.
+- Fuzzer: bounded greedy shrinking proves reproduction of each reduction, not a globally smallest program.
+- Fuzzer: portable string literals may merge distinct equal strings; replay validation rejects a recipe when that changes the finding.
+- Fuzzer: module attributes, dunder namespace metadata, and arbitrary callback observer protocols need dedicated fixtures; the initial oracle does not claim to walk their external state.
+- Fuzzer: optional parameters omitted by the fixture are not yet synthesized as extra argument slots; use an explicit fixture argument or keyword to probe those domains.
+- Unicode: heap-produced or converted str/bytes graphs decline until their exact owners can be preserved; scalar comparisons can remain native. This deliberately withdraws unsupported text production rather than reconstructing owners by value.
+- Source acquisition: the heap constructor-field helper remains on its pre-existing inspect path, outside this frontend change; arbitrary audit/read observers require dedicated controls.

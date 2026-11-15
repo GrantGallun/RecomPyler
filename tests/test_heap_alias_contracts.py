@@ -81,8 +81,8 @@ def append_tuple(first, second):
 
 
 def append_mapping(first, second):
-    second["x"].append(99.0)
-    return len(first["x"]), first["x"][-1]
+    second[0].append(99.0)
+    return len(first[0]), first[0][-1]
 
 
 def add_to_second(first, second):
@@ -214,11 +214,11 @@ def test_tuple_packing_reaches_nested_list_contracts(loader):
 
 def test_mapping_alias_cannot_hide_nested_list_contract(loader):
     region = heap.lift_region(append_mapping)
-    assert region({"x": [10.0]}, {"x": [10.0]}) == (1, 10.0)
+    assert region({0: [10.0]}, {0: [10.0]}) == (1, 10.0)
     values = [10.0]
-    mapping = {"x": values}
+    mapping = {0: values}
     assert region(mapping, mapping) == (2, 99.0)
-    assert mapping["x"] is values and values == [10.0, 99.0]
+    assert mapping[0] is values and values == [10.0, 99.0]
     assert (region.compiled_calls, region.fallback_calls) == (1, 1)
 
 
@@ -233,10 +233,10 @@ def test_set_alias_cannot_lose_mutation_role(loader):
 
 def test_captured_container_and_array_contracts_keep_native_execution(loader):
     values = [10.0]
-    mapping = {"x": values}
+    mapping = {0: values}
     region = heap.lift_region(append_same_mapping)
     assert region(mapping, mapping) == (2, 99.0)
-    assert mapping["x"] is values and values == [10.0, 99.0]
+    assert mapping[0] is values and values == [10.0, 99.0]
     items = {10}
     sets = heap.lift_region(add_to_same)
     assert sets(items, items) == 2 and items == {10, 99}
@@ -340,10 +340,10 @@ def test_fresh_aot_unknown_alias_guards_before_native_entry_and_known_aliases_wo
     cases = [(append_argument, (Holder([10.0]), [10.0])),
              (append_field, (Pair([10.0], [10.0]),)),
              (firsts, ([7], [2.5])), (append_same, (values, values)), (append_cycle, (node, node)),
-             (append_mapping, ({"x": [10.0]}, {"x": [10.0]})),
+             (append_mapping, ({0: [10.0]}, {0: [10.0]})),
              (add_to_second, ({10}, {20})),
              (array_firsts, (np.array([2.5]), np.array([7], dtype=np.int64)))]
-    mapping, items, values_array = {"x": [10.0]}, {10}, np.array([2.5])
+    mapping, items, values_array = {0: [10.0]}, {10}, np.array([2.5])
     cases += [(append_same_mapping, (mapping, mapping)), (add_to_same, (items, items)),
               (array_same_firsts, (values_array, values_array))]
     array_functions = (array_firsts, array_same_firsts)
@@ -405,9 +405,9 @@ for native in (False, True):
             assert node.values == [10.0, 99.0]; expected = (1, 0, 1)
         elif fn in (append_mapping, append_same_mapping):
             if fn is append_mapping:
-                assert region({'x': [10.0]}, {'x': [10.0]}) == (1, 10.0); warm_done()
-            values = [10.0]; mapping = {'x': values}
-            assert region(mapping, mapping) == (2, 99.0) and mapping['x'] is values
+                assert region({0: [10.0]}, {0: [10.0]}) == (1, 10.0); warm_done()
+            values = [10.0]; mapping = {0: values}
+            assert region(mapping, mapping) == (2, 99.0) and mapping[0] is values
             assert values == [10.0, 99.0]
             expected = (1, 1, 1) if fn is append_mapping else (1, 0, 1)
         elif fn in (add_to_second, add_to_same):

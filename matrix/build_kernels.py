@@ -2,7 +2,7 @@
 from pathlib import Path
 import sys,json,copy,hashlib,os
 D=Path(__file__).resolve().parent;R=D.parent;W=R.parent
-variant,name=sys.argv[1:];source=D/'temp/bases'/variant
+variant,name=sys.argv[1:];source=Path(os.environ.get('KERNEL_PRODUCT_SOURCE',str(D/'temp/bases'/variant)))
 sys.path[:0]=[str(source/'src'),str(W/'wave5-study/results/shim')]
 from recompyler import heap,lift,aot
 from recompyler._region_seed import restore

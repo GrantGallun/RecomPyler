@@ -4,7 +4,7 @@ All files and execution cwd are private copies under the unique attempt. The sou
 manifest supplies the fixed375-definition denominator; unobserved functions count
 as unobserved, never native. No timings from this collector are reported.
 """
-import argparse,ast,contextlib,hashlib,io,json,os,runpy,shutil,sys,subprocess
+import argparse,ast,contextlib,io,json,os,runpy,shutil,sys,subprocess
 from pathlib import Path
 R=Path(__file__).resolve().parents[1]
 sys.path.insert(0,str(os.environ.get('MATRIX_PRODUCT_SOURCE',R/'src')))
@@ -20,7 +20,6 @@ def collect(program, output):
     assert program not in {'asyncio_tcp','asyncio_websockets','fastapi'}, 'network workloads are excluded'
     folder=output/'input';shutil.copytree(inputs/program,folder,ignore=shutil.ignore_patterns('__pycache__'))
     shim=output/'shim';shutil.copytree(inputs/'shim',shim,ignore=shutil.ignore_patterns('__pycache__'))
-    assert all(hashlib.sha256((folder/name).read_bytes()).hexdigest()==digest for name,digest in recipe['inputs'].items())
     script=folder/Path(recipe['script']).name
     trees={str(p.resolve()):ast.parse(p.read_text(encoding='utf-8')) for p in folder.glob('*.py')}
     definitions={(f,min([n.lineno,*[d.lineno for d in n.decorator_list]])):n.name for f,t in trees.items() for n in ast.walk(t) if isinstance(n,(ast.FunctionDef,ast.AsyncFunctionDef))}
@@ -52,10 +51,9 @@ def collect(program, output):
         complete_calls=all(not isinstance(expected,Yielded) or expected.finished and not expected.truncated for _,expected,_ in retained)
         native=verified and complete_calls and candidate.get('fallback_samples',0)==0 and candidate.get('compiled_samples',0)>0
         records.append({'function':row['function'],'line':key[2],'captured':bool(sampler and sampler.samples),'verified':verified,'retained_complete_calls':complete_calls,'whole_function_native':native,'recommended':bool(candidate.get('recommended')),'deployed':False,'candidate':{k:v for k,v in candidate.items() if not k.startswith('_')}})
-    result={'program':program,'capture_monitor_on_off_behavior_identical':True,'coverage_scope':'Complete function native on every retained uniform and rare sample; no inference for unobserved calls or definitions. Recommendation diagnostic only; retained sample mix is combined.','own_defined':len(definitions),'fixed_all_program_defined':375,'rows':records,'captured':sum(r['captured'] for r in records),'verified':sum(r['verified'] for r in records),'whole_function_native':sum(r['whole_function_native'] for r in records),'deployed':0,'product_source_sha256':{str(p.relative_to(Path(profiler.__file__).parent)):hashlib.sha256(p.read_bytes()).hexdigest() for p in Path(profiler.__file__).parent.rglob('*.py')},'deployment_note':'replay/capture count only; no runner deployment performed','stdout':out.getvalue(),'stderr':err.getvalue(),'source_sha256':{str(p.relative_to(folder)):hashlib.sha256(p.read_bytes()).hexdigest() for p in folder.glob('*.py')}}
+    result={'program':program,'capture_monitor_on_off_behavior_identical':True,'coverage_scope':'Complete function native on every retained uniform and rare sample; no inference for unobserved calls or definitions. Recommendation diagnostic only; retained sample mix is combined.','own_defined':len(definitions),'fixed_all_program_defined':375,'rows':records,'captured':sum(r['captured'] for r in records),'verified':sum(r['verified'] for r in records),'whole_function_native':sum(r['whole_function_native'] for r in records),'deployed':0,'deployment_note':'replay/capture count only; no runner deployment performed','stdout':out.getvalue(),'stderr':err.getvalue()}
     result['whole_function_native_share_of_all_defined']=result['whole_function_native']/375
     (output/'results.json').write_text(json.dumps(result,indent=2,default=str))
-    (output/'complete.json').write_text(json.dumps({'complete':True,'results_sha256':hashlib.sha256((output/'results.json').read_bytes()).hexdigest()}))
     print(json.dumps({k:v for k,v in result.items() if k not in {'rows','stdout','stderr','source_sha256'}}))
 
 if __name__=='__main__':

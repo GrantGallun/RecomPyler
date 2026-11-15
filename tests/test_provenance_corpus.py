@@ -1,15 +1,12 @@
-﻿"""Every shared case gets a proved contract or a concrete refusing obligation."""
+"""Every shared case gets a proved contract or a concrete refusing obligation."""
 import ast,hashlib,inspect,json,os,struct,types
 from pathlib import Path
 import pytest
 from recompyler import provenance as p
 
-_selected_corpus=os.environ.get('RECOMPYLER_PROVENANCE_CORPUS')
-ROOT=Path(_selected_corpus) if _selected_corpus else Path(__file__).resolve().parents[2]/'provenance-cases'
-if _selected_corpus:
-    assert ROOT.is_dir(), 'selected provenance corpus is missing'
-elif not ROOT.exists():
-    ROOT=Path(__file__).parent/'provenance_cases'
+ROOT=Path(os.environ.get('PROVENANCE_CORPUS',Path(__file__).resolve().parents[2]/'provenance-cases'))
+if not ROOT.exists() and 'PROVENANCE_CORPUS' not in os.environ:ROOT=Path(__file__).parent/'provenance_cases'
+assert ROOT.is_dir(), 'explicit provenance snapshot missing'
 
 def modules():
     for path in sorted(ROOT.glob('*.py')):
@@ -22,6 +19,11 @@ def functions():
         for name,fn in vars(module).items():
             if inspect.isfunction(fn) and fn.__module__==module.__name__:
                 yield path,name,fn
+        for case in getattr(module,'PROVENANCE_CASES',()):
+            fn=module
+            for part in case['function'].split('.'):fn=getattr(fn,part)
+            assert inspect.isfunction(fn) and fn.__module__==module.__name__
+            yield path,case['function'],fn
 
 def bits(value):
     if type(value) is float:return struct.pack('!d',value)
@@ -145,3 +147,9 @@ def test_original_numeric_forward_bits():
         fn=available[('wave16-inplace-numeric.py',name)]
         assert type(fn(value)) is float and bits(fn(value))==bits(value)
 
+
+
+def test_explicit_class_method_queries_are_executed():
+    cases={(path.name,name) for path,name,fn in functions()}
+    assert ('wave16-inplace-method-binding.py','MethodBindingTask.read') in cases
+    assert ('wave16-inplace-method-binding.py','MethodBindingTask.qpkt') in cases

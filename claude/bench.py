@@ -6,7 +6,7 @@ HERE=Path(__file__).resolve().parent; WS=HERE.parent.parent
 SRC=HERE.parent/'src'
 SHIM=WS/'wave3-study'/'results-long-v2'/'shim'
 PY=r'C:\Python314\python.exe'
-OUT=HERE/'out'
+OUT=Path(os.environ.get('RECOMPYLER_BENCH_OUTPUT',str(HERE/'out')))
 args=sys.argv[1:]; REPS=3; PONLY=False
 if '--reps' in args: i=args.index('--reps'); REPS=int(args[i+1]); del args[i:i+2]
 if '--profile-only' in args: PONLY=True; args.remove('--profile-only')
