@@ -56,3 +56,14 @@ class Frame(MutableMapping):
     def __len__(self):return sum(1 for _ in self)
 
 
+
+
+def native_activation_available(function=None):
+    """Whether a native source activation has the canonical exact-frame proof.
+
+    Ordered ownership alone does not establish Python frame/traceback identity.
+    No actual activation provider exists yet, so every unproved source callable
+    refuses without inspecting it or executing application protocols. Consumers
+    must route the call before child effects and report interpreter calls honestly.
+    """
+    return False

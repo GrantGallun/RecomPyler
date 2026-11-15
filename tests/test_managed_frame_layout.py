@@ -28,3 +28,13 @@ def test_shared_frame_supplies_exact_dictionary_execution_view():
     from recompyler._managed_frames import Frame
     frame=Frame(identity,{'value':object()})
     assert type(frame.native_data) is dict and frame.native_data is frame.data
+
+
+def test_native_activation_query_is_fail_closed_without_application_probes():
+    from recompyler._managed_frames import native_activation_available
+    events=[]
+    class Unknown:
+        def __getattribute__(self,name):events.append(name);raise RuntimeError('probe')
+    assert native_activation_available(Unknown()) is False
+    assert native_activation_available(identity) is False
+    assert events==[]
