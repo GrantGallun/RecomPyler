@@ -15,7 +15,7 @@ from .semantics import contract
 from .symbols import CPythonSymbols
 from .. import _source_frames_native as provider
 
-SUPPORTED={'resume','nop','frame.borrow','frame.load','frame.load_check','frame.borrow_borrow',
+SUPPORTED={'load_build_class','frame.take','frame.delete','raise','reraise','unary','intrinsic_unary','intrinsic_binary','load_special','resume','nop','frame.borrow','frame.load','frame.load_check','frame.borrow_borrow',
            'frame.load_load','frame.store','frame.store_load','frame.store_store','load_attr','store_attr','store_subscr','contains','binary','branch','jump','return',
            'constant','small_int','null','is','pop','pop_iter','get_iter','for_iter','build_map','build_set','build_list',
            'cell.new','cell.copy_free','cell.get','cell.set','cell.delete',
@@ -332,6 +332,49 @@ def lower(graph,*,structure_calls=None,readonly_loops=False,frame_entry=False,en
                         builder.ret(null_pointer)
                     value=builder.or_(value,tag) if name in ('frame.borrow','frame.borrow_borrow') else helper('word_dup',word,[value])
                     results.append(value)
+            elif name=='frame.take':
+                slot=builder.gep(locals_pointer,[integer(arg)])
+                results=[builder.load(slot)];builder.store(null_word,slot)
+            elif name=='frame.delete':
+                slot=builder.gep(locals_pointer,[integer(arg)]);prior=builder.load(slot)
+                with builder.if_then(builder.icmp_unsigned('==',prior,null_word)):
+                    helper('unbound',void,[frame,integer(arg)])
+                    if frame_entry:clear_executor()
+                    else:helper('leave_raw',i32,[frame,ir.Constant(i32,0),integer(pc)])
+                    builder.ret(null_pointer)
+                builder.store(null_word,slot);sync(before);close(prior)
+            elif name in ('raise','reraise'):
+                # do_raise is interpreter-private. Transfer the unchanged actual
+                # operands/current PC, preserving context, causes and monitoring.
+                if frame_entry:
+                    clear_executor()
+                    builder.ret(builder.gep(pointer(code),[integer(layout['code_data_offset']+pc)]))
+                else:builder.ret(helper('resume_python',p,[frame]))
+            elif name=='load_build_class':
+                result=helper('build_class_load',p,[frame])
+                fail_if(builder.icmp_unsigned('==',result,null_pointer),before,pc)
+                results=[helper('word_from_owned',word,[result])]
+            elif name=='load_special':
+                sync(prefix+[null_word,operands[0]])
+                source=builder.gep(stack_base,[integer(len(prefix))])
+                status=helper('special_load',i32,[source,integer(arg)])
+                results=[builder.load(builder.gep(source,[integer(index)])) for index in (0,1)]
+                fail_if(builder.icmp_signed('<=',status,ir.Constant(i32,0)),prefix+results,pc)
+            elif name in ('unary','intrinsic_unary','intrinsic_binary'):
+                if name=='unary' and op.instruction.opname=='UNARY_NOT':
+                    results=[builder.select(builder.icmp_unsigned('==',raw(operands[0]),pointer(False)),integer(id(True)|layout['tag_refcnt']),integer(id(False)|layout['tag_refcnt']))]
+                else:
+                    if name.startswith('intrinsic_'):
+                        result=helper(name,p,[integer(arg)]+[raw(value) for value in operands])
+                    else:
+                        function='PyNumber_Negative' if op.instruction.opname=='UNARY_NEGATIVE' else 'PyNumber_Invert'
+                        result=call(function,p,[raw(operands[0])])
+                    retiring=list(before)
+                    for index in range(len(operands)-1,-1,-1):
+                        retiring[len(prefix)+index]=null_word;sync(retiring);close(operands[index])
+                    sync(prefix)
+                    fail_if(builder.icmp_unsigned('==',result,null_pointer),prefix,pc)
+                    results=[helper('word_from_owned',word,[result])]
             elif name=='frame.store_load':
                 stored,loaded=op.attributes['slots']
                 slot=builder.gep(locals_pointer,[integer(stored)])
@@ -680,7 +723,7 @@ def lower(graph,*,structure_calls=None,readonly_loops=False,frame_entry=False,en
                 fall=next(edge.target for edge in block.edges if edge.kind=='next')
                 with builder.if_then(condition):observer_resume(prefix,taken)
                 with builder.if_then(builder.not_(condition)):observer_resume(stack,fall)
-            if name in {'frame.store','cell.set','cell.delete','make_function','set_function_attribute',
+            if name in {'frame.delete','unary','intrinsic_unary','intrinsic_binary','load_special','load_build_class','frame.store','cell.set','cell.delete','make_function','set_function_attribute',
                         'build_tuple','build_list','build_map','build_set','global.load','call','call_kw',
                         'load_attr','store_attr','store_subscr','binary','contains','is','pop','branch','import_name','import_from','to_bool','compare','global.store','global.delete','dict_update','dict_merge','get_iter','unpack','unpack_ex',
                         'frame.store_load','frame.store_store','pop_iter','load_super_attr','format_simple','format_spec','convert','build_slice','binary_slice','store_slice'}:

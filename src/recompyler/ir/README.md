@@ -210,7 +210,6 @@ this preserves finalizers that affect later hashes. List construction steals
 stack references only on success. Original source PC, stack publication and
 error cleanup stay with the shared frame machinery. No Numba/NRT owner or
 separate container representation is introduced.
-
 `LoweredFunction.execution_owner` returns a frozen executable-only owner for
 function-watch lifetime management: LLVM module/engine, native provider/library
 handles, primitive cache capsules and immutable attribute plans. It retains no
@@ -279,21 +278,6 @@ that the remaining function ran natively. Generic-op coverage has no timing gate
 under S78; actual installation still requires exact observer/resume behavior and
 an independently measured deployment decision.
 
-
-## Generic method attributes and unpacking
-
-Method-form `LOAD_ATTR` uses CPython `_Py_LoadAttr_StackRefSteal` on the original
-owner word and actual stack slot for self-or-NULL. Ordinary instance, custom
-lookup, descriptor, class/static method and failure paths retain CPython's
-ownership and CALL protocol; no bound-method adapter or binder is introduced.
-`UNPACK_SEQUENCE` and `UNPACK_EX` call `_PyEval_UnpackIterableStackRef` into the
-original frame's stack, preserving its reverse output order, partial-result
-cleanup and temporary source lifetime. Borrowed inputs become owned before
-callbacks can replace a source local. Fused two-local stores publish and retire
-each old local separately, so first-local finalizers can affect the second.
-These generic operations add coverage without a specialization/timing gate;
-installation still follows canonical admission and observation handling.
-
 Generic `common_constant` reads the running interpreter's actual `common_consts`
 table, independently of `dis`'s mutable display list. COPY duplicates the existing
 stack reference and SWAP only permutes live words. TO_BOOL calls `PyObject_IsTrue`
@@ -302,6 +286,7 @@ and retires its operand before propagating an error. Rich comparisons use
 flag by truth-testing and retiring the result once. Original source stacks and
 error PCs remain with the same shared emitter. S78 generic coverage requires no
 timing gate; preparation is distinct from verified native deployment.
+
 
 
 Generic `LOAD_SUPER_ATTR` follows the interpreter's vectorcall of the current
@@ -314,6 +299,26 @@ The shared emitter preserves exact string result identity and subtype, callback
 source PC/live locals, and failure cleanup. This generic slice does not claim
 native generator producer support or an independently measured installation.
 
+
+## Local scopes, intrinsics and canonical raise boundaries
+
+LOAD_FAST_AND_CLEAR transfers its actual stackref, including NULL, out of the
+original local slot. The matching nullable restore assembles to ordinary
+STORE_FAST and uses its existing transfer semantics. DELETE_FAST clears that
+slot before retiring its previous value and preserves checked-unbound errors.
+Unary operations call CPython's numeric protocol. CALL_INTRINSIC_1/2 use its
+exported intrinsic tables; type parameters and lazy aliases remain real runtime
+objects. LOAD_SPECIAL uses its special-method table and lookup routine with the
+original method/self stack pair and missing-protocol diagnostics. LOAD_BUILD_CLASS
+reads the original frame builtins through PyMapping_GetOptionalItem.
+
+RAISE_VARARGS/RERAISE retain their unchanged actual operands and return the
+original current PC to Tier 1. CPython's private do_raise remains responsible for
+normalization, causes, active exceptions, traceback and monitoring. These are
+explicit native-prefix boundaries, not native exception-handler or whole-body
+speed claims. No-active-exception reraise has a counted native-prefix check. Active-exception
+entries are explicitly guarded to Python by the shared entry observer predicate;
+their exact behavior is tested as fallback, without claiming native admission.
 Generic global writes use the original frame's live globals dictionary, and
 DELETE_GLOBAL preserves the interpreter's NameError name and original offset.
 DICT_UPDATE/MERGE use CPython's mapping routines and keyword-error formatter,
@@ -347,3 +352,18 @@ at their interpreter sites. python314.dll does not export the internal consuming
 slice constructor; PySlice_New uses that same allocator, and the adapter retires
 its original bounds in the constructor's start/stop order. No user index
 conversion, private slice representation, or whole-function replay is added.
+
+`_entry_native.invalidation_api()` exposes the C capsule ABI declared in
+entry_invalidator.h. Dependency watchers validate an exact NativeEntry or
+FrameEntryHandle once, then invalidate only its dispatch flag during mutation.
+Invalidation neither releases code/dependencies nor calls Python. Frame handles
+keep installation ownership separately, so close still restores the original
+executor; a running dispatch retains its executable pin. Invalidated prepared
+handles cannot supply executable owners for later installation. The private
+_compilation_handle(original) snapshot lets subscriptions retain a managed
+handle without introducing an owning reference back to the source function.
+
+Prepared-to-installed promotion preserves the same handle object that a watcher
+subscription bound. Native installation revalidates its function, code, body,
+owner and live flag before seeding and immediately before publication. A stale
+or invalidated snapshot cannot create a fresh enabled entry from old assumptions.
