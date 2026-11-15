@@ -20,7 +20,7 @@ SUPPORTED={'load_build_class','frame.take','frame.delete','raise','reraise','una
            'constant','small_int','null','is','pop','pop_iter','get_iter','for_iter','build_map','build_set','build_list',
            'cell.new','cell.copy_free','cell.get','cell.set','cell.delete',
            'build_tuple','make_function','set_function_attribute',
-           'global.load','call','call_kw','unpack','unpack_ex','load_super_attr','format_simple','format_spec','convert','build_string','common_constant','copy','swap','to_bool','compare'}
+           'global.load','global.store','global.delete','dict_update','dict_merge','call_ex','call','call_kw','unpack','unpack_ex','load_super_attr','format_simple','format_spec','convert','build_string','common_constant','copy','swap','to_bool','compare','import_name','import_from'}
 BINARY={0:'PyNumber_Add',1:'PyNumber_And',2:'PyNumber_FloorDivide',3:'PyNumber_Lshift',
         4:'PyNumber_MatrixMultiply',5:'PyNumber_Multiply',6:'PyNumber_Remainder',7:'PyNumber_Or',
         9:'PyNumber_Rshift',10:'PyNumber_Subtract',11:'PyNumber_TrueDivide',12:'PyNumber_Xor',
@@ -74,6 +74,8 @@ def lower(graph,*,structure_calls=None,readonly_loops=False,frame_entry=False,en
     """Generate code; callers separately establish semantic entry admission."""
     verify(graph)
     code=graph.code
+    instructions=list(dis.get_instructions(code))
+    next_instruction={left.offset:right.offset for left,right in zip(instructions,instructions[1:])}
     if code.co_flags & (inspect.CO_GENERATOR|inspect.CO_COROUTINE|inspect.CO_ASYNC_GENERATOR):
         raise UnsupportedBytecode('suspended generator producer requires native resume lowering')
     resume=next(i.offset for i in dis.get_instructions(code) if i.opname=='RESUME')
@@ -119,6 +121,8 @@ def lower(graph,*,structure_calls=None,readonly_loops=False,frame_entry=False,en
                     seen.add(producer.attributes['oparg']);producer=producers.get(producer.arguments[1].id)
                 if flag not in (1,2,4,8,16) or flag in seen or producer is None or producer.name!='make_function':
                     raise UnsupportedBytecode('function attributes require a fresh original-code function')
+            if op.name=='call_ex' and not frame_entry:
+                raise UnsupportedBytecode('expanded calls require the original existing-frame boundary')
             selected=op.attributes.get('lowering')
             expected={'load_attr':'structure.load_attr','store_attr':'structure.store_attr',
                       'store_subscr':'structure.setitem','contains':'structure.contains',
@@ -226,7 +230,14 @@ def lower(graph,*,structure_calls=None,readonly_loops=False,frame_entry=False,en
             if frame_entry:clear_executor()
             else:helper('leave_raw',i32,[frame,ir.Constant(i32,0),integer(pc)])
             builder.ret(null_pointer)
-    def periodic(stack,pc):
+    def observer_resume(stack,continuation):
+        if not frame_entry:return
+        active=helper('observers_active',i32,[frame])
+        with builder.if_then(builder.icmp_signed('!=',active,ir.Constant(i32,0))):
+            sync(stack);clear_executor()
+            offset=integer(continuation) if isinstance(continuation,int) else continuation
+            builder.ret(builder.gep(pointer(code),[builder.add(integer(layout['code_data_offset']),offset)]))
+    def periodic(stack,pc,continuation):
         # Match CPython's relaxed event-bit read at RESUME/JUMP_BACKWARD.
         # The source stack/PC are already published before pending Python work.
         breaker=builder.bitcast(builder.gep(thread,[integer(layout['thread_eval_breaker_offset'])]),word.as_pointer())
@@ -234,6 +245,7 @@ def lower(graph,*,structure_calls=None,readonly_loops=False,frame_entry=False,en
         with builder.if_then(builder.icmp_unsigned('!=',events,zero)):
             status=call('_Py_HandlePending',i32,[thread])
             fail_if(builder.icmp_signed('<',status,ir.Constant(i32,0)),stack,pc)
+            observer_resume(stack,continuation)
     def close(value):helper('word_close',void,[value])
     if frame_plan is None:
         builder.branch(llvm_blocks[start])
@@ -276,7 +288,7 @@ def lower(graph,*,structure_calls=None,readonly_loops=False,frame_entry=False,en
             with builder.if_then(builder.icmp_unsigned('!=',flags,zero)):
                 materialize(value);sync([])
                 builder.store(builder.gep(pointer(code),[integer(layout['code_data_offset']+backward)]),instruction_pointer)
-                periodic([],backward)
+                periodic([],backward,plan.loop_offset)
                 # Pending work may invalidate any borrowed graph or local.
                 builder.branch(llvm_blocks[plan.loop_offset])
         feedback=next((op.attributes.get('attribute_plan') for op in header.operations
@@ -305,7 +317,8 @@ def lower(graph,*,structure_calls=None,readonly_loops=False,frame_entry=False,en
             if name in ('cell.new','cell.copy_free'):pass  # Original CPython-owned pre-RESUME initialization.
             elif name in ('resume','nop','jump'):
                 if name=='resume' or op.instruction.opname=='JUMP_BACKWARD':
-                    periodic(before,pc)
+                    continuation=next_instruction[pc] if name=='resume' else next(edge.target for edge in block.edges if edge.kind!='exception')
+                    periodic(before,pc,continuation)
             elif name in ('frame.borrow','frame.load','frame.load_check','frame.borrow_borrow','frame.load_load'):
                 slots=op.attributes.get('slots',(arg,))
                 for index in slots:
@@ -386,6 +399,41 @@ def lower(graph,*,structure_calls=None,readonly_loops=False,frame_entry=False,en
                 value=helper('global_load',word,[frame,integer(arg>>1)])
                 fail_if(builder.icmp_unsigned('==',value,null_word),before,pc)
                 results=[value]+([null_word] if arg&1 else [])
+            elif name=='global.store':
+                status=helper('global_store',i32,[frame,integer(arg),operands[0]])
+                sync(prefix);close(operands[0])
+                fail_if(builder.icmp_signed('<',status,ir.Constant(i32,0)),prefix,pc)
+            elif name=='global.delete':
+                status=helper('global_delete',i32,[frame,integer(arg)])
+                fail_if(builder.icmp_signed('<',status,ir.Constant(i32,0)),before,pc)
+            elif name in ('dict_update','dict_merge'):
+                callable=raw(before[-arg-4]) if name=='dict_merge' else null_pointer
+                status=helper('dict_expand',i32,[raw(operands[0]),raw(operands[1]),callable])
+                sync(prefix);close(operands[1])
+                fail_if(builder.icmp_signed('<',status,ir.Constant(i32,0)),prefix,pc)
+            elif name=='call_ex':
+                # CPython's tuple-consuming expanded binder is private. Execute
+                # this original instruction in Tier 1 with its original stack;
+                # completed native prefix effects are never replayed.
+                sync(before);clear_executor()
+                builder.ret(builder.gep(pointer(code),[integer(layout['code_data_offset']+pc)]))
+                break
+            elif name=='import_name':
+                result=call('_PyEval_ImportName',p,[thread,frame,pointer(code.co_names[arg]),raw(operands[1]),raw(operands[0])])
+                # IMPORT_NAME clears/closes fromlist, then level, before testing
+                # its new result. Preserve the full original visible stack.
+                retiring=list(before)
+                for index in (1,0):
+                    retiring[len(prefix)+index]=null_word
+                    sync(retiring);close(operands[index])
+                sync(prefix)
+                fail_if(builder.icmp_unsigned('==',result,null_pointer),prefix,pc)
+                results=[helper('word_from_owned',word,[result])]
+            elif name=='import_from':
+                # The module remains on the original stack on success/error.
+                result=call('_PyEval_ImportFrom',p,[thread,raw(operands[0]),pointer(code.co_names[arg])])
+                fail_if(builder.icmp_unsigned('==',result,null_pointer),before,pc)
+                results=[helper('word_from_owned',word,[result])]
             elif name in ('call','call_kw'):
                 result=helper('call_owned',p,[frame,builder.gep(stack_base,[integer(len(prefix))]),integer(arg),ir.Constant(i32,int(name=='call_kw')),call_pending])
                 with builder.if_then(builder.icmp_signed('<',builder.load(call_pending),ir.Constant(i32,0))):
@@ -398,7 +446,7 @@ def lower(graph,*,structure_calls=None,readonly_loops=False,frame_entry=False,en
                 results=[helper('word_from_owned',word,[result])]
                 sync(prefix+results)
                 with builder.if_then(builder.icmp_signed('!=',builder.load(call_pending),ir.Constant(i32,0))):
-                    periodic(prefix+results,pc)
+                    periodic(prefix+results,pc,next_instruction[pc])
             elif name=='cell.get':
                 value=helper('cell_load',word,[frame,integer(arg)])
                 fail_if(builder.icmp_unsigned('==',value,null_word),before,pc)
@@ -427,11 +475,11 @@ def lower(graph,*,structure_calls=None,readonly_loops=False,frame_entry=False,en
                 fail_if(builder.icmp_unsigned('==',result,null_pointer),prefix,pc)
                 results=[helper('word_from_owned',word,[result])]
             elif name=='for_iter':
-                # GET_ITER established the real iterator; the C API invokes its
-                # exact tp_iternext and clears only StopIteration on exhaustion.
+                # The canonical adapter retains source StopIteration observation
+                # before clearing exhaustion, matching the original FOR_ITER.
                 with builder.goto_entry_block():
                     next_slot=builder.alloca(p,name='iterator_result')
-                status=call('PyIter_NextItem',i32,[raw(operands[0]),next_slot])
+                status=helper('iter_next',i32,[frame,raw(operands[0]),next_slot])
                 fail_if(builder.icmp_signed('<',status,ir.Constant(i32,0)),before,pc)
                 condition=builder.icmp_signed('==',status,ir.Constant(i32,0))
                 result=builder.load(next_slot)
@@ -649,6 +697,21 @@ def lower(graph,*,structure_calls=None,readonly_loops=False,frame_entry=False,en
             else:raise AssertionError(name)
             for result,value in zip(op.results,results):values[result.id]=value
             stack=prefix+results
+            if name=='for_iter':
+                taken=next(edge.target for edge in block.edges if edge.kind=='exhausted')
+                fall=next(edge.target for edge in block.edges if edge.kind=='next')
+                with builder.if_then(condition):observer_resume(prefix,taken)
+                with builder.if_then(builder.not_(condition)):observer_resume(stack,fall)
+            if name in {'frame.delete','unary','intrinsic_unary','intrinsic_binary','load_special','load_build_class','frame.store','cell.set','cell.delete','make_function','set_function_attribute',
+                        'build_tuple','build_list','build_map','build_set','global.load','call','call_kw',
+                        'load_attr','store_attr','store_subscr','binary','contains','is','pop','branch','import_name','import_from','to_bool','compare','global.store','global.delete','dict_update','dict_merge','get_iter','unpack','unpack_ex',
+                        'frame.store_load','frame.store_store','pop_iter','load_super_attr','format_simple','format_spec','convert'}:
+                if name=='branch':
+                    taken=next(edge.target for edge in block.edges if edge.kind=='taken')
+                    fall=next(edge.target for edge in block.edges if edge.kind=='fallthrough')
+                    continuation=builder.select(condition,integer(taken),integer(fall))
+                else:continuation=next_instruction[pc]
+                observer_resume(stack,continuation)
         if builder.block.is_terminated:continue
         normal=[e for e in block.edges if e.kind!='exception']
         if len(normal)==2:

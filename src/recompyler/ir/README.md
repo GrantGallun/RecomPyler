@@ -356,3 +356,15 @@ explicit native-prefix boundaries, not native exception-handler or whole-body
 speed claims. No-active-exception reraise has a counted native-prefix check. Active-exception
 entries are explicitly guarded to Python by the shared entry observer predicate;
 their exact behavior is tested as fallback, without claiming native admission.
+Generic global writes use the original frame's live globals dictionary, and
+DELETE_GLOBAL preserves the interpreter's NameError name and original offset.
+DICT_UPDATE/MERGE use CPython's mapping routines and keyword-error formatter,
+retiring the update at the original stack boundary. Expanded CALL_FUNCTION_EX
+returns the current original PC to Tier 1: CPython owns tuple consumption and
+binding; completed native prefix effects are not replayed. A prepared native body
+with this boundary is not evidence that the expanded call ran in native code.
+
+Callback-capable generic operations check for newly enabled tracing, profiling
+or monitoring before the next opcode. Iterator exhaustion also performs the
+interpreter's StopIteration notification before clearing the exception; observer
+continuations publish the actual exhausted/next successor stack separately.

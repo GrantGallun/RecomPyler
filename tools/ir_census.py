@@ -116,7 +116,13 @@ def main(argv=None):
         for job in as_completed([pool.submit(run,path) for path in grouped]):
             for row in job.result():rows[(row['path'],row['index'])].update(row)
             publish()
-    summary=publish();print(json.dumps(summary,indent=2),flush=True)
+    summary=publish()
+    history=dict(updated_at=datetime.now(timezone.utc).isoformat(),commit=commit,
+        ir_compiled=summary['ir_compiled'],ir_total=summary['total'],ir_installed=summary['installed'],
+        native_compilation_only=True,summary={**baseline['summary'],'ir_path':summary})
+    with (output.parent/'history.jsonl').open('a',encoding='utf-8') as stream:
+        stream.write(json.dumps(history)+'\n')
+    print(json.dumps(summary,indent=2),flush=True)
     return int(bool(summary['errors'] or summary['missing'] or summary['unfinished']))
 
 

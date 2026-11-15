@@ -243,5 +243,80 @@ def install_code_race():
     finally:entry.install_frame_entry=original
 
 
+
+def observer_transition():
+    def observe(fn,mode):
+        events=[]
+        def trace(frame,event,arg):
+            if frame.f_code is fn.__code__:events.append((event,frame.f_lineno))
+            return trace
+        class Node:
+            @property
+            def parent(self):
+                if mode=='trace':
+                    frame=sys._getframe(1);frame.f_trace=trace;sys.settrace(trace)
+                elif mode=='profile':sys.setprofile(trace)
+                elif mode=='monitor':
+                    sys.monitoring.register_callback(5,sys.monitoring.events.LINE,
+                        lambda code,line:events.append(('line',line)) if code is fn.__code__ else None)
+                    sys.monitoring.set_events(5,sys.monitoring.events.LINE)
+                return None
+        if mode=='monitor':sys.monitoring.use_tool_id(5,'native observer transition')
+        value=Node()
+        try:assert fn(value) is value
+        finally:
+            sys.settrace(None);sys.setprofile(None)
+            if mode=='monitor':sys.monitoring.set_events(5,0);sys.monitoring.free_tool_id(5)
+        return events
+    for mode in ('trace','profile','monitor'):
+        oracle=FunctionType(heap._find.__code__.replace(),heap._find.__globals__)
+        fn=FunctionType(heap._find.__code__.replace(),heap._find.__globals__)
+        expected=observe(oracle,mode)
+        from recompyler.ir import compile_function
+        from recompyler.ir.compiler import _install_prepared
+        compile_function(fn,strict=True);assert _install_prepared(fn)
+        actual=observe(fn,mode)
+        assert actual==expected,(mode,expected,actual)
+
+
+
+def observer_finalizers():
+    def observe(fn,mode):
+        events=[]
+        def trace(frame,event,arg):
+            if frame.f_code is fn.__code__:events.append((event,frame.f_lineno))
+            return trace
+        def enable():
+            frame=sys._getframe(2)
+            assert frame.f_code is fn.__code__
+            frame.f_trace=trace;sys.settrace(trace)
+        root=Value()
+        class Leaf:
+            parent=root
+            def __del__(self):enable()
+        class Marker:
+            def __del__(self):enable()
+        class Holder:
+            calls=0
+            @property
+            def parent(self):
+                self.calls+=1
+                return Marker() if self.calls==1 else root
+        try:
+            if mode=='store':assert fn(Leaf()) is root
+            else:assert fn(Holder()) is root
+        finally:sys.settrace(None)
+        return events
+    from recompyler.ir import compile_function
+    from recompyler.ir.compiler import _install_prepared
+    for mode in ('store','branch'):
+        oracle=FunctionType(heap._find.__code__.replace(),heap._find.__globals__)
+        fn=FunctionType(heap._find.__code__.replace(),heap._find.__globals__)
+        expected=observe(oracle,mode)
+        compile_function(fn,strict=True);assert _install_prepared(fn)
+        actual=observe(fn,mode)
+        assert actual==expected,(mode,expected,actual)
+
+
 if __name__=='__main__':
     case=sys.argv[1];globals()[case]();print('PASS '+case,flush=True)
