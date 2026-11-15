@@ -1,0 +1,144 @@
+#define PY_SSIZE_T_CLEAN
+#include <Python.h>
+#include <stdint.h>
+#if PY_VERSION_HEX != 0x030e04f0 || defined(Py_GIL_DISABLED) || defined(Py_DEBUG) || defined(Py_TRACE_REFS)
+#error S66 inline cache requires installed CPython 3.14.4 GIL ABI
+#endif
+#define Py_BUILD_CORE
+#include "internal/pycore_dict.h"
+#undef Py_BUILD_CORE
+
+typedef struct {
+    PyObject *name;
+    unsigned int version;
+    Py_ssize_t index;
+    unsigned long long hits;
+} AttrCache;
+
+static void drop_cache(PyObject *capsule) {
+    AttrCache *cache=PyCapsule_GetPointer(capsule,"recompyler.attribute-cache");
+    if (cache) { Py_XDECREF(cache->name); PyMem_Free(cache); }
+}
+static PyObject *new_cache(PyObject *self,PyObject *unused) {
+    AttrCache *cache=PyMem_Calloc(1,sizeof(AttrCache));
+    if (!cache) return PyErr_NoMemory();
+    cache->index=-1;
+    PyObject *capsule=PyCapsule_New(cache,"recompyler.attribute-cache",drop_cache);
+    if (!capsule) PyMem_Free(cache);
+    return capsule;
+}
+static AttrCache *as_cache(PyObject *object) {
+    return PyCapsule_GetPointer(object,"recompyler.attribute-cache");
+}
+static int specialize(PyObject *owner,PyObject *name,AttrCache *cache) {
+    cache->version=0;cache->index=-1;
+    Py_XSETREF(cache->name,Py_NewRef(name));
+    PyTypeObject *type=Py_TYPE(owner);
+    if (!type->tp_version_tag) PyUnstable_Type_AssignVersionTag(type);
+    cache->version=type->tp_version_tag;
+    if (!PyUnicode_CheckExact(name) || type->tp_getattro!=PyObject_GenericGetAttr ||
+            !(type->tp_flags & Py_TPFLAGS_INLINE_VALUES) ||
+            !(type->tp_flags & Py_TPFLAGS_MANAGED_DICT)) return 0;
+    PyObject *descriptor=_PyType_LookupRef(type,name);
+    int data=descriptor && Py_TYPE(descriptor)->tp_descr_set!=NULL;
+    Py_XDECREF(descriptor);
+    if (data) return 0;
+    if (!type->tp_version_tag && !PyUnstable_Type_AssignVersionTag(type)) return 0;
+    PyDictKeysObject *keys=((PyHeapTypeObject*)type)->ht_cached_keys;
+    if (!keys || keys->dk_kind!=DICT_KEYS_SPLIT) return 0;
+    PyDictUnicodeEntry *entries=DK_UNICODE_ENTRIES(keys);
+    for (Py_ssize_t i=0;i<keys->dk_nentries;i++) {
+        PyObject *key=entries[i].me_key;
+        if (key==name || (PyUnicode_CheckExact(key) && PyUnicode_Compare(key,name)==0)) {
+            cache->version=type->tp_version_tag;cache->index=i;return 1;
+        }
+    }
+    return 0;
+}
+static PyDictValues *values_for(PyObject *owner,PyObject *name,AttrCache *cache) {
+    PyTypeObject *type=Py_TYPE(owner);
+    if (cache->name!=name || !cache->version || type->tp_version_tag!=cache->version) {
+        if (!specialize(owner,name,cache)) return NULL;
+        type=Py_TYPE(owner);
+    }
+    if (cache->index<0) return NULL;
+    PyDictValues *values=_PyObject_InlineValues(owner);
+    if (!values->valid || cache->index<0 || cache->index>=values->capacity) return NULL;
+    return values;
+}
+__declspec(dllexport) PyObject *rc_structure_load_attr(PyObject *owner,PyObject *name,AttrCache *cache) {
+    PyDictValues *values=values_for(owner,name,cache);
+    if (values) {
+        PyObject *value=values->values[cache->index];
+        if (value) { cache->hits++;return Py_NewRef(value); }
+    }
+    return PyObject_GetAttr(owner,name);
+}
+__declspec(dllexport) int rc_structure_store_attr(PyObject *owner,PyObject *name,PyObject *value,AttrCache *cache) {
+    PyDictValues *values=values_for(owner,name,cache);
+    if (values && Py_TYPE(owner)->tp_setattro==PyObject_GenericSetAttr && !_PyObject_GetManagedDict(owner)) {
+        PyObject *old=values->values[cache->index];
+        if (!old) _PyDictValues_AddToInsertionOrder(values,cache->index);
+        values->values[cache->index]=Py_NewRef(value);
+        cache->hits++;
+        /* Publishing precedes decref: finalizers may change type/dictionary. */
+        Py_XDECREF(old);
+        return 0;
+    }
+    return PyObject_SetAttr(owner,name,value);
+}
+__declspec(dllexport) PyObject *rc_structure_getitem(PyObject *owner,PyObject *key) {
+    if (PyDict_CheckExact(owner)) {
+        PyObject *value=NULL;
+        int found=PyDict_GetItemRef(owner,key,&value);
+        if (found>0) return value;
+        if (found==0) {
+            PyObject *arguments=PyTuple_Pack(1,key);
+            if (arguments) {PyErr_SetObject(PyExc_KeyError,arguments);Py_DECREF(arguments);}
+        }
+        return NULL;
+    }
+    return PyObject_GetItem(owner,key);
+}
+__declspec(dllexport) int rc_structure_setitem(PyObject *owner,PyObject *key,PyObject *value) {
+    if (PyDict_CheckExact(owner)) return PyDict_SetItem(owner,key,value);
+    return PyObject_SetItem(owner,key,value);
+}
+__declspec(dllexport) int rc_structure_contains(PyObject *owner,PyObject *key) {
+    if (PyDict_CheckExact(owner)) return PyDict_Contains(owner,key);
+    /* The language protocol converts an unhashable set key to frozenset;
+       PySet_Contains deliberately does not. Preserve that special case. */
+    if (PyAnySet_CheckExact(owner) && !PySet_Check(key)) return PySet_Contains(owner,key);
+    return PySequence_Contains(owner,key);
+}
+static PyObject *load(PyObject *self,PyObject *args) {
+    PyObject *owner,*name,*capsule;
+    if (!PyArg_ParseTuple(args,"OOO",&owner,&name,&capsule)) return NULL;
+    AttrCache *cache=as_cache(capsule);if (!cache) return NULL;
+    return rc_structure_load_attr(owner,name,cache);
+}
+static PyObject *store(PyObject *self,PyObject *args) {
+    PyObject *owner,*name,*value,*capsule;
+    if (!PyArg_ParseTuple(args,"OOOO",&owner,&name,&value,&capsule)) return NULL;
+    AttrCache *cache=as_cache(capsule);if (!cache) return NULL;
+    if (rc_structure_store_attr(owner,name,value,cache)<0) return NULL;
+    Py_RETURN_NONE;
+}
+static PyObject *address(PyObject *self,PyObject *capsule) {
+    AttrCache *cache=as_cache(capsule);if (!cache) return NULL;
+    return PyLong_FromVoidPtr(cache);
+}
+static PyObject *hits(PyObject *self,PyObject *capsule) {
+    AttrCache *cache=as_cache(capsule);if (!cache) return NULL;
+    return PyLong_FromUnsignedLongLong(cache->hits);
+}
+static PyMethodDef methods[]={
+    {"new_cache",new_cache,METH_NOARGS,NULL},{"load",load,METH_VARARGS,NULL},
+    {"store",store,METH_VARARGS,NULL},{"address",address,METH_O,NULL},{"hits",hits,METH_O,NULL},
+    {NULL,NULL,0,NULL}
+};
+static struct PyModuleDef module={PyModuleDef_HEAD_INIT,"_structure_ops_native",NULL,-1,methods};
+PyMODINIT_FUNC PyInit__structure_ops_native(void) {
+    if (Py_Version!=PY_VERSION_HEX) {PyErr_SetString(PyExc_ImportError,"structure cache ABI mismatch");return NULL;}
+    return PyModule_Create(&module);
+}

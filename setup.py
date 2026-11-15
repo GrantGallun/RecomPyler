@@ -7,4 +7,5 @@ from setuptools import Extension, setup
 # compiler both fall back to the same code written in Python.
 setup(ext_modules=[Extension("recompyler._monitor", ["src/recompyler/_monitor.c"], optional=True),
                    Extension("recompyler._heap", ["src/recompyler/_heap.c"], optional=True,
-                             define_macros=[("RECOMPYLER_GUARD_BUILD_SIGNATURE", json.dumps(sys.version))])])
+                             define_macros=[("RECOMPYLER_GUARD_BUILD_SIGNATURE", json.dumps(sys.version))]),
+                   Extension("recompyler._structure_ops_native", ["src/recompyler/_structure_ops_native.c"], optional=True)])
