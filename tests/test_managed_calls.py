@@ -449,3 +449,14 @@ def test_error_holder_does_not_add_an_exception_reference_cycle():
     finally:
         if enabled:gc.enable()
     assert lifted.compiled_calls==1 and lifted.fallback_calls==0
+
+def test_future_compilation_context_declines_before_effects(tmp_path):
+    source="from __future__ import annotations\ndef future_compilation():\n    return compile('x: int', '<generated>', 'exec').co_flags\n"
+    filename=tmp_path/'future_context.py'
+    filename.write_text(source)
+    namespace={}
+    exec(compile(source,str(filename),'exec'),namespace)
+    original=namespace['future_compilation']
+    lifted=heap.lift_calls(original)
+    assert lifted()==original()
+    assert lifted.compiled_calls==0 and lifted.fallback_calls==1
