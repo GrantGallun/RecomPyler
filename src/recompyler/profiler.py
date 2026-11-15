@@ -11,7 +11,7 @@ import runpy
 import statistics
 import sys
 from time import perf_counter
-from types import GetSetDescriptorType, MemberDescriptorType
+from types import FunctionType, GetSetDescriptorType, MemberDescriptorType
 import weakref
 
 from .lift import Unsupported, _has_finalizer, _plain_allocation, _record_fields, _record_problem, lift, same
@@ -40,6 +40,9 @@ _INERT_SCALARS = (bool, int, float, complex, type(None), str, bytes, range)
 _INERT_HOOKS = ("__del__", "__reduce__", "__reduce_ex__", "__getstate__", "__setstate__",
                 "__getnewargs__", "__getnewargs_ex__", "__copy__", "__deepcopy__",
                 "__getattribute__", "__getattr__", "__setattr__", "__delattr__")
+# A plain function or a class handed over as a value (a callback, a class to build):
+# a replay is given the same one, as a call is.
+_BY_IDENTITY = (FunctionType, type)
 _TYPE_DICT = type.__dict__["__dict__"]
 _TYPE_MRO = type.__dict__["__mro__"]
 
@@ -119,7 +122,7 @@ def _snapshot_graph(value, remaining=MAX_ELEMENTS):
         remaining -= 1
         if remaining < 0:
             raise ValueError("too large to capture")
-        if any(kind is cls for cls in _INERT_SCALARS) or kind is array.array:
+        if any(kind is cls for cls in _INERT_SCALARS) or kind is array.array or kind in _BY_IDENTITY:
             continue
         if id(item) in seen:
             continue
@@ -154,7 +157,7 @@ def snapshot(value, budget=None):
 
 def _snapshot(value, budget):
     kind = type(value)
-    if any(kind is cls for cls in _INERT_SCALARS):
+    if any(kind is cls for cls in _INERT_SCALARS) or kind in _BY_IDENTITY:
         budget[0] -= 1
         if budget[0] < 0:
             raise ValueError("too large to capture")

@@ -259,6 +259,8 @@ def cases():
         add('review.chain_call.'+str(n),'review',body)
     for label,op,args in [('float_or','or','(float("1.25"),0.0)'),('negative_zero_and','and','(float("-0.0"),1.0)'),('int_or','or','(int("1000"),0)'),('float_right','or','(0.0,float("1.25"))')]:
         add('review.identity.'+label,'identity','return a '+op+' b','a,b',args)
+    from range_cases import RANGE_CASES
+    out.extend(RANGE_CASES)
     return out
 
 def source(case):

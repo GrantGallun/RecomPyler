@@ -9,8 +9,8 @@ Installed interpreter: `3.14.4 (tags/v3.14.4:23116f9, Apr  7 2026, 14:10:54) [MS
 | augmented | 28 | 115 | 0 | 0 |
 | boolean | 4 | 18 | 0 | 0 |
 | boundaries | 0 | 5 | 0 | 0 |
-| builtins | 13 | 135 | 0 | 0 |
-| calls | 7 | 8 | 0 | 0 |
+| builtins | 14 | 134 | 0 | 0 |
+| calls | 8 | 7 | 0 | 0 |
 | comparisons | 56 | 66 | 0 | 0 |
 | comprehensions | 4 | 4 | 0 | 0 |
 | evaluation_order | 5 | 3 | 0 | 0 |
@@ -19,11 +19,12 @@ Installed interpreter: `3.14.4 (tags/v3.14.4:23116f9, Apr  7 2026, 14:10:54) [MS
 | methods | 39 | 163 | 0 | 0 |
 | operators | 29 | 115 | 0 | 0 |
 | patterns | 0 | 10 | 0 | 0 |
+| range_values | 8 | 2 | 0 | 0 |
 | review | 3 | 9 | 0 | 0 |
 | statements | 21 | 34 | 0 | 0 |
 | stdlib | 3 | 30 | 0 | 0 |
 | unary | 17 | 27 | 0 | 0 |
-| **Total** | 244 | 772 | 0 | 0 |
+| **Total** | 254 | 772 | 0 | 0 |
 
 Native requires an observed successful native counter increment and matching value/type, exception/chaining, argument poststate, alias relationships, fixture events, stdout and stderr. Declined requires identical Python behavior with an observed decline/guard; hidden compiler failures remain crashes. The full source, input, reference, compiled outcome, reason and raw output path of each row are in [matrix.json](matrix.json).
 
@@ -619,7 +620,7 @@ Native requires an observed successful native counter increment and matching val
 | call.double_star | declined | as a region: ** in a call at line 2 of 'construct' | unknown |
 | call.method | native |  | unknown |
 | call.bound_value | declined | as a region: 'Box.read', which __init__ does not set at line 2 of 'construct' | unknown |
-| call.function_value | declined | as a region: name 'helper' used as a value at line 2 of 'construct' | unknown |
+| call.function_value | native |  | unknown |
 | call.closure | declined | as a region: 'construct' declares globals or defines functions inside itself | unknown |
 | call.recursion | native |  | unknown |
 | call.decorator | declined | as a region: 'construct' declares globals or defines functions inside itself | unknown |
@@ -733,7 +734,7 @@ Native requires an observed successful native counter increment and matching val
 | builtin.id | declined | as a region: id() on Box at line 2 of 'construct' | unknown |
 | builtin.input | declined | as a region: input() on str at line 2 of 'construct' | unknown |
 | builtin.int | declined | as a region: int() on str at line 2 of 'construct' | unknown |
-| builtin.isinstance | declined | as a region: isinstance() with something other than one class at line 2 of 'construct' | unknown |
+| builtin.isinstance | native |  | unknown |
 | builtin.issubclass | declined | as a region: name 'bool' used as a value at line 2 of 'construct' | unknown |
 | builtin.iter | declined | as a region: iter() on list[int] at line 2 of 'construct' | unknown |
 | builtin.len | native |  | unknown |
@@ -1047,6 +1048,16 @@ Native requires an observed successful native counter increment and matching val
 | review.identity.negative_zero_and | declined | as a region: and/or whose result is used as a value, on values that are not bool at line 2 of 'construct' | unknown |
 | review.identity.int_or | declined | as a region: and/or whose result is used as a value, on values that are not bool at line 2 of 'construct' | unknown |
 | review.identity.float_right | declined | as a region: and/or whose result is used as a value, on values that are not bool at line 2 of 'construct' | unknown |
+| range_value.assigned | native |  | unknown |
+| range_value.repeated | native |  | unknown |
+| range_value.argument | native |  | unknown |
+| range_value.internal_argument | native |  | unknown |
+| range_value.internal_return | native |  | unknown |
+| range_value.length | native |  | unknown |
+| range_value.index | native |  | unknown |
+| range_value.contains | native |  | unknown |
+| range_value.zero_step_unused | declined | Dict at line 2; runtime guard at ('construct', 4) | unknown |
+| range_value.huge | declined | Dict at line 2 | unknown |
 
 ## Weight limits
 

@@ -1,4 +1,4 @@
-﻿"""Post-commit held-out report against the preceding complete observed cohort."""
+"""Post-commit held-out report against the preceding complete observed cohort."""
 import argparse,collections,json,os,subprocess,sys
 from pathlib import Path
 import psutil
@@ -12,7 +12,7 @@ def main():
     out=R/args.output;out.mkdir(parents=True,exist_ok=False)
     baseline=json.loads((R/args.baseline).read_text());rows={};blockers=collections.defaultdict(list)
     for name,versions in baseline['programs'].items():
-        env=dict(os.environ,PYTHONPATH=args.source,MATRIX_PRODUCT_SOURCE=args.source)
+        source=str(Path(args.source).resolve());env=dict(os.environ,PYTHONPATH=source,MATRIX_PRODUCT_SOURCE=source)
         temporary=out/(name+'-tmp');temporary.mkdir()
         for key in ('TEMP','TMP','TMPDIR'):env[key]=str(temporary)
         env['RECOMPYLER_CACHE']=str(temporary/'cache')

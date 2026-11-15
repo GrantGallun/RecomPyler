@@ -191,3 +191,17 @@ def test_nonfinite_frozenset_recipe_replays_exact_bits():
 def test_first_argument_variant_preserves_positional_keyword_alias():
     x=[];a,k=next(arguments(lambda a,*,b:None,(x,),{'b':x}))
     assert a[0] is k['b']
+
+def test_inventory_resolves_catalogue_sibling_imports_and_restores_path(tmp_path):
+    from difffuzz.catalog import discover
+    folder=tmp_path/'matrix';folder.mkdir()
+    (folder/'wave17_catalogue_helper.py').write_text('ROWS=[]\n')
+    (folder/'catalogue.py').write_text('from wave17_catalogue_helper import ROWS\ndef cases(): return ROWS\n')
+    before=sys.path[:]
+    assert discover(tmp_path,sources=('matrix',))==[]
+    assert sys.path==before
+
+def test_static_clock_import_is_retained_without_running_fixture_body():
+    from difffuzz.catalog import filtered_source
+    source=filtered_source('import time\ndef clock_resolution(): return time.get_clock_info("perf_counter").monotonic\n')
+    assert 'import time' in source

@@ -41,3 +41,26 @@ def test_heap_scalar_text_comparison_keeps_exact_bool_native():
     a=''.join(['equal ','owner']);b=(' '+a)[1:]
     fn=lift_region(compare_text)
     assert fn(a,b) is True and fn.compiled_calls==1
+
+class NumericRecord:
+    def __init__(self,value):self.value=value
+
+def numeric_record_add(left,right):
+    if not isinstance(right,NumericRecord):
+        raise ValueError('not a NumericRecord: '+str(type(right)))
+    return NumericRecord(left.value+right.value)
+
+def optional_text_length(record,text):
+    if text is not None:record.value+=len(text)
+
+def test_unreachable_string_error_arm_keeps_numeric_record_native():
+    fn=lift_region(numeric_record_add)
+    result=fn(NumericRecord(3),NumericRecord(4))
+    assert type(result) is NumericRecord and result.value==7
+    assert fn.compiled_calls==1,fn.problem
+
+def test_nullable_text_identity_against_none_keeps_numeric_effect_native():
+    fn=lift_region(optional_text_length);record=NumericRecord(3)
+    text=''.join(['wide ','\u03bb'])
+    assert fn(record,text) is None and record.value==3+len(text)
+    assert fn.compiled_calls==1,fn.problem

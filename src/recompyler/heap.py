@@ -43,6 +43,7 @@ import struct
 import sys
 import textwrap
 import types as pytypes
+import weakref
 from types import FunctionType, MethodType
 
 from . import facts as _facts
@@ -129,13 +130,36 @@ def _root(cls):
     return [klass for klass in cls.__mro__ if klass is not object][-1]
 
 
-class ArrT(ListT):
-    """An array.array('B'): a list of ints from 0 to 255."""
+# array.array typecodes held in a region: the item type, the range an int item must
+# be in (array raises OverflowError outside it), and the numpy type of its buffer.
+def _array_codes():
+    out = {"d": (FLOAT, None, None, "float64")}
+    for code in "bBhHiIlLqQ":
+        size = array.array(code).itemsize
+        signed = code.islower()
+        low, high = (-(1 << (8 * size - 1)), (1 << (8 * size - 1)) - 1) if signed else (0, (1 << (8 * size)) - 1)
+        if high <= INT_MAX:
+            out[code] = (INT, low, high, f"{'int' if signed else 'uint'}{8 * size}")
+    return out
 
-    def __init__(self, cell=None):
+
+class ArrT(ListT):
+    """An array.array of typecode ``code``: a list of floats ('d') or of ints within
+    the typecode's range."""
+
+    def __init__(self, cell=None, code="B"):
         super().__init__(cell)
+        self.code = code
         if cell is None:
-            self.cell.elem = INT
+            self.cell.elem = ARRAY_CODES[code][0]
+
+    def __eq__(self, other):
+        return type(other) is ArrT and other.code == self.code and super().__eq__(other)
+
+    __hash__ = None
+
+
+ARRAY_CODES = _array_codes()
 
 
 class ObjT:
@@ -215,6 +239,29 @@ def _is_ndarray(value):
     """True for a numpy array, without importing numpy."""
     kind = type(value)
     return kind.__name__ == "ndarray" and kind.__module__ == "numpy"
+
+
+class RangeT:
+    """An internal range value: signed int64 start, stop and step, never a handle."""
+
+    def __eq__(self, other):
+        return type(other) is RangeT
+
+    __hash__ = None
+
+
+class FnT:
+    """A plain function or a class used as a value. Which one it is belongs to the
+    type, so a call of the value is a direct call (or builds an object) and each
+    callee is compiled per function it is handed. Its one machine value is unused."""
+
+    def __init__(self, fn):
+        self.fn = fn
+
+    def __eq__(self, other):
+        return type(other) is FnT and other.fn is self.fn
+
+    __hash__ = None
 
 
 class RngT:
@@ -314,7 +361,11 @@ def _describe(kind, seen=None):
     if isinstance(kind, TupT):
         return "(" + ", ".join(_describe(item, seen) for item in kind.items) + ")" + ("-or-None" if kind.nullable else "")
     if isinstance(kind, ArrT):
-        return "array('B')"
+        return f"array('{kind.code}')"
+    if isinstance(kind, RangeT):
+        return "range"
+    if isinstance(kind, FnT):
+        return f"{'class' if isinstance(kind.fn, type) else 'function'} '{kind.fn.__qualname__}'"
     if isinstance(kind, RngT):
         return "random.Random"
     if isinstance(kind, _HANDLES):
@@ -341,6 +392,8 @@ def _describe_handle(kind, seen):
 
 def _width(kind):
     """Machine values that hold a value of ``kind`` in generated code."""
+    if isinstance(kind, RangeT):
+        return 3
     if kind == MIXED or kind in (NPFQ, NPIQ, NPBQ):
         return 2
     if isinstance(kind, OptT):
@@ -352,6 +405,10 @@ def _width(kind):
 
 def _slots(kind):
     """Heap slots that hold a value of ``kind``; a tuple is a handle to its block."""
+    if isinstance(kind, RangeT):
+        raise Unsupported("a range stored in the heap")
+    if isinstance(kind, FnT):
+        raise Unsupported("a function stored in the heap")
     if isinstance(kind, OptT):
         return _slots(kind.base) + 1
     return 2 if kind == MIXED or kind in (NPFQ, NPIQ, NPBQ) else 1
@@ -359,6 +416,8 @@ def _slots(kind):
 
 def _dummy(kind):
     """Values of the right machine types for a result that will be thrown away."""
+    if isinstance(kind, RangeT):
+        return ["0", "0", "1"]
     if kind in (FLOAT, NPF):
         return ["0.0"]
     if kind in (BOOL, NPB):
@@ -584,8 +643,13 @@ class _Program:
                 # Unrelated classes that meet in one value share a family from now on.
                 self.merge(a.cls, b.cls)
                 return ObjT(a.cls, a.nullable or b.nullable, a.classes | b.classes)
-        elif isinstance(a, ListT) and isinstance(b, ListT) and type(a) is type(b):
+        elif (isinstance(a, ListT) and isinstance(b, ListT) and type(a) is type(b)
+              and getattr(a, "code", None) == getattr(b, "code", None)):
             self.unify(a.cell, b.cell)
+            return a
+        elif isinstance(a, RangeT) and isinstance(b, RangeT):
+            return a
+        elif isinstance(a, FnT) and a == b:
             return a
         elif isinstance(a, RngT) and isinstance(b, RngT):
             return a
@@ -631,7 +695,19 @@ class _Program:
         first.elem, first.mutated = joined, first.mutated or second.mutated
 
     def widen_cell(self, cell, kind):
+        if isinstance(kind, RangeT):
+            raise Unsupported("a range in a container")
+        if isinstance(kind, FnT):
+            raise Unsupported("a function in a container")
         cell = _find(cell)
+        if kind == MIXED and cell.elem in (BOTTOM, FLOAT, INT):
+            # A number whose type is only known when it runs: the list is taken to
+            # hold floats, and storing an int there hands the call back
+            # (_Gen._coerce). A list typed int by an earlier pass, before this value
+            # was known to be possibly a float, moves to float with it.
+            if cell.elem == INT:
+                cell.elem, self.changed = FLOAT, True
+            kind = FLOAT
         joined = self.join(cell.elem, kind)
         if not _same(joined, cell.elem):
             cell.elem, self.changed = joined, True
@@ -778,7 +854,7 @@ class _Program:
             if item and kind == MIXED:
                 return 9
             return _C_CODES.get(kind, 9)
-        if isinstance(kind, (TupT, ArrT, RngT, NdT) + _HANDLES):
+        if isinstance(kind, (TupT, ArrT, RangeT, FnT, RngT, NdT) + _HANDLES):
             raise _NoNative
         cache = self.__dict__.setdefault("_c_kinds", {})
         if isinstance(kind, ObjT):
@@ -806,7 +882,7 @@ class _Program:
     def _c_ok(self, kind, seen):
         if isinstance(kind, str):
             return kind not in _NP_BASE
-        if isinstance(kind, (TupT, ArrT, OptT, RngT, NdT) + _HANDLES):
+        if isinstance(kind, (TupT, ArrT, OptT, RangeT, FnT, RngT, NdT) + _HANDLES):
             return False
         if isinstance(kind, ListT):
             root = _find(kind.cell)
@@ -891,6 +967,8 @@ class _Program:
                               kind.nullable))
             elif kind in NUMBERS:
                 parts.append(kind)
+            elif isinstance(kind, FnT):
+                parts.append(("fn", id(kind.fn)))
             elif isinstance(kind, TupT):
                 # Tuples of different lengths can never share a copy.
                 parts.append(("t", len(kind.items)))
@@ -949,6 +1027,7 @@ class _Program:
                        + "\n\n".join(bodies) + "\n")
         if self.numeric_policy is not None:
             self.source = self.numeric_policy.source + self.source
+        self.prepare_boundary()
         from ._origin import cache_identity as origin_identity
         origins = [origin_identity(info.fn) for info in self.order]
         self.digest = _source_digest(self.source + "\n# origins: " + repr(origins) + ("\n# inference seed: " + self.seed_identity
@@ -1015,11 +1094,43 @@ class _Program:
         elif any(not isinstance(kind,StrT) and contains(kind) for kind in inputs):
             problem='heap converted str/bytes graph ownership is not proved'
         elif any(contains(kind) for info in self.order for kind in (*info.vars.values(),info.ret)):
-            if any(isinstance(node,ast.Compare) and any(isinstance(op,(ast.Is,ast.IsNot)) for op in node.ops)
-                   for info in self.order for node in ast.walk(info.node)):
+            def observes_text_identity(node):
+                if not isinstance(node,ast.Compare):return False
+                values=[node.left,*node.comparators]
+                return any(isinstance(op,(ast.Is,ast.IsNot)) and not any(
+                    isinstance(value,ast.Constant) and value.value is None
+                    for value in values[index:index+2]) for index,op in enumerate(node.ops))
+            if any(observes_text_identity(node) for info in self.order for node in ast.walk(info.node)):
                 problem='heap str/bytes identity observation is not proved'
         self._text_ownership_issue=problem
         return problem
+
+    def prepare_boundary(self):
+        """Hoist only costs excluded by settled checked types and effects."""
+        from .direct import from_program
+
+        # Generation sets this flag at every generator method; publish the
+        # proven absence explicitly so missing runtime metadata stays conservative.
+        self.rng_used = bool(getattr(self, 'rng_used', False))
+        summary = from_program(self).summary('entry')
+        self.boundary_no_writeback = summary.read_only
+        self.needs_recursion_budget = any(info.recursive for info in self.order)
+        primitives = (INT, FLOAT, BOOL, NONE, MIXED)
+        scalar_types = all(kind in primitives for info in self.order
+                           for kind in (*info.vars.values(), info.ret))
+        # Named variables do not include expression temporaries: len([x]) can
+        # allocate a list with only scalar named variables. Checked bodies and
+        # emitted helpers must also have no arena reads or arguments. Internal
+        # calls passing F/I conservatively keep the full boundary.
+        sources = [info.source for info in self.order]
+        sources.extend(self.__dict__.get('helpers', {}).values())
+        uses_heap = any(isinstance(node, ast.Name) and isinstance(node.ctx, ast.Load)
+                        and node.id in ('F', 'I')
+                        for source in sources for node in ast.walk(ast.parse(source)))
+        self.scalar_entry = bool(scalar_types and not uses_heap and not self.global_objects
+                                 and summary.read_only and not summary.reads
+                                 and not summary.private_allocation and not summary.arrays_read
+                                 and not summary.recursive)
 
     def prove_zero_int_results(self):
         """Certify zero-only integer cases without changing any numeric kind/flag.
@@ -1102,6 +1213,32 @@ class _Program:
             if self.mark_recursive():
                 self.changed = True
             if not self.changed:
+                if isinstance(self.entry.ret, FnT):
+                    raise Unsupported("a function escaping the public region")
+                if getattr(self, "range_values_used", False) or any(isinstance(kind, RangeT) for info in self.order for kind in (*info.vars.values(), info.ret)):
+                    if isinstance(self.entry.ret, RangeT):
+                        raise Unsupported("a range escaping the public region")
+                    # RangeT has no owner. Nonnumeric result ownership needs the
+                    # shared provenance layer; retain only inert handle shapes.
+                    def supported(kind, seen, allow_range=True):
+                        if isinstance(kind, str):
+                            return kind in NUMBERS or kind in (NONE, BOTTOM)
+                        if isinstance(kind, RangeT):
+                            return allow_range
+                        if isinstance(kind, OptT):
+                            return supported(kind.base, seen, False)
+                        if type(kind) is ListT:
+                            root = _find(kind.cell)
+                            if id(root) in seen:
+                                return True
+                            seen.add(id(root))
+                            return supported(root.elem, seen, False)
+                        if type(kind) is DictT:
+                            return all(supported(k, seen, False) for k in _contained(kind, seen))
+                        return False
+                    if self.global_objects or any(not supported(kind, set()) for info in self.order
+                                                  for kind in (*info.vars.values(), info.ret)):
+                        raise Unsupported("range region needs shared nonnumeric provenance")
                 return
         raise Unsupported("the types in this region did not settle")
 
@@ -1132,7 +1269,7 @@ class _Program:
                 return kind not in (FLOAT, MIXED, NPF, NPFQ)
             if isinstance(kind, OptT):
                 return False
-            if isinstance(kind, (RngT, NdT)):
+            if isinstance(kind, (RangeT, FnT, RngT, NdT)):
                 return True
             if isinstance(kind, TupT):
                 return all(plain(item, seen) for item in kind.items)
@@ -1571,7 +1708,33 @@ def _plain_store(statement, unset):
 
 
 # (class, __init__) -> whether it stores the new object somewhere before the end.
-_ESCAPES = {}
+class _EscapeCache:
+    """Weak on both dependencies: an init closure can point back to its class."""
+    def __init__(self):
+        self.classes = weakref.WeakKeyDictionary()
+
+    def get(self, key, default=None):
+        cls, init = key
+        try:
+            entries = self.classes.get(cls)
+            return default if entries is None else entries.get(init, default)
+        except TypeError:
+            return default
+
+    def __setitem__(self, key, value):
+        cls, init = key
+        try:
+            entries = self.classes.get(cls)
+            if entries is None:
+                entries = weakref.WeakKeyDictionary()
+                self.classes[cls] = entries
+            entries[init] = value
+        except TypeError:
+            # Non-weak-referenceable builtin constructors are not cached.
+            pass
+
+
+_ESCAPES = _EscapeCache()
 
 
 def _super_init(statement, init, cls):
@@ -1599,6 +1762,80 @@ def _super_init(statement, init, cls):
     return None
 
 
+def _init_helper(statement, me, cls):
+    """The method ``__init__`` runs as a statement ``self.method(...)`` to set
+    attributes for it, or None. The arguments must not hold the new object."""
+    if not (isinstance(statement, ast.Expr) and isinstance(statement.value, ast.Call)):
+        return None
+    call = statement.value
+    func = call.func
+    if not (isinstance(func, ast.Attribute) and isinstance(func.value, ast.Name) and func.value.id == me):
+        return None
+    inside = [item for part in list(call.args) + [keyword.value for keyword in call.keywords]
+              for item in ast.walk(part)]
+    if any(isinstance(item, ast.Name) and item.id == me for item in inside):
+        return None
+    found = next((vars(klass)[func.attr] for klass in cls.__mro__[:-1] if func.attr in vars(klass)), None)
+    if type(found) is not FunctionType or found.__code__.co_flags & (inspect.CO_GENERATOR | inspect.CO_COROUTINE
+                                                                      | inspect.CO_ASYNC_GENERATOR):
+        return None
+    return found
+
+
+def _helper_assigned(cls, fn, assigned, names):
+    """The attributes method ``fn`` always sets when ``__init__`` calls it on the new
+    object, which so far has only the attributes in ``assigned``. As in __init__, the
+    object is used only to set attributes, to read ones already set, and to read
+    numbers the class holds."""
+    try:
+        node = ast.parse(textwrap.dedent(inspect.getsource(fn.__code__))).body[0]
+    except (OSError, TypeError, SyntaxError):
+        raise Unsupported(f"no source for '{cls.__name__}.{fn.__name__}'") from None
+    if not isinstance(node, ast.FunctionDef) or not node.args.args or node.decorator_list:
+        raise Unsupported(f"'{cls.__name__}.__init__' uses the new object before setting all its attributes")
+    me = node.args.args[0].arg
+    stores = {item.attr for item in ast.walk(node) if isinstance(item, ast.Attribute) and isinstance(
+        item.value, ast.Name) and item.value.id == me and not isinstance(item.ctx, ast.Load)}
+    assigned, made, reads = set(assigned), set(), set()
+    for position, statement in enumerate(node.body):
+        mentions = [item for item in ast.walk(statement) if isinstance(item, ast.Name) and item.id == me]
+        if isinstance(statement, ast.Return):
+            if mentions or position != len(node.body) - 1:
+                break
+            continue
+        if any(isinstance(item, (ast.Return, ast.Yield, ast.YieldFrom, ast.Await, ast.Global, ast.Nonlocal,
+                                 ast.FunctionDef, ast.Lambda, ast.ClassDef, ast.Try))
+               for item in ast.walk(statement)):
+            # It may leave early, or hold the object in another scope.
+            break
+        if any(isinstance(item, ast.Name) and item.id == me and not isinstance(item.ctx, ast.Load)
+               for item in ast.walk(statement)):
+            break
+        own = []
+        if isinstance(statement, ast.Assign):
+            own = [target for target in statement.targets if isinstance(target, ast.Attribute)
+                   and isinstance(target.value, ast.Name) and target.value.id == me]
+        allowed = 0
+        for item in ast.walk(statement):
+            if isinstance(item, ast.Attribute) and isinstance(item.value, ast.Name) and item.value.id == me:
+                if item in own or item.attr in assigned:
+                    allowed += 1
+                elif isinstance(item.ctx, ast.Load) and item.attr not in names and item.attr not in stores:
+                    held = next((vars(klass)[item.attr] for klass in cls.__mro__[:-1] if item.attr in vars(klass)),
+                                _init_helper)
+                    if type(held) in (int, float, bool) or held is None:
+                        allowed += 1
+                        reads.add(item.attr)
+        if allowed != len(mentions):
+            break
+        assigned.update(target.attr for target in own)
+        made.update(target.attr for target in own)
+    else:
+        if stores == made:
+            return made, reads
+    raise Unsupported(f"'{cls.__name__}.__init__' uses the new object before setting all its attributes")
+
+
 def _init_assigned(cls, init):
     """The attributes ``__init__`` sets, after checking it sets every one of them
     before the new object is used for anything else, so no attribute of an object
@@ -1609,7 +1846,7 @@ def _init_assigned(cls, init):
     names = set(names)
     node = ast.parse(textwrap.dedent(inspect.getsource(init.__code__))).body[0]
     me = node.args.args[0].arg
-    assigned, escaped = set(), False
+    assigned, escaped, class_reads = set(), False, set()
     for statement in node.body:
         found = _super_init(statement, init, cls)
         if assigned == names and not _base_init(statement, me, init, cls) and found is None:
@@ -1618,6 +1855,14 @@ def _init_assigned(cls, init):
         if escaped and (calls or not isinstance(statement, (ast.Assign, ast.AugAssign, ast.AnnAssign, ast.Pass))):
             # Once stored somewhere, the new object may be seen by any code that runs.
             raise Unsupported(f"'{cls.__name__}.__init__' uses the new object before setting all its attributes")
+        helper = _init_helper(statement, me, cls)
+        if helper is not None and found is None and _base_init(statement, me, init, cls) is None:
+            # ``self.setup(...)``: what that method always sets, __init__ sets here.
+            made, reads = _helper_assigned(cls, helper, assigned, names)
+            names |= made
+            assigned |= made
+            class_reads |= reads
+            continue
         mentions = [item for item in ast.walk(statement) if isinstance(item, ast.Name) and item.id == me]
         if found is not None:
             # ``super().__init__(...)``: what the next __init__ sets, it sets here.
@@ -1663,6 +1908,8 @@ def _init_assigned(cls, init):
         assigned.update(target.attr for target in own)
     if assigned != names:
         raise Unsupported(f"'{cls.__name__}.__init__' does not always set every attribute")
+    if class_reads & names:
+        raise Unsupported(f"'{cls.__name__}.__init__' uses the new object before setting all its attributes")
     _ESCAPES[cls, init] = escaped
     return names
 
@@ -1901,6 +2148,8 @@ _MACHINE = {"i": "np.int64", "f": "np.float64", "b": "np.bool_"}
 
 def _machine_types(kind):
     """'i', 'f' or 'b' for each machine value that stands for a value of ``kind``."""
+    if isinstance(kind, RangeT):
+        return ["i", "i", "i"]
     if kind in (FLOAT, NPF):
         return ["f"]
     if kind in (BOOL, NPB):
@@ -2010,6 +2259,8 @@ def _cached_module(source):
         sys.modules.pop(stem, None)
         return None
     return module
+_BUILTIN_CLASSES = {name: getattr(builtins, name) for name in
+                    ("int", "float", "bool", "str", "tuple", "list", "dict", "set", "object")}
 _ARITHMETIC = {ast.Add: ("+", "add_i"), ast.Sub: ("-", "sub_i"), ast.Mult: ("*", "mul_i")}
 _OPERATOR_METHODS = {ast.Add: "__add__", ast.Sub: "__sub__", ast.Mult: "__mul__", ast.Div: "__truediv__"}
 _BITWISE = {ast.BitAnd: "&", ast.BitOr: "|", ast.BitXor: "^"}
@@ -2109,6 +2360,62 @@ def list_slice(I, top, st, h, low, high, has_low, has_high):
     return out
 
 
+@njit(error_model="numpy")
+def list_repeat(I, top, st, h, count):
+    # ``xs * count``: a new list (or array) of xs's items, count times over.
+    size = I[h]
+    if count < 0:
+        count = 0
+    if size and count > len(I) // size:
+        st[0] = 2
+        return 0
+    out = list_new(I, top, st, size * count, size * count)
+    if st[0]:
+        return 0
+    source, target = I[h + 2], I[out + 2]
+    for k in range(size * count):
+        I[target + k] = I[source + k % size]
+    return out
+
+
+@njit(error_model="numpy")
+def array_from(F, I, top, st, h, to_float, checked, low, high):
+    # array(code, xs): xs's numbers as the array's items. An int outside an int
+    # array's range is Python's OverflowError.
+    size = I[h]
+    out = list_new(I, top, st, size, size)
+    if st[0]:
+        return 0
+    source, target = I[h + 2], I[out + 2]
+    for k in range(size):
+        if to_float:
+            F[target + k] = float(I[source + k])
+        else:
+            if checked and (I[source + k] < low or I[source + k] > high):
+                st[0] = 1
+                return 0
+            I[target + k] = I[source + k]
+    return out
+
+
+@njit(error_model="numpy")
+def list_assign(I, top, st, h, source):
+    # ``a[:] = b``: a keeps its identity and takes b's items.
+    if h == source:
+        return
+    count = I[source]
+    if count > I[h + 1]:
+        data = alloc(I, top, st, count)
+        if st[0]:
+            return
+        I[h + 1] = count
+        I[h + 2] = data
+    target, start = I[h + 2], I[source + 2]
+    for k in range(count):
+        I[target + k] = I[start + k]
+    I[h] = count
+
+
 @njit(error_model="numpy", inline="always")
 def add_i(st, a, b):
     r = a + b
@@ -2149,6 +2456,62 @@ def mod_i(st, a, b):
             st[0] = 1
         return 0
     return a % b
+
+
+@njit(error_model="numpy")
+def mod_f(st, a, b):
+    # Python's float %: the remainder takes the divisor's sign.
+    if b == 0.0:
+        st[0] = 1
+        return 0.0
+    m = np.fmod(a, b)
+    if m != 0.0:
+        if (b < 0.0) != (m < 0.0):
+            m += b
+    else:
+        m = math.copysign(0.0, b)
+    return m
+
+
+@njit(error_model="numpy")
+def floordiv_f(st, a, b):
+    # Python's float //, as float_divmod works it out.
+    if b == 0.0:
+        st[0] = 1
+        return 0.0
+    m = np.fmod(a, b)
+    div = (a - m) / b
+    if m != 0.0 and (b < 0.0) != (m < 0.0):
+        div -= 1.0
+    if div != 0.0:
+        whole = np.floor(div)
+        if div - whole > 0.5:
+            whole += 1.0
+        return whole
+    return math.copysign(0.0, a / b)
+
+
+@njit(error_model="numpy", inline="always")
+def lshift_i(st, a, b):
+    # A negative count is Python's ValueError; a result past 64 bits goes back too.
+    if b < 0 or (b >= 63 and a != 0):
+        st[0] = 1
+        return 0
+    if b >= 63:
+        return 0
+    r = a << b
+    if (r >> b) != a:
+        st[0] = 1
+        return 0
+    return r
+
+
+@njit(error_model="numpy", inline="always")
+def rshift_i(st, a, b):
+    if b < 0:
+        st[0] = 1
+        return 0
+    return a >> (b if b < 63 else 63)
 
 
 '''
@@ -2835,6 +3198,8 @@ class _ContainerGen:
 
     def box(self, kind, codes):
         """One slot for a key: an int or bool itself, a tuple as a new block."""
+        if isinstance(kind, (RangeT, FnT)):
+            raise Unsupported(f"{_describe(kind)} boxed into the heap")
         if kind == BOOL:
             return f"(1 if {codes[0]} else 0)"
         if isinstance(kind, TupT):
@@ -3305,6 +3670,11 @@ class _ContainerGen:
                 self.unsupported("'is' between strings", node)
             if lk == NONE or rk == NONE:
                 return None
+            if lk in (INT, FLOAT, MIXED, BOOL) or rk in (INT, FLOAT, MIXED, BOOL):
+                # A dict/set reference and an exact numeric/singleton value
+                # cannot be the same object. Their lowered payloads may equal
+                # an arena handle; only the proven Python types matter here.
+                return "False" if op is ast.Is else "True"
             return f"({lc[0]} {'==' if op is ast.Is else '!='} {rc[0]})"
         if isinstance(lk, StrT) and isinstance(rk, StrT):
             if op in (ast.Eq, ast.NotEq):
@@ -3840,6 +4210,17 @@ class _Gen(_ContainerGen):
             return [codes[0], _np_flag(kind, codes)]
         if target == MIXED and kind != MIXED:
             return list(self.as_mixed(kind, codes))
+        if target == FLOAT and kind == MIXED:
+            # Only a list of floats takes an int-or-float (widen_cell).
+            if not self.program.mixed_kind_used:
+                self.program.mixed_kind_used = self.program.changed = True
+            if codes[1] != "False":
+                self.fail(codes[1])
+            return [codes[0]]
+        if target == FLOAT and kind in (INT, BOOL):
+            # An int for a list taken to hold floats: Python would keep the int.
+            self.fail("True")
+            return ["0.0"]
         if isinstance(target, OptT):
             if kind == NONE:
                 return _dummy(target)
@@ -4013,6 +4394,17 @@ class _Gen(_ContainerGen):
             value = self.temp(f"{helper}(st, {self.as_int(lk, lc)}, {self.as_int(rk, rc)})")
             self.check()
             return INT, [value]
+        if op in (ast.FloorDiv, ast.Mod) and FLOAT in (lk, rk):
+            # With a float on either side the other is converted and the result is a float.
+            helper = "floordiv_f" if op is ast.FloorDiv else "mod_f"
+            value = self.temp(f"{helper}(st, {self.as_float(lk, lc)}, {self.as_float(rk, rc)})")
+            self.check()
+            return FLOAT, [value]
+        if op in (ast.LShift, ast.RShift) and whole:
+            helper = "lshift_i" if op is ast.LShift else "rshift_i"
+            value = self.temp(f"{helper}(st, np.int64({self.as_int(lk, lc)}), np.int64({self.as_int(rk, rc)}))")
+            self.check()
+            return INT, [value]
         self.unsupported(f"operator {op.__name__} on {_describe(lk)} and {_describe(rk)}", node)
 
     def truth(self, kind, codes, node):
@@ -4086,6 +4478,8 @@ class _Gen(_ContainerGen):
 
     def slot(self, kind, where, *, nonnegative=False):
         """Codes that read the value of ``kind`` stored at slot expression ``where``."""
+        if isinstance(kind, (RangeT, FnT)):
+            raise Unsupported(f"{_describe(kind)} stored in the heap")
         at = self.physical_index(where, nonnegative)
         if _is_np(kind):
             base = self.slot(_NP_BASE[kind], where, nonnegative=nonnegative)
@@ -4120,6 +4514,8 @@ class _Gen(_ContainerGen):
         return [f"I[{at}]"]
 
     def store(self, kind, where, codes, *, nonnegative=False):
+        if isinstance(kind, (RangeT, FnT)):
+            raise Unsupported(f"{_describe(kind)} stored in the heap")
         at = self.physical_index(where, nonnegative)
         if _is_np(kind):
             self.store(_NP_BASE[kind], where, codes[:1], nonnegative=nonnegative)
@@ -4161,6 +4557,33 @@ class _Gen(_ContainerGen):
                 self.emit(f"I[{flag}] = {codes[1]}")
         else:
             self.emit(f"I[{at}] = {codes[0]}")
+
+    def class_number(self, kind, attr):
+        """(value,) when ``attr`` of an object of ``kind`` is not an instance attribute
+        of any of its classes and every class holds the same number (or None) there."""
+        if not isinstance(kind, ObjT) or any(attr in self.program.class_fields.get(cls, (attr,))
+                                             for cls in kind.classes):
+            return None
+        missing = object()
+        found = missing
+        for cls in kind.classes:
+            definer = next((klass for klass in cls.__mro__[:-1] if attr in vars(klass)), None)
+            if definer is None:
+                return None
+            value = vars(definer)[attr]
+            if not (type(value) in (int, float, bool) or value is None):
+                return None
+            if found is not missing and (type(found) is not type(value) or repr(found) != repr(value)):
+                return None
+            found = value
+        if found is missing:
+            return None
+        for cls in kind.classes:
+            for klass in cls.__mro__[:-1]:
+                self.program.guard("own", klass, attr, vars(klass).get(attr))
+                if attr in vars(klass):
+                    break
+        return (found,)
 
     def field(self, kind, node, attr):
         if kind == BOTTOM:
@@ -4273,6 +4696,9 @@ class _Gen(_ContainerGen):
             made = self.global_constant(node, value)
             if made is not None:
                 return made
+            if type(value) is FunctionType or (type(value) is type and value.__module__ != "builtins"):
+                self.program.guard("item", self.namespace, node.id, value)
+                return FnT(value), ["0"]
             if type(value) in (list, dict, set) or _is_ndarray(value) or (
                     not isinstance(value, (type, FunctionType, pytypes.ModuleType, pytypes.BuiltinFunctionType))
                     and type(value).__module__ != "builtins" and _object_problem(type(value)) is None):
@@ -4301,6 +4727,11 @@ class _Gen(_ContainerGen):
         kind, codes = self.expr(node.value)
         if isinstance(kind, NdT):
             return self.nd_attribute(kind, codes, node.attr, node)
+        shared = self.class_number(kind, node.attr)
+        if shared is not None:
+            # A number the class holds, read through an instance.
+            self.handle(kind, codes, node)
+            return self.constant(shared[0], node)
         fields, offset = self.field(kind, node, node.attr)
         if fields is None:
             if kind == NONE:
@@ -4313,6 +4744,23 @@ class _Gen(_ContainerGen):
 
     def expr_Subscript(self, node):
         kind, codes = self.expr(node.value)
+        if isinstance(kind, RangeT):
+            held = self.copy_codes(kind, codes)
+            if isinstance(node.slice, ast.Slice):
+                self.unsupported("a range slice", node)
+            index_kind, index_codes = self.expr(node.slice)
+            if index_kind not in (INT, BOOL):
+                self.unsupported("a range index other than int or bool", node)
+            index = self.temp(self.as_int(index_kind, index_codes))
+            count = self.range_length(held)
+            self.emit(f"if {index} < 0:")
+            self.emit(f"    {index} += {count}")
+            self.fail(f"{index} < 0 or {index} >= {count}")
+            offset = self.temp(f"mul_i(st, {index}, {held[2]})")
+            self.check()
+            value = self.temp(f"add_i(st, {held[0]}, {offset})")
+            self.check()
+            return INT, [value]
         if isinstance(kind, NdT):
             self.program.arrays_used = True
             return self.nd_read(kind, codes, node.slice, node)
@@ -4342,8 +4790,9 @@ class _Gen(_ContainerGen):
         if not isinstance(kind, ListT):
             self.unsupported(f"indexing {_describe(kind)}", node)
         if isinstance(node.slice, ast.Slice):
-            if node.slice.step is not None or isinstance(kind, ArrT):
-                self.unsupported("a slice with a step, or of an array", node)
+            if node.slice.step is not None:
+                self.unsupported("a slice with a step", node)
+            self.check_item(kind.elem, node)
             bounds = []
             for part in (node.slice.lower, node.slice.upper):
                 if part is None:
@@ -4407,6 +4856,18 @@ class _Gen(_ContainerGen):
                 if isinstance(display, ast.List) and len(display.elts) == 1:
                     return self.repeated(display.elts[0], count, node, display is node.left)
         left = self.expr(node.left)
+        if op is ast.Mult and (isinstance(left[0], ListT) or self.peek_list(node.right)):
+            right = self.expr(node.right)
+            for (lk, lc), (ck, cc) in ((left, right), (right, left)):
+                if isinstance(lk, ListT) and ck in (INT, BOOL):
+                    # A new list (or array) of the same items: it shares their type.
+                    self.check_item(lk.elem, node)
+                    made = self.temp(f"list_repeat(I, top, st, {lc[0]}, {self.as_int(ck, cc)})")
+                    self.check()
+                    return lk, [made]
+            if BOTTOM in (left[0], right[0]):
+                return BOTTOM, ["0"]
+            self.unsupported(f"operator Mult on {_describe(left[0])} and {_describe(right[0])}", node)
         if op is ast.Pow:
             if not (isinstance(node.right, ast.Constant) and type(node.right.value) is int and node.right.value == 2):
                 self.unsupported("a power other than ** 2", node)
@@ -4414,6 +4875,41 @@ class _Gen(_ContainerGen):
             return self.binop(ast.Mult, held, held, node)
         right = self.expr(node.right)
         return self.binop(op, left, right, node)
+
+    def peek_list(self, node):
+        kind = self.peek_or_none(node)
+        return isinstance(kind, ListT)
+
+    def array_new(self, node):
+        """``array(code)`` or ``array(code, numbers)``: a new array in the heap."""
+        if node.keywords or not 1 <= len(node.args) <= 2 or not (
+                isinstance(node.args[0], ast.Constant) and type(node.args[0].value) is str):
+            self.unsupported("this call of array()", node)
+        code = node.args[0].value
+        if code not in ARRAY_CODES:
+            self.unsupported(f"an array of typecode '{code}'", node)
+        elem, low, high, _ = ARRAY_CODES[code]
+        made = ArrT(code=code)
+        if len(node.args) == 1:
+            value = self.temp("list_new(I, top, st, 0, 0)")
+            self.check()
+            return made, [value]
+        kind, codes = self.expr(node.args[1])
+        if kind == BOTTOM:
+            raise _Pending
+        if not isinstance(kind, ListT) or (isinstance(kind, ArrT) and kind.code != code):
+            self.unsupported(f"array('{code}') from {_describe(kind)}", node)
+        source = kind.elem
+        if source == BOTTOM and not isinstance(kind, ArrT):
+            # A list no pass has put anything in.
+            source = elem
+        if source not in (INT, BOOL, FLOAT) or (source == FLOAT and elem != FLOAT):
+            self.unsupported(f"array('{code}') from {_describe(kind)}", node)
+        to_float = elem == FLOAT and source != FLOAT
+        checked = elem == INT and not isinstance(kind, ArrT) and (low, high) != (INT_MIN, INT_MAX)
+        value = self.temp(f"array_from(F, I, top, st, {codes[0]}, {to_float}, {checked}, {low or 0}, {high or 0})")
+        self.check()
+        return made, [value]
 
     def repeated(self, item, count, node, item_first):
         """``[item] * count``: a new list with one value in every place."""
@@ -4424,7 +4920,7 @@ class _Gen(_ContainerGen):
         (ik, ic), (ck, cc) = values[item], values[count]
         if ck not in (INT, BOOL, BOTTOM):
             self.unsupported(f"a list repeated {_describe(ck)} times", node)
-        if isinstance(ik, (ListT, TupT)) or ik == MIXED:
+        if isinstance(ik, (ListT, TupT, RangeT, FnT)) or ik == MIXED:
             self.unsupported(f"a repeated list of {_describe(ik)}", node)
         # A new list starts with its own item type; that is not a change to anything.
         made = ListT()
@@ -4456,6 +4952,10 @@ class _Gen(_ContainerGen):
 
     def expr_Tuple(self, node):
         items = [self.expr(item) for item in node.elts]
+        if any(isinstance(kind, RangeT) for kind, _ in items):
+            self.unsupported("a range in a tuple", node)
+        if any(isinstance(kind, FnT) for kind, _ in items):
+            self.unsupported("a function in a tuple", node)
         # Held in temporaries, so ``a, b = b, a`` reads both before it writes either.
         codes = [code for kind, item_codes in items for code in self.copy_codes(kind, item_codes)]
         return TupT(kind for kind, _ in items), codes
@@ -4517,6 +5017,19 @@ class _Gen(_ContainerGen):
         (lk, lc), (rk, rc) = left, right
         if BOTTOM in (lk, rk):
             return "False"
+        if op in (ast.In, ast.NotIn) and isinstance(rk, RangeT):
+            if lk not in (INT, BOOL):
+                self.unsupported("range membership other than int or bool", node)
+            value = self.temp(self.as_int(lk, lc))
+            start, stop, step = rc
+            found = self.temp("False")
+            self.emit(f"if ({step} > 0 and {start} <= {value} < {stop}) or ({step} < 0 and {stop} < {value} <= {start}):")
+            self.depth += 1
+            diff = self.temp(f"sub_i(st, {value}, {start})")
+            self.check()
+            self.emit(f"{found} = {diff} % {step} == 0")
+            self.depth -= 1
+            return found if op is ast.In else f"(not {found})"
         if op in (ast.In, ast.NotIn) and isinstance(rk, ListT):
             found = self.contains_list_legacy(left, right, node)
             return found if op is ast.In else f"(not {found})"
@@ -4618,6 +5131,8 @@ class _Gen(_ContainerGen):
                 return self.math_call(func.attr, node)
             member = self.module_member(func)
             if member is not None:
+                if member[1] is array.array:
+                    return self.array_new(node)
                 return self.call_value(member[1], f"{member[0].__name__}.{func.attr}", node)
             owner = self.class_named(func.value)
             if owner is not None:
@@ -4679,6 +5194,9 @@ class _Gen(_ContainerGen):
             if known in MATH and target is MATH[known]:
                 self.program.guard("item", self.namespace, name, target)
                 return self.math_call(known, node)
+            if target is array.array:
+                self.program.guard("item", self.namespace, name, target)
+                return self.array_new(node)
             if isinstance(target, type):
                 self.program.guard("item", self.namespace, name, target)
                 return self.construct(target, node)
@@ -4702,6 +5220,12 @@ class _Gen(_ContainerGen):
         if base[0] == NONE:
             self.fail("True")
             return BOTTOM, ["0"]
+        if isinstance(base[0], FnT):
+            if isinstance(base[0].fn, type):
+                return self.construct(base[0].fn, node)
+            callee = self.program.function(_unwrap(base[0].fn))
+            args = self.call_args(node.args)
+            return self.call(callee, args, node, self.call_keywords(node))
         if not isinstance(base[0], ObjT):
             self.unsupported("a call of something that is not a named function, class or callable object", node)
         # Call syntax looks up __call__ on the class, ignoring an instance
@@ -4900,6 +5424,23 @@ class _Gen(_ContainerGen):
                   f"(math.isinf({result}) and not math.isinf({value}))")
         return FLOAT, [result]
 
+    def range_value(self, args, node, *, first_class=True):
+        if first_class and not getattr(self.program, "range_values_used", False):
+            self.program.range_values_used = self.program.changed = True
+        if not 1 <= len(args) <= 3 or any(kind not in (INT, BOOL) for kind, _ in args):
+            self.unsupported("range() needs one to three int/bool arguments", node)
+        bounds = [self.temp(f"np.int64({self.as_int(kind, codes)})") for kind, codes in args]
+        bounds = (["np.int64(0)"] + bounds + ["np.int64(1)"] if len(bounds) == 1 else
+                  bounds + ["np.int64(1)"] if len(bounds) == 2 else bounds)
+        self.fail(f"{bounds[2]} == 0 or {bounds[2]} == {INT_MIN}")
+        span = self.temp(f"sub_i(st, {bounds[1]}, {bounds[0]})")
+        self.check()
+        self.fail(f"{span} == {INT_MIN}")
+        return RangeT(), bounds
+
+    def range_length(self, codes):
+        return self.temp(f"len(range({', '.join(codes)}))")
+
     def builtin(self, name, node):
         if name == "isinstance" and len(node.args) == 2:
             return self.isinstance_test(node)
@@ -4907,7 +5448,9 @@ class _Gen(_ContainerGen):
             reduced = self.reduce(name, node)
             if reduced is not None:
                 return reduced
-        raw = [self.expr(arg) for arg in node.args]
+        # range arguments are eager even when later argument effects rebind one.
+        raw = [(kind, self.copy_codes(kind, codes)) for kind, codes in
+               (self.expr(arg) for arg in node.args)] if name == "range" else [self.expr(arg) for arg in node.args]
         if name == "len" and len(raw) == 1 and isinstance(raw[0][0], NdT):
             return INT, [self.nd_length(*raw[0], node)]
         if name in ("abs", "min", "max") and any(_is_np(kind) for kind, _ in raw):
@@ -4921,6 +5464,10 @@ class _Gen(_ContainerGen):
     def builtin_plain(self, name, args, node):
         if any(kind == BOTTOM for kind, _ in args):
             return BOTTOM, ["0"]
+        if name == "range":
+            return self.range_value(args, node)
+        if name == "len" and len(args) == 1 and isinstance(args[0][0], RangeT):
+            return INT, [self.range_length(args[0][1])]
         made = self.container_builtin(name, args, node)
         if made is not None:
             return made
@@ -4970,7 +5517,57 @@ class _Gen(_ContainerGen):
             return MIXED, [best, flag]
         self.unsupported(f"{name}() on {', '.join(_describe(kind) for kind, _ in args) or 'nothing'}", node)
 
+    def builtin_class(self, node):
+        """The built-in class a bare name refers to, or None."""
+        if (isinstance(node, ast.Name) and node.id in _BUILTIN_CLASSES and node.id not in self.info.locals
+                and node.id not in self.namespace and node.id not in self.cells()
+                and self.builtins.get(node.id) is _BUILTIN_CLASSES[node.id]):
+            self.program.guard("builtin", self.namespace, node.id, self.builtins, _BUILTIN_CLASSES[node.id])
+            return _BUILTIN_CLASSES[node.id]
+        return None
+
+    def isinstance_builtin(self, kind, codes, wanted, node):
+        """Code for isinstance() of a value against a built-in class: the value's
+        type here says what Python type it has."""
+        if wanted is object:
+            return "True"
+        if kind in (NONE, BOTTOM) or isinstance(kind, (ObjT, ArrT, RangeT, FnT, RngT, NdT)) or _is_np(kind):
+            if _is_np(kind) or isinstance(kind, (RangeT, NdT, FnT)):
+                # numpy scalars subclass Python numbers; a range, function or class is one too.
+                self.unsupported(f"isinstance() of {_describe(kind)} and '{wanted.__name__}'", node)
+            # Objects in a region never subclass a built-in type (_object_problem).
+            return "False"
+        if isinstance(kind, OptT):
+            inner = self.isinstance_builtin(kind.base, codes[:-1], wanted, node)
+            return "False" if inner == "False" else f"({codes[-1]} and {inner})"
+        if kind == MIXED:
+            if wanted in (int, float) and not self.program.mixed_kind_used:
+                # Which of the two it is is looked at: it cannot be an untagged float.
+                self.program.mixed_kind_used = self.program.changed = True
+            return codes[1] if wanted is int else f"(not {codes[1]})" if wanted is float else "False"
+        if isinstance(kind, str):
+            actual = {INT: int, FLOAT: float, BOOL: bool}[kind]
+        else:
+            actual = (tuple if isinstance(kind, TupT) else str if isinstance(kind, StrT) else dict
+                      if isinstance(kind, DictT) else set if isinstance(kind, SetT) else list)
+        if not issubclass(actual, wanted):
+            return "False"
+        absent = self.none_test(kind, codes)
+        return "True" if absent == "False" else f"(not {absent})"
+
     def isinstance_test(self, node):
+        choices = node.args[1].elts if isinstance(node.args[1], ast.Tuple) else [node.args[1]]
+        builtin = [self.builtin_class(choice) for choice in choices]
+        if choices and all(found is not None for found in builtin):
+            kind, codes = self.expr(node.args[0])
+            if kind == BOTTOM:
+                raise _Pending
+            codes = [self.temp(code) for code in codes]
+            tests = [self.isinstance_builtin(kind, codes, wanted, node) for wanted in builtin]
+            if "True" in tests:
+                return BOOL, ["True"]
+            tests = [test for test in tests if test != "False"]
+            return BOOL, [self.temp(" or ".join(tests)) if tests else "False"]
         wanted = self.class_named(node.args[1])
         if wanted is None:
             self.unsupported("isinstance() with something other than one class", node)
@@ -5484,7 +6081,14 @@ class _Gen(_ContainerGen):
             if method is None:
                 self.unsupported(type(statement).__name__, statement)
             self.line = statement.lineno
-            method(statement)
+            depth = self.depth
+            try:
+                method(statement)
+            except _Pending:
+                # A call whose argument has no type yet (say, an item store through
+                # __setitem__): this pass's code is not kept.
+                self.program.changed = True
+                self.depth = depth
         if len(self.lines) == before:
             self.emit("pass")
 
@@ -5720,8 +6324,9 @@ class _Gen(_ContainerGen):
                 if kind not in (INT, BOOL, BOTTOM):
                     self.unsupported(f"range() of {_describe(kind)}", node)
                 bounds.append(self.temp(self.as_int(kind, codes) if kind != BOTTOM else "0"))
-            if len(bounds) == 3:
-                self.fail(f"{bounds[2]} == 0")
+            # Guard signed count arithmetic for direct loops too: a newly enabled
+            # range-valued region can contain an older direct loop.
+            _, bounds = self.range_value([(INT, [code]) for code in bounds], node, first_class=False)
             self.counter += 1
             step = f"t{self.counter}"
             self.emit(f"for {step} in range({', '.join(bounds)}):")
@@ -5732,9 +6337,23 @@ class _Gen(_ContainerGen):
             self.body(node.body)
             self.depth -= 1
             return
+        if self.paired_loop(node, iterable):
+            return
         if self.container_loop(node, iterable):
             return
         kind, codes = self.expr(iterable)
+        if isinstance(kind, RangeT):
+            if name is None:
+                self.unsupported("unpacking a number from range()", node)
+            held = self.copy_codes(kind, codes)
+            self.counter += 1
+            step = f"t{self.counter}"
+            self.emit(f"for {step} in range({', '.join(held)}):")
+            self.depth += 1
+            self.assign(name, INT, [step])
+            self.body(node.body)
+            self.depth -= 1
+            return
         if isinstance(kind, NdT):
             self.program.arrays_used = True
             return self.nd_loop(node, kind, codes)
@@ -5756,6 +6375,104 @@ class _Gen(_ContainerGen):
         self.bind(node.target, (elem, item), node)
         self.body(node.body)
         self.depth -= 1
+
+    def paired_loop(self, node, iterable):
+        """``for ... in enumerate(xs[, start])`` and ``for ... in zip(xs, ys, ...)`` over
+        lists and ranges. Neither builds its tuples: every source is read by position,
+        its length checked each time round as its own iterator would, and the loop
+        ends at the first source that has run out, in argument order."""
+        if not (isinstance(iterable, ast.Call) and isinstance(iterable.func, ast.Name)
+                and iterable.func.id in ("enumerate", "zip") and not iterable.keywords and iterable.args
+                and not any(isinstance(arg, ast.Starred) for arg in iterable.args)):
+            return False
+        which = iterable.func.id
+        if (which in self.info.locals or which in self.namespace or which in self.cells()
+                or self.builtins.get(which) is not getattr(builtins, which)):
+            return False
+        if which == "enumerate" and len(iterable.args) > 2:
+            return False
+        sources = iterable.args[:1] if which == "enumerate" else iterable.args
+
+        def direct(arg):
+            # ``range(...)`` written in place: never a value of its own.
+            return (isinstance(arg, ast.Call) and isinstance(arg.func, ast.Name) and arg.func.id == "range"
+                    and "range" not in self.info.locals and "range" not in self.namespace
+                    and "range" not in self.cells() and self.builtins.get("range") is range
+                    and not arg.keywords and 1 <= len(arg.args) <= 3
+                    and not any(isinstance(part, ast.Starred) for part in arg.args))
+
+        for arg in sources:
+            if direct(arg):
+                continue
+            kind = self.peek_or_none(arg)
+            if kind is None or not (kind == BOTTOM or isinstance(kind, (ListT, RangeT))):
+                return False
+        self.program.guard("builtin", self.namespace, which, self.builtins, getattr(builtins, which))
+        held = []
+        for arg in sources:
+            if direct(arg):
+                self.program.guard("builtin", self.namespace, "range", self.builtins, range)
+                bounds = []
+                for part in arg.args:
+                    part_kind, part_codes = self.expr(part)
+                    if part_kind in (NPI, NPIQ):
+                        part_kind, part_codes = self.present(part_kind, part_codes)
+                    if part_kind not in (INT, BOOL, BOTTOM):
+                        self.unsupported(f"range() of {_describe(part_kind)}", node)
+                    bounds.append((INT, [self.temp(self.as_int(part_kind, part_codes) if part_kind != BOTTOM
+                                                   else "0")]))
+                kind, codes = self.range_value(bounds, node, first_class=False)
+            else:
+                kind, codes = self.expr(arg)
+            if kind == BOTTOM:
+                kind = ListT()
+            if isinstance(kind, RangeT):
+                bounds = self.copy_codes(kind, codes)
+                # Counted, so that stepping past the end cannot overflow.
+                held.append((kind, bounds + [self.range_length(bounds)], self.temp("0")))
+            else:
+                held.append((kind, [self.temp(codes[0])], self.temp("0")))
+        count = None
+        if which == "enumerate":
+            start = "0"
+            if len(iterable.args) == 2:
+                start_kind, start_codes = self.expr(iterable.args[1])
+                if start_kind not in (INT, BOOL, BOTTOM):
+                    self.unsupported(f"enumerate() from {_describe(start_kind)}", node)
+                start = self.as_int(start_kind, start_codes) if start_kind != BOTTOM else "0"
+            count = self.temp(f"np.int64({start})")
+        self.emit("while True:")
+        self.depth += 1
+        for kind, codes, position in held:
+            if isinstance(kind, RangeT):
+                self.emit(f"if {position} >= {codes[3]}:")
+            else:
+                self.emit(f"if {position} >= I[{self.physical_index(codes[0], True)}]:")
+            self.emit("    break")
+        kinds, items = [], []
+        if count is not None:
+            # Python's counter has no upper limit.
+            self.fail(f"{count} == {INT_MAX}")
+            kinds.append(INT)
+            items.append(self.temp(count))
+            self.emit(f"{count} += 1")
+        for kind, codes, position in held:
+            if isinstance(kind, RangeT):
+                kinds.append(INT)
+                items.append(self.temp(f"{codes[0]} + {position} * {codes[2]}"))
+                self.emit(f"{position} += 1")
+                continue
+            elem = kind.elem
+            self.check_item(elem, node)
+            data = self.physical_index(f"{codes[0]} + 2", True)
+            read = [self.temp(code) for code in self.slot(elem, f"I[{data}] + {position}", nonnegative=True)]
+            self.emit(f"{position} += 1")
+            kinds.append(elem)
+            items += read
+        self.bind(node.target, (TupT(kinds), items), node)
+        self.body(node.body)
+        self.depth -= 1
+        return True
 
     # Generators
 
@@ -6029,6 +6746,23 @@ class _Gen(_ContainerGen):
                 if key[0] != BOTTOM:
                     self.dict_store(base[0], handle, key, value, node)
                 return
+            if (isinstance(base[0], ListT) and isinstance(target.slice, ast.Slice) and target.slice.lower is None
+                    and target.slice.upper is None and target.slice.step is None):
+                # ``a[:] = b`` with b a list (or an array of a's typecode).
+                if kind == BOTTOM:
+                    raise _Pending
+                if not isinstance(kind, ListT) or type(kind) is not type(base[0]) or (
+                        getattr(kind, "code", None) != getattr(base[0], "code", None)):
+                    self.unsupported(f"{_describe(base[0])}[:] = {_describe(kind)}", node)
+                cell = _find(base[0].cell)
+                if not isinstance(base[0], ArrT):
+                    self.program.unify(base[0].cell, kind.cell)
+                    cell = _find(base[0].cell)
+                    self.check_item(cell.elem, node)
+                cell.mutated = True
+                self.emit(f"list_assign(I, top, st, {base[1][0]}, {codes[0]})")
+                self.check()
+                return
             if not isinstance(base[0], ListT) or isinstance(target.slice, ast.Slice):
                 self.unsupported("this item assignment", node)
             where = self.index(base, self.expr(target.slice), node)
@@ -6057,12 +6791,20 @@ class _Gen(_ContainerGen):
         kind, codes = value
         cell = _find(list_kind.cell)
         if isinstance(list_kind, ArrT):
-            if kind not in (INT, BOOL):
-                self.unsupported(f"storing {_describe(kind)} in an array('B')", node)
-            item = self.temp(self.as_int(kind, codes))
-            # array('B') raises OverflowError outside 0..255.
-            self.fail(f"{item} < 0 or {item} > 255")
+            elem, low, high, _ = ARRAY_CODES[list_kind.code]
             cell.mutated = True
+            if elem == FLOAT:
+                # array('d') takes any real number and keeps it as a float.
+                if kind not in (INT, BOOL, FLOAT, MIXED):
+                    self.unsupported(f"storing {_describe(kind)} in an {_describe(list_kind)}", node)
+                self.store(FLOAT, where, [self.as_float(kind, codes)], nonnegative=nonnegative)
+                return
+            if kind not in (INT, BOOL):
+                self.unsupported(f"storing {_describe(kind)} in an {_describe(list_kind)}", node)
+            item = self.temp(self.as_int(kind, codes))
+            # An int array raises OverflowError outside its item's range.
+            if (low, high) != (INT_MIN, INT_MAX):
+                self.fail(f"{item} < {low} or {item} > {high}")
             self.store(INT, where, [item], nonnegative=nonnegative)
             return
         self.program.widen_cell(cell, kind)
@@ -6468,7 +7210,7 @@ class _Loader:
     def array(self, kind, value):
         import numpy as np
 
-        if type(value) is not array.array or value.typecode != "B":
+        if type(value) is not array.array or value.typecode != kind.code:
             raise _Mismatch
         root = _find(kind.cell)
         known = self.handles.get(id(value))
@@ -6485,7 +7227,8 @@ class _Loader:
         self.int_at += (handle, handle + 1, handle + 2)
         self.int_values += (count, count, data)
         if count:
-            self.blocks.append((data, np.frombuffer(value, dtype=np.uint8).astype(np.int64)))
+            raw = np.frombuffer(value, dtype=ARRAY_CODES[kind.code][3])
+            self.blocks.append((data, raw.view(np.int64) if kind.code == "d" else raw.astype(np.int64)))
         return handle
 
     def list(self, kind, value):
@@ -6521,6 +7264,18 @@ class _Loader:
 
     def argument(self, kind, value):
         """The machine values passed for one argument."""
+        if isinstance(kind, RangeT):
+            if type(value) is not range:
+                raise _Mismatch
+            bounds = [value.start, value.stop, value.step]
+            if (not all(INT_MIN <= x <= INT_MAX for x in bounds) or bounds[2] == INT_MIN
+                    or not -INT_MAX <= bounds[1] - bounds[0] <= INT_MAX):
+                raise _Mismatch
+            return bounds
+        if isinstance(kind, FnT):
+            if value is not kind.fn:
+                raise _Mismatch
+            return [0]
         if isinstance(kind, OptT):
             if value is None:
                 return [{"f": 0.0, "i": 0, "b": False}[letter] for letter in _machine_types(kind)[:-1]] + [False]
@@ -6569,6 +7324,8 @@ class _Unloader:
         self.made.update({handle: value for value, handle, _ in loader.dicts})
 
     def value(self, kind, where):
+        if isinstance(kind, (RangeT, FnT)):
+            raise _Mismatch
         if _is_np(kind):
             number = self.value(_NP_BASE[kind], where)
             return _np_scalar(kind, number, kind in (NPF, NPI, NPB) or self.I.item(where + 1))
@@ -6598,6 +7355,8 @@ class _Unloader:
         return self.reference(kind, raw)
 
     def reference(self, kind, handle):
+        if isinstance(kind, (RangeT, FnT)):
+            raise _Mismatch
         known = self.made.get(handle)
         if known is not None:
             return known
@@ -6616,7 +7375,7 @@ class _Unloader:
                     setattr(made, name, self.value(field, handle + offsets[name]))
             return made
         if isinstance(kind, ArrT):
-            made = self.made[handle] = array.array("B", self.items(kind, handle))
+            made = self.made[handle] = array.array(kind.code, self.items(kind, handle))
             return made
         made = self.made[handle] = []
         made.extend(self.items(kind, handle))
@@ -6701,6 +7460,8 @@ class _Unloader:
         return [self.value(elem, data + position) for position in range(count)]
 
     def result(self, kind, codes):
+        if isinstance(kind, (RangeT, FnT)):
+            raise _Mismatch
         if kind in (NONE, BOTTOM):
             return None
         if _is_np(kind):
@@ -6757,8 +7518,8 @@ class _Unloader:
                 continue
             new = self.items(kind, handle)
             if isinstance(kind, ArrT):
-                if value.tolist() != new:
-                    value[:] = array.array("B", new)
+                if len(value) != len(new) or array.array(kind.code, new).tobytes() != value.tobytes():
+                    value[:] = array.array(kind.code, new)
                 continue
             if len(new) != len(value) or any(a is not b and not _unchanged(a, b) for a, b in zip(value, new)):
                 value[:] = new
@@ -6813,7 +7574,7 @@ def _unchanged(old, new):
     return old == new and (kind is not float or math.copysign(1.0, old) == math.copysign(1.0, new))
 
 
-def _seed(program, value, seen):
+def _seed(program, value, seen, *, allow_range=False):
     """The type of an argument value, widening class attributes and lists as it goes."""
     kind = type(value)
     if value is None:
@@ -6829,6 +7590,10 @@ def _seed(program, value, seen):
     known = seen.get(id(value))
     if known is not None:
         return known
+    if kind is range:
+        if not allow_range:
+            raise Unsupported("a range in an aggregate or global")
+        return RangeT()
     if kind is list:
         made = seen[id(value)] = ListT()
         for item in value:
@@ -6854,9 +7619,9 @@ def _seed(program, value, seen):
         made = seen[id(value)] = RngT()
         return made
     if kind is array.array:
-        if value.typecode != "B":
+        if value.typecode not in ARRAY_CODES:
             raise Unsupported(f"an array of typecode '{value.typecode}'")
-        made = seen[id(value)] = ArrT()
+        made = seen[id(value)] = ArrT(code=value.typecode)
         return made
     if kind is str:
         return StrT()
@@ -6875,6 +7640,8 @@ def _seed(program, value, seen):
         if value and _key_tag(made.elem) is None:
             raise Unsupported(f"a set of {_describe(made.elem)}")
         return made
+    if kind is FunctionType or (kind is type and value.__module__ != "builtins"):
+        return FnT(value)
     if kind in (dict, set, str, bytes) or kind.__module__ in ("builtins", "array"):
 
         raise Unsupported(f"an argument of type {kind.__name__}")
@@ -6896,13 +7663,14 @@ def _signature(program, kinds):
     """Text that is equal for calls whose arguments have the same types throughout."""
     classes = sorted((cls.__module__, cls.__qualname__, [(name, _describe(kind)) for name, kind in fields.items()])
                      for cls, fields in program.fields.items())
-    signature = repr(([_describe(kind) for kind in kinds], classes))
+    signature = repr(([_describe(kind) + (f"@{id(kind.fn)}" if isinstance(kind, FnT) else "") for kind in kinds],
+                      classes))
     if program.numeric_policy is not None:
         signature += ":numeric:" + program.numeric_policy.identity
     return signature
 
 
-_TEXT_PREDICATE_NAMES=frozenset(('str','bytes','isidentifier','islower','isnumeric',
+_TEXT_PREDICATE_NAMES=frozenset(('isidentifier','islower','isnumeric',
     'isprintable','isspace','istitle','isupper','isascii','isalnum','isalpha','isdecimal','isdigit'))
 
 
@@ -6933,6 +7701,20 @@ def _known_text_source(fn):
     if any(type(key) is not str for key in namespace):return True
     return any(_direct_text(namespace.get(name)) for name in fn.__code__.co_names)
 
+def _primitive_result(kind, codes):
+    """The existing numeric result conversion without an object identity map."""
+    if kind in (NONE, BOTTOM):
+        return None
+    if kind == FLOAT:
+        return float(codes[0])
+    if kind == MIXED:
+        return int(codes[0]) if codes[1] else float(codes[0])
+    if kind == INT:
+        return int(codes[0])
+    if kind == BOOL:
+        return bool(codes[0])
+    raise _Mismatch
+
 
 class Region:
     """A compiled stand-in for ``original`` that falls back whenever it cannot be sure."""
@@ -6949,6 +7731,7 @@ class Region:
         self.prepared_hits = self.prepared_misses = 0
         self.prepared_reasons = []
         self.programs, self.latest = {}, None
+        self._variants = ()
         self.compiled_calls = self.fallback_calls = 0
         self.aot_calls = self.jit_calls = 0
         self.problem = None
@@ -6989,7 +7772,7 @@ class Region:
         try:
             candidate = self._make_program()
             seen = {}
-            kinds = [_seed(candidate, value, seen) for value in args]
+            kinds = [_seed(candidate, value, seen, allow_range=True) for value in args]
         except Unsupported as exc:
             self.problem = str(exc)
             return None
@@ -7039,6 +7822,35 @@ class Region:
             candidate = None
         self.programs[key] = candidate
         return candidate
+
+    def _can_reuse_variants(self):
+        # Resolver overrides retain their dynamic behavior on a latest miss.
+        return (type(self) is Region and type(self.programs) is dict
+                and 'program_for' not in self.__dict__
+                and Region.program_for is _BASE_REGION_PROGRAM_FOR)
+
+    def _remember_variants(self):
+        # No extra ownership of programs, input classes or signature keys.
+        self._variants = (tuple(weakref.ref(program) for program in
+                          itertools.islice(self.programs.values(), MAX_SIGNATURES)
+                          if isinstance(program, _Program))
+                          if self._can_reuse_variants() else ())
+
+    def _retained_variant(self, args):
+        if not self._can_reuse_variants():
+            return None, None
+        for reference in self._variants:
+            program = reference()
+            if (program is None or program is self.latest or program.broken
+                    or not any(program is value for value in self.programs.values())
+                    or not program.guards_hold()):
+                continue
+            try:
+                loaded = self.load(program, args)
+            except (_Mismatch, RecursionError):
+                continue
+            return program, loaded
+        return None, None
 
     def _make_program(self):
         """A fresh strict program; explicit experimental wrappers override this."""
@@ -7100,10 +7912,59 @@ class Region:
                     loader.blocks.append((handle + 2, points))
         return slots
 
+    def _scalar_attempt(self, program, args):
+        """Warm primitive-only entry; None requests ordinary specialization."""
+        passed = []
+        for name, value in zip(program.entry.params, args):
+            kind = program.entry.vars[name]
+            if kind == FLOAT and type(value) is float:
+                passed.append(value)
+            elif kind == INT and type(value) is int and INT_MIN <= value <= INT_MAX:
+                passed.append(value)
+            elif kind == BOOL and type(value) is bool:
+                passed.append(value)
+            elif kind == NONE and value is None:
+                passed.append(-1)
+            elif kind == MIXED and type(value) is float:
+                passed.extend((value, False))
+            elif kind == MIXED and type(value) is int and -EXACT <= value <= EXACT:
+                passed.extend((float(value), True))
+            else:
+                return None
+        if len(args) != len(program.entry.params):
+            return None
+        if not program.guards_hold():
+            return False, None
+        # Reuse the signature's four buffers; checked primitive-only bodies do
+        # not touch F/I or allocation/depth controls. Only failure state is reset.
+        F, I, top, st = self._arrays if self._arrays is not None else self.arrays()
+        top[3], st[0] = -1, 0
+        try:
+            result = program.run(F, I, top, st, *passed)
+        except Exception as exc:
+            program.broken, self.problem = True, f"{type(exc).__name__}: {str(exc)[:600]}"
+            return False, None
+        if st[0]:
+            if top[3] >= 0:
+                info = program.order[int(top[3]) // 1000000]
+                self.gave_up = info.fn.__qualname__, info.fn.__code__.co_firstlineno + int(top[3]) % 1000000 - 1
+            else:
+                self.gave_up = None
+            return False, None
+        kind = program.entry.ret
+        codes = [] if kind in (NONE, BOTTOM) else (list(result) if _width(kind) > 1 else [result])
+        try:
+            value = _primitive_result(kind, codes)
+        except (_Mismatch, MemoryError):
+            return False, None
+        if program.ahead_of_time:
+            self.aot_calls += 1
+        else:
+            self.jit_calls += 1
+        return True, value
+
     def attempt(self, args, kwargs=None, *, _bound_entry=False):
         """(True, result) from compiled code, or (False, None)."""
-
-        import numpy as np
 
         code = self.original.__code__
         if not _bound_entry:
@@ -7136,19 +7997,29 @@ class Region:
         program, loaded = self.latest, None
         if program is not None and program.broken:
             program = None
+        if program is not None and getattr(program, 'scalar_entry', False):
+            answer = self._scalar_attempt(program, args)
+            if answer is not None:
+                return answer
+        import numpy as np
+
         if program is not None:
             try:
                 loaded = self.load(program, args)
             except _Mismatch:
                 program = None
         if program is None:
-            program = self.program_for(args)
-            if program is None or program.broken:
-                return False, None
-            try:
-                loaded = self.load(program, args)
-            except _Mismatch:
-                return False, None
+            program, loaded = self._retained_variant(args)
+            if program is None:
+                program = self.program_for(args)
+                if program is None or program.broken:
+                    return False, None
+                # Build the weak index before staging this call's input values.
+                self._remember_variants()
+                try:
+                    loaded = self.load(program, args)
+                except _Mismatch:
+                    return False, None
             self.latest = program
         if not program.guards_hold():
             return False, None
@@ -7173,10 +8044,11 @@ class Region:
             for start, values in loader.blocks:
                 I[start:start + len(values)] = values
             top[0], top[1], top[3] = loader.top, 0, -1
-            frame, depth = sys._getframe(), 0
-            while frame is not None:
-                frame, depth = frame.f_back, depth + 1
-            top[2] = max(0, min(MAX_DEPTH, sys.getrecursionlimit() - depth - 50))
+            if getattr(program, 'needs_recursion_budget', True):
+                frame, depth = sys._getframe(), 0
+                while frame is not None:
+                    frame, depth = frame.f_back, depth + 1
+                top[2] = max(0, min(MAX_DEPTH, sys.getrecursionlimit() - depth - 50))
             st[0] = 0
             try:
                 result = program.run(F, I, top, st, *passed)
@@ -7209,19 +8081,22 @@ class Region:
                     self.gave_up = None
                 return False, None
             break
-        unloader = _Unloader(program, loader, F, I)
         kind = program.entry.ret
+        simple = (getattr(program, 'boundary_no_writeback', False)
+                  and kind in (NONE, BOTTOM, INT, FLOAT, BOOL, MIXED))
+        unloader = None if simple else _Unloader(program, loader, F, I)
         codes = [] if kind in (NONE, BOTTOM) else (list(result) if _width(kind) > 1 else [result])
         try:
-            value = unloader.result(kind, codes)
+            value = _primitive_result(kind, codes) if simple else unloader.result(kind, codes)
         except (_Mismatch, MemoryError):
             # Conversion precedes heap write-back. Zero-copy stores must also be
             # undone before Python retries the call.
             for array_value, state in array_states:
                 array_value[...] = state
             return False, None
-        unloader.write_back(loader)
-        if getattr(loader, "rngs", None):
+        if unloader is not None:
+            unloader.write_back(loader)
+        if getattr(program, 'rng_used', True) and getattr(loader, "rngs", None):
             from ._rng import store
 
             for rng, handle in loader.rngs:
@@ -7348,6 +8223,10 @@ def _bind_entry(fn, args, kwargs):
     if star:
         out.append(args[count:])
     return tuple(out)
+
+
+# Stable identity survives class-level resolver monkeypatches.
+_BASE_REGION_PROGRAM_FOR = Region.program_for
 
 
 async def _replay(values):
@@ -7521,3 +8400,4 @@ def build_regions(entries, folder, *, plan_factory=None):
                                sha256=hashlib.sha256(path.read_bytes()).hexdigest())
     section.update(module=module, folder=str(folder), prepared=prepared)
     return section
+
