@@ -9,8 +9,9 @@ from recompyler.ir.entry import create_callable
 from recompyler.ir.symbols import CPythonSymbols
 
 
-def frame_entry(function,*,compile_as=None):
-    lowered=lower(build(compile_as or function),frame_entry=True)
+def frame_entry(function,*,compile_as=None,entry_offset=None):
+    options={} if entry_offset is None else {"entry_offset":entry_offset}
+    lowered=lower(build(compile_as or function),frame_entry=True,**options)
     layout=frames.layout();symbols=CPythonSymbols()
     for name,address in frames.addresses().items():symbols.register_external('existing_test_'+name,address,frames)
     p=ir.IntType(8).as_pointer();n=ir.IntType(64);i=ir.IntType(32)
@@ -162,3 +163,76 @@ def test_retained_existing_source_frame_keeps_final_local_state():
     assert len(escaped)==1 and escaped[0].f_code is heap._find.__code__
     assert escaped[0].f_locals['cell'] is owner
     assert frames.active_depth()==0
+
+
+def resumed_traversal(cell,marker):
+    marker+=1
+    while cell.parent is not None:
+        cell=cell.parent
+    return cell
+
+
+def loop_header(function):
+    return next(op.argval for op in dis.get_instructions(function) if op.opname.startswith('JUMP_BACKWARD'))
+
+
+def test_existing_frame_can_enter_an_empty_stack_loop_block_without_replaying_prefix():
+    events=[]
+    class Marker:
+        def __iadd__(self,value):events.append('prefix');return self
+    class Root:
+        @property
+        def parent(self):
+            current=sys._getframe(1)
+            events.append(('root',current.f_code is resumed_traversal.__code__))
+            return None
+    root=Root();marker=Marker()
+    marker+=1  # The real interpreter has already executed this prefix.
+    entry,lowered,status=frame_entry(resumed_traversal,entry_offset=loop_header(resumed_traversal))
+    assert entry(root,marker) is root
+    assert events==['prefix',('root',True)]
+    assert lowered.entry_offset==loop_header(resumed_traversal)
+    assert frames.active_depth()==0
+
+
+def test_existing_frame_loop_resume_preserves_original_error_pc_and_local_state():
+    class Marker:
+        def __iadd__(self,value):pytest.fail('entry replayed an already-executed prefix')
+    class Node:
+        @property
+        def parent(self):raise LookupError('loop-resume')
+    entry,lowered,status=frame_entry(resumed_traversal,entry_offset=loop_header(resumed_traversal))
+    owner=Node();marker=Marker()
+    with pytest.raises(LookupError,match='loop-resume') as caught:entry(owner,marker)
+    trace=caught.value.__traceback__
+    while trace and trace.tb_frame.f_code is not resumed_traversal.__code__:trace=trace.tb_next
+    assert trace is not None
+    assert trace.tb_lasti==next(op.offset for op in dis.get_instructions(resumed_traversal) if op.opname=='LOAD_ATTR')
+    assert trace.tb_frame.f_locals['cell'] is owner
+    assert trace.tb_frame.f_locals['marker'] is marker
+    assert frames.active_depth()==0
+
+
+def test_nonentry_offset_requires_existing_frame_abi():
+    from recompyler.ir.builder import UnsupportedBytecode
+    with pytest.raises(UnsupportedBytecode,match='existing.frame|frame.entry|frame ABI'):
+        lower(build(resumed_traversal),entry_offset=loop_header(resumed_traversal))
+
+
+@pytest.mark.parametrize('offset',[-1,1,100000])
+def test_existing_frame_resume_rejects_offsets_outside_cfg_blocks(offset):
+    from recompyler.ir.builder import UnsupportedBytecode
+    with pytest.raises(UnsupportedBytecode,match='block|offset'):
+        lower(build(resumed_traversal),frame_entry=True,entry_offset=offset)
+
+
+def stack_value_join(left,right):
+    return left or right
+
+
+def test_existing_frame_resume_rejects_nonempty_cfg_stack():
+    from recompyler.ir.builder import UnsupportedBytecode
+    graph=build(stack_value_join)
+    offset=next(offset for offset,block in graph.blocks.items() if block.parameters)
+    with pytest.raises(UnsupportedBytecode,match='empty.stack|stack.depth'):
+        lower(graph,frame_entry=True,entry_offset=offset)

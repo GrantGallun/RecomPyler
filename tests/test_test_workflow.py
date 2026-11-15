@@ -33,7 +33,7 @@ def test_slow_names_do_not_treat_comments_or_builtin_compile_as_subprocesses():
     assert subject.slow_test_names(source)=={'test_ahead_of_time'}
 def test_cache_environment_is_per_clone_and_keeps_explicit_test_overrides(tmp_path):
     subject=tool()
-    env=subject.cache_environment(tmp_path,{'RECOMPYLER_CACHE':'isolated'})
+    env=subject.cache_environment(tmp_path,{'RECOMPYLER_CACHE':'isolated'},force=False)
     assert env['RECOMPYLER_CACHE']=='isolated'
     assert Path(env['NUMBA_CACHE_DIR'])==tmp_path/'.cache/numba'
     forced=subject.cache_environment(tmp_path,env,force=True)
@@ -55,3 +55,16 @@ def test_cli_runs_real_pytest_and_forwards_failure_output(tmp_path):
                          capture_output=True,text=True,env=dict(os.environ))
     assert child.returncode==1
     assert '1 failed' in child.stdout,(child.stdout,child.stderr)
+
+
+def test_affected_runner_temp_directory_is_unique_to_its_process(tmp_path,monkeypatch):
+    import os
+    subject=tool();root=fixture_repo(tmp_path)
+    (root/'tests/test_one.py').write_text('def test_one():pass\n')
+    commands=[]
+    monkeypatch.setattr(subject.subprocess,'call',lambda command,**kwargs:commands.append(command) or 0)
+    assert subject.main(['--root',str(root),'--run','tests/test_one.py'])==0
+    argument=next(value for value in commands[0] if value.startswith('--basetemp='))
+    directory=Path(argument.split('=',1)[1])
+    assert directory.name=='affected-'+str(os.getpid())
+    assert directory.parent.is_dir()

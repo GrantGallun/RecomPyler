@@ -147,3 +147,11 @@ executor keepalives and invalidation remain the entry owner's obligations.
 The existing borrowed-loop lane is rejected with frame_entry=True: mutable
 owned locals require an independent lifetime proof before borrowed traversal.
 This optional ABI has no automatic installation or general semantic admission.
+
+An optional `entry_offset=<original CFG block offset>` starts an existing-frame
+body at that block using the frame's current locals. It requires a verified
+empty-stack block; unknown/interior offsets, nonempty-stack blocks and use with
+the vectorcall ABI decline before code generation. `LoweredFunction.entry_offset`
+records the selected block. The caller must already have executed the prefix and
+supply the exact frame state for that point; prefix effects are never replayed.
+This is an entry contract, not automatic executor attachment or deoptimization.

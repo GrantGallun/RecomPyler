@@ -7,12 +7,47 @@ The engine/entry must pin keepalive. No Numba/NRT or Python entry bridge.
 """
 import ctypes
 import dis
-from dataclasses import replace
+import sys
+from dataclasses import dataclass, replace
 from llvmlite import ir
 
 PTR=ir.IntType(8).as_pointer()
 STATUS=ir.IntType(32)
 GUARD_MISS=object()
+
+@dataclass(frozen=True)
+class _AttributePlan:
+    name: str
+    version: int
+    offset: int
+
+
+def attribute_plan(code,offset):
+    """Snapshot CPython 3.14.4's INSTANCE_VALUE version and byte offset.
+
+    This feedback selects guards, never a type proof. Other specializations
+    and cold instructions retain the ordinary same-site primitive.
+    Source: CPython v3.14.4 Python/bytecodes.c _LOAD_ATTR_INSTANCE_VALUE.
+    """
+    if sys.implementation.name!='cpython' or sys.version_info[:3]!=(3,14,4):
+        return None
+    for instruction in dis.get_instructions(code,adaptive=True):
+        if instruction.offset!=offset:
+            continue
+        if instruction.opname!='LOAD_ATTR_INSTANCE_VALUE':
+            return None
+        cache=instruction.cache_info
+        if not cache or len(cache)<3 or cache[0][1]!=1 or cache[1][1]!=2:
+            return None
+        raw=b''.join(item[2] for item in cache)
+        if len(raw)<8 or type(instruction.argval) is not str:
+            return None
+        version=int.from_bytes(raw[2:6],'little')
+        byte_offset=int.from_bytes(raw[6:8],'little')
+        if not version or byte_offset<16 or byte_offset%8:
+            return None
+        return _AttributePlan(instruction.argval,version,byte_offset)
+    return None
 
 class StructureCalls:
     def __init__(self,symbols,provider):
@@ -20,6 +55,7 @@ class StructureCalls:
         self.provider=provider
         self.library=ctypes.PyDLL(provider.__file__)
         self.caches=[]
+        self.attribute_plans=[]
         self.layout=provider.inline_layout()
         for name in ('load_attr_uncounted','store_attr_uncounted','getitem','setitem','contains','try_load_attr','identity_dict_guard'):
             symbol='rc_structure_'+name
@@ -28,7 +64,7 @@ class StructureCalls:
 
     @property
     def keepalive(self):
-        return self.provider,self.library,tuple(self.caches)
+        return self.provider,self.library,tuple(self.caches),tuple(self.attribute_plans)
 
     def call(self,builder,name,result,arguments):
         function=self.symbols.declare(builder.module,'rc_structure_'+name,result,
@@ -59,6 +95,54 @@ class StructureCalls:
         object with finalizers/weakref callbacks, or permit frame elision.
         """
         return self._attribute(builder,owner,name,borrowed=True)
+
+    def load_attr_cached(self,builder,owner,name,plan):
+        return self._cached_attribute(builder,owner,name,plan,borrowed=False)
+
+    def try_load_attr_cached(self,builder,owner,name,plan):
+        """Same nullable BORROWED contract and lifetime obligations as try_load_attr."""
+        return self._cached_attribute(builder,owner,name,plan,borrowed=True)
+
+    def _cached_attribute(self,builder,owner,name,plan,borrowed):
+        if type(plan) is not _AttributePlan:
+            raise TypeError('attribute plan must come from adaptive code feedback')
+        self.attribute_plans.append(plan)
+        layout=self.layout;size=ir.IntType(64);byte=ir.IntType(8)
+        owner_type=self.field(builder,owner,layout['object_type'],PTR)
+        current=self.field(builder,owner_type,layout['type_version'],STATUS)
+        expected=ir.Constant(size,id(plan.name)).inttoptr(PTR)
+        eligible=builder.and_(builder.icmp_unsigned('==',current,ir.Constant(STATUS,plan.version)),
+                              builder.icmp_unsigned('==',name,expected))
+        function=builder.function
+        storage=function.append_basic_block('structure_cached_storage')
+        item=function.append_basic_block('structure_cached_item')
+        hit=function.append_basic_block('structure_cached_hit')
+        miss=function.append_basic_block('structure_cached_miss')
+        done=function.append_basic_block('structure_cached_done')
+        builder.cbranch(eligible,storage,miss)
+        builder.position_at_end(storage)
+        basicsize=self.field(builder,owner_type,layout['type_basicsize'],size)
+        valid=self.field(builder,builder.gep(owner,[basicsize]),layout['values_valid'],byte)
+        present=builder.icmp_unsigned('!=',valid,ir.Constant(byte,0))
+        if borrowed:
+            dictionary=self.field(builder,owner,layout['managed_dict'],PTR)
+            present=builder.and_(present,builder.icmp_unsigned('==',dictionary,ir.Constant(PTR,None)))
+        builder.cbranch(present,item,miss)
+        builder.position_at_end(item)
+        value=self.field(builder,owner,plan.offset,PTR)
+        builder.cbranch(builder.icmp_unsigned('!=',value,ir.Constant(PTR,None)),hit,miss)
+        builder.position_at_end(hit)
+        if not borrowed:self.capi(builder,'Py_IncRef',ir.VoidType(),[value])
+        builder.branch(done);hit_end=builder.block
+        builder.position_at_end(miss)
+        # The immutable guard already missed; keep the mutable cache's retry
+        # out of line instead of duplicating its entire LLVM guard graph.
+        fallback=self.call(builder,'try_load_attr' if borrowed else 'load_attr_uncounted',PTR,
+                           [owner,name,self.cache(builder)])
+        builder.branch(done);miss_end=builder.block
+        builder.position_at_end(done)
+        result=builder.phi(PTR);result.add_incoming(value,hit_end);result.add_incoming(fallback,miss_end)
+        return result
 
     def _attribute(self,builder,owner,name,borrowed):
         # Same guarded inline-values representation as LOAD_ATTR_INSTANCE_VALUE.
@@ -256,9 +340,11 @@ def select_structure_calls(graph,available):
     return replace(graph,blocks=blocks) if changed else graph
 
 
-def specialize_structure_calls(graph,profile_types=None):
+def specialize_structure_calls(graph,profile_types=None,*,immediate_offsets=False):
     """Use adaptive instruction feedback; observations select guards, not proofs.
 
+    Immutable offsets are opt-in preparation for the shared borrowed loop lane;
+    their current whole-helper measurements do not establish a speed win.
     Guards and generic fallback are inside each primitive, preserving the
     original opcode's PC, exception edges and operand retirement contract.
     """
@@ -285,7 +371,10 @@ def specialize_structure_calls(graph,profile_types=None):
             helper=op.attributes.get('lowering','').removeprefix('structure.')
             observed=bool(profiles.get(op.offset))
             if 'lowering' not in old.attributes and helper and (families.get(spelling)==helper or observed):
-                op=replace(op,attributes={**op.attributes,'specialization':spelling if families.get(spelling)==helper else 'profile','fallback':'generic'})
+                attributes={**op.attributes,'specialization':spelling if families.get(spelling)==helper else 'profile','fallback':'generic'}
+                plan=attribute_plan(graph.code,op.offset) if immediate_offsets and helper=='load_attr' else None
+                if plan is not None:attributes['attribute_plan']=plan
+                op=replace(op,attributes=attributes)
                 changed=True
             else:op=old
             operations.append(op)

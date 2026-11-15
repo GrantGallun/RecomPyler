@@ -36,15 +36,23 @@ class LoweredFunction:
     body_address: int
     providers: tuple
     abi: str = "vectorcall"
+    entry_offset: int = 0
 
     @property
     def keepalive(self):
         return (self,)
 
 
-def lower(graph,*,structure_calls=None,readonly_loops=False,frame_entry=False):
+def lower(graph,*,structure_calls=None,readonly_loops=False,frame_entry=False,entry_offset=None):
     """Generate code; callers separately establish semantic entry admission."""
     verify(graph)
+    start=graph.entry if entry_offset is None else entry_offset
+    if entry_offset is not None and not frame_entry:
+        raise UnsupportedBytecode('explicit block entry requires the existing-frame ABI')
+    if type(start) is not int or start not in graph.blocks:
+        raise UnsupportedBytecode('entry offset must identify an original CFG block')
+    if graph.blocks[start].parameters:
+        raise UnsupportedBytecode('existing-frame block entry requires an empty stack')
     if frame_entry and readonly_loops:
         raise UnsupportedBytecode('borrowed readonly traversal needs an independent owned-frame lifetime proof')
     code=graph.code
@@ -143,7 +151,7 @@ def lower(graph,*,structure_calls=None,readonly_loops=False,frame_entry=False):
             else:helper('leave_raw',i32,[frame,ir.Constant(i32,0),integer(pc)])
             builder.ret(null_pointer)
     def close(value):helper('word_close',void,[value])
-    builder.branch(llvm_blocks[graph.entry])
+    builder.branch(llvm_blocks[start])
     for offset,block in graph.blocks.items():
         builder.position_at_end(llvm_blocks[offset])
         for param in block.parameters:values[param.id]=builder.phi(word,name='stack_'+str(param.id))
@@ -179,7 +187,11 @@ def lower(graph,*,structure_calls=None,readonly_loops=False,frame_entry=False):
                 sync(prefix);close(prior)
             elif name=='load_attr':
                 if op.attributes.get('lowering')=='structure.load_attr':
-                    result=structure_calls.load_attr(builder,raw(operands[0]),pointer(code.co_names[arg>>1]))
+                    plan=op.attributes.get('attribute_plan')
+                    if plan is not None and hasattr(structure_calls,'load_attr_cached'):
+                        result=structure_calls.load_attr_cached(builder,raw(operands[0]),pointer(code.co_names[arg>>1]),plan)
+                    else:
+                        result=structure_calls.load_attr(builder,raw(operands[0]),pointer(code.co_names[arg>>1]))
                 else:
                     result=call('PyObject_GetAttr',p,[raw(operands[0]),pointer(code.co_names[arg>>1])])
                 sync(prefix);close(operands[0])
@@ -245,10 +257,10 @@ def lower(graph,*,structure_calls=None,readonly_loops=False,frame_entry=False):
     for edge,source in incoming:
         for argument,param in zip(edge.arguments,graph.blocks[edge.target].parameters):
             values[param.id].add_incoming(values[argument.id],source)
-    return _finish(graph,module,structure_calls,symbols,frame_entry=frame_entry)
+    return _finish(graph,module,structure_calls,symbols,frame_entry=frame_entry,entry_offset=start)
 
 
-def _finish(graph,module,structure_calls,symbols,*,frame_entry=False):
+def _finish(graph,module,structure_calls,symbols,*,frame_entry=False,entry_offset=None):
     target=binding.Target.from_default_triple().create_target_machine(opt=2)
     module.data_layout=str(target.target_data)
     parsed=binding.parse_assembly(str(module));parsed.verify()
@@ -257,7 +269,7 @@ def _finish(graph,module,structure_calls,symbols,*,frame_entry=False):
     providers=(provider,symbols)
     if structure_calls is not None:
         providers+=(structure_calls,structure_calls.keepalive)
-    return LoweredFunction(graph,module,parsed,engine,engine.get_function_address('body'),providers,'frame' if frame_entry else 'vectorcall')
+    return LoweredFunction(graph,module,parsed,engine,engine.get_function_address('body'),providers,'frame' if frame_entry else 'vectorcall',graph.entry if entry_offset is None else entry_offset)
 
 
 def _emit_readonly(builder,original,args,code,plan,calls,symbols):

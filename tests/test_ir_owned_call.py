@@ -11,7 +11,7 @@ def source(value,callback):
     return callback()
 
 
-def owned_entry():
+def owned_entry(*,actual_hook=False):
     addresses=frames.addresses()
     assert 'claim_call_args' in addresses
     binding.initialize_native_target();binding.initialize_native_asmprinter()
@@ -29,7 +29,8 @@ def owned_entry():
     count=b.and_(nargs,number((1<<63)-1));null=ir.Constant(p,None)
     frame=call('owned_test_enter',p,[original,pointer(source.__code__),args,count,number(pc('RESUME'))])
     with b.if_then(b.icmp_unsigned('==',frame,null)):b.ret(null)
-    actual=b.load(number(ctypes.addressof(target)).inttoptr(p.as_pointer()))
+    actual=(call('owned_test_current_callable',p,[]) if actual_hook else
+            b.load(number(ctypes.addressof(target)).inttoptr(p.as_pointer())))
     result=call('owned_test_claim_call_args',i,[frame,actual,args,count])
     b.store(result,number(ctypes.addressof(claimed)).inttoptr(i.as_pointer()))
     with b.if_then(b.icmp_signed('<',result,ir.Constant(i,0))):
@@ -48,7 +49,8 @@ def owned_entry():
     machine=binding.Target.from_default_triple().create_target_machine()
     parsed=binding.parse_assembly(str(module));parsed.verify()
     engine=binding.create_mcjit_compiler(binding.parse_assembly(''),machine);engine.add_module(parsed);engine.finalize_object()
-    entry=create_callable(source,engine.get_function_address('body'),(engine,symbols,target,claimed),runner_address=addresses['run_vectorcall'])
+    hook={'owned_runner_address':addresses['run_owned_vectorcall']} if actual_hook else {'runner_address':addresses['run_vectorcall']}
+    entry=create_callable(source,engine.get_function_address('body'),(engine,symbols,target,claimed),**hook)
     target.value=id(entry)
     return entry,claimed
 
