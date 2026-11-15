@@ -387,6 +387,9 @@ class CallRegion:
         self.problem = None
         self.run = None
         self.code = fn.__code__
+        from ._call_entry import EntryPlan
+        self.entry = EntryPlan(fn)
+        self._free_scratch = []
         try:
             self.run, self.pool, self.source = self.make_compiler(fn).compile()
         except (UnsupportedCall, ValueError, OSError) as exc:
@@ -401,28 +404,35 @@ class CallRegion:
     def record_counters(self, counts):
         self.managed_calls += int(counts[0])
 
-    def __call__(self, *args, **kwargs):
-        if not handled_exception_clear() or self.run is None or self.original.__code__ is not self.code:
+    def __call__(self, /, *args, **kwargs):
+        if (not handled_exception_clear() or self.run is None
+                or self.original.__code__ is not self.code or not self.entry.supported):
             self.fallback_calls += 1
             return self.original(*args, **kwargs)
-        from .heap import _bind_entry, _signature_names
-        passed = _bind_entry(self.original, args, kwargs)
-        if passed is None or not self.admit_entry(passed):
-            self.fallback_calls += 1
-            return self.original(*args, **kwargs)
-        import numpy as np
-        counts = np.zeros(self.counter_slots, dtype=np.int64)
-        frame = dict(zip(_signature_names(self.original), passed))
-        errors = [None]
-        self.compiled_calls += 1
         try:
-            value, ok = self.run(self.pool, frame, self.original.__globals__, self.original.__builtins__, errors, counts)
+            scratch = self._free_scratch.pop()
+        except IndexError:
+            from ._call_entry import CallScratch
+            scratch = CallScratch(self.entry, self.counter_slots)
+        try:
+            passed = self.entry.bind(self.original, args, kwargs, scratch)
+            if passed is None or not self.admit_entry(passed):
+                self.fallback_calls += 1
+                return self.original(*args, **kwargs)
+            frame = dict(zip(self.entry.names, passed))
+            errors = [None]
+            self.compiled_calls += 1
+            try:
+                scratch.results.extend(self.run(self.pool, frame, self.original.__globals__,
+                                                self.original.__builtins__, errors, scratch.counts))
+            finally:
+                self.record_counters(scratch.counts)
+            if not scratch.results.pop():
+                raise scratch.results.pop().pop()
+            # Pop before releasing the slot: a returned exception may retain this
+            # frame through a callback traceback. No result owner may remain here.
+            return scratch.results.pop()
         finally:
-            self.record_counters(counts)
-        if not ok:
-            raise value.pop()
-        # A returned exception can retain callback frames and their f_back chain.
-        # Leave no result reference in this frame before handing it to the caller.
-        returned = [value]
-        value = None
-        return returned.pop()
+            scratch.results.clear()
+            scratch.counts.fill(0)
+            self._free_scratch.append(scratch)
