@@ -69,4 +69,3 @@ def test_real_canon_dictionary_guard_is_general_and_rechecked_after_mutation():
     assert guard(program.alias)==0
     del program.alias['mixed key']
     assert guard(program.alias)==1
-

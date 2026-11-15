@@ -81,3 +81,45 @@ compilation. Builder graphs never count. No census target body executes, and
 all native counts remain admission-only until independent execution/fuzz and
 self-host gates pass. Resume requires the exact source population and unchanged
 tracked/untracked compiler source.
+
+## Common LLVM lowering and guarded traversal loops
+
+`lower(graph, structure_calls=None, readonly_loops=False)` produces a
+`LoweredFunction`; its `keepalive` pins the graph, original constants, engine,
+symbols and primitive caches. It is low-level code generation, not semantic
+admission. `ir.compile_function` remains absent.
+
+The optional readonly pass recognizes SSA control/data flow for attribute and
+mapping traversals without checking function/module names. Guarded attribute
+reads must be callback-free; mapping fusion additionally checks the entire
+resident key domain and each current key. A miss resumes the original with the
+current local before any application effect. Chunks are bounded before returning
+to CPython. The fast body borrows the vectorcall inputs for its entire invocation:
+this lane must not be combined with owned-CALL local retirement without an
+independent external-anchor proof. It is disabled by default.
+
+## Canonical owned-CALL experiment
+
+The same source provider exposes the following optional raw addresses:
+
+    run_owned_vectorcall(body, original, args, nargsf, kwnames, actual_callable)
+    PyObject *current_callable(void);  /* borrowed; NULL outside owned runner */
+    int claim_call_args(frame, actual_callable, args, nargs);
+
+The six-argument runner uses the existing Boundary and cleanup path. It makes no
+automatic ownership claim. The five-argument runner has NULL callable context.
+
+`claim_call_args` requires the active registered canonical frame to own every
+argument already. It validates the original interpreter caller's opcode, exact
+callee/null-self prefix, argument count and all actual argument words before
+replacing consumed words with immortal None and releasing their prior owned
+references. A record is single use. Ordinary unbound CALL and specialized
+Python-call guard-miss sites are supported; bound-self scalars, expanded/keyword
+calls, C API callers and synthetic native source callers are declined. Returns
+1 for claimed, 0 for unsupported, -1 with an exception for invalid activation.
+The body must not reuse retired raw argument pointers after the claim.
+
+Direct temporary-argument lifetime, source-frame/error and rejected-context tests
+cover this narrow experiment. Caller-stack GC/publication and the remaining
+entry contexts are still admission obligations; neither calling an original via
+C vectorcall nor this primitive establishes general Python-CALL equivalence.
