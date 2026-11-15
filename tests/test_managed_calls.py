@@ -397,3 +397,55 @@ def test_shared_frontend_can_opt_into_local_closure_cells():
         compiler = None
     assert compiler is not None, 'shared initialization must allow the visitor policy hook'
     assert 'captured' in compiler.locals
+
+def test_preimport_builtin_replacement_is_called_normally(tmp_path):
+    import os
+    from pathlib import Path
+    import subprocess
+    import sys
+    code = '''import builtins,importlib,numba
+from recompyler import heap
+marker=[]
+events=[]
+def replacement():
+    events.append('called')
+    return marker
+saved=builtins.globals
+builtins.globals=replacement
+try:importlib.import_module('recompyler._call_bridge')
+finally:builtins.globals=saved
+globals=replacement
+def subject():return globals()
+region=heap.lift_calls(subject)
+assert region() is marker
+assert events==['called']
+assert region.compiled_calls==1 and region.fallback_calls==0
+'''
+    path=tmp_path/'preimport_context.py'
+    path.write_text(code)
+    child=subprocess.run([sys.executable,str(path)],capture_output=True,text=True,timeout=30,
+        env=dict(os.environ,PYTHONPATH=str(Path(__file__).resolve().parents[1]/'src')))
+    assert child.returncode==0,(child.stdout,child.stderr)
+
+
+def test_error_holder_does_not_add_an_exception_reference_cycle():
+    import gc
+    import weakref
+    class Value:
+        pass
+    lifted=_compile(object_local_then_failure)
+    def invoke(call):
+        value=Value()
+        reference=weakref.ref(value)
+        try:call(value)
+        except AttributeError:pass
+        del value
+        return reference
+    enabled=gc.isenabled()
+    gc.disable()
+    try:
+        assert invoke(object_local_then_failure)() is None
+        assert invoke(lifted)() is None
+    finally:
+        if enabled:gc.enable()
+    assert lifted.compiled_calls==1 and lifted.fallback_calls==0
