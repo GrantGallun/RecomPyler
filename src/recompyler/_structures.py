@@ -76,6 +76,27 @@ class _StructureCompiler(_Compiler):
         return truth
 
     def condition(self, node):
+        if isinstance(node, ast.IfExp):
+            truth = self.condition(node.test)
+            result = self.fresh()
+            self.line('if ' + truth + ':')
+            self.indent += 1
+            self.line(result + ' = ' + self.condition(node.body))
+            self.indent -= 1
+            self.line('else:')
+            self.indent += 1
+            self.line(result + ' = ' + self.condition(node.orelse))
+            self.indent -= 1
+            return result
+        if isinstance(node, ast.BoolOp):
+            result = self.fresh()
+            self.line(result + ' = ' + self.condition(node.values[0]))
+            for operand in node.values[1:]:
+                self.line('if ' + ('not ' if isinstance(node.op, ast.Or) else '') + result + ':')
+                self.indent += 1
+                self.line(result + ' = ' + self.condition(operand))
+            self.indent -= len(node.values) - 1
+            return result
         if isinstance(node, ast.UnaryOp) and isinstance(node.op, ast.Not):
             truth = self.condition(node.operand)
             result = self.fresh()
@@ -142,6 +163,18 @@ class _StructureCompiler(_Compiler):
         return result, known, truth
 
     def expression(self, node):
+        if isinstance(node, ast.IfExp):
+            truth = self.condition(node.test)
+            result = self.fresh()
+            self.line('if ' + truth + ':')
+            self.indent += 1
+            self.line(result + ' = ' + self.expression(node.body))
+            self.indent -= 1
+            self.line('else:')
+            self.indent += 1
+            self.line(result + ' = ' + self.expression(node.orelse))
+            self.indent -= 1
+            return result
         if isinstance(node, ast.Dict) and not node.keys:
             return self.operation('_dict_object')
         if isinstance(node, ast.BinOp) and isinstance(node.op, (ast.BitAnd, ast.BitOr, ast.BitXor)):
@@ -221,6 +254,26 @@ class _StructureCompiler(_Compiler):
                     self.indent += 1
                     self.statements(statement.orelse)
                     self.indent -= 1
+            elif isinstance(statement, ast.AugAssign) and isinstance(statement.op, ast.Add):
+                target = statement.target
+                if isinstance(target, ast.Name):
+                    prior = self.name(target.id)
+                    owner = index = None
+                elif isinstance(target, ast.Attribute):
+                    owner = self.expression(target.value)
+                    index = self.constant(target.attr)
+                    prior = self.operation('_getattr_object', owner, index)
+                elif isinstance(target, ast.Subscript) and not isinstance(target.slice, ast.Slice):
+                    owner = self.expression(target.value)
+                    index = self.expression(target.slice)
+                    prior = self.operation('_getitem_object', owner, index)
+                else:raise UnsupportedCall('augmented structure target')
+                value = self.expression(statement.value)
+                updated = self.runtime_call(self.pooled(operator.iadd), [prior, value], counted=True)
+                if isinstance(target, ast.Name):self.assign(target, updated)
+                else:
+                    store = setattr if isinstance(target, ast.Attribute) else operator.setitem
+                    self.runtime_call(self.pooled(store), [owner, index, updated], counted=True)
             elif isinstance(statement, ast.Raise) and statement.exc is not None and statement.cause is None:
                 value = self.expression(statement.exc)
                 self.runtime_call(self.pooled(operator.setitem), ['_errors', self.pooled(0), value])

@@ -485,3 +485,36 @@ def test_active_caller_exception_keeps_inner_context_and_effects(lift):
     assert type(caught.value.__context__) is ValueError
     assert str(caught.value.__context__) == 'inner'
     assert events == ['once']
+
+
+def return_callback_value(action):
+    return action()
+
+
+def test_returned_callback_exception_has_no_wrapper_reference_cycle():
+    import gc
+    import sys
+    import weakref
+    class Marker:pass
+    references=[]
+    def factory():
+        error=ValueError('returned')
+        error.marker=Marker()
+        references.append(weakref.ref(error.marker))
+        return error
+    def action():
+        try:raise factory()
+        except ValueError:return sys.exception()
+    lifted=heap.lift_calls(return_callback_value)
+    enabled=gc.isenabled()
+    gc.disable()
+    try:
+        result=return_callback_value(action)
+        del result
+        assert references[-1]() is None
+        result=lifted(action)
+        del result
+        assert references[-1]() is None
+    finally:
+        if enabled:gc.enable()
+    assert lifted.compiled_calls==1 and lifted.fallback_calls==0
