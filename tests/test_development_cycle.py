@@ -55,3 +55,19 @@ def test_transitive_source_imports_and_dynamic_tool_tests(tmp_path):
     tool=load()
     assert tool.affected_tests(tmp_path,['src/recompyler/_managed_vector.py'])==['tests/test_vector.py']
     assert tool.affected_tests(tmp_path,['tools/affected_tests.py'])==['tests/test_tools.py']
+
+
+def test_fast_gate_creates_pytest_temp_parent_before_starting_workers(tmp_path,monkeypatch):
+    import sys
+    from types import SimpleNamespace
+    monkeypatch.syspath_prepend(str(ROOT/'tools'))
+    import full_suite
+    root=tmp_path/'checkout';(root/'tests').mkdir(parents=True)
+    (root/'tests/test_one.py').write_text('def test_one():pass\n')
+    monkeypatch.setattr(full_suite,'__file__',str(root/'tools/full_suite.py'))
+    def run(command,**kwargs):
+        base=next(value.split('=',1)[1] for value in command if value.startswith('--basetemp='))
+        assert Path(base).parent.is_dir()
+        return SimpleNamespace(returncode=0)
+    monkeypatch.setattr(full_suite.subprocess,'run',run)
+    assert full_suite.main(['fresh','--workers','1'])==0

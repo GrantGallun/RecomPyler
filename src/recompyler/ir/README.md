@@ -147,3 +147,62 @@ executor keepalives and invalidation remain the entry owner's obligations.
 The existing borrowed-loop lane is rejected with frame_entry=True: mutable
 owned locals require an independent lifetime proof before borrowed traversal.
 This optional ABI has no automatic installation or general semantic admission.
+
+An optional `entry_offset=<original CFG block offset>` starts an existing-frame
+body at that block using the frame's current locals. It requires a verified
+empty-stack block; unknown/interior offsets, nonempty-stack blocks and use with
+the vectorcall ABI decline before code generation. `LoweredFunction.entry_offset`
+records the selected block. The caller must already have executed the prefix and
+supply the exact frame state for that point; prefix effects are never replayed.
+This is an entry contract, not automatic executor attachment or deoptimization.
+
+The common generic emitter uses the header-derived thread event field and mask
+at original `RESUME` and interruptible `JUMP_BACKWARD` sites. A relaxed atomic
+read guards `_Py_HandlePending`; the stack and source PC are published before
+that call so callbacks observe the active original frame and can update locals.
+An interrupt/error uses the same original-PC error handoff as other operations.
+Non-interruptible backedges retain their original behavior. These checks do not
+establish tracing/instrumentation invalidation or general executor admission.
+
+
+`owned_readonly_loops=True` is a separate opt-in for the existing-frame ABI.
+It uses the same callback-free SSA traversal loop as the borrowed-vectorcall
+lane. Attribute traversal requires another strong reference to the initial
+object; with no callbacks/GIL handoff that reference anchors its reachable graph.
+A dictionary traversal instead relies on the unchanged owner local and proved
+exact identity-key dictionary to pin keys/values. Missing locals or pending work
+at entry continue directly through the generic CFG.
+
+The current original local is published before a guard/chunk transition and on
+completion. Cold execution branches to the same frame's generic header/exit,
+without replaying the entry or calling the original through another frame.
+Each fast backedge checks pending event bits; before servicing events it
+materializes the current local/PC and then continues generically, discarding all
+borrowed assumptions. The flag is disabled by default. Entry observation guards,
+executor installation/invalidation and whole-family speed/admission remain open.
+
+## Attribute and subscript stores
+
+The common emitter lowers `store_attr` and `store_subscr` through
+`PyObject_SetAttr`/`PyObject_SetItem`, or the selected shared
+`structure.store_attr`/`structure.setitem` primitives. A fallback performs the
+protocol operation at the current original STORE instruction with its original
+operands; it never replays earlier effects or restarts the function.
+
+Both success and failure publish NULL and close each input stack reference in
+CPython order (owner then value; key then container then value), keeping the
+original stack depth until all inputs are retired. The same opcode cases serve
+the vectorcall diagnostic and existing-frame ABI. Fixed ordinary unprotected
+scope remains the admission bound; this adds no entry installation or public
+admission by itself.
+
+
+`LoweredFunction.execution_owner` returns a frozen executable-only owner for
+function-watch lifetime management: LLVM module/engine, native provider/library
+handles, primitive cache capsules and immutable attribute plans. It retains no
+IR graph, original function/code, or mutable adapter/profile object. Its body
+pointers borrow original source objects; installed-function watchers must retire
+or restore entry before source destruction/code replacement, and active dispatch
+must pin the owner while the original frame owns its code. The diagnostic
+`LoweredFunction.keepalive` still retains the full graph and is not suitable for
+an automatic function-watcher registry.

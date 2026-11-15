@@ -45,3 +45,25 @@ def test_ir_native_admission_does_not_execute_target_body(monkeypatch):
     summary=census.summarize(rows)
     assert summary['compiled']==1
     assert summary['ir_path']['compiled']==1 and summary['ir_path']['unavailable']==1
+
+
+def test_public_prepared_machine_code_counts_without_deployment_or_execution():
+    from recompyler import ir
+    from types import FunctionType
+    def source(value):return value
+    function=FunctionType(source.__code__.replace(),{})
+    result=load_census().attempt_ir(function)
+    assert result['status']=='compiled' and result['native_compiled']
+    assert result['installed'] is False and result['execution_verified'] is False
+    assert ir.compilation_info(function)['body_address']>0
+
+
+def test_baseline_matching_uses_qualname_not_shifted_source_indices():
+    import importlib.util
+    spec=importlib.util.spec_from_file_location('ir_baseline',Path(__file__).parents[1]/'tools/ir_census.py')
+    module=importlib.util.module_from_spec(spec);spec.loader.exec_module(module)
+    original=[dict(index=0,qualname='outer'),dict(index=1,qualname='outer.<locals>.<lambda>'),
+              dict(index=2,qualname='outer.<locals>.<lambda>'),dict(index=3,qualname='removed')]
+    current=[dict(index=0,qualname='new'),dict(index=1,qualname='outer'),
+             dict(index=2,qualname='outer.<locals>.<lambda>'),dict(index=3,qualname='outer.<locals>.<lambda>')]
+    assert module.match_baseline(original,current)==[(0,1),(1,2),(2,3),(3,None)]

@@ -174,5 +174,74 @@ def seed_decline():
     assert plain(marker) is marker and plain.__code__ is code and code.co_code is bytecode
 
 
+
+def automatic_retention():
+    from recompyler.ir import _entry_native
+    fn=FunctionType(read.__code__.replace(),{})
+    lowered=lower(build(fn),frame_entry=True)
+    owner=lowered.execution_owner;reference=weakref.ref(owner)
+    handle=install_frame_entry(fn,owner.body_address,owner,
+        seed_arguments=(None,),entry_offset=owner.entry_offset)
+    _entry_native.retain_frame_entry(handle,owner)
+    function_reference=weakref.ref(fn);code_reference=weakref.ref(fn.__code__)
+    del lowered,owner,handle
+    value=Value();assert fn(value) is value
+    assert _entry_native.compilation_info(fn)['installed']
+    assert reference() is not None
+    del fn;gc.collect();gc.collect()
+    assert function_reference() is code_reference() is reference() is None
+
+
+def explicit_resume_offset():
+    fn=FunctionType(read.__code__.replace(),{})
+    lowered=lower(build(fn),frame_entry=True)
+    try:install_frame_entry(fn,lowered.body_address,lowered,seed_arguments=(None,),entry_offset=2)
+    except ValueError as error:assert 'RESUME' in str(error)
+    else:raise AssertionError('accepted non-RESUME offset')
+    value=Value();assert fn(value) is value
+
+
+
+def measured_policy():
+    from recompyler import ir
+    from recompyler.ir.compiler import _record_measurement
+    fn=FunctionType(read.__code__.replace(),{})
+    assert ir.compile_function(fn) is fn
+    assert not ir.compilation_info(fn)['installed']
+    # Synthetic policy inputs; this is correctness evidence, not a timing claim.
+    _record_measurement(fn,100,101);ir.compile_function(fn)
+    assert not ir.compilation_info(fn)['installed']
+    _record_measurement(fn,100,90);ir.compile_function(fn)
+    assert ir.compilation_info(fn)['installed']
+    marker=Value();assert fn(marker) is marker and fn(value=marker) is marker
+    fn.__code__=read.__code__.replace()
+    assert ir.compilation_info(fn) is None
+    ir.compile_function(fn)
+    assert not ir.compilation_info(fn)['installed']
+
+
+
+def install_code_race():
+    from recompyler import ir
+    from recompyler.ir import entry
+    from recompyler.ir.compiler import _record_measurement
+    fn=FunctionType(read.__code__.replace(),{})
+    def replacement(value):
+        while value.parent is not None:value=value.parent
+        return None
+    ir.compile_function(fn)
+    _record_measurement(fn,100,90)
+    original=entry.install_frame_entry
+    def racing(*args,**kwargs):
+        fn.__code__=replacement.__code__
+        return original(*args,**kwargs)
+    entry.install_frame_entry=racing
+    try:
+        assert ir.compile_function(fn) is fn
+        assert ir.compilation_info(fn) is None
+        assert fn(Value()) is None
+    finally:entry.install_frame_entry=original
+
+
 if __name__=='__main__':
     case=sys.argv[1];globals()[case]();print('PASS '+case,flush=True)

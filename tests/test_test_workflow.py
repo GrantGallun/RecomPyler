@@ -55,3 +55,16 @@ def test_cli_runs_real_pytest_and_forwards_failure_output(tmp_path):
                          capture_output=True,text=True,env=dict(os.environ))
     assert child.returncode==1
     assert '1 failed' in child.stdout,(child.stdout,child.stderr)
+
+
+def test_affected_runner_temp_directory_is_unique_to_its_process(tmp_path,monkeypatch):
+    import os
+    subject=tool();root=fixture_repo(tmp_path)
+    (root/'tests/test_one.py').write_text('def test_one():pass\n')
+    commands=[]
+    monkeypatch.setattr(subject.subprocess,'call',lambda command,**kwargs:commands.append(command) or 0)
+    assert subject.main(['--root',str(root),'--run','tests/test_one.py'])==0
+    argument=next(value for value in commands[0] if value.startswith('--basetemp='))
+    directory=Path(argument.split('=',1)[1])
+    assert directory.name=='affected-'+str(os.getpid())
+    assert directory.parent.is_dir()
