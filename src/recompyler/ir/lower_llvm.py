@@ -15,7 +15,7 @@ from .symbols import CPythonSymbols
 from .. import _source_frames_native as provider
 
 SUPPORTED={'resume','nop','frame.borrow','frame.load','frame.load_check','frame.borrow_borrow',
-           'frame.load_load','frame.store','load_attr','contains','binary','branch','jump','return',
+           'frame.load_load','frame.store','load_attr','store_attr','store_subscr','contains','binary','branch','jump','return',
            'constant','small_int','null','is','pop'}
 BINARY={0:'PyNumber_Add',1:'PyNumber_And',2:'PyNumber_FloorDivide',3:'PyNumber_Lshift',
         4:'PyNumber_MatrixMultiply',5:'PyNumber_Multiply',6:'PyNumber_Remainder',7:'PyNumber_Or',
@@ -25,6 +25,22 @@ BINARY={0:'PyNumber_Add',1:'PyNumber_And',2:'PyNumber_FloorDivide',3:'PyNumber_L
         19:'PyNumber_InPlaceRemainder',20:'PyNumber_InPlaceOr',22:'PyNumber_InPlaceRshift',
         23:'PyNumber_InPlaceSubtract',24:'PyNumber_InPlaceTrueDivide',25:'PyNumber_InPlaceXor',
         26:'PyObject_GetItem'}
+
+
+@dataclass(frozen=True)
+class ExecutionOwner:
+    """Executable resources only; installed original functions own source life."""
+    module: object
+    native_module: object
+    engine: object
+    body_address: int
+    providers: tuple
+    abi: str
+    entry_offset: int
+
+    @property
+    def keepalive(self):
+        return (self,)
 
 
 @dataclass
@@ -37,10 +53,17 @@ class LoweredFunction:
     providers: tuple
     abi: str = "vectorcall"
     entry_offset: int = 0
+    execution_providers: tuple = ()
 
     @property
     def keepalive(self):
         return (self,)
+
+    @property
+    def execution_owner(self):
+        return ExecutionOwner(self.module,self.native_module,self.engine,
+                              self.body_address,self.execution_providers,
+                              self.abi,self.entry_offset)
 
 
 def lower(graph,*,structure_calls=None,readonly_loops=False,frame_entry=False,entry_offset=None,owned_readonly_loops=False):
@@ -63,7 +86,8 @@ def lower(graph,*,structure_calls=None,readonly_loops=False,frame_entry=False,en
     for block in graph.blocks.values():
         for op in block.operations:
             selected=op.attributes.get('lowering')
-            expected={'load_attr':'structure.load_attr','contains':'structure.contains',
+            expected={'load_attr':'structure.load_attr','store_attr':'structure.store_attr',
+                      'store_subscr':'structure.setitem','contains':'structure.contains',
                       'binary':'structure.getitem' if op.attributes.get('oparg')==26 else None}.get(op.name)
             if selected is not None and (structure_calls is None or selected!=expected):
                 raise UnsupportedBytecode('selected lowering requires matching primitive provider: '+str(selected))
@@ -270,6 +294,25 @@ def lower(graph,*,structure_calls=None,readonly_loops=False,frame_entry=False,en
                 sync(prefix);close(operands[0])
                 fail_if(builder.icmp_unsigned('==',result,null_pointer),prefix,pc)
                 results=[helper('word_from_owned',word,[result])]
+            elif name in ('store_attr','store_subscr'):
+                # CPython STORE_* calls the protocol, then clears/closes the
+                # original input words top-to-bottom on BOTH success and error.
+                # Keep the full stack visible until every input is retired.
+                if name=='store_attr':
+                    if op.attributes.get('lowering')=='structure.store_attr':
+                        status=structure_calls.store_attr(builder,raw(operands[1]),pointer(code.co_names[arg]),raw(operands[0]))
+                    else:
+                        status=call('PyObject_SetAttr',i32,[raw(operands[1]),pointer(code.co_names[arg]),raw(operands[0])])
+                elif op.attributes.get('lowering')=='structure.setitem':
+                    status=structure_calls.setitem(builder,raw(operands[1]),raw(operands[2]),raw(operands[0]))
+                else:
+                    status=call('PyObject_SetItem',i32,[raw(operands[1]),raw(operands[2]),raw(operands[0])])
+                retiring=list(before)
+                for index in range(len(operands)-1,-1,-1):
+                    retiring[len(prefix)+index]=null_word
+                    sync(retiring);close(operands[index])
+                sync(prefix)
+                fail_if(builder.icmp_signed('!=',status,ir.Constant(i32,0)),prefix,pc)
             elif name=='binary':
                 if op.attributes.get('lowering')=='structure.getitem':
                     result=structure_calls.getitem(builder,raw(operands[0]),raw(operands[1]))
@@ -340,9 +383,11 @@ def _finish(graph,module,structure_calls,symbols,*,frame_entry=False,entry_offse
     engine=binding.create_mcjit_compiler(binding.parse_assembly(''),target)
     engine.add_module(parsed);engine.finalize_object()
     providers=(provider,symbols)
+    execution_providers=(provider,symbols.library)
     if structure_calls is not None:
         providers+=(structure_calls,structure_calls.keepalive)
-    return LoweredFunction(graph,module,parsed,engine,engine.get_function_address('body'),providers,'frame' if frame_entry else 'vectorcall',graph.entry if entry_offset is None else entry_offset)
+        execution_providers+=structure_calls.keepalive
+    return LoweredFunction(graph,module,parsed,engine,engine.get_function_address('body'),providers,'frame' if frame_entry else 'vectorcall',graph.entry if entry_offset is None else entry_offset,execution_providers)
 
 
 def _emit_readonly(builder,original,args,code,plan,calls,symbols,attribute_feedback=None):

@@ -180,3 +180,29 @@ Each fast backedge checks pending event bits; before servicing events it
 materializes the current local/PC and then continues generically, discarding all
 borrowed assumptions. The flag is disabled by default. Entry observation guards,
 executor installation/invalidation and whole-family speed/admission remain open.
+
+## Attribute and subscript stores
+
+The common emitter lowers `store_attr` and `store_subscr` through
+`PyObject_SetAttr`/`PyObject_SetItem`, or the selected shared
+`structure.store_attr`/`structure.setitem` primitives. A fallback performs the
+protocol operation at the current original STORE instruction with its original
+operands; it never replays earlier effects or restarts the function.
+
+Both success and failure publish NULL and close each input stack reference in
+CPython order (owner then value; key then container then value), keeping the
+original stack depth until all inputs are retired. The same opcode cases serve
+the vectorcall diagnostic and existing-frame ABI. Fixed ordinary unprotected
+scope remains the admission bound; this adds no entry installation or public
+admission by itself.
+
+
+`LoweredFunction.execution_owner` returns a frozen executable-only owner for
+function-watch lifetime management: LLVM module/engine, native provider/library
+handles, primitive cache capsules and immutable attribute plans. It retains no
+IR graph, original function/code, or mutable adapter/profile object. Its body
+pointers borrow original source objects; installed-function watchers must retire
+or restore entry before source destruction/code replacement, and active dispatch
+must pin the owner while the original frame owns its code. The diagnostic
+`LoweredFunction.keepalive` still retains the full graph and is not suitable for
+an automatic function-watcher registry.
