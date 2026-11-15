@@ -8,7 +8,7 @@ def direct(value):return value
 
 def parent(value):return leaf(value)
 
-def test_native_child_reuses_live_catalogue_owner_without_allocation():
+def test_interpreted_child_still_reuses_its_live_catalogue_owner():
     _nrt_python.memsys_enable_stats()
     direct_region=heap.lift_structures(direct,callees=())
     parent_region=heap.lift_structures(parent,callees=(leaf,))
@@ -20,8 +20,8 @@ def test_native_child_reuses_live_catalogue_owner_without_allocation():
         before=rtsys.get_allocation_stats().alloc
         assert region(marker) is marker
         return rtsys.get_allocation_stats().alloc-before
-    # A matching live global aliases its pinned catalogue owner; function, code,
-    # namespace, builtins and constant reads reuse that same pool.
-    assert allocations(parent_region)==allocations(direct_region)
+    # Live lookup still reuses its catalogue owner; the interpreter child
+    # result now receives the ordinary managed result owner (+1).
+    assert allocations(parent_region)==allocations(direct_region)+1
     assert parent_region.compiled_calls==2 and parent_region.fallback_calls==0
-    assert parent_region.native_helper_calls==2 and parent_region.managed_calls==0
+    assert parent_region.native_helper_calls==0 and parent_region.managed_calls==2

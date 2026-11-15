@@ -7,6 +7,7 @@ import ast
 import __future__
 import builtins
 import ctypes
+from functools import partial
 import operator
 import struct
 import sys
@@ -80,13 +81,16 @@ def _context_functions():
 _CONTEXT_FUNCTIONS = _context_functions()
 
 
-def _context_call(callee, args, keywords, frame, namespace):
+def _context_call(callee, args, keywords, frame, namespace, *, order=()):
+    # Optimized function locals snapshots follow source slots, not assignment order.
+    def snapshot():
+        return {name: frame[name] for name in dict.fromkeys(order + tuple(frame)) if name in frame}
     global_fn, local_fn, vars_fn, dir_fn, exec_fn, eval_fn = _CONTEXT_FUNCTIONS
     if not args and not keywords:
         if callee is global_fn:
             return namespace
         if callee is local_fn or callee is vars_fn:
-            return dict(frame)
+            return snapshot()
         if callee is dir_fn:
             return sorted(frame)
     if (callee is exec_fn or callee is eval_fn) and 1 <= len(args) <= 3:
@@ -98,7 +102,7 @@ def _context_call(callee, args, keywords, frame, namespace):
             if globals_ is None:
                 globals_ = namespace
                 if locals_ is None:
-                    locals_ = dict(frame)
+                    locals_ = snapshot()
                 remaining = {key: value for key, value in keywords.items() if key not in ('globals', 'locals')}
                 return callee(args[0], globals_, locals_, **remaining)
     return callee(*args, **keywords)
@@ -249,7 +253,7 @@ class _Compiler:
         packed, names = self._vector_arguments(args, keywords)
         self.record_managed_call(self._call_kind_vars.get(callee, 'function'), counted=True)
         return self.operation('_call_vector_in_frame', callee, packed, names, str(len(args)),
-                              '_frame', '_namespace', self.pooled(_context_call), self.pooled(_CONTEXT_FUNCTIONS))
+                              '_frame', '_namespace', self.pooled(partial(_context_call, order=self.fn.__code__.co_varnames + self.fn.__code__.co_cellvars + self.fn.__code__.co_freevars)), self.pooled(_CONTEXT_FUNCTIONS))
 
     def name(self, name):
         from ._call_kinds import named_kind
@@ -485,6 +489,13 @@ class CallRegion:
     def admit_entry(self, passed):
         return True
 
+    def make_frame(self, passed):
+        from ._managed_frames import Frame
+        return Frame(self.original, zip(self.entry.names, passed))
+
+    def native_frame(self, owner):
+        return owner.native_data
+
     def record_counters(self, counts):
         self.managed_calls += int(counts[0])
         layout = self.call_counter_layout
@@ -515,12 +526,16 @@ class CallRegion:
             if passed is None or not self.admit_entry(passed):
                 self.fallback_calls += 1
                 return original(*args, **kwargs)
-            frame = dict(zip(self.entry.names, passed))
+            # A CPython call target/frame pins its function through return and
+            # any retained traceback, even if application code replaces original.
+            active_original = original
+            frame_owner = self.make_frame(passed)
+            frame = self.native_frame(frame_owner)
             errors = [None]
             self.compiled_calls += 1
             try:
-                scratch.results.extend(self.run(self.pool, frame, original.__globals__,
-                                                original.__builtins__, errors, scratch.counts))
+                scratch.results.extend(self.run(self.pool, frame, active_original.__globals__,
+                                                active_original.__builtins__, errors, scratch.counts))
             finally:
                 self.record_counters(scratch.counts)
             if not scratch.results.pop():

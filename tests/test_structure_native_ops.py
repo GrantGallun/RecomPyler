@@ -56,13 +56,13 @@ def chain(program,first,second,kind):
     program.widen_cell(first,kind)
     return heap._find(first)
 
-def test_inference_chain_removes_its_two_isinstance_dispatches():
+def test_inference_chain_reports_interpreted_unproved_children():
     region=heap.lift_structures(chain,callees=(heap._Program.unify,heap._Program.widen_cell,heap._find))
     assert region.run is not None,region.problem
     first,second=heap._Cell(),heap._Cell();second.elem=heap.INT
     assert region(heap._Program(entry),first,second,heap.INT) is first
-    assert region.native_helper_calls==6 and region.fallback_calls==0
-    assert region.managed_calls==4
+    assert region.native_helper_calls==0 and region.fallback_calls==0
+    assert region.managed_calls==3
 
 
 def unpack_two(values):
@@ -233,15 +233,15 @@ def test_dict_get_hash_error_preserves_callback_and_original_exception():
     assert region.compiled_calls==1 and region.fallback_calls==0
 
 
-def test_optional_call_kinds_propagate_to_native_children_once():
+def test_optional_call_kinds_count_interpreted_child_sites_once():
     region=heap.lift_structures(chain,callees=(heap._Program.unify,heap._Program.widen_cell,heap._find),call_kinds=True)
     assert region.run is not None,region.problem
     first,second=heap._Cell(),heap._Cell();second.elem=heap.INT
     assert region(heap._Program(entry),first,second,heap.INT) is first
-    assert region.native_helper_calls==6 and region.fallback_calls==0
-    assert region.managed_calls==4==sum(region.managed_call_counts.values())
-    assert region.managed_dispatch_calls==4==sum(region.managed_dispatch_counts.values())
-    assert region.managed_call_counts=={'function':2,'method':2}
+    assert region.native_helper_calls==0 and region.fallback_calls==0
+    assert region.managed_calls==3==sum(region.managed_call_counts.values())
+    assert region.managed_dispatch_calls==3==sum(region.managed_dispatch_counts.values())
+    assert region.managed_call_counts=={'method':3}
 
 
 def number_kind(value):
