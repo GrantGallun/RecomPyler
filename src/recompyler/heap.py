@@ -1589,11 +1589,10 @@ class _InlineYields:
         if isinstance(node, ast.Return):
             return self.leave(node)
         if isinstance(node, (ast.For, ast.AsyncFor, ast.While)):
-            if node.orelse:
-                raise Unsupported(f"a loop with else in a generator at line {node.lineno}")
             copied = copy.copy(node)
             copied.body = self.statements(node.body) or [ast.copy_location(ast.Pass(), node)]
-            return [copied] + ([self.check(node)] if _yields_or_returns(node.body) else [])
+            copied.orelse = self.statements(node.orelse)
+            return [copied] + ([self.check(node)] if _yields_or_returns(node.body + node.orelse) else [])
         if isinstance(node, ast.If):
             copied = copy.copy(node)
             copied.body = self.statements(node.body) or [ast.copy_location(ast.Pass(), node)]
@@ -1614,6 +1613,9 @@ def _inline_generator(consumer, callee, args, receiver, site):
     consumer.inlines = getattr(consumer, "inlines", 0) + 1
     prefix = f"_g{consumer.inlines}_"
     stop = prefix + "stop"
+    occupied = consumer.locals | {item.id for item in ast.walk(consumer.node) if isinstance(item, ast.Name)}
+    while stop in occupied or stop[len(prefix):] in callee.locals:
+        stop += "_"
     fn, params = callee.fn, callee.params
     if fn.__closure__:
         raise Unsupported(f"inlining generator '{fn.__qualname__}' with a closure")

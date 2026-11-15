@@ -3,7 +3,7 @@ usage: bench.py [--reps N] [--profile-only] name..."""
 import json, os, statistics, subprocess, sys, time, shutil
 from pathlib import Path
 HERE=Path(__file__).resolve().parent; WS=HERE.parent.parent
-SRC=HERE.parent/'src'
+SRC=Path(os.environ.get('WAVE18_BENCH_SOURCE',str(HERE.parent/'src')))
 SHIM=WS/'wave3-study'/'results-long-v2'/'shim'
 PY=r'C:\Python314\python.exe'
 OUT=HERE/('s59-'+os.environ.get('WAVE18_BENCH_LABEL','clock')+'-bench')

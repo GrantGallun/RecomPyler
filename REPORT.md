@@ -370,3 +370,11 @@ Focused clock/tool tests: 38 passed. Full suite `python lift-evidence/full_suite
 Actual SparseCompRow_matmult executes natively with zero fallback and exact output [20.0,60.0,120.0] in the small correctness probe (`lift-evidence/s59-scimark-clock-probe.log`). Returned durations remain nondeterministic; this does not weaken the exact profiler verifier or promise that timing wrappers deploy. Whole scimark at 20 loops: merged baseline 7.75x, clock build 8.20x, PyPy recorded 11.91x. Raw outputs: `lift-evidence/s59-merge-bench.log` and `lift-evidence/s59-clock-bench.log`; both include concurrent correctness work, so no additional clock speed gain is attributed.
 
 No fresh 375-function census is claimed (historical reference60/375 fully native,0 native-with-fallback); S59 closes census extension and prioritizes whole-program progress. Nqueens next stops at generator loop-else, then tuple(range); those capabilities remain separate work.
+
+## S59 generator loop-else
+
+Generator consumers now preserve for/while `else` exhaustion, generator breaks/returns and consumer early exit. Generated stop flags avoid all application AST names. Focused12passed; one independent review found a global-shadowing wrong result, added as a red regression and fixed. Bounded fuzz sampled55native/220declined/109filtered,0differences/errors.
+
+Full suite `python lift-evidence/full_suite.py s59-generator-union` (three workers alongside the committed-clock matrix report):2759passed,2xfails,131subtests. Fresh-cache nqueens20-loop three-pair medians1.919s plain/1.969s compiled=0.97x, identical output,no deployed functions; PyPy1.67x. This is no whole-program gain: nqueens now stops at tuple(range), then sequence constructs, which remain separate work. Raw output is `lift-evidence/s59-generator-bench.log`.
+
+Post-clock committed-source matrix:253native/773declined/0wrong/0crash over1026rows, including inherited wave19 changes. Historical375-function reference remains60native/0with-fallback; no fresh total or completion forecast is implied.
