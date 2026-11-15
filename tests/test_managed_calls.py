@@ -353,11 +353,11 @@ def test_normal_compiler_entry_supports_explicit_experimental_backend():
 
 
 def test_failed_managed_operation_releases_native_local_references():
-    import sys
+    import gc,weakref
     class Value:
         pass
     value = Value()
-    baseline = sys.getrefcount(value)
+    reference=weakref.ref(value)
     lifted = _compile(object_local_then_failure)
     for _ in range(15):
         try:
@@ -366,7 +366,8 @@ def test_failed_managed_operation_releases_native_local_references():
             error.__traceback__ = None
         else:
             pytest.fail('expected original attribute error')
-    assert sys.getrefcount(value) == baseline
+    del value;gc.collect()
+    assert reference() is None
     assert lifted.fallback_calls == 0
 
 def folded_original_owner():

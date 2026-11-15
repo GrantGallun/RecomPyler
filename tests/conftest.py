@@ -12,6 +12,13 @@ for name in ("RECOMPYLER_CACHE","NUMBA_CACHE_DIR"):
     os.environ.setdefault(name,cycle.cache_environment(ROOT)[name])
 
 
+def is_slow_test(path,name):
+    path=Path(path)
+    return (path.stem in {'test_aot','test_cli','test_pycc_platform','test_region_reuse'}
+            or bool(cycle.SLOW_NAME.search(name))
+            or name in cycle.slow_test_names(path.read_text(encoding='utf-8-sig')))
+
+
 def pytest_collection_modifyitems(items):
     classified={}
     for item in items:

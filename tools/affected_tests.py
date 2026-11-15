@@ -26,8 +26,12 @@ def imports(source,package=""):
     return used
 
 
-def affected_tests(root,changed):
-    root=Path(root)
+def affected_tests(root_or_changed,changed=None,*,root=None):
+    if root is None:
+        root=Path(root_or_changed)
+    else:
+        changed=root_or_changed
+        root=Path(root)
     tests={p.relative_to(root).as_posix():p for p in (root/'tests').glob('test_*.py')}
     changed={str(p).replace('\\','/') for p in changed}
     if changed & {'tests/conftest.py','pyproject.toml','setup.py'}:
@@ -36,6 +40,7 @@ def affected_tests(root,changed):
     modules={p[4:].rsplit('.',1)[0].replace('/','.').removesuffix('.__init__')
              for p in changed if p.startswith('src/') and Path(p).suffix in ('.py','.c')}
     # Native providers are also exposed through the matching Python facade.
+    modules.update(m.removesuffix('_native') for m in tuple(modules) if m.endswith('_native'))
     modules.update(m.removesuffix('_native').replace('._','.') for m in tuple(modules) if m.endswith('_native'))
     sources={}
     for path in (root/'src').rglob('*.py'):
