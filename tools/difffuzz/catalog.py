@@ -4,7 +4,7 @@ import copy
 import importlib.util
 from pathlib import Path
 
-SAFE_IMPORTS={'time','math','cmath','struct','operator','itertools','functools','collections','re','decimal','array','random','copy','types','typing','dataclasses','unittest','pytest','string','enum'}
+SAFE_IMPORTS={'ast','time','math','cmath','struct','operator','itertools','functools','collections','re','decimal','array','random','copy','types','typing','dataclasses','unittest','pytest','string','enum'}
 
 
 def literal(node):
@@ -55,11 +55,16 @@ def discover(root,sources=('matrix','tests','corpus'),files=()):
             raw=path.read_text(encoding='utf-8-sig');rawtree=ast.parse(raw)
             source=filtered_source(raw);tree=ast.parse(source)
         except (OSError,SyntaxError):continue
+        explicit={}
+        for assignment in tree.body:
+            if isinstance(assignment,ast.Assign) and any(isinstance(t,ast.Name) and t.id=='FUZZ_ARGUMENTS' for t in assignment.targets):
+                try:explicit=ast.literal_eval(assignment.value)
+                except (ValueError,TypeError):pass
         for node in tree.body:
             if not isinstance(node,ast.FunctionDef) or node.name.startswith(('test_','check_')):continue
             # A function which performs orchestration is not a compiled subject.
             if any(isinstance(n,ast.Assert) for n in ast.walk(node)):continue
-            descriptors.append(dict(id=path.name+':'+node.name,source=source,name=node.name,args=None,kwargs=None,origin='tests' if path.parent.name=='tests' else 'corpus',owner='lift/heap',path=str(path.resolve())))
+            descriptors.append(dict(id=path.name+':'+node.name,source=source,name=node.name,args=explicit.get(node.name) if type(explicit.get(node.name)) is str else None,kwargs=None,origin='tests' if path.parent.name=='tests' else 'corpus',owner='lift/heap',path=str(path.resolve())))
     return descriptors
 
 

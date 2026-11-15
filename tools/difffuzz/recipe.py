@@ -1,10 +1,11 @@
 """Portable input reconstruction, with aliases and cycles kept explicit."""
+import ast
 import struct
-from .core import UnsupportedOracle,fields
+from .core import UnsupportedOracle,fields,_AST_TYPES
 
 
 def recipe(args,kwargs):
-    lines=['import struct','class DifffuzzInt(int): pass','class DifffuzzFloat(float): pass'];seen={};later=[]
+    lines=['import ast','import struct','class DifffuzzInt(int): pass','class DifffuzzFloat(float): pass'];seen={};later=[]
     def emit(value):
         cls=type(value)
         if cls is float:return "struct.unpack('!d',bytes.fromhex(%r))[0]"%struct.pack('!d',value).hex()
@@ -24,6 +25,10 @@ def recipe(args,kwargs):
                 for item in sorted(value,key=repr):later.append(name+'.add('+emit(item)+')')
         elif cls is tuple:
             exprs=[emit(x) for x in value];lines.append(name+'=('+','.join(exprs)+',)' if exprs else name+'=()')
+        elif cls in _AST_TYPES:
+            lines.append(name+'=ast.AST.__new__(ast.'+cls.__name__+')')
+            for key,child in fields(value).items():
+                expression=emit(child);later.append(name+'.'+key+'='+expression)
         elif cls is range:lines.append(name+'=range(%r,%r,%r)'%(value.start,value.stop,value.step))
         elif cls is frozenset:
             values=[emit(v) for v in sorted(value,key=lambda v:(type(v).__name__,repr(v)))]

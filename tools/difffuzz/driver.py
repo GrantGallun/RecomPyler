@@ -21,8 +21,8 @@ from .recipe import recipe
 
 def low_priority():
     if sys.platform=='win32':
-        import ctypes
-        ctypes.windll.kernel32.SetPriorityClass(ctypes.windll.kernel32.GetCurrentProcess(),0x4000)
+        import psutil
+        psutil.Process().nice(psutil.BELOW_NORMAL_PRIORITY_CLASS)
     elif hasattr(os,'nice'):os.nice(5)
 
 
@@ -66,6 +66,8 @@ def worker(jobfile):
         m=importlib.import_module('recompyler.lift');factories.append(('lift',m.lift,m.Unsupported))
     if job['engine'] in ('heap','both'):
         m=importlib.import_module('recompyler.heap');factories.append(('heap',m.lift_region,importlib.import_module('recompyler.lift').Unsupported))
+    if job['engine']=='managed':
+        m=importlib.import_module('recompyler.managed');factories.append(('managed',m.lift_managed,importlib.import_module('recompyler.lift').Unsupported))
     for engine,factory,decline in factories:
         try:compiled=factory(fn)
         except decline as exc:write_line(output,dict(status='construction-declined',engine=engine,reason=str(exc)));continue
@@ -177,7 +179,7 @@ def main(argv=None):
     parser.add_argument('--sources',default='matrix,tests,corpus');parser.add_argument('--file',action='append',default=[])
     parser.add_argument('--match',default='');parser.add_argument('--trials',type=int,default=48)
     parser.add_argument('--case-timeout',type=float,default=60);parser.add_argument('--warm',type=int,default=2)
-    parser.add_argument('--engine',choices=('lift','heap','both'),default='both')
+    parser.add_argument('--engine',choices=('lift','heap','both','managed'),default='both')
     parser.add_argument('--mutations',type=int,default=0);parser.add_argument('--output',type=Path)
     parser.add_argument('--product-source',type=Path);parser.add_argument('--product-repo',type=Path);parser.add_argument('--product-commit',default='working-tree')
     parser.add_argument('--run',default='wave17-matrix');parser.add_argument('--publish',action='store_true')

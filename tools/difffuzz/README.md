@@ -1,4 +1,4 @@
-﻿# Differential fuzzer
+# Differential fuzzer
 
 Run from the checkout root (Python, NumPy and Numba must already be installed):
 
@@ -26,3 +26,5 @@ python -m difffuzz --replay ../provenance-cases/wave17-matrix-difffuzz-1731-1.py
 `results.jsonl` retains each executed outcome; `report.json` summarizes checked calls, separate exclusions/errors, inventory and completed subjects, layer (a)/(b) findings and compiler engines. Exit 1 means a mismatch or compiler/worker error. A clean exit is only a report of the sampled checks; inspect timeout/unchecked counts as well.
 
 To test accepted trunk without importing a dirty working tree, use `--product-repo ../wave16-inplace --product-commit HEAD`. It exports that commit's source locally and records the exact commit in the report; this is source selection, not an evidence seal. Use `--product-source path/to/src` for another existing checkout. The tool itself changes no compiler product source.
+
+Managed AST subjects use `--engine managed`. A fixture may declare `FUZZ_ARGUMENTS = {'function_name': "(ast.parse('a,[b,c]=value').body[0].targets[0],)"}` to supply trusted constructors; `import ast` is retained. Exact standard AST graphs are cloned with their native allocator and replayed with field/alias preservation. The generated domain includes nested target patterns, unsupported targets and missing fields. For example: `python -m difffuzz --minutes 10 --workers 2 --sources=explicit --file ../provenance-cases/wave17-matrix-managed-ast.py --engine managed --trials 96 --mutations 4`.
