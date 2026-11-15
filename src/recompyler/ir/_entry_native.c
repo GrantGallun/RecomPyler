@@ -9,6 +9,7 @@
 #endif
 #include "internal/pycore_interp_structs.h"
 #include "internal/pycore_instruments.h"
+#include "internal/pycore_ceval.h"
 
 typedef int (*Guard)(PyObject *);
 typedef PyObject *(*Runner)(void *,PyObject *,PyObject *const *,size_t,PyObject *);
@@ -57,8 +58,9 @@ static PyObject *entry_call(PyObject *object,PyObject *const *args,size_t nargsf
     if (!self->original) {
         PyErr_SetString(PyExc_RuntimeError,"cleared IR entry");return NULL;
     }
+    PyThreadState *thread=PyThreadState_Get();
     PyFunctionObject *function=(PyFunctionObject*)self->original;
-    if (!self->valid || function->vectorcall!=standard_vectorcall || observed(PyThreadState_Get(),(PyCodeObject*)function->func_code))
+    if (!self->valid || function->vectorcall!=standard_vectorcall || observed(thread,(PyCodeObject*)function->func_code))
         return PyObject_Vectorcall(self->original,args,nargsf,names);
     for (Py_ssize_t i=0;i<self->guard_count;i++) {
         int ok=self->guards[i](self->original);
@@ -68,11 +70,12 @@ static PyObject *entry_call(PyObject *object,PyObject *const *args,size_t nargsf
         }
         if (!ok) return PyObject_Vectorcall(self->original,args,nargsf,names);
     }
-    if (Py_EnterRecursiveCall(" while calling a Python object")) return NULL;
+    /* Same CPython stack-limit check; reuse the already-read thread state. */
+    if (_Py_EnterRecursiveCallTstate(thread," while calling a Python object")) return NULL;
     PyObject *result=self->runner
         ? self->runner((void*)self->body,self->original,args,nargsf,names)
         : self->body(self->original,args,nargsf,names);
-    Py_LeaveRecursiveCall();
+    _Py_LeaveRecursiveCallTstate(thread);
     if (!result && !PyErr_Occurred()) PyErr_SetString(PyExc_SystemError,"IR body returned NULL without an exception");
     return result;
 }

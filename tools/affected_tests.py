@@ -9,98 +9,103 @@ import sys
 
 SLOW_FILE = re.compile(r'(?:^test_cli$|^test_aot$|_aot$|^test_pycc_platform$|^test_region_reuse$)')
 SLOW_NAME = re.compile(r'ahead_of_time|without_numba|disk_cache|new_process|fresh_process|subprocess|ten_minute|10_minute')
-BUILD_CALLS = {'compile_ahead_of_time','compile_objects','link_shared','build_extensions','build_aot','export_native'}
+BUILD_CALLS = {'compile_ahead_of_time','build_ahead_of_time','build_regions_ahead_of_time','link_shared_object','compile_objects','link_shared','build_extensions','build_aot','export_native'}
 PROCESS_CALLS = {'run','Popen','check_call','check_output','call'}
 
-def imports(source):
-    result=set()
+def imports(source,package=""):
+    used=set()
     for node in ast.walk(ast.parse(source.removeprefix("\ufeff"))):
         if isinstance(node,ast.Import):
-            result.update(alias.name for alias in node.names)
-        elif isinstance(node,ast.ImportFrom) and node.module:
-            if node.module!='recompyler':
-                result.add(node.module)
-            result.update(node.module+'.'+alias.name for alias in node.names)
-            if node.module=='recompyler' and any(alias.name=='*' for alias in node.names):
-                result.add('recompyler')
-    return result
+            used.update(alias.name for alias in node.names)
+        elif isinstance(node,ast.ImportFrom):
+            parent=package.split('.')
+            prefix='.'.join(parent[:len(parent)-node.level+1]) if node.level else ''
+            module='.'.join(part for part in (prefix,node.module) if part)
+            if module:
+                if module!="recompyler":used.add(module)
+                used.update(module+'.'+alias.name for alias in node.names)
+    return used
+
 
 def affected_tests(root_or_changed,changed=None,*,root=None):
-    # Both accepted per-run callers use this helper: (root, changed) and
-    # (changed, root=...). Keep one implementation for their shared contract.
-    if root is not None:
-        if changed is not None:raise TypeError('changed paths supplied twice')
-        changed=root_or_changed
+    if root is None:
+        root=Path(root_or_changed)
     else:
-        root=root_or_changed
-    root=Path(root)
-    tests={path.relative_to(root).as_posix():path for path in (root/'tests').glob('test_*.py')}
-    dependencies={key:imports(path.read_text(encoding='utf-8-sig')) for key,path in tests.items()}
-    changed={Path(path).as_posix().replace('\\','/') for path in changed}
-    if changed.intersection({'tests/conftest.py','pyproject.toml','setup.py'}):
+        changed=root_or_changed
+        root=Path(root)
+    tests={p.relative_to(root).as_posix():p for p in (root/'tests').glob('test_*.py')}
+    changed={str(p).replace('\\','/') for p in changed}
+    if changed & {'tests/conftest.py','pyproject.toml','setup.py'}:
         return sorted(tests)
-    modules=set()
-    selected=changed.intersection(tests)
-    for path in changed:
-        if path.startswith('src/') and Path(path).suffix in ('.py','.c'):
-            module=path[4:].rsplit('.',1)[0].replace('/','.')
-            modules.add(module.removesuffix('.__init__'))
-            if module.endswith('_native'):modules.add(module[:-7])
+    selected=changed & tests.keys()
+    modules={p[4:].rsplit('.',1)[0].replace('/','.').removesuffix('.__init__')
+             for p in changed if p.startswith('src/') and Path(p).suffix in ('.py','.c')}
+    # Native providers are also exposed through the matching Python facade.
+    modules.update(m.removesuffix('_native') for m in tuple(modules) if m.endswith('_native'))
+    modules.update(m.removesuffix('_native').replace('._','.') for m in tuple(modules) if m.endswith('_native'))
+    sources={}
+    for path in (root/'src').rglob('*.py'):
+        module=path.relative_to(root/'src').with_suffix('').as_posix().replace('/','.').removesuffix('.__init__')
+        package=module if path.name=='__init__.py' else module.rpartition('.')[0]
+        sources[module]=imports(path.read_text(encoding='utf-8-sig'),package)
+    while True:
+        old=len(modules)
+        modules.update(name for name,used in sources.items() if used & modules)
+        if old==len(modules):break
+    texts={name:path.read_text(encoding='utf-8-sig') for name,path in tests.items()}
+    changed_tools={Path(p).name for p in changed if p.startswith('tools/')}
+    selected.update(name for name,source in texts.items() if any(tool in source for tool in changed_tools))
+    dependencies={name:imports(source) for name,source in texts.items()}
     for name,used in dependencies.items():
         if any(item==module or item.startswith(module+'.') for item in used for module in modules):
             selected.add(name)
     while True:
-        before=len(selected)
-        local={Path(path).stem for path in selected}
-        for name,used in dependencies.items():
-            if any(item.split('.')[0] in local or item.removeprefix('tests.').split('.')[0] in local for item in used):
-                selected.add(name)
-        if len(selected)==before:
+        old=len(selected)
+        helpers={Path(p).stem for p in selected}
+        selected.update(name for name,used in dependencies.items()
+                        if any(item.removeprefix('tests.').split('.')[0] in helpers for item in used))
+        if len(selected)==old:
             return sorted(selected)
 
+
 def slow_test_names(source):
-    """Follow local helper/fixture calls; never infer slowness from comments."""
     tree=ast.parse(source.removeprefix("\ufeff"))
-    functions={node.name:node for node in ast.walk(tree) if isinstance(node,(ast.FunctionDef,ast.AsyncFunctionDef))}
     aliases={'subprocess'}
-    for node in ast.walk(tree):
-        if isinstance(node,ast.Import):
-            aliases.update(alias.asname or alias.name for alias in node.names if alias.name=='subprocess')
-    slow=set();calls={}
+    aliases.update(a.asname or a.name for n in ast.walk(tree) if isinstance(n,ast.Import)
+                   for a in n.names if a.name=='subprocess')
+    direct_process={a.asname or a.name for n in ast.walk(tree)
+                    if isinstance(n,ast.ImportFrom) and n.module=='subprocess' for a in n.names}
+    functions={n.name:n for n in ast.walk(tree) if isinstance(n,(ast.FunctionDef,ast.AsyncFunctionDef))}
+    calls={};slow=set()
     for name,node in functions.items():
-        dependencies={arg.arg for arg in (*node.args.posonlyargs,*node.args.args,*node.args.kwonlyargs)}
+        used={a.arg for a in (*node.args.posonlyargs,*node.args.args,*node.args.kwonlyargs)}
         direct=bool(SLOW_NAME.search(name))
         for call in ast.walk(node):
-            if not isinstance(call,ast.Call):
-                continue
+            if not isinstance(call,ast.Call):continue
             target=call.func
             if isinstance(target,ast.Name):
-                dependencies.add(target.id)
+                used.add(target.id)
+                direct |= target.id in direct_process or target.id in BUILD_CALLS
             elif isinstance(target,ast.Attribute):
-                dependencies.add(target.attr)
-                if target.attr in BUILD_CALLS:
-                    direct=True
-                if isinstance(target.value,ast.Name):
-                    if target.value.id in aliases and target.attr in PROCESS_CALLS:
-                        direct=True
-                    if target.attr=='compile' and target.value.id.lower() in {'cc','compiler','toolchain','aot','builder'}:
-                        direct=True
-        calls[name]=dependencies
-        if direct:
-            slow.add(name)
+                used.add(target.attr)
+                direct |= target.attr in BUILD_CALLS
+                direct |= isinstance(target.value,ast.Name) and target.value.id.lower() in {'cc','compiler','toolchain','aot','builder'} and target.attr=='compile'
+                direct |= isinstance(target.value,ast.Name) and target.value.id in aliases and target.attr in {'run','Popen','call','check_call','check_output'}
+        calls[name]=used
+        if direct:slow.add(name)
     while True:
         old=len(slow)
-        slow.update(name for name,used in calls.items() if used.intersection(slow))
-        if len(slow)==old:
-            break
-    # unittest setup methods apply to every method in their class/module.
-    if slow.intersection({'setUp','setUpClass','setup_module','setup_function'}):
+        slow.update(name for name,used in calls.items() if used & slow)
+        if old==len(slow):break
+    if slow & {'setUp','setUpClass','setup_module','setup_function'}:
         return {name for name in functions if name.startswith('test_')}
     return {name for name in slow if name.startswith('test_')}
 
-def cache_environment(root,base=None,*,force=False):
+
+def cache_environment(root,base=None,*,force=True):
     root=Path(root).resolve()
     env=dict(os.environ if base is None else base)
+    env['PYTHONPATH']=str(root/'src')
     for name,folder in [('RECOMPYLER_CACHE','rc'),('NUMBA_CACHE_DIR','numba')]:
         path=root/'.cache'/folder
         path.mkdir(parents=True,exist_ok=True)
