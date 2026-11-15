@@ -4,6 +4,7 @@
 #include <Python.h>
 #include <stddef.h>
 #include <stdint.h>
+#include <string.h>
 #if PY_VERSION_HEX != 0x030e04f0 || defined(Py_GIL_DISABLED) || defined(Py_DEBUG) || defined(Py_TRACE_REFS)
 #error IR entry requires release GIL-enabled CPython 3.14.4
 #endif
@@ -350,12 +351,33 @@ static PyObject *seed_frame_body(PyObject *function,PyObject *const *args,size_t
     if(result<0)return NULL;
     return PyLong_FromLong(result);
 }
-/* A standard generator call executes only its validated creation prelude.
+/* Close CREATED coroutines through CPython's actual public close implementation,
+ * before DECREF could report an unawaited private compilation seed. No body can
+ * run in this state; the exact-version type supplies this METH_NOARGS function. */
+static void drop_seed(PyObject *object,PyCFunction close_created) {
+    PyObject *error=PyErr_GetRaisedException();
+    if(close_created) {
+        PyObject *closed=close_created(object,NULL);
+        Py_XDECREF(closed);
+    }
+    Py_DECREF(object);
+    if(error)PyErr_SetRaisedException(error);
+}
+/* A standard suspended-function call executes only its validated creation prelude.
  * Optimize the REAL PyGenObject frame, then restore CREATED before dropping it.
  * No send/next/EvalFrameDefault of its application body occurs during seeding. */
-static PyObject *seed_generator_frame(PyObject *function,PyObject *values,
+static PyObject *seed_suspended_frame(PyObject *function,PyObject *values,
         FrameSeed *seed,Py_ssize_t stack_depth) {
     PyCodeObject *code=(PyCodeObject *)seed->code;
+    int kind=code->co_flags & (CO_GENERATOR|CO_COROUTINE|CO_ASYNC_GENERATOR);
+    PyCFunction close_created=NULL;
+    if(kind==CO_COROUTINE) {
+        for(PyMethodDef *method=PyCoro_Type.tp_methods;method && method->ml_name;method++)
+            if(strcmp(method->ml_name,"close")==0 && method->ml_flags==METH_NOARGS) {
+                close_created=method->ml_meth;break;
+            }
+        if(!close_created) {PyErr_SetString(PyExc_RuntimeError,"canonical coroutine close required");return NULL;}
+    }
     PyThreadState *thread=PyThreadState_Get();
     if(observed(thread,code)) {
         PyErr_SetString(PyExc_RuntimeError,"generator seeding requires unobserved interpreter");return NULL;
@@ -374,18 +396,23 @@ static PyObject *seed_generator_frame(PyObject *function,PyObject *values,
     }
     PyObject *object=PyObject_Vectorcall(function,&PyTuple_GET_ITEM(values,0),(size_t)PyTuple_GET_SIZE(values),NULL);
     if(!object)return NULL;
-    if(!PyGen_CheckExact(object)) {
-        Py_DECREF(object);PyErr_SetString(PyExc_TypeError,"exact ordinary generator required");return NULL;
+    int exact=kind==CO_GENERATOR ? PyGen_CheckExact(object)
+        : kind==CO_COROUTINE ? PyCoro_CheckExact(object) : PyAsyncGen_CheckExact(object);
+    if(!exact) {
+        PyErr_SetString(PyExc_TypeError,"exact original suspended object required");
+        drop_seed(object,PyCoro_CheckExact(object)?close_created:NULL);return NULL;
     }
     PyGenObject *gen=(PyGenObject *)object;
     _PyInterpreterFrame *frame=&gen->gi_iframe;
     if(gen->gi_frame_state!=FRAME_CREATED || _PyFrame_GetCode(frame)!=code ||
             frame->stackpointer!=_PyFrame_Stackbase(frame) || frame->previous ||
             PyFunction_GetCode(function)!=(PyObject *)code) {
-        Py_DECREF(object);PyErr_SetString(CompilationChangedError,"generator changed during creation");return NULL;
+        PyErr_SetString(CompilationChangedError,"generator changed during creation");
+        drop_seed(object,gen->gi_frame_state==FRAME_CREATED?close_created:NULL);return NULL;
     }
     if(thread->py_recursion_remaining<=0 || Py_EnterRecursiveCall(" while seeding generator")) {
-        Py_DECREF(object);if(!PyErr_Occurred())PyErr_SetString(PyExc_RecursionError,"maximum recursion depth exceeded");return NULL;
+        if(!PyErr_Occurred())PyErr_SetString(PyExc_RecursionError,"maximum recursion depth exceeded");
+        drop_seed(object,close_created);return NULL;
     }
     _Py_CODEUNIT *saved_pc=frame->instr_ptr;
     _PyInterpreterFrame *previous=thread->current_frame;
@@ -401,9 +428,8 @@ static PyObject *seed_generator_frame(PyObject *function,PyObject *values,
     thread->current_frame=previous;frame->previous=NULL;frame->instr_ptr=saved_pc;
     while(frame->stackpointer>_PyFrame_Stackbase(frame))PyStackRef_CLOSE(_PyFrame_StackPop(frame));
     Py_LeaveRecursiveCall();
-    PyObject *error=PyErr_GetRaisedException();Py_DECREF(object);
-    if(error)PyErr_SetRaisedException(error);
-    if(result<0)return NULL;
+    drop_seed(object,close_created);
+    if(result<0 || PyErr_Occurred())return NULL;
     return PyLong_FromLong(result);
 }
 static FrameHandle *managed_for(PyObject *function);
@@ -447,12 +473,16 @@ static PyObject *install_frame(PyObject *module,PyObject *args) {
             Py_DECREF(code);PyErr_SetString(PyExc_ValueError,"prepared frame changed before installation");return NULL;
         }
     }
-    int generator=(((PyCodeObject *)code)->co_flags & (CO_GENERATOR|CO_COROUTINE|CO_ASYNC_GENERATOR))==CO_GENERATOR;
+    int kind=((PyCodeObject *)code)->co_flags & (CO_GENERATOR|CO_COROUTINE|CO_ASYNC_GENERATOR);
+    int suspended=kind!=0;
+    if(suspended && kind!=CO_GENERATOR && kind!=CO_COROUTINE && kind!=CO_ASYNC_GENERATOR) {
+        Py_DECREF(code);PyErr_SetString(PyExc_ValueError,"invalid suspended function flags");return NULL;
+    }
     Py_ssize_t pc=((PyCodeObject*)code)->_co_firsttraceable*2;
     if(entry_offset!=Py_None) {
         Py_ssize_t requested=PyLong_AsSsize_t(entry_offset);
         if(PyErr_Occurred()){Py_DECREF(code);return NULL;}
-        if((!generator && requested!=pc) || requested<pc || requested>=_PyCode_NBYTES((PyCodeObject *)code) || requested&1) {
+        if((!suspended && requested!=pc) || requested<pc || requested>=_PyCode_NBYTES((PyCodeObject *)code) || requested&1) {
             Py_DECREF(code);PyErr_SetString(PyExc_ValueError,"entry offset must identify first RESUME after the original prelude or a generator RESUME");return NULL;
         }
         pc=requested;
@@ -465,7 +495,7 @@ static PyObject *install_frame(PyObject *module,PyObject *args) {
         if(!PyErr_ExceptionMatches(PyExc_ValueError)){Py_DECREF(code);return NULL;}
         PyErr_Clear();
     }
-    if(generator) {
+    if(suspended) {
         int opcode=executor ? executor->vm_data.opcode : _PyCode_CODE((PyCodeObject *)code)[pc/2].op.code;
         if(opcode!=RESUME && opcode!=RESUME_CHECK) {
             Py_XDECREF(executor);Py_DECREF(code);PyErr_SetString(PyExc_ValueError,"generator entry must identify RESUME");return NULL;
@@ -481,7 +511,7 @@ static PyObject *install_frame(PyObject *module,PyObject *args) {
             Py_DECREF(code);if(!PyErr_Occurred())PyErr_SetString(PyExc_ValueError,"canonical seed provider required");return NULL;
         }
         frame_seed=&seed;
-        PyObject *result=generator ? seed_generator_frame(function,values,&seed,seed_depth)
+        PyObject *result=suspended ? seed_suspended_frame(function,values,&seed,seed_depth)
             : run((void*)seed_frame_body,function,&PyTuple_GET_ITEM(values,0),(size_t)PyTuple_GET_SIZE(values),NULL);
         frame_seed=seed.previous;
         if(!result){Py_DECREF(code);return NULL;}

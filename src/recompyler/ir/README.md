@@ -428,3 +428,11 @@ plumbing alone does not admit partial producer lowering to the public census.
 NativeEntry supports weak references so dependency subscriptions need not retain
 an entry that already owns its subscription; weak targets clear before the
 entry retires its source function and executable owner.
+
+Initial coroutine and async-generator RESUME seeding uses the corresponding
+exact real PyCoroObject or PyAsyncGenObject with the same frame/body ABI. Created
+coroutine seeds close through CPython's existing METH_NOARGS implementation
+before release, including optimizer-refusal paths, so compilation emits no
+unawaited-coroutine warning. No await, send or async-generator first-iteration
+hook runs during seeding. Runtime throw/close and exception links remain CPython's.
+This plumbing does not admit a partial async producer or supply a private binder.
