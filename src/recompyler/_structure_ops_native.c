@@ -112,26 +112,38 @@ static PyDictValues *values_for(PyObject *owner,PyObject *name,AttrCache *cache)
     if (!values->valid || cache->index<0 || cache->index>=values->capacity) return NULL;
     return values;
 }
-__declspec(dllexport) PyObject *rc_structure_load_attr(PyObject *owner,PyObject *name,AttrCache *cache) {
+static __forceinline PyObject *structure_load_attr(PyObject *owner,PyObject *name,AttrCache *cache,int counted) {
     PyDictValues *values=values_for(owner,name,cache);
     if (values) {
         PyObject *value=values->values[cache->index];
-        if (value) { cache->hits++;return Py_NewRef(value); }
+        if (value) { if (counted) cache->hits++;return Py_NewRef(value); }
     }
     return PyObject_GetAttr(owner,name);
 }
-__declspec(dllexport) int rc_structure_store_attr(PyObject *owner,PyObject *name,PyObject *value,AttrCache *cache) {
+__declspec(dllexport) PyObject *rc_structure_load_attr(PyObject *owner,PyObject *name,AttrCache *cache) {
+    return structure_load_attr(owner,name,cache,1);
+}
+__declspec(dllexport) PyObject *rc_structure_load_attr_uncounted(PyObject *owner,PyObject *name,AttrCache *cache) {
+    return structure_load_attr(owner,name,cache,0);
+}
+static __forceinline int structure_store_attr(PyObject *owner,PyObject *name,PyObject *value,AttrCache *cache,int counted) {
     PyDictValues *values=values_for(owner,name,cache);
     if (values && Py_TYPE(owner)->tp_setattro==PyObject_GenericSetAttr && !_PyObject_GetManagedDict(owner)) {
         PyObject *old=values->values[cache->index];
         if (!old) _PyDictValues_AddToInsertionOrder(values,cache->index);
         values->values[cache->index]=Py_NewRef(value);
-        cache->hits++;
+        if (counted) cache->hits++;
         /* Publishing precedes decref: finalizers may change type/dictionary. */
         Py_XDECREF(old);
         return 0;
     }
     return PyObject_SetAttr(owner,name,value);
+}
+__declspec(dllexport) int rc_structure_store_attr(PyObject *owner,PyObject *name,PyObject *value,AttrCache *cache) {
+    return structure_store_attr(owner,name,value,cache,1);
+}
+__declspec(dllexport) int rc_structure_store_attr_uncounted(PyObject *owner,PyObject *name,PyObject *value,AttrCache *cache) {
+    return structure_store_attr(owner,name,value,cache,0);
 }
 __declspec(dllexport) PyObject *rc_structure_getitem(PyObject *owner,PyObject *key) {
     if (PyDict_CheckExact(owner)) {
