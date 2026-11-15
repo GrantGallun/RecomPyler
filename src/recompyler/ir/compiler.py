@@ -36,16 +36,14 @@ def _install_prepared(function,*,expected_address=None):
     if state is None:return False
     code,owner=state
     if expected_address is not None and owner.body_address!=expected_address:return False
-    _entry_native.forget_compilation(function)
+    prepared=_entry_native._compilation_handle(function)
+    if prepared is None:return False
     try:
         handle=install_frame_entry(function,owner.body_address,owner,
-            seed_arguments=(None,)*code.co_argcount,entry_offset=owner.entry_offset,expected_code=code)
-    except (ValueError,RuntimeError):
-        if function.__code__ is code:
-            _entry_native.prepare_frame_entry(function,owner.body_address,owner,code)
-        return False
-    _entry_native.retain_frame_entry(handle,owner)
-    return True
+            seed_arguments=(None,)*code.co_argcount,entry_offset=owner.entry_offset,
+            expected_code=code,expected_prepared=prepared)
+    except (ValueError,RuntimeError):return False
+    return handle is prepared and handle.active
 
 
 def _install_if_measured(function,info):

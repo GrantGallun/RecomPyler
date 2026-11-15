@@ -409,3 +409,19 @@ at their interpreter sites. python314.dll does not export the internal consuming
 slice constructor; PySlice_New uses that same allocator, and the adapter retires
 its original bounds in the constructor's start/stop order. No user index
 conversion, private slice representation, or whole-function replay is added.
+
+
+`_entry_native.invalidation_api()` exposes the C capsule ABI declared in
+entry_invalidator.h. Dependency watchers validate an exact NativeEntry or
+FrameEntryHandle once, then invalidate only its dispatch flag during mutation.
+Invalidation neither releases code/dependencies nor calls Python. Frame handles
+keep installation ownership separately, so close still restores the original
+executor; a running dispatch retains its executable pin. Invalidated prepared
+handles cannot supply executable owners for later installation. The private
+_compilation_handle(original) snapshot lets subscriptions retain a managed
+handle without introducing an owning reference back to the source function.
+
+Prepared-to-installed promotion preserves the same handle object that a watcher
+subscription bound. Native installation revalidates its function, code, body,
+owner and live flag before seeding and immediately before publication. A stale
+or invalidated snapshot cannot create a fresh enabled entry from old assumptions.

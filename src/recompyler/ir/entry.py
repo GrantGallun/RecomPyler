@@ -21,7 +21,7 @@ def create_callable(original_function,body_address,keepalive,guards=(),*,runner_
     return _entry_native.create_callable(original_function,body_address,keepalive,tuple(guards),runner_address,owned_runner_address)
 
 
-def install_frame_entry(original_function,body_address,keepalive,*,seed_arguments=(),entry_offset=None,expected_code=None):
+def install_frame_entry(original_function,body_address,keepalive,*,seed_arguments=(),entry_offset=None,expected_code=None,expected_prepared=None):
     """Install a low-level real-frame body while preserving the original function.
 
     Requires process-enabled CPython JIT. Keep the returned non-callable handle
@@ -45,4 +45,4 @@ def install_frame_entry(original_function,body_address,keepalive,*,seed_argument
                    if op.opname in ('POP_JUMP_IF_NONE','POP_JUMP_IF_NOT_NONE',
                                     'POP_JUMP_IF_FALSE','POP_JUMP_IF_TRUE'))
     return _entry_native.install_frame_entry(original_function,body_address,keepalive,
-        tuple(seed_arguments),addresses['enter'],addresses['leave_raw'],addresses['run_vectorcall'],branches,entry_offset,expected_code)
+        tuple(seed_arguments),addresses['enter'],addresses['leave_raw'],addresses['run_vectorcall'],branches,entry_offset,expected_code,expected_prepared)
