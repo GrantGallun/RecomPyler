@@ -155,3 +155,11 @@ the vectorcall ABI decline before code generation. `LoweredFunction.entry_offset
 records the selected block. The caller must already have executed the prefix and
 supply the exact frame state for that point; prefix effects are never replayed.
 This is an entry contract, not automatic executor attachment or deoptimization.
+
+The common generic emitter uses the header-derived thread event field and mask
+at original `RESUME` and interruptible `JUMP_BACKWARD` sites. A relaxed atomic
+read guards `_Py_HandlePending`; the stack and source PC are published before
+that call so callbacks observe the active original frame and can update locals.
+An interrupt/error uses the same original-PC error handoff as other operations.
+Non-interruptible backedges retain their original behavior. These checks do not
+establish tracing/instrumentation invalidation or general executor admission.

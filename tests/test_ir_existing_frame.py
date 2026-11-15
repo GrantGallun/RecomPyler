@@ -9,7 +9,7 @@ from recompyler.ir.entry import create_callable
 from recompyler.ir.symbols import CPythonSymbols
 
 
-def frame_entry(function,*,compile_as=None,entry_offset=None):
+def frame_entry(function,*,compile_as=None,entry_offset=None,pending_callback=None,interrupt=False):
     options={} if entry_offset is None else {"entry_offset":entry_offset}
     lowered=lower(build(compile_as or function),frame_entry=True,**options)
     layout=frames.layout();symbols=CPythonSymbols()
@@ -36,6 +36,10 @@ def frame_entry(function,*,compile_as=None,entry_offset=None):
     ip=b.bitcast(b.gep(frame,[number(layout['instrptr_offset'])]),p.as_pointer())
     thread=call('PyThreadState_Get',p,[])
     target=b.inttoptr(number(lowered.body_address),ir.FunctionType(p,[p,n.as_pointer(),p]).as_pointer())
+    if pending_callback is not None:
+        callback=number(ctypes.cast(pending_callback,ctypes.c_void_p).value).inttoptr(p)
+        call('Py_AddPendingCall',i,[callback,null])
+    if interrupt:call('PyErr_SetInterrupt',ir.VoidType(),[])
     next_pc=b.call(target,[frame,base,thread])
     with b.if_then(b.icmp_unsigned('==',next_pc,null)):
         offset=b.sub(b.ptrtoint(b.load(ip),n),b.ptrtoint(code_base,n))
@@ -46,7 +50,7 @@ def frame_entry(function,*,compile_as=None,entry_offset=None):
     machine=binding.Target.from_default_triple().create_target_machine()
     parsed=binding.parse_assembly(str(module));parsed.verify()
     engine=binding.create_mcjit_compiler(binding.parse_assembly(''),machine);engine.add_module(parsed);engine.finalize_object()
-    entry=create_callable(function,engine.get_function_address('wrapper'),(lowered,engine,symbols,status),owned_runner_address=frames.addresses()['run_owned_vectorcall'])
+    entry=create_callable(function,engine.get_function_address('wrapper'),(lowered,engine,symbols,status,pending_callback),owned_runner_address=frames.addresses()['run_owned_vectorcall'])
     return entry,lowered,status
 
 
@@ -236,3 +240,64 @@ def test_existing_frame_resume_rejects_nonempty_cfg_stack():
     offset=next(offset for offset,block in graph.blocks.items() if block.parameters)
     with pytest.raises(UnsupportedBytecode,match='empty.stack|stack.depth'):
         lower(graph,frame_entry=True,entry_offset=offset)
+
+
+def test_native_resume_services_pending_work_with_original_frame_active():
+    observations=[]
+    @ctypes.PYFUNCTYPE(ctypes.c_int,ctypes.c_void_p)
+    def callback(unused):
+        current=sys._getframe(1)
+        observations.append((frames.active_depth(),current.f_code is heap._find.__code__))
+        return 0
+    entry,lowered,status=frame_entry(heap._find,pending_callback=callback)
+    class Node:pass
+    root=Node();root.parent=None
+    assert entry(root) is root
+    assert observations==[(1,True)]
+    assert frames.active_depth()==0
+
+
+def test_native_backedge_pending_work_observes_pc_and_updates_live_local():
+    observations=[]
+    class Node:pass
+    leaf=Node();root=Node();replacement=Node()
+    leaf.parent=root;root.parent=replacement.parent=None
+    @ctypes.PYFUNCTYPE(ctypes.c_int,ctypes.c_void_p)
+    def callback(unused):
+        current=sys._getframe(1)
+        observations.append((current.f_code is resumed_traversal.__code__,current.f_lasti,current.f_locals.get('cell') is root))
+        if current.f_code is resumed_traversal.__code__:current.f_locals['cell']=replacement
+        return 0
+    header=loop_header(resumed_traversal)
+    entry,lowered,status=frame_entry(resumed_traversal,entry_offset=header,pending_callback=callback)
+    assert entry(leaf,0) is replacement
+    backward=next(op.offset for op in dis.get_instructions(resumed_traversal) if op.opname=='JUMP_BACKWARD')
+    assert observations==[(True,backward,True)]
+    assert frames.active_depth()==0
+
+
+def test_native_periodic_work_uses_relaxed_event_load_and_guarded_runtime_call():
+    lowered=lower(build(resumed_traversal),frame_entry=True)
+    text=str(lowered.native_module)
+    assert '_Py_HandlePending' in text and 'load atomic i64' in text and 'monotonic' in text
+    assert lowered.native_module is not None
+
+
+def test_native_pending_interrupt_uses_original_resume_error_path():
+    entry,lowered,status=frame_entry(heap._find,interrupt=True)
+    class Node:pass
+    root=Node();root.parent=None
+    with pytest.raises(KeyboardInterrupt) as caught:entry(root)
+    trace=caught.value.__traceback__
+    while trace and trace.tb_frame.f_code is not heap._find.__code__:trace=trace.tb_next
+    assert trace is not None
+    assert trace.tb_lasti==next(op.offset for op in dis.get_instructions(heap._find) if op.opname=='RESUME')
+    assert trace.tb_frame.f_locals['cell'] is root
+    assert frames.active_depth()==0
+
+
+def test_vectorcall_and_existing_frame_share_guarded_periodic_lowering():
+    lowered=lower(build(heap._find))
+    text=str(lowered.native_module)
+    assert '_Py_HandlePending' in text and 'PyThreadState_Get' in text
+    assert 'load atomic i64' in text

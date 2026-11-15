@@ -119,6 +119,8 @@ def lower(graph,*,structure_calls=None,readonly_loops=False,frame_entry=False,en
         frame=helper('enter',p,[original,pointer(code),args,count,integer(resume)])
         with builder.if_then(builder.icmp_unsigned('==',frame,null_pointer)):
             builder.ret(null_pointer)
+    if not frame_entry:
+        thread=call('PyThreadState_Get',p,[])
     locals_pointer=builder.bitcast(builder.gep(frame,[integer(layout['locals_offset'])]),word.as_pointer())
     stack_base=builder.gep(locals_pointer,[integer(code.co_nlocals)])
     stack_pointer=builder.bitcast(builder.gep(frame,[integer(layout['stackpointer_offset'])]),word.as_pointer().as_pointer())
@@ -150,6 +152,14 @@ def lower(graph,*,structure_calls=None,readonly_loops=False,frame_entry=False,en
             if frame_entry:clear_executor()
             else:helper('leave_raw',i32,[frame,ir.Constant(i32,0),integer(pc)])
             builder.ret(null_pointer)
+    def periodic(stack,pc):
+        # Match CPython's relaxed event-bit read at RESUME/JUMP_BACKWARD.
+        # The source stack/PC are already published before pending Python work.
+        breaker=builder.bitcast(builder.gep(thread,[integer(layout['thread_eval_breaker_offset'])]),word.as_pointer())
+        events=builder.and_(builder.load_atomic(breaker,'monotonic',8),integer(layout['eval_events_mask']))
+        with builder.if_then(builder.icmp_unsigned('!=',events,zero)):
+            status=call('_Py_HandlePending',i32,[thread])
+            fail_if(builder.icmp_signed('<',status,ir.Constant(i32,0)),stack,pc)
     def close(value):helper('word_close',void,[value])
     builder.branch(llvm_blocks[start])
     for offset,block in graph.blocks.items():
@@ -169,7 +179,9 @@ def lower(graph,*,structure_calls=None,readonly_loops=False,frame_entry=False,en
             operands=[values[v.id] for v in op.arguments]
             results=[]
             name=op.name;arg=op.attributes['oparg'] or 0
-            if name in ('resume','nop','jump'):pass
+            if name in ('resume','nop','jump'):
+                if name=='resume' or op.instruction.opname=='JUMP_BACKWARD':
+                    periodic(before,pc)
             elif name.startswith('frame.') and name!='frame.store':
                 slots=op.attributes.get('slots',(arg,))
                 for index in slots:

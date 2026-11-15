@@ -375,7 +375,7 @@ static PyObject *word_return(_PyInterpreterFrame *frame, uintptr_t value, Py_ssi
     return result;
 }
 static PyObject *layout(PyObject *self, PyObject *unused) {
-    return Py_BuildValue("{s:n,s:n,s:n,s:n,s:K,s:K,s:n,s:n,s:n}",
+    return Py_BuildValue("{s:n,s:n,s:n,s:n,s:K,s:K,s:n,s:n,s:n,s:n,s:K}",
         "locals_offset",(Py_ssize_t)offsetof(_PyInterpreterFrame,localsplus),
         "stackpointer_offset",(Py_ssize_t)offsetof(_PyInterpreterFrame,stackpointer),
         "instrptr_offset",(Py_ssize_t)offsetof(_PyInterpreterFrame,instr_ptr),
@@ -384,7 +384,9 @@ static PyObject *layout(PyObject *self, PyObject *unused) {
         "tag_refcnt",(unsigned long long)Py_TAG_REFCNT,
         "frame_executable_offset",(Py_ssize_t)offsetof(_PyInterpreterFrame,f_executable),
         "thread_frame_offset",(Py_ssize_t)offsetof(PyThreadState,current_frame),
-        "thread_executor_offset",(Py_ssize_t)offsetof(PyThreadState,current_executor));
+        "thread_executor_offset",(Py_ssize_t)offsetof(PyThreadState,current_executor),
+        "thread_eval_breaker_offset",(Py_ssize_t)offsetof(PyThreadState,eval_breaker),
+        "eval_events_mask",(unsigned long long)_PY_EVAL_EVENTS_MASK);
 }
 static PyObject *addresses(PyObject *self, PyObject *unused) {
     PyObject *result=PyDict_New();
