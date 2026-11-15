@@ -82,13 +82,19 @@ static int specialize(PyObject *owner,PyObject *name,AttrCache *cache) {
     PyTypeObject *type=Py_TYPE(owner);
     if (!type->tp_version_tag) PyUnstable_Type_AssignVersionTag(type);
     cache->version=type->tp_version_tag;
-    if (!PyUnicode_CheckExact(name) || type->tp_getattro!=PyObject_GenericGetAttr ||
-            !(type->tp_flags & Py_TPFLAGS_INLINE_VALUES) ||
-            !(type->tp_flags & Py_TPFLAGS_MANAGED_DICT)) return 0;
+    if (!PyUnicode_CheckExact(name) || type->tp_getattro!=PyObject_GenericGetAttr) return 0;
+    int legacy=!(type->tp_flags & Py_TPFLAGS_MANAGED_DICT) && type->tp_dictoffset>0;
+    if (!legacy && (!(type->tp_flags & Py_TPFLAGS_INLINE_VALUES) ||
+                    !(type->tp_flags & Py_TPFLAGS_MANAGED_DICT))) return 0;
     PyObject *descriptor=_PyType_LookupRef(type,name);
-    int data=descriptor && Py_TYPE(descriptor)->tp_descr_set!=NULL;
+    int class_attribute=descriptor!=NULL;
     Py_XDECREF(descriptor);
-    if (data) return 0;
+    /* A descriptor's class can gain __set__ without invalidating this owner's
+     * type version. No class attribute is a sufficient callback-free proof. */
+    if (class_attribute) return 0;
+    /* Traditional dictionaries (including ast.AST) have no inline values.
+     * A negative marker keeps existing LLVM inline guards out of this lane. */
+    if (legacy) { cache->version=type->tp_version_tag;cache->index=-2;return 0; }
     if (!type->tp_version_tag && !PyUnstable_Type_AssignVersionTag(type)) return 0;
     PyDictKeysObject *keys=((PyHeapTypeObject*)type)->ht_cached_keys;
     if (!keys || keys->dk_kind!=DICT_KEYS_SPLIT) return 0;
@@ -112,13 +118,26 @@ static PyDictValues *values_for(PyObject *owner,PyObject *name,AttrCache *cache)
     if (!values->valid || cache->index<0 || cache->index>=values->capacity) return NULL;
     return values;
 }
+/* No descriptor, hash or equality callbacks: exact Unicode-only dictionary.
+ * GENERAL dictionaries may contain hostile colliding keys and must fall back
+ * without a speculative lookup. This never materializes an instance dict. */
+static PyObject *legacy_value(PyObject *owner,PyObject *name,AttrCache *cache) {
+    PyTypeObject *type=Py_TYPE(owner);
+    if (cache->index!=-2 || cache->name!=name || !cache->version ||
+            type->tp_version_tag!=cache->version) return NULL;
+    PyObject *dictionary=*(PyObject **)((char *)owner+type->tp_dictoffset);
+    if (!dictionary || !PyDict_CheckExact(dictionary) ||
+            ((PyDictObject *)dictionary)->ma_keys->dk_kind==DICT_KEYS_GENERAL) return NULL;
+    return PyDict_GetItemWithError(dictionary,name);
+}
 /* Nullable BORROWED result for a proved callback-free loop. A miss does not
  * invoke Python or set an exception. The shared lowerer owns current-state
  * fallback and the lifetime proof for borrowed operands/results. */
 __declspec(dllexport) PyObject *rc_structure_try_load_attr(PyObject *owner,PyObject *name,AttrCache *cache) {
     if (!PyUnicode_CheckExact(name)) return NULL;
     PyDictValues *values=values_for(owner,name,cache);
-    if (!values || _PyObject_GetManagedDict(owner)) return NULL;
+    if (!values) return legacy_value(owner,name,cache);
+    if (_PyObject_GetManagedDict(owner)) return NULL;
     return values->values[cache->index];
 }
 /* Dictionary resident keys matter: a hostile colliding key may invoke equality
@@ -137,6 +156,8 @@ static __forceinline PyObject *structure_load_attr(PyObject *owner,PyObject *nam
         PyObject *value=values->values[cache->index];
         if (value) { if (counted) cache->hits++;return Py_NewRef(value); }
     }
+    /* Traditional-dict borrowing is prepared for proved read-only IR loops.
+     * Keep the existing owned generic path until a whole-helper gain is shown. */
     return PyObject_GetAttr(owner,name);
 }
 __declspec(dllexport) PyObject *rc_structure_load_attr(PyObject *owner,PyObject *name,AttrCache *cache) {

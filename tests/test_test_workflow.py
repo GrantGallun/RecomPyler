@@ -33,7 +33,7 @@ def test_slow_names_do_not_treat_comments_or_builtin_compile_as_subprocesses():
     assert subject.slow_test_names(source)=={'test_ahead_of_time'}
 def test_cache_environment_is_per_clone_and_keeps_explicit_test_overrides(tmp_path):
     subject=tool()
-    env=subject.cache_environment(tmp_path,{'RECOMPYLER_CACHE':'isolated'})
+    env=subject.cache_environment(tmp_path,{'RECOMPYLER_CACHE':'isolated'},force=False)
     assert env['RECOMPYLER_CACHE']=='isolated'
     assert Path(env['NUMBA_CACHE_DIR'])==tmp_path/'.cache/numba'
     forced=subject.cache_environment(tmp_path,env,force=True)
