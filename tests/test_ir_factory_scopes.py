@@ -10,7 +10,7 @@ from recompyler.ir.lower_llvm import lower
 from test_ir_existing_frame import frame_entry
 ctypes.windll.kernel32.SetPriorityClass(ctypes.windll.kernel32.GetCurrentProcess(),0x4000)
 
-@pytest.mark.parametrize('function',[_flat.unbox_call,_ModuleCompiler.emit_header,provenance.bind_source,heap._Program.compile])
+@pytest.mark.parametrize('function',[_flat.unbox_call,_ModuleCompiler.emit_header,heap._ContainerGen.super_call,provenance.bind_source,heap._Program.compile])
 def test_original_compiler_factory_prepares_through_protected_stack_parameters(function):
  assert lower(build(function),frame_entry=True).body_address>0
 

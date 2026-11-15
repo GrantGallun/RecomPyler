@@ -399,3 +399,13 @@ word; pre-RESUME initialization stays with CPython. Comprehension closures share
 their new cell and restore the outer local, with distinct cells on later calls.
 Generic power and in-place power use the original numeric protocols with None
 as the modulus, preserving arbitrary object results and canonical errors.
+
+
+Generic BUILD_SLICE keeps the original start/stop/step objects and closes its
+input words top to bottom after PySlice_New. BINARY_SLICE/STORE_SLICE use small
+canonical provider adapters over the original source stack: bounds are consumed,
+SP shrinks during the item protocol, then the slice and container/value retire
+at their interpreter sites. python314.dll does not export the internal consuming
+slice constructor; PySlice_New uses that same allocator, and the adapter retires
+its original bounds in the constructor's start/stop order. No user index
+conversion, private slice representation, or whole-function replay is added.

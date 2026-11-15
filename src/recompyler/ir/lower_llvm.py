@@ -19,7 +19,7 @@ SUPPORTED={'list_append','set_add','list_extend','set_update','delete_attr','del
            'frame.load_load','frame.store','frame.store_load','frame.store_store','load_attr','store_attr','store_subscr','contains','binary','branch','jump','return',
            'constant','small_int','null','is','pop','pop_iter','get_iter','for_iter','build_map','build_set','build_list',
            'cell.new','cell.copy_free','cell.get','cell.set','cell.delete',
-           'build_tuple','make_function','set_function_attribute',
+           'build_slice','binary_slice','store_slice','build_tuple','make_function','set_function_attribute',
            'global.load','global.store','global.delete','dict_update','dict_merge','call_ex','call','call_kw','unpack','unpack_ex','load_super_attr','format_simple','format_spec','convert','build_string','common_constant','copy','swap','to_bool','compare','import_name','import_from'}
 BINARY={8:'PyNumber_Power',21:'PyNumber_InPlacePower',0:'PyNumber_Add',1:'PyNumber_And',2:'PyNumber_FloorDivide',3:'PyNumber_Lshift',
         4:'PyNumber_MatrixMultiply',5:'PyNumber_Multiply',6:'PyNumber_Remainder',7:'PyNumber_Or',
@@ -143,6 +143,8 @@ def lower(graph,*,structure_calls=None,readonly_loops=False,frame_entry=False,en
                 flag=op.attributes['oparg'];sources=function_sources(op.arguments[1])
                 if flag not in (1,2,4,8,16) or sources is None or any(flag in flags for origin,flags in sources):
                     raise UnsupportedBytecode('function attributes require a fresh original-code function')
+            if op.name=='build_slice' and op.attributes['oparg'] not in (2,3):
+                raise UnsupportedBytecode('slice construction requires two or three operands')
             if op.name=='call_ex' and not frame_entry:
                 raise UnsupportedBytecode('expanded calls require the original existing-frame boundary')
             selected=op.attributes.get('lowering')
@@ -487,6 +489,25 @@ def lower(graph,*,structure_calls=None,readonly_loops=False,frame_entry=False,en
             elif name=='cell.delete':
                 status=helper('cell_delete',i32,[frame,integer(arg)])
                 fail_if(builder.icmp_signed('<',status,ir.Constant(i32,0)),before,pc)
+            elif name=='build_slice':
+                step=raw(operands[2]) if arg==3 else null_pointer
+                result=call('PySlice_New',p,[raw(operands[0]),raw(operands[1]),step])
+                retiring=list(before)
+                for index in range(len(operands)-1,-1,-1):
+                    retiring[len(prefix)+index]=null_word
+                    sync(retiring);close(operands[index])
+                sync(prefix)
+                fail_if(builder.icmp_unsigned('==',result,null_pointer),prefix,pc)
+                results=[helper('word_from_owned',word,[result])]
+            elif name=='binary_slice':
+                result=helper('slice_get',p,[frame,builder.gep(stack_base,[integer(len(prefix))])])
+                sync(prefix)
+                fail_if(builder.icmp_unsigned('==',result,null_pointer),prefix,pc)
+                results=[helper('word_from_owned',word,[result])]
+            elif name=='store_slice':
+                status=helper('slice_set',i32,[frame,builder.gep(stack_base,[integer(len(prefix))])])
+                sync(prefix)
+                fail_if(builder.icmp_signed('!=',status,ir.Constant(i32,0)),prefix,pc)
             elif name=='build_tuple':
                 result=call('_PyTuple_FromStackRefStealOnSuccess',p,[builder.gep(stack_base,[integer(len(prefix))]),integer(arg)])
                 fail_if(builder.icmp_unsigned('==',result,null_pointer),before,pc)
@@ -761,7 +782,7 @@ def lower(graph,*,structure_calls=None,readonly_loops=False,frame_entry=False,en
             if name in {'cell.new','list_append','set_add','list_extend','set_update','delete_attr','delete_subscr','build_string','frame.delete','unary','intrinsic_unary','intrinsic_binary','load_special','load_build_class','frame.store','cell.set','cell.delete','make_function','set_function_attribute',
                         'build_tuple','build_list','build_map','build_set','global.load','call','call_kw',
                         'load_attr','store_attr','store_subscr','binary','contains','is','pop','branch','import_name','import_from','to_bool','compare','global.store','global.delete','dict_update','dict_merge','get_iter','unpack','unpack_ex',
-                        'frame.store_load','frame.store_store','pop_iter','load_super_attr','format_simple','format_spec','convert'}:
+                        'frame.store_load','frame.store_store','pop_iter','load_super_attr','format_simple','format_spec','convert','build_slice','binary_slice','store_slice'}:
                 if name=='branch':
                     taken=next(edge.target for edge in block.edges if edge.kind=='taken')
                     fall=next(edge.target for edge in block.edges if edge.kind=='fallthrough')

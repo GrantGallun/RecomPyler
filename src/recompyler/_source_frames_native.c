@@ -13,6 +13,7 @@
 #include "internal/pycore_interp.h"
 #include "internal/pycore_opcode_utils.h"
 #include "internal/pycore_cell.h"
+#include "internal/pycore_dict.h"
 #include "internal/pycore_function.h"
 #include "internal/pycore_object.h"
 #include "internal/pycore_intrinsics.h"
@@ -525,6 +526,46 @@ static int iter_next(_PyInterpreterFrame *frame, PyObject *iterator, PyObject **
     *output=value;
     return value ? 1 : 0;
 }
+/* Slice bytecodes consume the two bounds, temporarily shrink the source SP
+ * for the item protocol, then retire container/value at their original sites. */
+static PyObject *slice_bounds(_PyStackRef start, _PyStackRef stop) {
+    /* The consuming internal constructor is not exported by python314.dll.
+       PySlice_New uses that same constructor with new refs; retire the input
+       refs in its start/stop error order once the slice owns them. */
+    PyObject *slice=PySlice_New(PyStackRef_AsPyObjectBorrow(start),
+                               PyStackRef_AsPyObjectBorrow(stop),NULL);
+    PyStackRef_CLOSE(start);PyStackRef_CLOSE(stop);
+    return slice;
+}
+static PyObject *slice_get(_PyInterpreterFrame *frame, _PyStackRef *base) {
+    _PyStackRef container=base[0];
+    PyObject *slice=slice_bounds(base[1],base[2]);
+    PyObject *result=NULL;
+    if(slice) {
+        frame->stackpointer=base+1;
+        result=PyObject_GetItem(PyStackRef_AsPyObjectBorrow(container),slice);
+        Py_DECREF(slice);
+    }
+    frame->stackpointer=base;
+    PyStackRef_CLOSE(container);
+    return result;
+}
+static int slice_set(_PyInterpreterFrame *frame, _PyStackRef *base) {
+    _PyStackRef value=base[0],container=base[1];
+    PyObject *slice=slice_bounds(base[2],base[3]);
+    int status=1;
+    if(slice) {
+        frame->stackpointer=base+2;
+        status=PyObject_SetItem(PyStackRef_AsPyObjectBorrow(container),slice,
+                               PyStackRef_AsPyObjectBorrow(value));
+        Py_DECREF(slice);
+    }
+    frame->stackpointer=base+4;
+    base[1]=PyStackRef_NULL;PyStackRef_CLOSE(container);
+    base[0]=PyStackRef_NULL;PyStackRef_CLOSE(value);
+    frame->stackpointer=base;
+    return status;
+}
 static void retire_call(_PyInterpreterFrame *frame, _PyStackRef *base, Py_ssize_t count) {
     for (Py_ssize_t i=count;i-- > 0;) {
         _PyStackRef previous=base[i];base[i]=PyStackRef_NULL;
@@ -751,6 +792,12 @@ static PyObject *addresses(PyObject *self, PyObject *unused) {
      Py_DECREF(address);}
     {PyObject *address=PyLong_FromVoidPtr((void *)(uintptr_t)iter_next);
      if (!address || PyDict_SetItemString(result,"iter_next",address)<0) {Py_XDECREF(address);Py_DECREF(result);return NULL;}
+     Py_DECREF(address);}
+    {PyObject *address=PyLong_FromVoidPtr((void *)(uintptr_t)slice_get);
+     if (!address || PyDict_SetItemString(result,"slice_get",address)<0) {Py_XDECREF(address);Py_DECREF(result);return NULL;}
+     Py_DECREF(address);}
+    {PyObject *address=PyLong_FromVoidPtr((void *)(uintptr_t)slice_set);
+     if (!address || PyDict_SetItemString(result,"slice_set",address)<0) {Py_XDECREF(address);Py_DECREF(result);return NULL;}
      Py_DECREF(address);}
     return result;
 }
