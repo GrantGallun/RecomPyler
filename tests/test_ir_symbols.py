@@ -68,7 +68,8 @@ def test_external_native_helper_uses_shared_declaration_and_retains_library():
 
 def test_aot_object_links_to_python_import_library_and_executes(tmp_path):
     from recompyler.ir.symbols import CPythonSymbols
-    from setuptools._distutils.ccompiler import new_compiler
+    import setuptools
+    new_compiler=setuptools.distutils.ccompiler.new_compiler
     symbols=CPythonSymbols();linkage=symbols.aot_linkage()
     module=ir.Module(name='aot_capi_fixture');pointer=ir.IntType(8).as_pointer();integer=ir.IntType(64)
     callee=symbols.declare(module,'PyObject_Length',integer,[pointer])

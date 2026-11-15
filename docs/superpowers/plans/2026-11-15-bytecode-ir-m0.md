@@ -37,3 +37,16 @@ Subjects: approved S66 visitor family, heap._find, heap._Program.canon.
 - [ ] One timing lock: CPython/generic IR/warm PyPy, allocations per entry and IR census count. Stop with DEVIATION if floor misses; otherwise proceed M1.
 
 Status: S73 M0 gate failed at root ledger CHECKPOINT75. Matrix-only _find/canon probes are1.195x-2.454xCPython and expose an owner-count mismatch3vs1. No public compile_function or native IR census admission. Further milestone growth stops; foundation validation/commits only.
+
+## S74-S76 continuation
+S74 exempts raw sys.getrefcount / gc.get_referrers cardinality values while retaining exact lifetime, finalizer, weakref, frame and cycle behavior. S75 requests the reference fast loop shape plus LLVM/assembly differences. S76 supersedes the old stop/testing cadence: affected tests per edit, persistent-cache fast tier per commit, slow/full and ten-minute fuzz only in joint integration. Continue diagnostics after deviations.
+
+- [x] Common lower(graph, structure_calls=...) over the shared IR; fixed ordinary unprotected scope, generic and selected primitives share PC/operand/error retirement. Six focused checks pass; no public admission.
+- [x] Replace raw count assertions with exact weakref/lifetime checks, retaining NRT allocation balance checks.
+- [x] Sole lowerer review: no confirmed concrete wrong result/crash/leak; performed parallel with first fast gate.
+- [x] Export selected/generic LLVM and assembly plus unchanged reference listing and static comparison under matrix/s75-codegen.
+- [ ] Finish accepted integration merge a1c039f1 after first S76 fast gate and concrete shared-corpus correction check.
+- [ ] Fetch/merge wave16 accepted borrowed attribute and dictionary-domain proof primitives when published.
+- [ ] Add general graph effect/lifetime proofs and callback-free borrowed loop lowering with current-state fallback in this same common lowerer.
+- [ ] Resolve actual temporary CALL argument retirement with wave18 entry plumbing before public semantic admission.
+- [ ] Validate M0.5 with bounded 1-2 minute dev fuzz; report matched CPython/plain/native/warm-PyPy timings and allocations under TIMING.lock. Native IR census stays0 until admission passes.

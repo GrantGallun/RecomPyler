@@ -1,0 +1,213 @@
+"""Common LLVM code generation over the shared bytecode SSA graph.
+
+This module produces native code and keepalives, not semantic admission of
+arbitrary arguments. Entry ownership, observer/resume and milestone gates must
+pass before a public compile_function may expose a body for general use.
+"""
+import dis
+import inspect
+from llvmlite import ir,binding
+from .builder import UnsupportedBytecode
+from .verifier import verify
+from dataclasses import dataclass
+from .semantics import contract
+from .symbols import CPythonSymbols
+from .. import _source_frames_native as provider
+
+SUPPORTED={'resume','nop','frame.borrow','frame.load','frame.load_check','frame.borrow_borrow',
+           'frame.load_load','frame.store','load_attr','contains','binary','branch','jump','return',
+           'constant','small_int','null','is','pop'}
+BINARY={0:'PyNumber_Add',1:'PyNumber_And',2:'PyNumber_FloorDivide',3:'PyNumber_Lshift',
+        4:'PyNumber_MatrixMultiply',5:'PyNumber_Multiply',6:'PyNumber_Remainder',7:'PyNumber_Or',
+        9:'PyNumber_Rshift',10:'PyNumber_Subtract',11:'PyNumber_TrueDivide',12:'PyNumber_Xor',
+        13:'PyNumber_InPlaceAdd',14:'PyNumber_InPlaceAnd',15:'PyNumber_InPlaceFloorDivide',
+        16:'PyNumber_InPlaceLshift',17:'PyNumber_InPlaceMatrixMultiply',18:'PyNumber_InPlaceMultiply',
+        19:'PyNumber_InPlaceRemainder',20:'PyNumber_InPlaceOr',22:'PyNumber_InPlaceRshift',
+        23:'PyNumber_InPlaceSubtract',24:'PyNumber_InPlaceTrueDivide',25:'PyNumber_InPlaceXor',
+        26:'PyObject_GetItem'}
+
+
+@dataclass
+class LoweredFunction:
+    graph: object
+    module: object
+    native_module: object
+    engine: object
+    body_address: int
+    providers: tuple
+
+    @property
+    def keepalive(self):
+        return (self,)
+
+
+def lower(graph,*,structure_calls=None):
+    """Generate code; callers separately establish semantic entry admission."""
+    verify(graph)
+    code=graph.code
+    if graph.exceptions or code.co_cellvars or code.co_freevars or code.co_kwonlyargcount or code.co_flags & (inspect.CO_VARARGS|inspect.CO_VARKEYWORDS):
+        raise UnsupportedBytecode('probe requires fixed ordinary unprotected scope')
+    for block in graph.blocks.values():
+        for op in block.operations:
+            selected=op.attributes.get('lowering')
+            expected={'load_attr':'structure.load_attr','contains':'structure.contains',
+                      'binary':'structure.getitem' if op.attributes.get('oparg')==26 else None}.get(op.name)
+            if selected is not None and (structure_calls is None or selected!=expected):
+                raise UnsupportedBytecode('selected lowering requires matching primitive provider: '+str(selected))
+            if op.name not in SUPPORTED or op.name=='load_attr' and op.attributes['method']:
+                raise UnsupportedBytecode('probe missing generic lowering: '+op.name)
+            if op.name=='binary' and op.attributes['oparg'] not in BINARY:
+                raise UnsupportedBytecode('probe missing binary operation')
+            if op.name=='branch' and op.instruction.opname not in ('POP_JUMP_IF_NONE','POP_JUMP_IF_NOT_NONE','POP_JUMP_IF_TRUE','POP_JUMP_IF_FALSE'):
+                raise UnsupportedBytecode('probe missing branch')
+    binding.initialize_native_target();binding.initialize_native_asmprinter()
+    symbols=CPythonSymbols()
+    for name,address in provider.addresses().items():symbols.register_external('rc_ir_frame_'+name,address,provider)
+    layout=provider.layout()
+    module=ir.Module(name='generic_floor')
+    module.triple=binding.get_process_triple()
+    p=ir.IntType(8).as_pointer();word=ir.IntType(64);i32=ir.IntType(32);void=ir.VoidType()
+    body=ir.Function(module,ir.FunctionType(p,[p,p.as_pointer(),word,p]),name='body')
+    original,args,nargsf,kwnames=body.args
+    builder=ir.IRBuilder(body.append_basic_block('entry'))
+    llvm_blocks={offset:body.append_basic_block('bytecode_'+str(offset)) for offset in graph.blocks}
+    native_block=body.append_basic_block('native')
+    fallback_block=body.append_basic_block('original')
+    values={}
+    null_pointer=ir.Constant(p,None)
+    zero=ir.Constant(word,0)
+    null_word=ir.Constant(word,layout['null_bits'])
+    tag=ir.Constant(word,layout['tag_refcnt'])
+    def integer(value):return ir.Constant(word,value)
+    def pointer(value):return integer(id(value)).inttoptr(p)
+    def call(name,result,operands):
+        return builder.call(symbols.declare(module,name,result,[x.type for x in operands]),operands)
+    def helper(name,result,operands):return call('rc_ir_frame_'+name,result,operands)
+    def raw(value):return builder.inttoptr(builder.and_(value,integer((1<<64)-1-layout['tag_refcnt'])),p)
+    count=builder.and_(nargsf,integer((1<<63)-1))
+    eligible=builder.and_(builder.icmp_unsigned('==',count,integer(code.co_argcount)),builder.icmp_unsigned('==',kwnames,null_pointer))
+    builder.cbranch(eligible,native_block,fallback_block)
+    builder.position_at_end(fallback_block)
+    builder.ret(call('PyObject_Vectorcall',p,[original,args,nargsf,kwnames]))
+    builder.position_at_end(native_block)
+    resume=next(i.offset for i in dis.get_instructions(code) if i.opname=='RESUME')
+    frame=helper('enter',p,[original,pointer(code),args,count,integer(resume)])
+    with builder.if_then(builder.icmp_unsigned('==',frame,null_pointer)):
+        builder.ret(null_pointer)
+    locals_pointer=builder.bitcast(builder.gep(frame,[integer(layout['locals_offset'])]),word.as_pointer())
+    stack_base=builder.gep(locals_pointer,[integer(code.co_nlocals)])
+    stack_pointer=builder.bitcast(builder.gep(frame,[integer(layout['stackpointer_offset'])]),word.as_pointer().as_pointer())
+    instruction_pointer=builder.bitcast(builder.gep(frame,[integer(layout['instrptr_offset'])]),p.as_pointer())
+    def sync(stack):
+        for n,value in enumerate(stack):builder.store(value,builder.gep(stack_base,[integer(n)]))
+        builder.store(builder.gep(stack_base,[integer(len(stack))]),stack_pointer)
+    def fail_if(condition,stack,pc):
+        with builder.if_then(condition):
+            sync(stack)
+            helper('leave_raw',i32,[frame,ir.Constant(i32,0),integer(pc)])
+            builder.ret(null_pointer)
+    def close(value):helper('word_close',void,[value])
+    builder.branch(llvm_blocks[graph.entry])
+    for offset,block in graph.blocks.items():
+        builder.position_at_end(llvm_blocks[offset])
+        for param in block.parameters:values[param.id]=builder.phi(word,name='stack_'+str(param.id))
+    incoming=[]
+    for offset,block in graph.blocks.items():
+        builder.position_at_end(llvm_blocks[offset])
+        stack=[values[v.id] for v in block.parameters]
+        for op in block.operations:
+            pc=op.offset
+            builder.store(builder.gep(pointer(code),[integer(layout['code_data_offset']+pc)]),instruction_pointer)
+            before=list(stack)
+            sync(before)
+            consumed,_,_,_=contract(op.instruction)
+            prefix=before[:-consumed] if consumed else before
+            operands=[values[v.id] for v in op.arguments]
+            results=[]
+            name=op.name;arg=op.attributes['oparg'] or 0
+            if name in ('resume','nop','jump'):pass
+            elif name.startswith('frame.') and name!='frame.store':
+                slots=op.attributes.get('slots',(arg,))
+                for index in slots:
+                    value=builder.load(builder.gep(locals_pointer,[integer(index)]))
+                    with builder.if_then(builder.icmp_unsigned('==',value,null_word)):
+                        helper('unbound',void,[frame,integer(index)])
+                        helper('leave_raw',i32,[frame,ir.Constant(i32,0),integer(pc)])
+                        builder.ret(null_pointer)
+                    value=builder.or_(value,tag) if name in ('frame.borrow','frame.borrow_borrow') else helper('word_dup',word,[value])
+                    results.append(value)
+            elif name=='frame.store':
+                slot=builder.gep(locals_pointer,[integer(arg)])
+                prior=builder.load(slot);builder.store(operands[0],slot)
+                sync(prefix);close(prior)
+            elif name=='load_attr':
+                if op.attributes.get('lowering')=='structure.load_attr':
+                    result=structure_calls.load_attr(builder,raw(operands[0]),pointer(code.co_names[arg>>1]))
+                else:
+                    result=call('PyObject_GetAttr',p,[raw(operands[0]),pointer(code.co_names[arg>>1])])
+                sync(prefix);close(operands[0])
+                fail_if(builder.icmp_unsigned('==',result,null_pointer),prefix,pc)
+                results=[helper('word_from_owned',word,[result])]
+            elif name=='binary':
+                if op.attributes.get('lowering')=='structure.getitem':
+                    result=structure_calls.getitem(builder,raw(operands[0]),raw(operands[1]))
+                else:
+                    result=call(BINARY[arg],p,[raw(operands[0]),raw(operands[1])])
+                fail_if(builder.icmp_unsigned('==',result,null_pointer),before,pc)
+                value=helper('word_from_owned',word,[result])
+                sync(prefix+[value,operands[1]]);close(operands[0])
+                sync(prefix+[value,null_word]);close(operands[1])
+                results=[value]
+            elif name in ('contains','is'):
+                if name=='contains':
+                    if op.attributes.get('lowering')=='structure.contains':
+                        status=structure_calls.contains(builder,raw(operands[1]),raw(operands[0]))
+                    else:
+                        status=call('PySequence_Contains',i32,[raw(operands[1]),raw(operands[0])])
+                else:
+                    status=builder.zext(builder.icmp_unsigned('==',raw(operands[0]),raw(operands[1])),i32)
+                sync(prefix+[null_word,operands[1]]);close(operands[0])
+                sync(prefix+[null_word,null_word]);close(operands[1])
+                sync(prefix)
+                if name=='contains':fail_if(builder.icmp_signed('<',status,ir.Constant(i32,0)),prefix,pc)
+                status=builder.xor(status,ir.Constant(i32,arg))
+                results=[builder.select(builder.icmp_signed('!=',status,ir.Constant(i32,0)),integer(id(True)|layout['tag_refcnt']),integer(id(False)|layout['tag_refcnt']))]
+            elif name=='constant':results=[helper('word_newref',word,[pointer(code.co_consts[arg])])]
+            elif name=='small_int':results=[integer(id(arg)|layout['tag_refcnt'])]
+            elif name=='null':results=[null_word]
+            elif name=='pop':sync(prefix);close(operands[0])
+            elif name=='branch':
+                spelling=op.instruction.opname
+                target_object=None if spelling.endswith(('IF_NONE','IF_NOT_NONE')) else True
+                condition=builder.icmp_unsigned('==',raw(operands[0]),pointer(target_object))
+                if spelling in ('POP_JUMP_IF_NOT_NONE','POP_JUMP_IF_FALSE'):condition=builder.not_(condition)
+                sync(prefix);close(operands[0])
+            elif name=='return':
+                sync(prefix)
+                builder.ret(helper('word_return',p,[frame,operands[0],integer(pc)]))
+            else:raise AssertionError(name)
+            for result,value in zip(op.results,results):values[result.id]=value
+            stack=prefix+results
+        if builder.block.is_terminated:continue
+        normal=[e for e in block.edges if e.kind!='exception']
+        if len(normal)==2:
+            taken=next(e for e in normal if e.kind=='taken')
+            fall=next(e for e in normal if e.kind=='fallthrough')
+            source=builder.block
+            builder.cbranch(condition,llvm_blocks[taken.target],llvm_blocks[fall.target])
+            incoming.extend((e,source) for e in normal)
+        else:
+            edge=normal[0]
+            source=builder.block;builder.branch(llvm_blocks[edge.target]);incoming.append((edge,source))
+    for edge,source in incoming:
+        for argument,param in zip(edge.arguments,graph.blocks[edge.target].parameters):
+            values[param.id].add_incoming(values[argument.id],source)
+    target=binding.Target.from_default_triple().create_target_machine(opt=2)
+    module.data_layout=str(target.target_data)
+    parsed=binding.parse_assembly(str(module));parsed.verify()
+    engine=binding.create_mcjit_compiler(binding.parse_assembly(''),target)
+    engine.add_module(parsed);engine.finalize_object()
+    providers=(provider,symbols)
+    if structure_calls is not None:
+        providers+=(structure_calls,structure_calls.keepalive)
+    return LoweredFunction(graph,module,parsed,engine,engine.get_function_address('body'),providers)

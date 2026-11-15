@@ -255,6 +255,26 @@ class _Compiler:
         return self.operation('_call_vector_in_frame', callee, packed, names, str(len(args)),
                               '_frame', '_namespace', self.pooled(partial(_context_call, order=self.fn.__code__.co_varnames + self.fn.__code__.co_cellvars + self.fn.__code__.co_freevars)), self.pooled(_CONTEXT_FUNCTIONS))
 
+    def discard_call(self, node):
+        # The returned new CPython reference is consumed natively at POP_TOP.
+        if any(isinstance(a, ast.Starred) for a in node.args) or any(k.arg is None for k in node.keywords):
+            raise UnsupportedCall('expanded call arguments are not supported')
+        callee = self.expression(node.func)
+        args = [self.expression(arg) for arg in node.args]
+        keywords = [(self.constant(key.arg), self.expression(key.value)) for key in node.keywords]
+        packed, names = self._vector_arguments(args, keywords)
+        self.record_managed_call(self._call_kind_vars.get(callee, 'function'), counted=True)
+        self.line('_discarded, _ok = _call_vector_in_frame_result(' + ', '.join([callee, packed, names,
+            str(len(args)), '_frame', '_namespace',
+            self.pooled(partial(_context_call, order=self.fn.__code__.co_varnames + self.fn.__code__.co_cellvars + self.fn.__code__.co_freevars)),
+            self.pooled(_CONTEXT_FUNCTIONS)]) + ')')
+        self.line('if not _ok:')
+        self.indent += 1
+        self.line('_capture_error(_errors)')
+        self.line('return _errors, False')
+        self.indent -= 1
+        self.line('_discard_vector_result(_discarded)')
+
     def name(self, name):
         from ._call_kinds import named_kind
         result = self.operation('_read_name_native', '_frame', '_namespace', '_builtins',
@@ -370,7 +390,10 @@ class _Compiler:
                 for target in statement.targets:
                     self.assign(target, value)
             elif isinstance(statement, ast.Expr):
-                self.expression(statement.value)
+                if isinstance(statement.value, ast.Call) and type(self) is _Compiler:
+                    self.discard_call(statement.value)
+                else:
+                    self.expression(statement.value)
             elif isinstance(statement, ast.Pass):
                 self.line('pass')
             elif isinstance(statement, ast.For):
@@ -412,6 +435,9 @@ class _Compiler:
         for name in ('pool_item', 'tuple_object', 'list_object', 'getattr_object', 'getitem_object',
                      'getiter_object', 'next_object', 'truth_object'):
             namespace['_' + name] = getattr(refs, name)
+        from ._managed_vector import call_vector_in_frame_result, discard_vector_result
+        namespace['_call_vector_in_frame_result'] = call_vector_in_frame_result
+        namespace['_discard_vector_result'] = discard_vector_result
         namespace.update(self.intrinsics)
         return namespace
 
@@ -510,7 +536,8 @@ class CallRegion:
                     self.managed_dispatch_calls += total
 
     def __call__(self, /, *args, **kwargs):
-        original=self.original
+        # Match a live CPython frame: callbacks may replace region.original.
+        original = self.original
         if (not handled_exception_clear() or self.run is None
                 or original.__code__ is not self.code or not self.entry.supported):
             self.fallback_calls += 1
@@ -525,6 +552,9 @@ class CallRegion:
             if passed is None or not self.admit_entry(passed):
                 self.fallback_calls += 1
                 return original(*args, **kwargs)
+            # A CPython call target/frame pins its function through return and
+            # any retained traceback, even if application code replaces original.
+            active_original = original
             frame_owner = self.make_frame(passed)
             frame = self.native_frame(frame_owner)
             errors = [None]

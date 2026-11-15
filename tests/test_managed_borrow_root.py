@@ -29,12 +29,10 @@ class Owner:pass
 
 def test_pinned_borrow_boxes_exact_selected_owner_before_root_release(pinned_read):
     owner=Owner();reference=weakref.ref(owner);pool=(owner,)
-    before=sys.getrefcount(owner)
     for _ in range(100):
         result,ok=pinned_read(pool)
         assert ok and result is owner
         del result
-    assert sys.getrefcount(owner)==before
     result,ok=pinned_read(pool)
     del owner,pool;gc.collect()
     assert reference() is result

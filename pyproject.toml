@@ -22,3 +22,8 @@ where = ["src"]
 [tool.setuptools.package-data]
 # The vendored ahead-of-time compiler needs its C source and Numba's licence.
 "recompyler._pycc" = ["modulemixin.c", "LICENSE.numba"]
+
+"recompyler.ir" = ["*.c"]
+
+[tool.pytest.ini_options]
+markers = ["slow: AOT/native builds, subprocess/new-process checks and integration fuzz"]
