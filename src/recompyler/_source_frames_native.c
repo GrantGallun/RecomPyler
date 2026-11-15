@@ -437,6 +437,9 @@ static PyObject *resume_python(_PyInterpreterFrame *frame) {
     return _PyEval_EvalFrameDefault(thread,frame,0);
 }
 static vectorcallfunc standard_function_vectorcall=NULL;
+static uintptr_t common_constant(Py_ssize_t index) {
+    return PyStackRef_FromPyObjectNew(PyThreadState_Get()->interp->common_consts[index]).bits;
+}
 static uintptr_t global_load(_PyInterpreterFrame *frame, Py_ssize_t index) {
     _PyStackRef result=PyStackRef_NULL;
     _PyEval_LoadGlobalStackRef(frame->f_globals,frame->f_builtins,
@@ -612,6 +615,9 @@ static PyObject *addresses(PyObject *self, PyObject *unused) {
      Py_DECREF(address);}
     {PyObject *address=PyLong_FromVoidPtr((void *)(uintptr_t)resume_python);
      if (!address || PyDict_SetItemString(result,"resume_python",address)<0) {Py_XDECREF(address);Py_DECREF(result);return NULL;}
+     Py_DECREF(address);}
+    {PyObject *address=PyLong_FromVoidPtr((void *)(uintptr_t)common_constant);
+     if (!address || PyDict_SetItemString(result,"common_constant",address)<0) {Py_XDECREF(address);Py_DECREF(result);return NULL;}
      Py_DECREF(address);}
     {PyObject *address=PyLong_FromVoidPtr((void *)(uintptr_t)global_load);
      if (!address || PyDict_SetItemString(result,"global_load",address)<0) {Py_XDECREF(address);Py_DECREF(result);return NULL;}
