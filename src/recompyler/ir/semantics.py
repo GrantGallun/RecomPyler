@@ -36,6 +36,8 @@ SIMPLE = {
     'COMPARE_OP': (2,1,'compare'), 'CONTAINS_OP': (2,1,'contains'),
     'IS_OP': (2,1,'is'), 'GET_ITER': (1,1,'get_iter'),
     'GET_YIELD_FROM_ITER': (1,1,'get_yield_from_iter'),
+    'GET_AITER': (1,1,'get_aiter'), 'GET_ANEXT': (0,1,'get_anext'),
+    'GET_AWAITABLE': (1,1,'get_awaitable'), 'END_ASYNC_FOR': (2,0,'end_async_for'),
     'RETURN_VALUE': (1,0,'return'), 'RAISE_VARARGS': (None,0,'raise'),
     'RERAISE': (1,0,'reraise'), 'POP_EXCEPT': (1,0,'pop_except'),
     'PUSH_EXC_INFO': (1,2,'push_exc_info'),

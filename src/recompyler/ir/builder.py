@@ -82,7 +82,7 @@ class _Interpreter:
                 if arg > len(stack): raise UnsupportedBytecode('RERAISE lasti stack index')
                 args += (stack[-arg],)
                 attrs['lasti_depth'] = arg
-            elif name in ('for_iter','get_len','import_from'):
+            elif name in ('for_iter','get_len','import_from','get_anext'):
                 if not stack: raise UnsupportedBytecode(f'{name} requires stack owner')
                 args = (stack[-1],)
             elif name in ('list_append','set_add','list_extend','set_update','dict_update','dict_merge','map_add'):
@@ -137,8 +137,6 @@ def build(function):
     if not inspect.isfunction(function):
         raise TypeError('IR builder requires a Python function')
     code = function.__code__
-    if code.co_flags & (inspect.CO_COROUTINE | inspect.CO_ASYNC_GENERATOR):
-        raise UnsupportedBytecode('suspended bytecode requires M5 resume lowering')
     entry, raw, following, regions = _layout(code)
     interpreter = _Interpreter(raw,following,regions)
     incoming = {entry: ()}

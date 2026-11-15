@@ -15,7 +15,7 @@ from .semantics import contract
 from .symbols import CPythonSymbols
 from .. import _source_frames_native as provider
 
-SUPPORTED={'list_append','set_add','list_extend','set_update','delete_attr','delete_subscr','load_build_class','frame.take','frame.delete','raise','reraise','unary','intrinsic_unary','intrinsic_binary','load_special','resume','nop','frame.borrow','frame.load','frame.load_check','frame.borrow_borrow',
+SUPPORTED={'list_append','set_add','list_extend','set_update','delete_attr','delete_subscr','map_add','load_build_class','frame.take','frame.delete','raise','reraise','unary','intrinsic_unary','intrinsic_binary','load_special','resume','nop','frame.borrow','frame.load','frame.load_check','frame.borrow_borrow',
            'frame.load_load','frame.store','frame.store_load','frame.store_store','load_attr','store_attr','store_subscr','contains','binary','branch','jump','return',
            'constant','small_int','null','is','pop','pop_iter','get_iter','for_iter','build_map','build_set','build_list',
            'cell.new','cell.copy_free','cell.get','cell.set','cell.delete',
@@ -535,6 +535,17 @@ def lower(graph,*,structure_calls=None,readonly_loops=False,frame_entry=False,en
                 condition=builder.icmp_signed('==',status,ir.Constant(i32,0))
                 result=builder.load(next_slot)
                 results=[helper('word_from_owned',word,[result])]
+            elif name=='map_add':
+                # CPython consumes BOTH key and value in this helper on both
+                # paths, retaining the dictionary below the untouched prefix.
+                # Borrowed inputs become owners before Python hash/equality.
+                key,value=raw(operands[1]),raw(operands[2])
+                for operand,result in zip(operands[1:],(key,value)):
+                    with builder.if_then(builder.icmp_unsigned('!=',builder.and_(operand,tag),zero)):
+                        call('Py_IncRef',void,[result])
+                status=call('_PyDict_SetItem_Take2',i32,[raw(operands[0]),key,value])
+                sync(prefix)
+                fail_if(builder.icmp_signed('<',status,ir.Constant(i32,0)),prefix,pc)
             elif name in ('list_append','set_add'):
                 value=raw(operands[1])
                 with builder.if_then(builder.icmp_unsigned('!=',builder.and_(operands[1],tag),zero)):
@@ -779,7 +790,11 @@ def lower(graph,*,structure_calls=None,readonly_loops=False,frame_entry=False,en
                 fall=next(edge.target for edge in block.edges if edge.kind=='next')
                 with builder.if_then(condition):observer_resume(prefix,taken)
                 with builder.if_then(builder.not_(condition)):observer_resume(stack,fall)
-            if name in {'cell.new','list_append','set_add','list_extend','set_update','delete_attr','delete_subscr','build_string','frame.delete','unary','intrinsic_unary','intrinsic_binary','load_special','load_build_class','frame.store','cell.set','cell.delete','make_function','set_function_attribute',
+            if name in {'cell.new','map_add','frame.delete','unary','intrinsic_unary','intrinsic_binary','load_special','load_build_class',
+                        'list_append','set_add','list_extend','set_update','delete_attr','delete_subscr',
+                        'frame.store_load','frame.store_store','get_iter','for_iter','pop_iter','unpack','unpack_ex',
+                        'load_super_attr','format_simple','format_spec','convert','build_string',
+                        'frame.store','cell.set','cell.delete','make_function','set_function_attribute',
                         'build_tuple','build_list','build_map','build_set','global.load','call','call_kw',
                         'load_attr','store_attr','store_subscr','binary','contains','is','pop','branch','import_name','import_from','to_bool','compare','global.store','global.delete','dict_update','dict_merge','get_iter','unpack','unpack_ex',
                         'frame.store_load','frame.store_store','pop_iter','load_super_attr','format_simple','format_spec','convert','build_slice','binary_slice','store_slice'}:

@@ -425,3 +425,32 @@ Prepared-to-installed promotion preserves the same handle object that a watcher
 subscription bound. Native installation revalidates its function, code, body,
 owner and live flag before seeding and immediately before publication. A stale
 or invalidated snapshot cannot create a fresh enabled entry from old assumptions.
+
+## Real generator entry seeding
+
+The low-level installer accepts original ordinary-generator RESUME offsets.
+It validates the creation prelude, creates a real PyGenObject with standard
+vectorcall, and passes that object's actual frame to CPython's optimizer without
+sending to or executing the application body. Post-yield seed stack depth comes
+from the verified original CFG; temporary None words and all frame/thread/error
+links are restored before discarding the still-created private seed object.
+CPython may decline a no-progress trace; the installer preserves that refusal.
+Different RESUME offsets have independent handles. Actual next/send/throw/close,
+exception state, finalization and suspension remain owned by CPython. This entry
+plumbing alone does not admit partial producer lowering to the public census.
+NativeEntry supports weak references so dependency subscriptions need not retain
+an entry that already owns its subscription; weak targets clear before the
+entry retires its source function and executable owner.
+
+## Async graph and iterator protocol preparation
+
+Coroutine and async-generator graphs retain the original code and explicit
+suspension edges. Async stack contracts distinguish a retained GET_ANEXT
+iterator from the consumed GET_AITER/GET_AWAITABLE inputs. GET_AITER's canonical
+slot call and returned-type validation are separate adapters so the emitter can
+retire the source between them. Missing slots, invalid results and callback
+exceptions retain interpreter diagnostics and ownership order. This preparation
+does not itself admit a suspended producer. S80 targets a native prefix ending
+at the first suspension boundary; subsequent execution belongs to CPython.
+Native-body preparation and measured deployment remain separate from this graph
+and slot-adapter slice.
