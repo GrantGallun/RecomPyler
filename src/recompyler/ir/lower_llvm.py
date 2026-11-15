@@ -16,8 +16,8 @@ from .symbols import CPythonSymbols
 from .. import _source_frames_native as provider
 
 SUPPORTED={'resume','nop','frame.borrow','frame.load','frame.load_check','frame.borrow_borrow',
-           'frame.load_load','frame.store','load_attr','store_attr','store_subscr','contains','binary','branch','jump','return',
-           'constant','small_int','null','is','pop','cell.new','cell.copy_free','cell.get','cell.set','cell.delete',
+           'frame.load_load','frame.store','frame.store_load','load_attr','store_attr','store_subscr','contains','binary','branch','jump','return',
+           'constant','small_int','null','is','pop','pop_iter','get_iter','for_iter','cell.new','cell.copy_free','cell.get','cell.set','cell.delete',
            'build_tuple','make_function','set_function_attribute','build_map','build_set','build_list',
            'global.load','call','call_kw','common_constant','copy','swap','to_bool','compare'}
 BINARY={0:'PyNumber_Add',1:'PyNumber_And',2:'PyNumber_FloorDivide',3:'PyNumber_Lshift',
@@ -73,6 +73,8 @@ def lower(graph,*,structure_calls=None,readonly_loops=False,frame_entry=False,en
     """Generate code; callers separately establish semantic entry admission."""
     verify(graph)
     code=graph.code
+    if code.co_flags & (inspect.CO_GENERATOR|inspect.CO_COROUTINE|inspect.CO_ASYNC_GENERATOR):
+        raise UnsupportedBytecode('suspended generator producer requires native resume lowering')
     resume=next(i.offset for i in dis.get_instructions(code) if i.opname=='RESUME')
     start=resume if entry_offset is None else entry_offset
     if entry_offset is not None and not frame_entry:
@@ -87,11 +89,25 @@ def lower(graph,*,structure_calls=None,readonly_loops=False,frame_entry=False,en
         raise UnsupportedBytecode('owned readonly traversal requires the existing-frame ABI')
     if start<resume:
         raise UnsupportedBytecode('cell initialization prelude belongs to CPython before native RESUME')
-    if graph.exceptions or (not frame_entry and (code.co_kwonlyargcount or code.co_flags & (inspect.CO_VARARGS|inspect.CO_VARKEYWORDS))):
+    if not frame_entry and (graph.exceptions or code.co_kwonlyargcount or code.co_flags & (inspect.CO_VARARGS|inspect.CO_VARKEYWORDS)):
         raise UnsupportedBytecode('probe requires fixed ordinary unprotected scope')
-    producers={value.id:op for block in graph.blocks.values() for op in block.operations for value in op.results}
-    for block in graph.blocks.values():
+    # Errors leave the actual frame to Tier 1, which reads its original
+    # exception table. Native code covers the normal CFG; exception-only
+    # handler blocks execute in the interpreter after that error handoff.
+    blocks=graph.blocks
+    if graph.exceptions:
+        reachable={graph.entry};pending=[graph.entry]
+        while pending:
+            for edge in graph.blocks[pending.pop()].edges:
+                if edge.kind!='exception' and edge.target not in reachable:
+                    reachable.add(edge.target);pending.append(edge.target)
+        blocks={offset:block for offset,block in graph.blocks.items() if offset in reachable}
+        if start not in blocks:
+            raise UnsupportedBytecode('native entry must reach a normal CFG path')
+    producers={value.id:op for block in blocks.values() for op in block.operations for value in op.results}
+    for block in blocks.values():
         for op in block.operations:
+            if op.name=='exception_state':continue
             if op.name in ('cell.new','cell.copy_free') and op.offset>=resume:
                 raise UnsupportedBytecode('cell initialization must precede native RESUME')
             if op.name=='make_function' and op.arguments[0].type.exact is not types.CodeType:
@@ -138,7 +154,7 @@ def lower(graph,*,structure_calls=None,readonly_loops=False,frame_entry=False,en
         body=ir.Function(module,ir.FunctionType(p,[p,p.as_pointer(),word,p]),name='body')
         original,args,nargsf,kwnames=body.args
     builder=ir.IRBuilder(body.append_basic_block('entry'))
-    call_pending=builder.alloca(i32,name='call_pending') if any(op.name in ('call','call_kw') for block in graph.blocks.values() for op in block.operations) else None
+    call_pending=builder.alloca(i32,name='call_pending') if any(op.name in ('call','call_kw') for block in blocks.values() for op in block.operations) else None
     values={}
     null_pointer=ir.Constant(p,None)
     zero=ir.Constant(word,0)
@@ -170,7 +186,7 @@ def lower(graph,*,structure_calls=None,readonly_loops=False,frame_entry=False,en
                                if op.name=='load_attr' and op.attributes.get('argval')==plan.attribute),None)
                 _emit_readonly(builder,original,args,code,plan,structure_calls,symbols,feedback)
                 return _finish(graph,module,structure_calls,symbols)
-    llvm_blocks={offset:body.append_basic_block('bytecode_'+str(offset)) for offset in graph.blocks}
+    llvm_blocks={offset:body.append_basic_block('bytecode_'+str(offset)) for offset in blocks}
     if not frame_entry:
         resume=next(i.offset for i in dis.get_instructions(code) if i.opname=='RESUME')
         frame=helper('enter',p,[original,pointer(code),args,count,integer(resume)])
@@ -267,14 +283,15 @@ def lower(graph,*,structure_calls=None,readonly_loops=False,frame_entry=False,en
         _emit_borrowed_loop(builder,code,plan,structure_calls,symbols,current,owner,miss,done,
                             backedge=backedge,attribute_feedback=feedback)
 
-    for offset,block in graph.blocks.items():
+    for offset,block in blocks.items():
         builder.position_at_end(llvm_blocks[offset])
         for param in block.parameters:values[param.id]=builder.phi(word,name='stack_'+str(param.id))
     incoming=[]
-    for offset,block in graph.blocks.items():
+    for offset,block in blocks.items():
         builder.position_at_end(llvm_blocks[offset])
         stack=[values[v.id] for v in block.parameters]
         for op in block.operations:
+            if op.name=='exception_state':continue
             pc=op.offset
             builder.store(builder.gep(pointer(code),[integer(layout['code_data_offset']+pc)]),instruction_pointer)
             before=list(stack)
@@ -288,7 +305,7 @@ def lower(graph,*,structure_calls=None,readonly_loops=False,frame_entry=False,en
             elif name in ('resume','nop','jump'):
                 if name=='resume' or op.instruction.opname=='JUMP_BACKWARD':
                     periodic(before,pc)
-            elif name.startswith('frame.') and name!='frame.store':
+            elif name in ('frame.borrow','frame.load','frame.load_check','frame.borrow_borrow','frame.load_load'):
                 slots=op.attributes.get('slots',(arg,))
                 for index in slots:
                     value=builder.load(builder.gep(locals_pointer,[integer(index)]))
@@ -299,6 +316,15 @@ def lower(graph,*,structure_calls=None,readonly_loops=False,frame_entry=False,en
                         builder.ret(null_pointer)
                     value=builder.or_(value,tag) if name in ('frame.borrow','frame.borrow_borrow') else helper('word_dup',word,[value])
                     results.append(value)
+            elif name=='frame.store_load':
+                stored,loaded=op.attributes['slots']
+                slot=builder.gep(locals_pointer,[integer(stored)])
+                prior=builder.load(slot);builder.store(operands[0],slot)
+                # The fused CPython opcode captures the loaded reference BEFORE
+                # releasing the old slot, whose finalizer may mutate locals.
+                value=builder.load(builder.gep(locals_pointer,[integer(loaded)]))
+                value=helper('word_dup',word,[value])
+                sync(prefix+[value]);close(prior);results=[value]
             elif name=='frame.store':
                 slot=builder.gep(locals_pointer,[integer(arg)])
                 prior=builder.load(slot);builder.store(operands[0],slot)
@@ -342,6 +368,21 @@ def lower(graph,*,structure_calls=None,readonly_loops=False,frame_entry=False,en
             elif name=='set_function_attribute':
                 helper('function_attribute',void,[operands[1],operands[0],ir.Constant(i32,arg)])
                 results=[operands[1]]
+            elif name=='get_iter':
+                result=call('PyObject_GetIter',p,[raw(operands[0])])
+                sync(prefix);close(operands[0])
+                fail_if(builder.icmp_unsigned('==',result,null_pointer),prefix,pc)
+                results=[helper('word_from_owned',word,[result])]
+            elif name=='for_iter':
+                # GET_ITER established the real iterator; the C API invokes its
+                # exact tp_iternext and clears only StopIteration on exhaustion.
+                with builder.goto_entry_block():
+                    next_slot=builder.alloca(p,name='iterator_result')
+                status=call('PyIter_NextItem',i32,[raw(operands[0]),next_slot])
+                fail_if(builder.icmp_signed('<',status,ir.Constant(i32,0)),before,pc)
+                condition=builder.icmp_signed('==',status,ir.Constant(i32,0))
+                result=builder.load(next_slot)
+                results=[helper('word_from_owned',word,[result])]
             elif name=='load_attr':
                 if op.attributes.get('lowering')=='structure.load_attr':
                     plan=op.attributes.get('attribute_plan')
@@ -468,7 +509,7 @@ def lower(graph,*,structure_calls=None,readonly_loops=False,frame_entry=False,en
             elif name=='constant':results=[helper('word_newref',word,[pointer(code.co_consts[arg])])]
             elif name=='small_int':results=[integer(id(arg)|layout['tag_refcnt'])]
             elif name=='null':results=[null_word]
-            elif name=='pop':sync(prefix);close(operands[0])
+            elif name in ('pop','pop_iter'):sync(prefix);close(operands[0])
             elif name=='branch':
                 spelling=op.instruction.opname
                 target_object=None if spelling.endswith(('IF_NONE','IF_NOT_NONE')) else True
@@ -490,8 +531,10 @@ def lower(graph,*,structure_calls=None,readonly_loops=False,frame_entry=False,en
         if builder.block.is_terminated:continue
         normal=[e for e in block.edges if e.kind!='exception']
         if len(normal)==2:
-            taken=next(e for e in normal if e.kind=='taken')
-            fall=next(e for e in normal if e.kind=='fallthrough')
+            terminator=next(op for op in reversed(block.operations) if op.name!='exception_state')
+            iterating=terminator.name=='for_iter'
+            taken=next(e for e in normal if e.kind==('exhausted' if iterating else 'taken'))
+            fall=next(e for e in normal if e.kind==('next' if iterating else 'fallthrough'))
             source=builder.block
             builder.cbranch(condition,llvm_blocks[taken.target],llvm_blocks[fall.target])
             incoming.extend((e,source) for e in normal)

@@ -15,6 +15,9 @@ def verify(graph):
     offsets={i.offset for i in dis.get_instructions(graph.code,adaptive=False)}
     definitions={}
     exceptional_definitions={}
+    resumed_definitions={}
+    instructions=tuple(dis.get_instructions(graph.code,adaptive=False))
+    following={op.offset:instructions[n+1].offset for n,op in enumerate(instructions[:-1])}
     for key,block in blocks.items():
         require(key==block.offset and key in offsets,'invalid block offset')
         require(bool(block.operations),'empty block')
@@ -23,6 +26,8 @@ def verify(graph):
                 require(value.id not in definitions,f'duplicate SSA definition {value.id}')
                 definitions[value.id]=(key,position,value)
         for op in block.operations:
+            if op.name in ('generator.start','yield'):
+                for value in op.results:resumed_definitions[value.id]=op.offset
             if op.name=='exception_state':
                 for value in op.results: exceptional_definitions[value.id]=op.offset
             require(op.block==key and op.offset in offsets,'operation source offset/block mismatch')
@@ -35,6 +40,12 @@ def verify(graph):
         semantic=[op for op in block.operations if op.name!='exception_state'][-1]
         expected=0 if semantic.name in ('return','raise','reraise') else 2 if semantic.name in ('branch','for_iter') else 1
         require(len(normal)==expected,f'block {key} terminator requires {expected} normal edges')
+        if semantic.name in ('generator.start','yield'):
+            require(len(normal)==1 and normal[0].kind=='resume', 'suspension requires one resume edge')
+            require(normal[0].source_offset==semantic.offset and normal[0].target==following.get(semantic.offset),
+                    'resume edge must reach the original continuation')
+        else:
+            require(all(edge.kind!='resume' for edge in normal),'resume edge requires a suspension operation')
     reachable={graph.entry}
     changed=True
     while changed:
@@ -63,9 +74,13 @@ def verify(graph):
         for number,op in enumerate(block.operations):
             for value in op.arguments:
                 require(value.id not in exceptional_definitions,'exception-only value used on normal path')
+                require(value.id not in resumed_definitions,'resume-only value used before suspension continuation')
                 use(value,key,number)
         for edge in block.edges:
             for value,param in zip(edge.arguments,blocks[edge.target].parameters):
+                if value.id in resumed_definitions:
+                    require(edge.kind=='resume' and edge.source_offset==resumed_definitions[value.id],
+                            'resume-only value used on a different suspension edge')
                 if value.id in exceptional_definitions:
                     require(edge.kind=='exception' and edge.source_offset==exceptional_definitions[value.id],
                             'exception-only value used on a different edge')

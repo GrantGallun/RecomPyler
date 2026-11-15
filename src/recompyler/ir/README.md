@@ -271,3 +271,32 @@ and retires its operand before propagating an error. Rich comparisons use
 flag by truth-testing and retiring the result once. Original source stacks and
 error PCs remain with the same shared emitter. S78 generic coverage requires no
 timing gate; preparation is distinct from verified native deployment.
+
+
+## Generator graphs and ordinary iterator consumption
+
+The shared graph models `RETURN_GENERATOR` and `YIELD_VALUE` as suspension
+barriers with explicit resume edges. Their SSA results arrive on resumption;
+the verifier rejects using them as ordinary pre-suspension values. Graph
+construction keeps the original code and closure cells and never creates or
+starts a generator. Native producer/resume lowering remains explicitly declined.
+
+The common emitter handles ordinary `GET_ITER`, `FOR_ITER` and `POP_ITER`
+through `PyObject_GetIter` and `PyIter_NextItem`. These consume the original
+CPython iterator or generator object, preserve the exhausted edge and original
+stack/PC, and retain canonical backedge pending checks. Fused local store/load
+captures the loaded reference before releasing the overwritten local, as CPython
+does; a finalizer can change that local after the captured value is already safe.
+
+
+## Protected normal paths
+
+The existing-frame emitter lowers the normal CFG of protected functions and
+retains the complete original graph and exception table. An error returns NULL
+with the original failing PC and live operand stack; CPython Tier 1 enters the
+original exception handler on that same frame. Handler-only blocks remain
+interpreted, including exception context, cleanup and reraising. This is native
+normal-path preparation with interpreted handler continuations, not a native
+handler or whole-function speed claim. The synthetic vectorcall diagnostic lane
+continues to decline protected scopes. Branch classification ignores exception
+metadata, preserving protected iterator exhaustion and next edges.

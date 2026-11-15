@@ -91,9 +91,8 @@ static _PyInterpreterFrame *enter(PyObject *function, PyObject *expected,
     if (nargs < 0 || nargs > MAX_POSITIONAL || nargs != code->co_argcount ||
         code->co_kwonlyargcount ||
         (code->co_flags & (CO_OPTIMIZED|CO_NEWLOCALS)) != (CO_OPTIMIZED|CO_NEWLOCALS) ||
-        code->co_flags & (CO_VARARGS|CO_VARKEYWORDS|CO_GENERATOR|CO_COROUTINE|CO_ASYNC_GENERATOR) ||
-        PyBytes_GET_SIZE(code->co_exceptiontable)) {
-        PyErr_SetString(PyExc_TypeError, "source activation requires fixed ordinary unprotected scope");
+        code->co_flags & (CO_VARARGS|CO_VARKEYWORDS|CO_GENERATOR|CO_COROUTINE|CO_ASYNC_GENERATOR)) {
+        PyErr_SetString(PyExc_TypeError, "source activation requires fixed ordinary scope");
         return NULL;
     }
     if (!valid_pc(code, pc)) return NULL;
