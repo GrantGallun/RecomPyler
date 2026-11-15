@@ -1,4 +1,4 @@
-﻿"""Conservative source provenance, independent of representations and backends.
+"""Conservative source provenance, independent of representations and backends.
 
 Facts describe possible origins, never permission to bypass Python operations.
 In particular an operation or a path may invoke user code. Unknown must decline.
@@ -132,7 +132,10 @@ def _code_key(code):
         raise ValueError('unsupported application code constant')
     return (code.co_code, code.co_names, code.co_varnames, code.co_cellvars,
             code.co_freevars, code.co_flags, code.co_stacksize, getattr(code,'co_exceptiontable',b''), code.co_argcount, code.co_posonlyargcount,
-            code.co_kwonlyargcount, tuple(map(key, code.co_consts)))
+            code.co_kwonlyargcount, tuple(map(key, code.co_consts)),
+            code.co_name, getattr(code,'co_qualname',code.co_name), code.co_filename,
+            code.co_firstlineno, code.co_nlocals, code.co_linetable,
+            tuple(code.co_positions()) if hasattr(code,'co_positions') else None)
 
 
 @dataclass(frozen=True)
@@ -253,7 +256,7 @@ _LINECACHE_NAMESPACE = linecache.__dict__
 _MISSING_SOURCE = object()
 
 
-def _source_lines(code):
+def _source_context(code):
     """Read inert cached lines or a local file, never an application loader."""
     filename=code.co_filename
     if type(filename) is not str:raise ValueError('non-inert source filename')
@@ -289,6 +292,29 @@ def _source_lines(code):
             if first==code.co_firstlineno:candidates.append((node,first))
     if len(candidates)!=1:raise ValueError('original function span is not unique')
     node,first=candidates[0]
+    return lines,node,first
+
+
+def _source_lines(code):
+    lines,node,first=_source_context(code)
+    return lines[first-1:node.end_lineno],first
+
+
+def _bound_source_lines(code):
+    # Recompile the original complete module, but execute none of it. Class
+    # flags, closure layout, pooled constants and raw positions stay exact.
+    lines,node,first=_source_context(code)
+    module=compile(''.join(lines),code.co_filename,'exec',dont_inherit=True)
+    pending=[module];matches=[]
+    while pending:
+        candidate=pending.pop()
+        if (candidate.co_name==code.co_name
+                and getattr(candidate,'co_qualname',candidate.co_name)==getattr(code,'co_qualname',code.co_name)
+                and candidate.co_firstlineno==code.co_firstlineno):
+            matches.append(candidate)
+        pending.extend(value for value in candidate.co_consts if type(value) is types.CodeType)
+    if len(matches)!=1 or _code_key(matches[0])!=_code_key(code):
+        raise ValueError('original module context differs from original code')
     return lines[first-1:node.end_lineno],first
 
 
@@ -304,7 +330,7 @@ def analyze(fn, node=None, *, pure_sites=frozenset()):
         out.reason = 'requires an exact function with inert namespaces'
         return out
     try:
-        lines, first = _source_lines(fn.__code__)
+        lines, first = _bound_source_lines(fn.__code__)
         source = textwrap.dedent(''.join(lines))
         original = ast.parse(source).body[0]
         if not isinstance(original, ast.FunctionDef):
@@ -313,27 +339,11 @@ def analyze(fn, node=None, *, pure_sites=frozenset()):
             out.reason = 'supplied AST differs from original source'
             return out
         node = original
-        rebuilt = next(c for c in compile(source,fn.__code__.co_filename,'exec',dont_inherit=True).co_consts
-                       if type(c) is types.CodeType and c.co_name == fn.__name__)
-        if _code_key(rebuilt) != _code_key(fn.__code__):
-            raise ValueError('source differs from original bytecode')
     except (OSError,TypeError,SyntaxError,ValueError,StopIteration,IndentationError) as exc:
         out.reason = 'cannot bind original source/bytecode: ' + type(exc).__name__
         return out
-    # Reject an instruction-position table changed independently of source.
-    def positions(code, line_offset=0, column_offset=0):
-        answer=[]
-        for ins in dis.get_instructions(code):
-            pos=getattr(ins,'positions',None)
-            if pos is None or pos.lineno is None or pos.col_offset is None:
-                return None
-            answer.append((pos.lineno-line_offset,pos.col_offset-column_offset,
-                           pos.end_lineno-line_offset,pos.end_col_offset-column_offset))
-        return answer
-    indent=len(lines[0])-len(lines[0].lstrip())
-    actual_positions=positions(fn.__code__,first-1,indent)
-    if actual_positions is None or actual_positions != positions(rebuilt):
-        out.reason='instruction positions differ from original source'
+    if fn.__code__.co_freevars and fn.__code__.co_freevars!=('__class__',):
+        out.reason='control flow or closure requires an explicit provenance transfer'
         return out
     if node.args.vararg is not None or node.args.kwarg is not None:
         out.reason='variadic parameters require an explicit provenance binding'
@@ -429,7 +439,7 @@ def analyze(fn, node=None, *, pure_sites=frozenset()):
         if isinstance(n,ast.Name):
             if n.id in env:
                 value=env[n.id]
-            elif n.id in local_names or effects:
+            elif n.id in local_names or n.id in fn.__code__.co_freevars or effects:
                 value=UNKNOWN
             else:
                 scope='global' if n.id in fn.__globals__ else 'builtin'
@@ -547,6 +557,11 @@ def analyze(fn, node=None, *, pure_sites=frozenset()):
             elif isinstance(n,ast.AugAssign):
                 callback(n,expr(n.target,env),expr(n.value,env))
                 assign(n.target,Value(frozenset((Origin('operation',site(n),scope=id(fn.__code__)),))),env)
+            elif isinstance(n,ast.Assert):
+                # Truth conversion may call/retain user objects. The message
+                # belongs to the failing edge and may escape in AssertionError.
+                callback(n,expr(n.test,env))
+                if n.msg is not None:callback(n,expr(n.msg,dict(env)))
             elif isinstance(n,ast.Return):
                 value=expr(n.value,env);returns.append(value);escape(value)
                 out.after[site(n)]={};return None
