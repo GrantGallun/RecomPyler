@@ -112,6 +112,25 @@ static PyDictValues *values_for(PyObject *owner,PyObject *name,AttrCache *cache)
     if (!values->valid || cache->index<0 || cache->index>=values->capacity) return NULL;
     return values;
 }
+/* Nullable BORROWED result for a proved callback-free loop. A miss does not
+ * invoke Python or set an exception. The shared lowerer owns current-state
+ * fallback and the lifetime proof for borrowed operands/results. */
+__declspec(dllexport) PyObject *rc_structure_try_load_attr(PyObject *owner,PyObject *name,AttrCache *cache) {
+    if (!PyUnicode_CheckExact(name)) return NULL;
+    PyDictValues *values=values_for(owner,name,cache);
+    if (!values || _PyObject_GetManagedDict(owner)) return NULL;
+    return values->values[cache->index];
+}
+/* Dictionary resident keys matter: a hostile colliding key may invoke equality
+ * even when the lookup key itself has identity hashing. No user code here. */
+__declspec(dllexport) int rc_structure_identity_dict_guard(PyObject *owner) {
+    if (!PyDict_CheckExact(owner)) return 0;
+    Py_ssize_t position=0;PyObject *key,*value;
+    while (PyDict_Next(owner,&position,&key,&value)) {
+        if (Py_TYPE(key)!=&PyType_Type) return 0;
+    }
+    return 1;
+}
 static __forceinline PyObject *structure_load_attr(PyObject *owner,PyObject *name,AttrCache *cache,int counted) {
     PyDictValues *values=values_for(owner,name,cache);
     if (values) {
@@ -203,8 +222,9 @@ static PyObject *hits(PyObject *self,PyObject *capsule) {
 }
 /* Header-derived layout for the shared LLVM fast path. No copied offsets. */
 static PyObject *inline_layout(PyObject *self,PyObject *unused) {
-    return Py_BuildValue("{s:n,s:n,s:n,s:n,s:n,s:n,s:n,s:n,s:n,s:n}",
+    return Py_BuildValue("{s:n,s:n,s:n,s:n,s:n,s:n,s:n,s:n,s:n,s:n,s:n}",
         "pointer_size",(Py_ssize_t)sizeof(void *),
+        "managed_dict",(Py_ssize_t)MANAGED_DICT_OFFSET,
         "object_type",(Py_ssize_t)offsetof(PyObject,ob_type),
         "type_version",(Py_ssize_t)offsetof(PyTypeObject,tp_version_tag),
         "type_basicsize",(Py_ssize_t)offsetof(PyTypeObject,tp_basicsize),

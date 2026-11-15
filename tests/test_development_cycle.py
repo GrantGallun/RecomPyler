@@ -40,7 +40,7 @@ def test_fast():
 
 
 def test_persistent_cache_overrides_inherited_clone_cache(tmp_path):
-    env=load().cache_environment(tmp_path,{'RECOMPYLER_CACHE':'foreign'})
+    env=load().cache_environment(tmp_path,{'RECOMPYLER_CACHE':'foreign'},force=True)
     assert env['RECOMPYLER_CACHE']==str(tmp_path/'.cache'/'rc')
     assert env['NUMBA_CACHE_DIR']==str(tmp_path/'.cache'/'numba')
 

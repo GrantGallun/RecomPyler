@@ -9,7 +9,7 @@ from recompyler import _structure_ops_native as provider
 PTR=ir.IntType(8).as_pointer()
 
 class Compiled:
- def __init__(self,method,count,status=False):
+ def __init__(self,method,count,status=False,borrowed=False):
   self.lowerings=subject.StructureCalls(symbols.CPythonSymbols(),provider)
   module=ir.Module(name='s73_component');function=ir.Function(module,ir.FunctionType(ir.IntType(32) if status else PTR,[PTR]*count),name='probe');builder=ir.IRBuilder(function.append_basic_block('entry'))
   value=getattr(self.lowerings,method)(builder,*function.args);builder.ret(value)
@@ -18,10 +18,12 @@ class Compiled:
   binding.initialize_native_target();binding.initialize_native_asmprinter()
   machine=binding.Target.from_default_triple().create_target_machine();native=binding.parse_assembly(self.llvm);native.verify()
   self.engine=binding.create_mcjit_compiler(binding.parse_assembly(''),machine);self.engine.add_module(native);self.engine.finalize_object()
-  self.invoke=ctypes.PYFUNCTYPE(ctypes.c_int if status else ctypes.c_void_p,*[ctypes.py_object]*count)(self.engine.get_function_address('probe'));self.status=status
+  self.invoke=ctypes.PYFUNCTYPE(ctypes.c_int if status else ctypes.c_void_p,*[ctypes.c_void_p]*count)(self.engine.get_function_address('probe'));self.status=status;self.borrowed=borrowed
  def __call__(self,*args):
-  value=self.invoke(*args)
+  value=self.invoke(*(id(arg) for arg in args))
   if self.status:return value
+  if self.borrowed:
+   return ctypes.cast(value,ctypes.py_object).value if value else subject.GUARD_MISS
   assert value
   result=ctypes.cast(value,ctypes.py_object).value
   decref=ctypes.pythonapi.Py_DecRef;decref.argtypes=[ctypes.c_void_p];decref.restype=None;decref(value)

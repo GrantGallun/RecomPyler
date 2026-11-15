@@ -26,7 +26,7 @@ def main(argv=None):
     for path in sorted(files,key=lambda p:p.stat().st_size,reverse=True):
         index=loads.index(min(loads));shards[index].append(str(path.relative_to(root)))
         loads[index]+=path.stat().st_size
-    env=cache_environment(root)
+    env=cache_environment(root,force=True)
     env['PYTHONPATH']=str(root/'src')
     start=time.monotonic()
     def run(pair):

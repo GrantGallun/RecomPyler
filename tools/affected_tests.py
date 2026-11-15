@@ -13,7 +13,7 @@ BUILD_CALLS={'compile_ahead_of_time','build_ahead_of_time','build_regions_ahead_
 
 def imports(source,package=""):
     used=set()
-    for node in ast.walk(ast.parse(source)):
+    for node in ast.walk(ast.parse(source.removeprefix("\ufeff"))):
         if isinstance(node,ast.Import):
             used.update(alias.name for alias in node.names)
         elif isinstance(node,ast.ImportFrom):
@@ -21,7 +21,7 @@ def imports(source,package=""):
             prefix='.'.join(parent[:len(parent)-node.level+1]) if node.level else ''
             module='.'.join(part for part in (prefix,node.module) if part)
             if module:
-                used.add(module)
+                if module!="recompyler":used.add(module)
                 used.update(module+'.'+alias.name for alias in node.names)
     return used
 
@@ -68,7 +68,7 @@ def affected_tests(root_or_changed,changed=None,*,root=None):
 
 
 def slow_test_names(source):
-    tree=ast.parse(source)
+    tree=ast.parse(source.removeprefix("\ufeff"))
     aliases={'subprocess'}
     aliases.update(a.asname or a.name for n in ast.walk(tree) if isinstance(n,ast.Import)
                    for a in n.names if a.name=='subprocess')
@@ -100,14 +100,15 @@ def slow_test_names(source):
     return {name for name in slow if name.startswith('test_')}
 
 
-def cache_environment(root,base=None):
+def cache_environment(root,base=None,*,force=False):
     root=Path(root).resolve()
     env=dict(os.environ if base is None else base)
     env["PYTHONPATH"]=str(root/"src")
     for name,folder in [('RECOMPYLER_CACHE','rc'),('NUMBA_CACHE_DIR','numba')]:
         path=root/'.cache'/folder
         path.mkdir(parents=True,exist_ok=True)
-        env[name]=str(path)
+        if force:env[name]=str(path)
+        else:env.setdefault(name,str(path))
     return env
 
 
@@ -134,6 +135,7 @@ def main(argv=None):
     flags=0x4000|0x08000000 if os.name=='nt' else 0
     return subprocess.call([sys.executable,'-m','pytest','-q','-m','not slow',
                             '--basetemp='+str(args.root/'lift-evidence'/'temp'/'affected'),*tests],
-                           cwd=args.root,env=cache_environment(args.root),creationflags=flags)
+                           cwd=args.root,env=cache_environment(args.root,force=True),creationflags=flags,
+                           stdout=sys.stdout,stderr=sys.stderr)
 
 if __name__=='__main__':raise SystemExit(main())
