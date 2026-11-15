@@ -1844,7 +1844,8 @@ def _helper_assigned(cls, fn, assigned, names):
             break
         own = []
         if isinstance(statement, ast.Assign):
-            own = [target for target in statement.targets if isinstance(target, ast.Attribute)
+            own = [target for pattern in statement.targets for target in ast.walk(pattern)
+                   if isinstance(target, ast.Attribute) and isinstance(target.ctx, ast.Store)
                    and isinstance(target.value, ast.Name) and target.value.id == me]
         allowed = 0
         for item in ast.walk(statement):
@@ -1921,7 +1922,8 @@ def _init_assigned(cls, init):
         # target of a plain assignment that sets one.
         own = []
         if isinstance(statement, ast.Assign):
-            own = [target for target in statement.targets if isinstance(target, ast.Attribute)
+            own = [target for pattern in statement.targets for target in ast.walk(pattern)
+                   if isinstance(target, ast.Attribute) and isinstance(target.ctx, ast.Store)
                    and isinstance(target.value, ast.Name) and target.value.id == me]
         allowed = 0
         for item in ast.walk(statement):
@@ -8454,3 +8456,8 @@ def build_regions(entries, folder, *, plan_factory=None):
     section.update(module=module, folder=str(folder), prepared=prepared)
     return section
 
+
+def lift_structures(fn):
+    """Compile managed compiler-data-structure control flow without entry replay."""
+    from ._structures import lift_structures as create
+    return create(fn)

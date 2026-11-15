@@ -125,8 +125,8 @@ def test_weak_summary_and_global_rebinding(tmp_path):
 
 def test_corpus_all_facts_or_decline():
     total=0
-    root=Path(os.environ.get('PROVENANCE_CORPUS',Path(__file__).resolve().parents[2]/'provenance-cases'))
-    if not root.exists() and 'PROVENANCE_CORPUS' not in os.environ:root=Path(__file__).parent/'provenance_cases'
+    root=Path(os.environ.get('PROVENANCE_CORPUS',os.environ.get('RECOMPYLER_PROVENANCE_CORPUS',Path(__file__).resolve().parents[2]/'provenance-cases')))
+    if not root.exists() and 'PROVENANCE_CORPUS' not in os.environ and 'RECOMPYLER_PROVENANCE_CORPUS' not in os.environ:root=Path(__file__).parent/'provenance_cases'
     assert root.is_dir(), 'explicit provenance snapshot missing'
     for path in sorted(root.glob('*.py')):
         spec=importlib.util.spec_from_file_location(path.stem,path)

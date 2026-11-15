@@ -1,6 +1,6 @@
 """Count whole own functions from actual complete-call replay, never AST support guesses.
 
-All files and execution cwd are private copies under the unique attempt. The source
+All files and execution cwd are private clone-local copies. S58 uses plain result output. The source
 manifest supplies the fixed375-definition denominator; unobserved functions count
 as unobserved, never native. No timings from this collector are reported.
 """
@@ -50,7 +50,7 @@ def collect(program, output):
         verified=candidate.get('status')=='verified'
         complete_calls=all(not isinstance(expected,Yielded) or expected.finished and not expected.truncated for _,expected,_ in retained)
         native=verified and complete_calls and candidate.get('fallback_samples',0)==0 and candidate.get('compiled_samples',0)>0
-        records.append({'function':row['function'],'line':key[2],'captured':bool(sampler and sampler.samples),'verified':verified,'retained_complete_calls':complete_calls,'whole_function_native':native,'recommended':bool(candidate.get('recommended')),'deployed':False,'candidate':{k:v for k,v in candidate.items() if not k.startswith('_')}})
+        records.append({'function':row['function'],'line':key[2],'captured':bool(sampler and sampler.samples),'verified':verified,'retained_complete_calls':complete_calls,'whole_function_native':native,'recommended':bool(candidate.get('recommended')),'deployed':False,'candidate':{k:candidate[k] for k in ('status','reason','compiled_samples','fallback_samples') if k in candidate}})
     result={'program':program,'capture_monitor_on_off_behavior_identical':True,'coverage_scope':'Complete function native on every retained uniform and rare sample; no inference for unobserved calls or definitions. Recommendation diagnostic only; retained sample mix is combined.','own_defined':len(definitions),'fixed_all_program_defined':375,'rows':records,'captured':sum(r['captured'] for r in records),'verified':sum(r['verified'] for r in records),'whole_function_native':sum(r['whole_function_native'] for r in records),'deployed':0,'deployment_note':'replay/capture count only; no runner deployment performed','stdout':out.getvalue(),'stderr':err.getvalue()}
     result['whole_function_native_share_of_all_defined']=result['whole_function_native']/375
     (output/'results.json').write_text(json.dumps(result,indent=2,default=str))

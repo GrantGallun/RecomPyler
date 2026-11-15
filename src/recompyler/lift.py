@@ -2282,6 +2282,14 @@ def _install_column_rows():
     _COLUMN_ROWS_INSTALLED = True
 
 
+def _flat_list_type(value):
+    # The private prototype's opaque iterable is admitted only to scalar checked
+    # list helpers. It is never an Array and cannot inherit raw ndarray reads.
+    module = sys.modules.get("recompyler._flat")
+    cls = getattr(module, "FlatListType", None) if module is not None else None
+    return cls is not None and type(value) in (cls, getattr(module, "FlatBufferType", None))
+
+
 def _runtime():
     """Checked operations, compiled into the lifted code in place of raw operators."""
     import numpy as np
@@ -2539,7 +2547,8 @@ def _runtime():
     def pick_truth(st, a):
         if number(a) or isinstance(a, (types.NoneType, types.Set)):
             return truth
-        if record_of(a) is None and columns_of(a) is None and isinstance(a, (types.BaseTuple, types.List, types.Array)):
+        if _flat_list_type(a) or (record_of(a) is None and columns_of(a) is None
+                and isinstance(a, (types.BaseTuple, types.List, types.Array))):
             return sequence_truth
         return None
 
@@ -2761,7 +2770,8 @@ def _runtime():
 
     def vector(target):
         """A list, or a one-dimensional array standing in for a list argument."""
-        return isinstance(target, types.List) or (isinstance(target, types.Array) and target.ndim == 1)
+        return (_flat_list_type(target) or isinstance(target, types.List)
+                or (isinstance(target, types.Array) and target.ndim == 1))
 
     # Numba's own list reads and stores check bounds and raise IndexError, which falls
     # back, so lists skip the extra check. Arrays and tuples have no such check.
@@ -2935,6 +2945,12 @@ def _runtime():
 
     def getattr_for(field):
         def pick(st, obj):
+            module = sys.modules.get("recompyler._flat")
+            getter = getattr(module, "field_getter", None) if module is not None else None
+            if getter is not None:
+                impl = getter(obj, field)
+                if impl is not None:
+                    return impl
             info, position = field_position(obj, field)
             if info is None:
                 return None
