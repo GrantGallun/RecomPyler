@@ -125,6 +125,7 @@ class _Compiler:
         self.counter = 0
         self.lines = []
         self.intrinsics = {}
+        self.packet_returns = False
         self.indent = 1
         self.names = list(fn.__code__.co_names) + list(fn.__code__.co_varnames)
         self.constants = []
@@ -269,7 +270,12 @@ class _Compiler:
         for statement in body:
             if isinstance(statement, ast.Return):
                 value = self.expression(statement.value) if statement.value is not None else self.pooled(None)
+                if self.packet_returns:
+                    value = self.operation('_tuple_object', self.pooled(True), value)
                 self.line(f'return {value}, True')
+            elif isinstance(statement, ast.Try):
+                from ._call_protected import emit
+                emit(self, statement)
             elif isinstance(statement, ast.ImportFrom):
                 # This private interpreter ABI is versioned and checked before
                 # execution; other runtimes decline the whole entry safely.
@@ -330,28 +336,44 @@ class _Compiler:
         from . import _managed_calls as calls
         namespace = {'_capture_error': calls.capture_error, '_call_object': calls.call_object,
                      '_dict_object': calls.dict_object, '_call_in_frame': calls.call_in_frame,
-                     '_slice_object': calls.slice_object, '_import_from_object': calls.import_from_object}
+                     '_slice_object': calls.slice_object, '_import_from_object': calls.import_from_object,
+                     '_counts_owner': calls.counts_owner}
         for name in ('pool_item', 'tuple_object', 'list_object', 'getattr_object', 'getitem_object',
                      'getiter_object', 'next_object', 'truth_object'):
             namespace['_' + name] = getattr(refs, name)
         namespace.update(self.intrinsics)
         return namespace
 
-    def compile(self):
+    def lower(self, lines):
         from numba import njit, types
         from . import _managed_native as refs
-        body = self.node.body
-        if body and isinstance(body[0], ast.Expr) and isinstance(body[0].value, ast.Constant) and type(body[0].value.value) is str:
-            body = body[1:]
-        self.statements(body)
-        self.line(f'return {self.pooled(None)}, True')
-        source = 'def _run(_pool, _frame, _namespace, _builtins, _errors, _counts):\n' + '\n'.join(self.lines)
+        source = 'def _run(_pool, _frame, _namespace, _builtins, _errors, _counts):\n' + '\n'.join(lines)
         namespace = self.native_namespace()
         exec(compile(source, '<recompyler managed calls>', 'exec'), namespace)
         run = njit(namespace['_run'])
         signature = (refs.managed,) * 5 + (types.Array(types.int64, 1, 'C'),)
         run.compile(signature)
-        return run.overloads[signature].entry_point, tuple(self.pool), source
+        return run.overloads[signature].entry_point, source
+
+    def compile_block(self, body):
+        saved = self.lines, self.indent, self.packet_returns
+        self.lines, self.indent, self.packet_returns = [], 1, True
+        try:
+            self.statements(body)
+            self.line(f'return {self.pooled(None)}, True')
+            run, source = self.lower(self.lines)
+            return run
+        finally:
+            self.lines, self.indent, self.packet_returns = saved
+
+    def compile(self):
+        body = self.node.body
+        if body and isinstance(body[0], ast.Expr) and isinstance(body[0].value, ast.Constant) and type(body[0].value.value) is str:
+            body = body[1:]
+        self.statements(body)
+        self.line(f'return {self.pooled(None)}, True')
+        run, source = self.lower(self.lines)
+        return run, tuple(self.pool), source
 
 
 class CallRegion:

@@ -47,4 +47,6 @@ Managed library calls: functions carrying future compiler flags decline before e
 - Managed ordinary imports currently decline dotted aliases before entry; import-from attribute extraction is a separate next boundary.
 
 - Managed import-from uses the installed CPython3.14 IMPORT_FROM ABI and declines other runtimes or missing symbols before entry; star imports remain declined.
+
+- Protected compiled regions currently support try/finally on CPython with raised-exception transfer (3.12+); except/else and protected break/continue decline before entry. Real Numba startup's import-from still requires the guarded3.14 runtime operation.
 - Native visitors: owned captures rebound through loop targets conservatively decline until alias-safe capture mutation is supported.
