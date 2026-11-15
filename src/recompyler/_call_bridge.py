@@ -7,7 +7,7 @@ import ast
 import builtins
 import operator
 import struct
-from types import FunctionType
+from types import FunctionType, BuiltinFunctionType
 
 from .provenance import bind_source, site, resolve_origin, _inert_namespaces
 
@@ -37,8 +37,19 @@ def _store_name(frame, name, value):
     frame[name] = value
 
 
-_CONTEXT_FUNCTIONS = (builtins.globals, builtins.locals, builtins.vars, builtins.dir,
-                      builtins.exec, builtins.eval)
+def _context_functions():
+    # Rebound application functions must remain ordinary calls.
+    result = []
+    for name in ('globals', 'locals', 'vars', 'dir', 'exec', 'eval'):
+        value = getattr(builtins, name)
+        if not (type(value) is BuiltinFunctionType and value.__self__ is builtins
+                and value.__name__ == name and value.__module__ == 'builtins'):
+            value = object()
+        result.append(value)
+    return tuple(result)
+
+
+_CONTEXT_FUNCTIONS = _context_functions()
 
 
 def _context_call(callee, args, keywords, frame, namespace):
@@ -306,5 +317,5 @@ class CallRegion:
         finally:
             self.managed_calls += int(counts[0])
         if not ok:
-            raise value[0]
+            raise value.pop()
         return value

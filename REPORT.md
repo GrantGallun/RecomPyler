@@ -513,3 +513,4 @@ Generator consumers now preserve for/while `else` exhaustion, generator breaks/r
 Full suite `python lift-evidence/full_suite.py s59-generator-union` (three workers alongside the committed-clock matrix report):2759passed,2xfails,131subtests. Fresh-cache nqueens20-loop three-pair medians1.919s plain/1.969s compiled=0.97x, identical output,no deployed functions; PyPy1.67x. This is no whole-program gain: nqueens now stops at tuple(range), then sequence constructs, which remain separate work. Raw output is `lift-evidence/s59-generator-bench.log`.
 
 Post-clock committed-source matrix:253native/773declined/0wrong/0crash over1026rows, including inherited wave19 changes. Historical375-function reference remains60native/0with-fallback; no fresh total or completion forecast is implied.
+

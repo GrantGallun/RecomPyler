@@ -26,6 +26,10 @@
 - Fuzzer: optional parameters omitted by the fixture are not yet synthesized as extra argument slots; use an explicit fixture argument or keyword to probe those domains.
 
 
+
+## Shared differential fuzzer
+
+
 - Member entry bounds class/instance name-table scans (8 MRO,64keys,8fields); method binding, slots, descriptors/custom getters, non-string keys and larger name tables decline. No broader owner graph is admitted.
 - The installed-runtime signature is checked before private member layout access; other Python builds are outside this candidate and decline. No alternate-build portability claim.
 - S59 replaces spectral/SOR/LU/MonteCarlo as in-place targets after wave19 merge; member primitives have no default/AOT program gain until routing is integrated.
