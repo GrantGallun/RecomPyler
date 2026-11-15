@@ -8,3 +8,10 @@
 - Existing inclusive capture weights overlap between caller/callee roots; missing weights are unknown and neither their sum nor optimistic completion counts estimate unlocked wall time.
 - S54 arbitrary callbacks cannot safely use replay-from-entry after an effect; post-call kind misses, later overflow, callback exceptions and re-entry require explicit handling. Current product calls remain declined.
 - The accepted shared provenance layer has no product managed-reference/call API yet; diagnostic NRT models exist in matrix/extension/managed.py. A second representation must not be invented.
+- Fuzzer: extension objects, arbitrary callback/finalizer observation, async results, recursive tuple fixups and mutable closure factories are currently unchecked; they do not count as passing fuzz cases.
+- Fuzzer: static test extraction omits module setup/imports outside its allow-list and class methods as direct subjects; use a dedicated fixture wrapper for those programs.
+- Fuzzer: resource-risk filtering and per-subject timeouts leave some large-loop/exponent probes unchecked; these results are reported separately.
+- Fuzzer: bounded greedy shrinking proves reproduction of each reduction, not a globally smallest program.
+- Fuzzer: portable string literals may merge distinct equal strings; replay validation rejects a recipe when that changes the finding.
+- Fuzzer: module attributes, dunder namespace metadata, and arbitrary callback observer protocols need dedicated fixtures; the initial oracle does not claim to walk their external state.
+- Fuzzer: optional parameters omitted by the fixture are not yet synthesized as extra argument slots; use an explicit fixture argument or keyword to probe those domains.
