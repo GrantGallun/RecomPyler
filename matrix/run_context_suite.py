@@ -1,4 +1,4 @@
-﻿"""Run each test file once, on one of four below-normal workers."""
+"""Run each test file once, on one of four below-normal workers."""
 import os
 from pathlib import Path
 import subprocess
@@ -6,6 +6,7 @@ import sys
 import zlib
 
 ROOT = Path(__file__).resolve().parents[1]
+LABEL = os.environ.get('RECOMPYLER_SUITE_LABEL','original-context')
 if len(sys.argv) == 2:
     import psutil
     import pytest
@@ -31,7 +32,7 @@ if len(sys.argv) == 2:
         f'cache_dir=matrix/temp/context-cache-{worker}'], plugins=[Files()]))
 children = []
 for worker in range(4):
-    log = (ROOT / 'matrix' / f'original-context-suite-{worker}.log').open('w', encoding='utf-8')
+    log = (ROOT / 'matrix' / f'{LABEL}-suite-{worker}.log').open('w', encoding='utf-8')
     child = subprocess.Popen([sys.executable, __file__, str(worker)],
         cwd=ROOT, stdout=log, stderr=subprocess.STDOUT)
     children.append((worker, child, log))

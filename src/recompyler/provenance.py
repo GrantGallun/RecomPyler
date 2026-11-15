@@ -318,45 +318,25 @@ def _bound_source_lines(code):
     return lines[first-1:node.end_lineno],first
 
 
-def analyze(fn, node=None, *, pure_sites=frozenset()):
-    """Analyze original source. pure_sites are explicit consumer proof obligations.
+class _PositionsUnavailable(ValueError):
+    pass
 
-    An adapter using pure_sites must independently prove exact types, effects
-    and dependency guards for those original sites before applying any fact.
-    Such assumptions are exposed on the returned summary, never inferred.
-    """
-    out = Summary()
+
+@dataclass
+class SourceBinding:
+    node: object
+    constants: dict
+    first: int
+
+
+def bind_source(fn):
+    """Bind original source/constants without imposing a consumer control-flow policy."""
     if type(fn) is not types.FunctionType or not _inert_namespaces(fn):
-        out.reason = 'requires an exact function with inert namespaces'
-        return out
-    try:
-        lines, first = _bound_source_lines(fn.__code__)
-        source = textwrap.dedent(''.join(lines))
-        original = ast.parse(source).body[0]
-        if not isinstance(original, ast.FunctionDef):
-            raise ValueError('not a function')
-        if node is not None and ast.dump(node, include_attributes=True) != ast.dump(original, include_attributes=True):
-            out.reason = 'supplied AST differs from original source'
-            return out
-        node = original
-    except (OSError,TypeError,SyntaxError,ValueError,StopIteration,IndentationError) as exc:
-        out.reason = 'cannot bind original source/bytecode: ' + type(exc).__name__
-        return out
-    if fn.__code__.co_freevars and fn.__code__.co_freevars!=('__class__',):
-        out.reason='control flow or closure requires an explicit provenance transfer'
-        return out
-    if node.args.vararg is not None or node.args.kwarg is not None:
-        out.reason='variadic parameters require an explicit provenance binding'
-        return out
-    out._function, out._code = weakref.ref(fn), weakref.ref(fn.__code__)
-    # No partial certificate for control flow not modeled by this first solver.
-    unsupported = (ast.AsyncFunctionDef,ast.Try,getattr(ast,'TryStar',ast.Try),ast.With,ast.AsyncWith,
-                   ast.Yield,ast.YieldFrom,ast.Await,ast.Lambda,ast.Global,ast.Nonlocal,
-                   ast.ListComp,ast.SetComp,ast.DictComp,ast.GeneratorExp,ast.Match,
-                   ast.NamedExpr,ast.Delete,ast.ClassDef)
-    if any(isinstance(n,unsupported) or (isinstance(n,ast.FunctionDef) and n is not node) for n in ast.walk(node)):
-        out.reason = 'control flow or closure requires an explicit provenance transfer'
-        return out
+        raise ValueError('requires an exact function with inert namespaces')
+    lines, first = _bound_source_lines(fn.__code__)
+    node = ast.parse(textwrap.dedent(''.join(lines))).body[0]
+    if not isinstance(node, ast.FunctionDef):
+        raise ValueError('not an ordinary function')
     constants = {}
     spans = {}
     for n in ast.walk(node):
@@ -380,8 +360,7 @@ def analyze(fn, node=None, *, pure_sites=frozenset()):
             continue
         pos = getattr(ins,'positions',None)
         if pos is None or pos.lineno is None or pos.col_offset is None:
-            out.reason = 'instruction positions unavailable'
-            return out
+            raise _PositionsUnavailable('instruction positions unavailable')
         span = (pos.lineno-first+1,pos.col_offset-indent,pos.end_lineno-first+1,pos.end_col_offset-indent)
         for n in spans.get(span,()):
             if not foldable(n):continue
@@ -389,6 +368,49 @@ def analyze(fn, node=None, *, pure_sites=frozenset()):
                 constant(n,(ins.arg,))
             elif type(ins.argval) is int:
                 constants[site(n)] = Value(frozenset((Origin('operation',site(n),scope=id(fn.__code__)),)))
+    return SourceBinding(node, constants, first)
+
+
+def analyze(fn, node=None, *, pure_sites=frozenset()):
+    """Analyze original source. pure_sites are explicit consumer proof obligations.
+
+    An adapter using pure_sites must independently prove exact types, effects
+    and dependency guards for those original sites before applying any fact.
+    Such assumptions are exposed on the returned summary, never inferred.
+    """
+    out = Summary()
+    if type(fn) is not types.FunctionType or not _inert_namespaces(fn):
+        out.reason = 'requires an exact function with inert namespaces'
+        return out
+    try:
+        binding = bind_source(fn)
+        original = binding.node
+        if node is not None and ast.dump(node, include_attributes=True) != ast.dump(original, include_attributes=True):
+            out.reason = 'supplied AST differs from original source'
+            return out
+        node = original
+    except _PositionsUnavailable:
+        out.reason = 'instruction positions unavailable'
+        return out
+    except (OSError,TypeError,SyntaxError,ValueError,StopIteration,IndentationError) as exc:
+        out.reason = 'cannot bind original source/bytecode: ' + type(exc).__name__
+        return out
+    if fn.__code__.co_freevars and fn.__code__.co_freevars!=('__class__',):
+        out.reason='control flow or closure requires an explicit provenance transfer'
+        return out
+    if node.args.vararg is not None or node.args.kwarg is not None:
+        out.reason='variadic parameters require an explicit provenance binding'
+        return out
+    out._function, out._code = weakref.ref(fn), weakref.ref(fn.__code__)
+    # No partial certificate for control flow not modeled by this first solver.
+    unsupported = (ast.AsyncFunctionDef,ast.Try,getattr(ast,'TryStar',ast.Try),ast.With,ast.AsyncWith,
+                   ast.Yield,ast.YieldFrom,ast.Await,ast.Lambda,ast.Global,ast.Nonlocal,
+                   ast.ListComp,ast.SetComp,ast.DictComp,ast.GeneratorExp,ast.Match,
+                   ast.NamedExpr,ast.Delete,ast.ClassDef)
+    if any(isinstance(n,unsupported) or (isinstance(n,ast.FunctionDef) and n is not node) for n in ast.walk(node)):
+        out.reason = 'control flow or closure requires an explicit provenance transfer'
+        return out
+    constants = binding.constants
     known_sites={site(n) for n in ast.walk(node) if hasattr(n,'lineno')}
     if not set(pure_sites)<=known_sites:
         out.reason='pure transfer refers to a foreign source site'

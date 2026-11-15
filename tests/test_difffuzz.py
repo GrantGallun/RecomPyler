@@ -205,3 +205,27 @@ def test_static_clock_import_is_retained_without_running_fixture_body():
     from difffuzz.catalog import filtered_source
     source=filtered_source('import time\ndef clock_resolution(): return time.get_clock_info("perf_counter").monotonic\n')
     assert 'import time' in source
+
+
+def test_ast_graph_clone_and_portable_recipe():
+    import ast
+    from difffuzz.core import clone
+    from difffuzz.recipe import recipe
+    value=ast.parse('left, [right, last] = source').body[0].targets[0]
+    copied=clone(value)
+    assert ast.dump(copied,include_attributes=True)==ast.dump(value,include_attributes=True)
+    assert copied is not value and copied.elts[0].id is value.elts[0].id
+    text=recipe((value,value),{})
+    namespace={};exec(text,namespace)
+    a,b=namespace['ARGS']
+    assert a is b and ast.dump(a,include_attributes=True)==ast.dump(value,include_attributes=True)
+
+
+def test_explicit_ast_fixture_arguments(tmp_path):
+    from difffuzz.catalog import discover
+    path=tmp_path/'ast_subject.py'
+    path.write_text("import ast\nFUZZ_ARGUMENTS={'subject': \"(ast.Name(id='value'),)\"}\ndef subject(node):\n    return node.id\n",encoding='utf-8')
+    root=Path(__file__).resolve().parents[1]
+    descriptor=discover(root,(),[path])[0]
+    assert descriptor['args']=="(ast.Name(id='value'),)"
+    assert 'import ast' in descriptor['source']

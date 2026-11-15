@@ -1,4 +1,5 @@
 """An inert graph oracle, deterministic argument domains and failure reduction."""
+import ast
 import contextlib
 import inspect
 import io
@@ -7,6 +8,9 @@ import random
 import struct
 import types
 
+
+_AST_TYPES=frozenset(v for v in vars(ast).values() if type(v) is type and ast.AST in v.__mro__)
+_AST_FIELD_TYPES={cls:vars(cls).get('_field_types') for cls in _AST_TYPES}
 
 class UnsupportedOracle(Exception):pass
 class IntSubclass(int):pass
@@ -19,7 +23,7 @@ def fields(value):
     for base in cls.__mro__:
         if base is object:continue
         namespace=vars(base)
-        if any(not k.startswith('__') and type(v) in (list,dict,set,bytearray) for k,v in namespace.items()):raise UnsupportedOracle('mutable class state')
+        if any(not k.startswith('__') and type(v) in (list,dict,set,bytearray) and not (base in _AST_TYPES and k=='_field_types' and v is _AST_FIELD_TYPES.get(base)) for k,v in namespace.items()):raise UnsupportedOracle('mutable class state')
         if '__del__' in namespace or '__slots__' in namespace:
             raise UnsupportedOracle('finalizer or slots')
         if base.__module__=='builtins' and base not in (int,float,str,bytes):
@@ -70,6 +74,7 @@ def clone(value,memo=None):
         elif isinstance(value,float):answer=float.__new__(cls,float.__float__(value))
         elif isinstance(value,str):answer=str.__new__(cls,str.__str__(value))
         elif isinstance(value,bytes):answer=bytes.__new__(cls,bytes.__bytes__(value))
+        elif cls in _AST_TYPES:answer=ast.AST.__new__(cls)
         elif cls.__base__ is object or all(b is object or b.__module__!='builtins' for b in cls.__mro__):answer=object.__new__(cls)
         else:raise UnsupportedOracle('extension allocation')
         memo[id(value)]=answer
@@ -264,6 +269,9 @@ def arguments(fn,base=(),kwargs=None,*,seed=1,trials=40):
     all_values=boundaries()
     def domain(value):
         kind=type(value)
+        if kind in _AST_TYPES:
+            examples=[ast.parse(code).body[0].targets[0] for code in ('a=1','a,b=x','[a,[b,c]]=x','obj.field=1','obj[0]=1')]
+            return examples+[ast.Name(),ast.Tuple(elts=[]),ast.Name(id='\u03bb'),None,0,'x']
         if kind in (list,tuple):
             scalar=[v for v in all_values if type(v) in (int,float,bool,str,bytes,type(None))]
             values=[[],[0],[1,2],[[1],[1]]]+[[v] for v in scalar]

@@ -25,3 +25,7 @@
 - Fuzzer: optional parameters omitted by the fixture are not yet synthesized as extra argument slots; use an explicit fixture argument or keyword to probe those domains.
 - Unicode: heap-produced or converted str/bytes graphs decline until their exact owners can be preserved; scalar comparisons can remain native. This deliberately withdraws unsupported text production rather than reconstructing owners by value.
 - Source acquisition: the heap constructor-field helper remains on its pre-existing inspect path, outside this frontend change; arbitrary audit/read observers require dedicated controls.
+
+- Managed AST: the first public experimental API compiles read-only fields/control/recursion; general call sites and the ordinary profile/run pipeline require the sibling bridge integration.
+- Managed AST: callback-capable owners/descriptors and cyclic/deep graphs decline before entry; nested visitors and actual function/class creation are the next slices.
+- Managed AST: general external managed-call counts exclude field/type/iterator/list intrinsics, which still use CPython objects and protocols.
