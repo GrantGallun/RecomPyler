@@ -14,9 +14,9 @@ def main(argv=None):
     parser=argparse.ArgumentParser(description=__doc__)
     parser.add_argument('label')
     parser.add_argument('--include-slow',action='store_true')
-    parser.add_argument('--workers',type=int,default=int(os.environ.get('WAVE18_CORRECTNESS_WORKERS','4')))
+    parser.add_argument('--workers',type=int,default=int(os.environ.get('WAVE18_CORRECTNESS_WORKERS','3')))
     args=parser.parse_args(argv)
-    if not 1<=args.workers<=4:parser.error('workers must be between 1 and 4')
+    if not 1<=args.workers<=3:parser.error('workers must be between 1 and 3')
     if Path(args.label).name!=args.label:parser.error('label must be a filename component')
     if os.name=='nt':ctypes.windll.kernel32.SetPriorityClass(ctypes.windll.kernel32.GetCurrentProcess(),0x4000)
     root=Path(__file__).resolve().parents[1]

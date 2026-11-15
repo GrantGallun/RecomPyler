@@ -72,6 +72,12 @@ def contract(instruction):
         return 1, (PYOBJECT,), 'yield', {**attrs,'resume_only':True}
     if name == 'CALL_INTRINSIC_1' and arg == 3:
         return 1, (PYOBJECT,), 'generator.stop_error', attrs
+    if name == 'CALL_INTRINSIC_1' and 0 < arg <= 11:
+        return 1, (PYOBJECT,), 'intrinsic_unary', attrs
+    if name == 'CALL_INTRINSIC_2' and 0 < arg <= 5:
+        return 2, (PYOBJECT,), 'intrinsic_binary', attrs
+    if name == 'LOAD_SPECIAL' and 0 <= arg < 4:
+        return 1, (PYOBJECT, OBJECT_OR_NULL), 'load_special', attrs
     if name == 'PUSH_NULL': return 0, (NULL,), 'null', attrs
     if name == 'LOAD_CONST': return 0, (exact_type(type(instruction.argval)),), 'constant', attrs
     if name == 'LOAD_COMMON_CONSTANT':

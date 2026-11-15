@@ -11,6 +11,9 @@ from recompyler.ir.symbols import CPythonSymbols
 
 def frame_entry(function,*,compile_as=None,entry_offset=None,graph=None,structure_calls=None,
                 pending_callback=None,interrupt=False,lowering_options=None):
+    if function.__code__.co_exceptiontable:
+        from recompyler.ir.builder import UnsupportedBytecode
+        raise UnsupportedBytecode('protected frame tests require real executor entry')
     options=dict(lowering_options or {})
     if entry_offset is not None:options['entry_offset']=entry_offset
     if structure_calls is not None:options['structure_calls']=structure_calls
@@ -51,7 +54,9 @@ def frame_entry(function,*,compile_as=None,entry_offset=None,graph=None,structur
     returns=[ins.offset for ins in dis.get_instructions(function) if ins.opname=='RETURN_VALUE']
     is_return=ir.Constant(ir.IntType(1),0)
     for pc in returns:is_return=b.or_(is_return,b.icmp_unsigned('==',next_pc,b.gep(code_base,[number(pc)])))
-    with b.if_then(b.not_(is_return)):
+    observed=call('existing_test_observers_active',i,[frame])
+    handoff=b.or_(b.not_(is_return),b.icmp_signed('!=',observed,ir.Constant(i,0)))
+    with b.if_then(handoff):
         b.store(next_pc,ip)
         b.ret(call('existing_test_resume_python',p,[frame]))
     value=b.load(base);b.store(base,sp)

@@ -318,5 +318,81 @@ def observer_finalizers():
         assert actual==expected,(mode,expected,actual)
 
 
+def observer_deletions():
+    def delete_attr(owner):
+        result=owner
+        while owner is not None:
+            del owner.field
+            owner=None
+        return result
+    def delete_subscr(owner,key):
+        result=owner
+        while owner is not None:
+            del owner[key]
+            owner=None
+        return result
+    def observe(fn,kind,native):
+        events=[];handle=None;owner=None
+        def trace(frame,event,arg):
+            if frame.f_code is fn.__code__:events.append((event,frame.f_lineno))
+            return trace
+        def activate():
+            frame=sys._getframe(2)
+            assert frame.f_code is fn.__code__
+            frame.f_trace=trace;sys.settrace(trace)
+        class Value:
+            def __delattr__(self,name):activate()
+            def __delitem__(self,key):activate()
+        value=Value();args=(value,) if kind=='attr' else (value,object())
+        if native:
+            owner=Keepalive(lower(build(fn),frame_entry=True))
+            handle=install_frame_entry(fn,owner.address,owner,seed_arguments=args)
+        try:assert fn(*args) is value
+        finally:
+            sys.settrace(None)
+            if handle is not None:handle.close()
+        if native:assert owner.calls.value==1,owner.calls.value
+        return events
+    for source,kind in ((delete_attr,'attr'),(delete_subscr,'subscr')):
+        oracle=FunctionType(source.__code__.replace(),source.__globals__)
+        fn=FunctionType(source.__code__.replace(),source.__globals__)
+        assert observe(fn,kind,True)==observe(oracle,kind,False)
+
+
+def observer_unary_scope():
+    def source(value):
+        result=None
+        while value is not None:
+            result=(
+                -value
+                + 1
+            )
+            value=None
+        return result
+    def observe(fn,native):
+        events=[];handle=None;owner=None;negations=[]
+        def trace(frame,event,arg):
+            if frame.f_code is fn.__code__:events.append((event,frame.f_lineno))
+            return trace
+        class Value:
+            def __neg__(self):
+                frame=sys._getframe(1);assert frame.f_code is fn.__code__
+                negations.append(frame.f_lasti);frame.f_trace=trace;sys.settrace(trace);return 10
+        value=Value()
+        if native:
+            owner=Keepalive(lower(build(fn),frame_entry=True))
+            handle=install_frame_entry(fn,owner.address,owner,seed_arguments=(value,))
+        try:assert fn(value)==11
+        finally:
+            sys.settrace(None)
+            if handle is not None:handle.close()
+        assert len(negations)==1
+        if native:assert owner.calls.value==1
+        return events
+    oracle=FunctionType(source.__code__.replace(),source.__globals__)
+    fn=FunctionType(source.__code__.replace(),source.__globals__)
+    assert observe(fn,True)==observe(oracle,False)
+
+
 if __name__=='__main__':
     case=sys.argv[1];globals()[case]();print('PASS '+case,flush=True)

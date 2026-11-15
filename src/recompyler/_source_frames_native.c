@@ -13,8 +13,12 @@
 #include "internal/pycore_interp.h"
 #include "internal/pycore_opcode_utils.h"
 #include "internal/pycore_cell.h"
+#include "internal/pycore_dict.h"
 #include "internal/pycore_function.h"
+#include "internal/pycore_list.h"
 #include "internal/pycore_instruments.h"
+#include "internal/pycore_object.h"
+#include "internal/pycore_intrinsics.h"
 #include "opcode_ids.h"
 
 #define MAX_NATIVE_DEPTH 1024
@@ -92,9 +96,8 @@ static _PyInterpreterFrame *enter(PyObject *function, PyObject *expected,
     if (nargs < 0 || nargs > MAX_POSITIONAL || nargs != code->co_argcount ||
         code->co_kwonlyargcount ||
         (code->co_flags & (CO_OPTIMIZED|CO_NEWLOCALS)) != (CO_OPTIMIZED|CO_NEWLOCALS) ||
-        code->co_flags & (CO_VARARGS|CO_VARKEYWORDS|CO_GENERATOR|CO_COROUTINE|CO_ASYNC_GENERATOR) ||
-        PyBytes_GET_SIZE(code->co_exceptiontable)) {
-        PyErr_SetString(PyExc_TypeError, "source activation requires fixed ordinary unprotected scope");
+        code->co_flags & (CO_VARARGS|CO_VARKEYWORDS|CO_GENERATOR|CO_COROUTINE|CO_ASYNC_GENERATOR)) {
+        PyErr_SetString(PyExc_TypeError, "source activation requires fixed ordinary scope");
         return NULL;
     }
     if (!valid_pc(code, pc)) return NULL;
@@ -381,6 +384,30 @@ static PyObject *word_return(_PyInterpreterFrame *frame, uintptr_t value, Py_ssi
     if (leave_raw(frame,1,pc)<0) {Py_DECREF(result);return NULL;}
     return result;
 }
+static PyObject *build_class_load(_PyInterpreterFrame *frame) {
+    PyObject *result=NULL;
+    if (PyMapping_GetOptionalItem(frame->f_builtins,&_Py_ID(__build_class__),&result)<0) return NULL;
+    if (!result) PyErr_SetString(PyExc_NameError,"__build_class__ not found");
+    return result;
+}
+/* Intrinsics and special lookups use the interpreter's own dispatch tables. */
+static PyObject *intrinsic_unary(Py_ssize_t index, PyObject *value) {
+    return _PyIntrinsics_UnaryFunctions[index].func(PyThreadState_Get(),value);
+}
+static PyObject *intrinsic_binary(Py_ssize_t index, PyObject *left, PyObject *right) {
+    return _PyIntrinsics_BinaryFunctions[index].func(PyThreadState_Get(),left,right);
+}
+static int special_load(uintptr_t *words, Py_ssize_t index) {
+    _PyStackRef *pair=(_PyStackRef *)words;
+    int status=_PyObject_LookupSpecialMethod(_Py_SpecialMethods[index].name,pair);
+    if (status==0) {
+        PyObject *owner=PyStackRef_AsPyObjectBorrow(pair[1]);
+        const char *format=_PyEval_SpecialMethodCanSuggest(owner,(int)index)
+            ? _Py_SpecialMethods[index].error_suggestion : _Py_SpecialMethods[index].error;
+        PyErr_Format(PyExc_TypeError,format,owner);
+    }
+    return status;
+}
 /* Closure opcodes use the actual frame's PyCellObject and stackref ownership. */
 static uintptr_t cell_load(_PyInterpreterFrame *frame, Py_ssize_t index) {
     PyCellObject *cell=(PyCellObject *)PyStackRef_AsPyObjectBorrow(frame->localsplus[index]);
@@ -437,6 +464,22 @@ static PyObject *resume_python(_PyInterpreterFrame *frame) {
     return _PyEval_EvalFrameDefault(thread,frame,0);
 }
 static vectorcallfunc standard_function_vectorcall=NULL;
+static int list_append_take_ref(PyObject *list, PyObject *value) {
+    return _PyList_AppendTakeRef((PyListObject *)list,value);
+}
+static int list_extend(PyObject *list, PyObject *iterable) {
+    PyObject *result=_PyList_Extend((PyListObject *)list,iterable);
+    if (result==NULL) {
+        if (PyErr_ExceptionMatches(PyExc_TypeError) &&
+                Py_TYPE(iterable)->tp_iter==NULL && !PySequence_Check(iterable)) {
+            PyErr_Clear();
+            PyErr_Format(PyExc_TypeError,"Value after * must be an iterable, not %.200s",Py_TYPE(iterable)->tp_name);
+        }
+        return -1;
+    }
+    assert(result==Py_None);
+    return 0;
+}
 static uintptr_t common_constant(Py_ssize_t index) {
     return PyStackRef_FromPyObjectNew(PyThreadState_Get()->interp->common_consts[index]).bits;
 }
@@ -482,6 +525,46 @@ static int iter_next(_PyInterpreterFrame *frame, PyObject *iterator, PyObject **
     }
     *output=value;
     return value ? 1 : 0;
+}
+/* Slice bytecodes consume the two bounds, temporarily shrink the source SP
+ * for the item protocol, then retire container/value at their original sites. */
+static PyObject *slice_bounds(_PyStackRef start, _PyStackRef stop) {
+    /* The consuming internal constructor is not exported by python314.dll.
+       PySlice_New uses that same constructor with new refs; retire the input
+       refs in its start/stop error order once the slice owns them. */
+    PyObject *slice=PySlice_New(PyStackRef_AsPyObjectBorrow(start),
+                               PyStackRef_AsPyObjectBorrow(stop),NULL);
+    PyStackRef_CLOSE(start);PyStackRef_CLOSE(stop);
+    return slice;
+}
+static PyObject *slice_get(_PyInterpreterFrame *frame, _PyStackRef *base) {
+    _PyStackRef container=base[0];
+    PyObject *slice=slice_bounds(base[1],base[2]);
+    PyObject *result=NULL;
+    if(slice) {
+        frame->stackpointer=base+1;
+        result=PyObject_GetItem(PyStackRef_AsPyObjectBorrow(container),slice);
+        Py_DECREF(slice);
+    }
+    frame->stackpointer=base;
+    PyStackRef_CLOSE(container);
+    return result;
+}
+static int slice_set(_PyInterpreterFrame *frame, _PyStackRef *base) {
+    _PyStackRef value=base[0],container=base[1];
+    PyObject *slice=slice_bounds(base[2],base[3]);
+    int status=1;
+    if(slice) {
+        frame->stackpointer=base+2;
+        status=PyObject_SetItem(PyStackRef_AsPyObjectBorrow(container),slice,
+                               PyStackRef_AsPyObjectBorrow(value));
+        Py_DECREF(slice);
+    }
+    frame->stackpointer=base+4;
+    base[1]=PyStackRef_NULL;PyStackRef_CLOSE(container);
+    base[0]=PyStackRef_NULL;PyStackRef_CLOSE(value);
+    frame->stackpointer=base;
+    return status;
 }
 static void retire_call(_PyInterpreterFrame *frame, _PyStackRef *base, Py_ssize_t count) {
     for (Py_ssize_t i=count;i-- > 0;) {
@@ -653,6 +736,12 @@ static PyObject *addresses(PyObject *self, PyObject *unused) {
     {PyObject *address=PyLong_FromVoidPtr((void *)(uintptr_t)resume_python);
      if (!address || PyDict_SetItemString(result,"resume_python",address)<0) {Py_XDECREF(address);Py_DECREF(result);return NULL;}
      Py_DECREF(address);}
+    {PyObject *address=PyLong_FromVoidPtr((void *)(uintptr_t)list_append_take_ref);
+     if (!address || PyDict_SetItemString(result,"list_append_take_ref",address)<0) {Py_XDECREF(address);Py_DECREF(result);return NULL;}
+     Py_DECREF(address);}
+    {PyObject *address=PyLong_FromVoidPtr((void *)(uintptr_t)list_extend);
+     if (!address || PyDict_SetItemString(result,"list_extend",address)<0) {Py_XDECREF(address);Py_DECREF(result);return NULL;}
+     Py_DECREF(address);}
     {PyObject *address=PyLong_FromVoidPtr((void *)(uintptr_t)common_constant);
      if (!address || PyDict_SetItemString(result,"common_constant",address)<0) {Py_XDECREF(address);Py_DECREF(result);return NULL;}
      Py_DECREF(address);}
@@ -667,6 +756,18 @@ static PyObject *addresses(PyObject *self, PyObject *unused) {
      Py_DECREF(address);}
     {PyObject *address=PyLong_FromVoidPtr((void *)(uintptr_t)cell_store);
      if (!address || PyDict_SetItemString(result,"cell_store",address)<0) {Py_XDECREF(address);Py_DECREF(result);return NULL;}
+     Py_DECREF(address);}
+    {PyObject *address=PyLong_FromVoidPtr((void *)(uintptr_t)build_class_load);
+     if (!address || PyDict_SetItemString(result,"build_class_load",address)<0) {Py_XDECREF(address);Py_DECREF(result);return NULL;}
+     Py_DECREF(address);}
+    {PyObject *address=PyLong_FromVoidPtr((void *)(uintptr_t)intrinsic_unary);
+     if (!address || PyDict_SetItemString(result,"intrinsic_unary",address)<0) {Py_XDECREF(address);Py_DECREF(result);return NULL;}
+     Py_DECREF(address);}
+    {PyObject *address=PyLong_FromVoidPtr((void *)(uintptr_t)intrinsic_binary);
+     if (!address || PyDict_SetItemString(result,"intrinsic_binary",address)<0) {Py_XDECREF(address);Py_DECREF(result);return NULL;}
+     Py_DECREF(address);}
+    {PyObject *address=PyLong_FromVoidPtr((void *)(uintptr_t)special_load);
+     if (!address || PyDict_SetItemString(result,"special_load",address)<0) {Py_XDECREF(address);Py_DECREF(result);return NULL;}
      Py_DECREF(address);}
     {PyObject *address=PyLong_FromVoidPtr((void *)(uintptr_t)cell_delete);
      if (!address || PyDict_SetItemString(result,"cell_delete",address)<0) {Py_XDECREF(address);Py_DECREF(result);return NULL;}
@@ -691,6 +792,12 @@ static PyObject *addresses(PyObject *self, PyObject *unused) {
      Py_DECREF(address);}
     {PyObject *address=PyLong_FromVoidPtr((void *)(uintptr_t)iter_next);
      if (!address || PyDict_SetItemString(result,"iter_next",address)<0) {Py_XDECREF(address);Py_DECREF(result);return NULL;}
+     Py_DECREF(address);}
+    {PyObject *address=PyLong_FromVoidPtr((void *)(uintptr_t)slice_get);
+     if (!address || PyDict_SetItemString(result,"slice_get",address)<0) {Py_XDECREF(address);Py_DECREF(result);return NULL;}
+     Py_DECREF(address);}
+    {PyObject *address=PyLong_FromVoidPtr((void *)(uintptr_t)slice_set);
+     if (!address || PyDict_SetItemString(result,"slice_set",address)<0) {Py_XDECREF(address);Py_DECREF(result);return NULL;}
      Py_DECREF(address);}
     return result;
 }
