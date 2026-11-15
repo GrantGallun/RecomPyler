@@ -11,6 +11,8 @@ import types
 from . import provenance
 from .lift import Unsupported
 from ._text_owners import observers_clear
+from ._call_bridge import handled_exception_clear
+from ._managed_recursion import recursion_budget_clear
 
 
 class _Emitter:
@@ -262,6 +264,7 @@ def _admitted_arguments(values, attributes=None, physical_fields=()):
         budget-=1
         if budget<0 or depth>128:return False
         cls=type(value)
+        if type(cls) is not type:return False
         # A class-level descriptor/value may return the same object forever;
         # only actual owned fields may discharge recursive descent.
         if physical_fields:
@@ -349,8 +352,9 @@ class ManagedLifted:
         else:self._compiled=self._entry=compiled
 
     def __call__(self,*args,**kwargs):
-        valid=self.original.__code__ is self._code and self.original.__defaults__ is self._defaults and self.original.__kwdefaults__ is self._kwdefaults
+        valid=handled_exception_clear() and self.original.__code__ is self._code and self.original.__defaults__ is self._defaults and self.original.__kwdefaults__ is self._kwdefaults
         valid=valid and observers_clear((self.original,)) and provenance._inert_namespaces(self.original)
+        valid=valid and (not self._emitter.recursive or recursion_budget_clear())
         valid=valid and all(type(key) is str for key in kwargs)
         valid=valid and all(namespace.get(name) is value for namespace,name,value in self._emitter.attribute_dependencies)
         dependencies=[value for _,_,value in self._emitter.dependencies]
@@ -386,7 +390,16 @@ class ManagedLifted:
 
 def lift_managed(fn):
     """Compile a supported managed body without executing an application probe."""
-    return ManagedLifted(fn)
+    try:return ManagedLifted(fn)
+    except Unsupported as original:
+        if type(fn) is not types.FunctionType:raise
+        try:binding=provenance.bind_source(fn)
+        except (ValueError,OSError,SyntaxError,TypeError):raise original from None
+        if not any(isinstance(part,ast.FunctionDef) and part is not binding.node for part in ast.walk(binding.node)):raise
+        from ._visitors import lift_visitors
+        region=lift_visitors(fn)
+        if region.run is None:raise Unsupported(region.problem) from None
+        return region
 
 
 def _managed_key(source):

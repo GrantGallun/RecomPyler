@@ -357,6 +357,7 @@ class _Compiler:
 class CallRegion:
     """Opt-in compiled control flow with managed library calls and no entry replay."""
     compiler_type = _Compiler
+    counter_slots = 1
 
     def __init__(self, fn):
         self.original = fn
@@ -365,9 +366,18 @@ class CallRegion:
         self.run = None
         self.code = fn.__code__
         try:
-            self.run, self.pool, self.source = self.compiler_type(fn).compile()
+            self.run, self.pool, self.source = self.make_compiler(fn).compile()
         except (UnsupportedCall, ValueError, OSError) as exc:
             self.problem = str(exc)
+
+    def make_compiler(self, fn):
+        return self.compiler_type(fn)
+
+    def admit_entry(self, passed):
+        return True
+
+    def record_counters(self, counts):
+        self.managed_calls += int(counts[0])
 
     def __call__(self, *args, **kwargs):
         if not handled_exception_clear() or self.run is None or self.original.__code__ is not self.code:
@@ -375,18 +385,18 @@ class CallRegion:
             return self.original(*args, **kwargs)
         from .heap import _bind_entry, _signature_names
         passed = _bind_entry(self.original, args, kwargs)
-        if passed is None:
+        if passed is None or not self.admit_entry(passed):
             self.fallback_calls += 1
             return self.original(*args, **kwargs)
         import numpy as np
-        counts = np.zeros(1, dtype=np.int64)
+        counts = np.zeros(self.counter_slots, dtype=np.int64)
         frame = dict(zip(_signature_names(self.original), passed))
         errors = [None]
         self.compiled_calls += 1
         try:
             value, ok = self.run(self.pool, frame, self.original.__globals__, self.original.__builtins__, errors, counts)
         finally:
-            self.managed_calls += int(counts[0])
+            self.record_counters(counts)
         if not ok:
             raise value.pop()
         return value
