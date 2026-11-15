@@ -112,26 +112,38 @@ static PyDictValues *values_for(PyObject *owner,PyObject *name,AttrCache *cache)
     if (!values->valid || cache->index<0 || cache->index>=values->capacity) return NULL;
     return values;
 }
-__declspec(dllexport) PyObject *rc_structure_load_attr(PyObject *owner,PyObject *name,AttrCache *cache) {
+static __forceinline PyObject *structure_load_attr(PyObject *owner,PyObject *name,AttrCache *cache,int counted) {
     PyDictValues *values=values_for(owner,name,cache);
     if (values) {
         PyObject *value=values->values[cache->index];
-        if (value) { cache->hits++;return Py_NewRef(value); }
+        if (value) { if (counted) cache->hits++;return Py_NewRef(value); }
     }
     return PyObject_GetAttr(owner,name);
 }
-__declspec(dllexport) int rc_structure_store_attr(PyObject *owner,PyObject *name,PyObject *value,AttrCache *cache) {
+__declspec(dllexport) PyObject *rc_structure_load_attr(PyObject *owner,PyObject *name,AttrCache *cache) {
+    return structure_load_attr(owner,name,cache,1);
+}
+__declspec(dllexport) PyObject *rc_structure_load_attr_uncounted(PyObject *owner,PyObject *name,AttrCache *cache) {
+    return structure_load_attr(owner,name,cache,0);
+}
+static __forceinline int structure_store_attr(PyObject *owner,PyObject *name,PyObject *value,AttrCache *cache,int counted) {
     PyDictValues *values=values_for(owner,name,cache);
     if (values && Py_TYPE(owner)->tp_setattro==PyObject_GenericSetAttr && !_PyObject_GetManagedDict(owner)) {
         PyObject *old=values->values[cache->index];
         if (!old) _PyDictValues_AddToInsertionOrder(values,cache->index);
         values->values[cache->index]=Py_NewRef(value);
-        cache->hits++;
+        if (counted) cache->hits++;
         /* Publishing precedes decref: finalizers may change type/dictionary. */
         Py_XDECREF(old);
         return 0;
     }
     return PyObject_SetAttr(owner,name,value);
+}
+__declspec(dllexport) int rc_structure_store_attr(PyObject *owner,PyObject *name,PyObject *value,AttrCache *cache) {
+    return structure_store_attr(owner,name,value,cache,1);
+}
+__declspec(dllexport) int rc_structure_store_attr_uncounted(PyObject *owner,PyObject *name,PyObject *value,AttrCache *cache) {
+    return structure_store_attr(owner,name,value,cache,0);
 }
 __declspec(dllexport) PyObject *rc_structure_getitem(PyObject *owner,PyObject *key) {
     if (PyDict_CheckExact(owner)) {
@@ -189,7 +201,22 @@ static PyObject *hits(PyObject *self,PyObject *capsule) {
     AttrCache *cache=as_cache(capsule);if (!cache) return NULL;
     return PyLong_FromUnsignedLongLong(cache->hits);
 }
+/* Header-derived layout for the shared LLVM fast path. No copied offsets. */
+static PyObject *inline_layout(PyObject *self,PyObject *unused) {
+    return Py_BuildValue("{s:n,s:n,s:n,s:n,s:n,s:n,s:n,s:n,s:n,s:n}",
+        "pointer_size",(Py_ssize_t)sizeof(void *),
+        "object_type",(Py_ssize_t)offsetof(PyObject,ob_type),
+        "type_version",(Py_ssize_t)offsetof(PyTypeObject,tp_version_tag),
+        "type_basicsize",(Py_ssize_t)offsetof(PyTypeObject,tp_basicsize),
+        "cache_name",(Py_ssize_t)offsetof(AttrCache,name),
+        "cache_version",(Py_ssize_t)offsetof(AttrCache,version),
+        "cache_index",(Py_ssize_t)offsetof(AttrCache,index),
+        "values_valid",(Py_ssize_t)offsetof(PyDictValues,valid),
+        "values_capacity",(Py_ssize_t)offsetof(PyDictValues,capacity),
+        "values_items",(Py_ssize_t)offsetof(PyDictValues,values));
+}
 static PyMethodDef methods[]={
+    {"inline_layout",inline_layout,METH_NOARGS,NULL},
     {"new_cache",new_cache,METH_NOARGS,NULL},{"load",load,METH_VARARGS,NULL},
     {"store",store,METH_VARARGS,NULL},{"address",address,METH_O,NULL},{"hits",hits,METH_O,NULL},
     {NULL,NULL,0,NULL}

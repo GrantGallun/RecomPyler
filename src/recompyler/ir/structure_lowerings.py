@@ -1,0 +1,261 @@
+"""Prepared raw-pointer structure primitives for the shared IR backend.
+
+Not a compiler/frontend or an operation-retirement policy. Borrow operands;
+loads return NEW references, stores/status operations return C int. The shared
+opcode lowerer preserves original success/error retirement and handler edges.
+The engine/entry must pin keepalive. No Numba/NRT or Python entry bridge.
+"""
+import ctypes
+import dis
+from dataclasses import replace
+from llvmlite import ir
+
+PTR=ir.IntType(8).as_pointer()
+STATUS=ir.IntType(32)
+
+class StructureCalls:
+    def __init__(self,symbols,provider):
+        self.symbols=symbols
+        self.provider=provider
+        self.library=ctypes.PyDLL(provider.__file__)
+        self.caches=[]
+        self.layout=provider.inline_layout()
+        for name in ('load_attr_uncounted','store_attr_uncounted','getitem','setitem','contains'):
+            symbol='rc_structure_'+name
+            address=ctypes.cast(getattr(self.library,symbol),ctypes.c_void_p).value
+            symbols.register_external(symbol,address,(provider,self.library))
+
+    @property
+    def keepalive(self):
+        return self.provider,self.library,tuple(self.caches)
+
+    def call(self,builder,name,result,arguments):
+        function=self.symbols.declare(builder.module,'rc_structure_'+name,result,
+                                      [value.type for value in arguments])
+        return builder.call(function,arguments)
+
+    def cache(self,builder):
+        capsule=self.provider.new_cache()
+        self.caches.append(capsule)
+        return builder.inttoptr(ir.Constant(ir.IntType(64),self.provider.address(capsule)),PTR)
+
+    def capi(self,builder,name,result,arguments):
+        function=self.symbols.declare(builder.module,name,result,[value.type for value in arguments])
+        return builder.call(function,arguments)
+
+    def field(self,builder,pointer,offset,kind):
+        at=builder.gep(pointer,[ir.Constant(ir.IntType(64),offset)])
+        return builder.load(builder.bitcast(at,kind.as_pointer()))
+
+    def load_attr(self,builder,owner,name):
+        # Same guarded inline-values representation as LOAD_ATTR_INSTANCE_VALUE.
+        # Cache misses update through the shared helper at this operation, never
+        # replaying the function. A nonnegative index certifies inline storage.
+        layout=self.layout;size=ir.IntType(64);byte=ir.IntType(8)
+        cache=self.cache(builder)
+        owner_type=self.field(builder,owner,layout['object_type'],PTR)
+        version=self.field(builder,cache,layout['cache_version'],STATUS)
+        current=self.field(builder,owner_type,layout['type_version'],STATUS)
+        index=self.field(builder,cache,layout['cache_index'],size)
+        cached_name=self.field(builder,cache,layout['cache_name'],PTR)
+        eligible=builder.and_(builder.icmp_unsigned('!=',version,ir.Constant(STATUS,0)),builder.icmp_unsigned('==',version,current))
+        eligible=builder.and_(eligible,builder.icmp_unsigned('==',cached_name,name))
+        eligible=builder.and_(eligible,builder.icmp_signed('>=',index,ir.Constant(size,0)))
+        function=builder.function
+        storage=function.append_basic_block('structure_attr_storage')
+        item=function.append_basic_block('structure_attr_item')
+        hit=function.append_basic_block('structure_attr_hit')
+        miss=function.append_basic_block('structure_attr_miss')
+        done=function.append_basic_block('structure_attr_done')
+        builder.cbranch(eligible,storage,miss)
+        builder.position_at_end(storage)
+        basicsize=self.field(builder,owner_type,layout['type_basicsize'],size)
+        values=builder.gep(owner,[basicsize])
+        valid=self.field(builder,values,layout['values_valid'],byte)
+        capacity=builder.zext(self.field(builder,values,layout['values_capacity'],byte),size)
+        present=builder.and_(builder.icmp_unsigned('!=',valid,ir.Constant(byte,0)),builder.icmp_unsigned('<',index,capacity))
+        builder.cbranch(present,item,miss)
+        builder.position_at_end(item)
+        items=builder.bitcast(builder.gep(values,[ir.Constant(size,layout['values_items'])]),PTR.as_pointer())
+        value=builder.load(builder.gep(items,[index]))
+        builder.cbranch(builder.icmp_unsigned('!=',value,ir.Constant(PTR,None)),hit,miss)
+        builder.position_at_end(hit)
+        self.capi(builder,'Py_IncRef',ir.VoidType(),[value])
+        builder.branch(done);hit_end=builder.block
+        builder.position_at_end(miss)
+        generic=self.call(builder,'load_attr_uncounted',PTR,[owner,name,cache])
+        builder.branch(done);miss_end=builder.block
+        builder.position_at_end(done)
+        result=builder.phi(PTR);result.add_incoming(value,hit_end);result.add_incoming(generic,miss_end)
+        return result
+
+    def store_attr(self,builder,owner,name,value):
+        return self.call(builder,'store_attr_uncounted',STATUS,[owner,name,value,self.cache(builder)])
+
+    def getitem(self,builder,owner,key):
+        # The exact dictionary path calls the interpreter lookup once. Missing
+        # keys must not retry hashing through a generic helper.
+        dictionary=self.symbols.declare_global(builder.module,'PyDict_Type',ir.IntType(8))
+        owner_type=self.field(builder,owner,self.layout['object_type'],PTR)
+        function=builder.function
+        lookup=function.append_basic_block('structure_dict_lookup')
+        missing=function.append_basic_block('structure_dict_missing')
+        error=function.append_basic_block('structure_dict_error')
+        generic_block=function.append_basic_block('structure_item_generic')
+        done=function.append_basic_block('structure_item_done')
+        with builder.goto_entry_block():
+            slot=builder.alloca(PTR,name='structure_dict_result')
+        builder.cbranch(builder.icmp_unsigned('==',owner_type,dictionary),lookup,generic_block)
+        builder.position_at_end(lookup)
+        status=self.capi(builder,'PyDict_GetItemRef',STATUS,[owner,key,slot])
+        result=builder.load(slot)
+        builder.cbranch(builder.icmp_signed('==',status,ir.Constant(STATUS,0)),missing,done)
+        lookup_end=builder.block
+        builder.position_at_end(missing)
+        signature=ir.FunctionType(PTR,[ir.IntType(64)],var_arg=True)
+        self.symbols.install(['PyTuple_Pack'])
+        pack=builder.module.globals.get('PyTuple_Pack')
+        if pack is None:pack=ir.Function(builder.module,signature,name='PyTuple_Pack')
+        elif pack.function_type!=signature:raise TypeError('conflicting PyTuple_Pack prototype')
+        arguments=builder.call(pack,[ir.Constant(ir.IntType(64),1),key])
+        builder.cbranch(builder.icmp_unsigned('==',arguments,ir.Constant(PTR,None)),error,function.append_basic_block('structure_dict_keyerror'))
+        builder.position_at_end(function.blocks[-1])
+        exception=self.symbols.declare_global(builder.module,'PyExc_KeyError',PTR)
+        self.capi(builder,'PyErr_SetObject',ir.VoidType(),[builder.load(exception),arguments])
+        self.capi(builder,'Py_DecRef',ir.VoidType(),[arguments])
+        builder.branch(error)
+        builder.position_at_end(error);builder.branch(done);error_end=builder.block
+        builder.position_at_end(generic_block)
+        generic=self.call(builder,'getitem',PTR,[owner,key]);builder.branch(done);generic_end=builder.block
+        builder.position_at_end(done)
+        merged=builder.phi(PTR)
+        merged.add_incoming(result,lookup_end)
+        merged.add_incoming(ir.Constant(PTR,None),error_end)
+        merged.add_incoming(generic,generic_end)
+        return merged
+
+    def setitem(self,builder,owner,key,value):
+        return self.call(builder,'setitem',STATUS,[owner,key,value])
+
+    def contains(self,builder,owner,key):
+        # Exact-type specialization with protocol fallback, including the
+        # mutable-set-key -> frozenset conversion implemented by CPython.
+        layout=self.layout
+        owner_type=self.field(builder,owner,layout['object_type'],PTR)
+        dictionary=self.symbols.declare_global(builder.module,'PyDict_Type',ir.IntType(8))
+        set_type=self.symbols.declare_global(builder.module,'PySet_Type',ir.IntType(8))
+        frozen=self.symbols.declare_global(builder.module,'PyFrozenSet_Type',ir.IntType(8))
+        function=builder.function
+        dict_block=function.append_basic_block('structure_contains_dict')
+        check_set=function.append_basic_block('structure_contains_check_set')
+        set_block=function.append_basic_block('structure_contains_set')
+        hashable_key=function.append_basic_block('structure_contains_key')
+        generic_block=function.append_basic_block('structure_contains_generic')
+        done=function.append_basic_block('structure_contains_done')
+        builder.cbranch(builder.icmp_unsigned('==',owner_type,dictionary),dict_block,check_set)
+        results=[]
+        builder.position_at_end(dict_block)
+        value=self.capi(builder,'PyDict_Contains',STATUS,[owner,key]);results.append((value,builder.block));builder.branch(done)
+        builder.position_at_end(check_set)
+        is_set=builder.or_(builder.icmp_unsigned('==',owner_type,set_type),builder.icmp_unsigned('==',owner_type,frozen))
+        builder.cbranch(is_set,set_block,generic_block)
+        builder.position_at_end(set_block)
+        key_type=self.field(builder,key,layout['object_type'],PTR)
+        mutable_set=self.capi(builder,'PyType_IsSubtype',STATUS,[key_type,set_type])
+        builder.cbranch(builder.icmp_signed('==',mutable_set,ir.Constant(STATUS,0)),hashable_key,generic_block)
+        builder.position_at_end(hashable_key)
+        value=self.capi(builder,'PySet_Contains',STATUS,[owner,key]);results.append((value,builder.block));builder.branch(done)
+        builder.position_at_end(generic_block)
+        value=self.capi(builder,'PySequence_Contains',STATUS,[owner,key]);results.append((value,builder.block));builder.branch(done)
+        builder.position_at_end(done)
+        result=builder.phi(STATUS)
+        for value,block in results:result.add_incoming(value,block)
+        return result
+
+    def build_map(self,builder,*values):
+        # Exactly BUILD_MAP's original presized construction; this borrows
+        # operands. The opcode lowerer retires stackrefs after this call.
+        if len(values)%2:
+            raise ValueError('BUILD_MAP requires key/value pairs')
+        size=ir.IntType(64)
+        # A source BUILD_MAP may execute repeatedly in a native loop. Its
+        # fixed scratch buffer must not grow the machine stack per iteration.
+        with builder.goto_entry_block():
+            array=builder.alloca(ir.ArrayType(PTR,max(2,len(values))))
+        zero=ir.Constant(size,0)
+        for index,value in enumerate(values):
+            builder.store(value,builder.gep(array,[zero,ir.Constant(size,index)]))
+        keys=builder.gep(array,[zero,zero])
+        items=builder.gep(array,[zero,ir.Constant(size,1)])
+        function=self.symbols.declare(builder.module,'_PyDict_FromItems',PTR,
+                                     [PTR.as_pointer(),size,PTR.as_pointer(),size,size])
+        stride=ir.Constant(size,2)
+        return builder.call(function,[keys,stride,items,stride,ir.Constant(size,len(values)//2)])
+
+
+def select_structure_calls(graph,available):
+    """Select local-dispatch helpers without changing opcode/retirement edges.
+
+    Each helper checks dynamic types/layout and performs the generic operation
+    at the same site on a miss. This adds no type proof and no replay/deopt.
+    The shared lowerer must still own every opcode's distinct error policy.
+    """
+    from dataclasses import replace
+    available=frozenset(available)
+    blocks={};changed=False
+    for key,block in graph.blocks.items():
+        operations=[]
+        for op in block.operations:
+            selected=None
+            if 'lowering' not in op.attributes:
+                if op.name=='load_attr' and not op.attributes.get('method') and len(op.arguments)==1 and len(op.results)==1:
+                    selected='load_attr'
+                elif op.name=='store_attr':selected='store_attr'
+                elif op.name=='subscr' or op.name=='binary' and op.attributes.get('oparg')==26:
+                    # CPython3.14.4 NB_SUBSCR. Keep its BINARY_OP error envelope.
+                    selected='getitem'
+                elif op.name=='store_subscr':selected='setitem'
+                elif op.name=='contains':selected='contains'
+            if selected in available:
+                op=replace(op,attributes={**op.attributes,'lowering':'structure.'+selected})
+                changed=True
+            operations.append(op)
+        blocks[key]=replace(block,operations=operations,edges=list(block.edges))
+    return replace(graph,blocks=blocks) if changed else graph
+
+
+def specialize_structure_calls(graph,profile_types=None):
+    """Use adaptive instruction feedback; observations select guards, not proofs.
+
+    Guards and generic fallback are inside each primitive, preserving the
+    original opcode's PC, exception edges and operand retirement contract.
+    """
+    warmed={i.offset:i.opname for i in dis.get_instructions(graph.code,adaptive=True)}
+    profiles=profile_types or {}
+    families={
+        'LOAD_ATTR_INSTANCE_VALUE':'load_attr', 'LOAD_ATTR_WITH_HINT':'load_attr',
+        'LOAD_ATTR_SLOT':'load_attr', 'LOAD_ATTR_PROPERTY':'load_attr',
+        'STORE_ATTR_INSTANCE_VALUE':'store_attr','STORE_ATTR_WITH_HINT':'store_attr',
+        'STORE_ATTR_SLOT':'store_attr',
+        'CONTAINS_OP_DICT':'contains','CONTAINS_OP_SET':'contains',
+        'BINARY_OP_SUBSCR_DICT':'getitem','BINARY_OP_SUBSCR_LIST_INT':'getitem',
+        'BINARY_OP_SUBSCR_TUPLE_INT':'getitem',
+        'STORE_SUBSCR_DICT':'setitem','STORE_SUBSCR_LIST_INT':'setitem',
+    }
+    # Structural shape filtering stays with the existing selection pass.
+    candidates=select_structure_calls(graph,{'load_attr','store_attr','getitem','setitem','contains'})
+    blocks={};changed=False
+    for offset,block in candidates.blocks.items():
+        operations=[]
+        originals=graph.blocks[offset].operations
+        for old,op in zip(originals,block.operations):
+            spelling=warmed.get(op.offset,'')
+            helper=op.attributes.get('lowering','').removeprefix('structure.')
+            observed=bool(profiles.get(op.offset))
+            if 'lowering' not in old.attributes and helper and (families.get(spelling)==helper or observed):
+                op=replace(op,attributes={**op.attributes,'specialization':spelling if families.get(spelling)==helper else 'profile','fallback':'generic'})
+                changed=True
+            else:op=old
+            operations.append(op)
+        blocks[offset]=replace(block,operations=operations,edges=list(block.edges))
+    return replace(graph,blocks=blocks) if changed else graph
