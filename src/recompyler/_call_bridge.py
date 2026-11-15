@@ -6,6 +6,7 @@ once native execution begins. The shared managed-reference ABI owns all values.
 import ast
 import __future__
 import builtins
+import ctypes
 import operator
 import struct
 import sys
@@ -19,6 +20,9 @@ class UnsupportedCall(Exception):
 
 
 _MISSING = object()
+# CPython opcodes use interpreter exception classes even if builtins are rebound.
+_NAME_ERROR = ctypes.py_object.in_dll(ctypes.pythonapi, 'PyExc_NameError').value
+_UNBOUND_ERROR = ctypes.py_object.in_dll(ctypes.pythonapi, 'PyExc_UnboundLocalError').value
 
 # Keep the original inert probe when the application later rebinds sys.exception.
 _exception_probe = sys.exception
@@ -39,13 +43,13 @@ def _read_name(frame, namespace, builtins, name, local):
     if local:
         value = frame.get(name, _MISSING)
         if value is _MISSING:
-            raise UnboundLocalError(f"cannot access local variable '{name}' where it is not associated with a value")
+            raise _UNBOUND_ERROR(f"cannot access local variable '{name}' where it is not associated with a value")
         return value
     value = namespace.get(name, _MISSING)
     if value is _MISSING:
         value = builtins.get(name, _MISSING)
     if value is _MISSING:
-        raise NameError(f"name '{name}' is not defined", name=name)
+        raise _NAME_ERROR(f"name '{name}' is not defined", name=name)
     return value
 
 
@@ -197,13 +201,18 @@ class _Compiler:
         return self.operation('_call_object', callee, positional, keywords)
 
     def name(self, name):
-        return self.runtime_call(self.pooled(_read_name),
-            ['_frame', '_namespace', '_builtins', self.constant(name), self.pooled(name in self.locals)])
+        return self.operation('_read_name_native', '_frame', '_namespace', '_builtins',
+                              self.constant(name), str(name in self.locals))
 
     def assign(self, target, value):
         if not isinstance(target, ast.Name):
             raise UnsupportedCall('only local name stores are supported')
-        self.runtime_call(self.pooled(_store_name), ['_frame', self.constant(target.id), value])
+        self.line(f'_ok = _store_name_native(_frame, {self.constant(target.id)}, {value})')
+        self.line('if not _ok:')
+        self.indent += 1
+        self.line('_capture_error(_errors)')
+        self.line('return _errors, False')
+        self.indent -= 1
 
     def expression(self, node):
         if isinstance(node, (ast.JoinedStr, ast.FormattedValue)):
@@ -334,10 +343,12 @@ class _Compiler:
         """Shared operation bindings for sibling/hoisted compiler frontends."""
         from . import _managed_native as refs
         from . import _managed_calls as calls
+        from . import _managed_names as names
         namespace = {'_capture_error': calls.capture_error, '_call_object': calls.call_object,
                      '_dict_object': calls.dict_object, '_call_in_frame': calls.call_in_frame,
                      '_slice_object': calls.slice_object, '_import_from_object': calls.import_from_object,
-                     '_counts_owner': calls.counts_owner}
+                     '_counts_owner': calls.counts_owner,
+                     '_read_name_native': names.read_name, '_store_name_native': names.store_name}
         for name in ('pool_item', 'tuple_object', 'list_object', 'getattr_object', 'getitem_object',
                      'getiter_object', 'next_object', 'truth_object'):
             namespace['_' + name] = getattr(refs, name)
