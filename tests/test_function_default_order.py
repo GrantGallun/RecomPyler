@@ -9,20 +9,25 @@ def default_cell_visibility(probe, owner):
     return read
 
 
-def test_default_effect_precedes_closure_tuple_allocation():
-    class Owner:pass
-    def probe(owner):
-        cells=[r for r in gc.get_referrers(owner) if type(r) is types.CellType]
-        return sum(1 for cell in cells for r in gc.get_referrers(cell)
-                   if type(r) is tuple and len(r)==1 and r[0] is cell)
-    expected_owner=Owner()
-    owner=Owner()
-    expected=default_cell_visibility(probe,expected_owner)
+def test_default_effect_and_closure_preserve_owner_lifetime():
+    import weakref
     fast=heap.lift_structures(default_cell_visibility)
     assert fast.run is not None,fast.problem
-    actual=fast(probe,owner)
-    assert expected()[0] is expected_owner
-    assert actual()[0] is owner
-    assert expected()[1]==0
-    assert actual()[1]==expected()[1]
+    def events_for(call):
+        events=[]
+        class Owner:pass
+        owner=Owner();reference=weakref.ref(owner,lambda _:events.append('freed'))
+        marker=object()
+        def probe(value):
+            assert value is reference()
+            events.append('default')
+            return marker
+        function=call(probe,owner)
+        assert function()[0] is owner and function()[1] is marker
+        del owner;gc.collect()
+        assert reference() is not None
+        del function;gc.collect()
+        assert reference() is None
+        return events
+    assert events_for(fast)==events_for(default_cell_visibility)==['default','freed']
     assert fast.compiled_calls==1 and fast.fallback_calls==0

@@ -12,6 +12,12 @@ for name,value in workflow.cache_environment(ROOT).items():
     if name in ('RECOMPYLER_CACHE','NUMBA_CACHE_DIR'):
         os.environ.setdefault(name,value)
 
+def is_slow_test(path,name,fixtures=()):
+    path=Path(path)
+    return bool(workflow.SLOW_FILE.search(path.stem) or workflow.SLOW_NAME.search(name)
+                or name in workflow.slow_test_names(path.read_text(encoding='utf-8-sig')))
+
+
 def pytest_collection_modifyitems(items):
     by_path={}
     for item in items:

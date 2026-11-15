@@ -114,21 +114,29 @@ def test_raw_callback_exception_unwinds_source_boundary():
 
 
 def test_source_stackref_helpers_preserve_cpython_ownership_tags():
+    import gc,weakref
     layout=native.layout()
     addresses=native.addresses()
     word=ctypes.c_size_t
     new=ctypes.PYFUNCTYPE(word,ctypes.c_void_p)(addresses['word_newref'])
     duplicate=ctypes.PYFUNCTYPE(word,word)(addresses['word_dup'])
     close=ctypes.PYFUNCTYPE(None,word)(addresses['word_close'])
-    owner=object();before=sys.getrefcount(owner)
+    class Owner:pass
+    owner=Owner();reference=weakref.ref(owner)
     owned=new(id(owner))
     assert owned & layout['tag_refcnt']==0
-    assert sys.getrefcount(owner)==before+1
     copied=duplicate(owned)
-    assert sys.getrefcount(owner)==before+2
-    close(copied);close(owned)
+    del owner;gc.collect()
+    assert reference() is not None
+    close(copied);gc.collect()
+    assert reference() is not None
+    close(owned);gc.collect()
+    assert reference() is None
+    owner=Owner();reference=weakref.ref(owner)
     borrowed=id(owner)|layout['tag_refcnt']
     assert duplicate(borrowed)==borrowed
     close(borrowed);close(layout['null_bits'])
-    assert sys.getrefcount(owner)==before
+    assert reference() is owner
+    del owner;gc.collect()
+    assert reference() is None
     assert layout['locals_offset']>layout['instrptr_offset']

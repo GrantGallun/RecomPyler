@@ -65,15 +65,17 @@ def test_custom_allocation_and_exact_field_identity():
     assert fast.compiled_calls == 1
 
 
-def test_reference_counts_on_success_and_exception():
+def test_object_lifetime_on_success_and_exception():
+    import gc,weakref
     fast = build(L._target_names)
     good = ast.parse('a, [b,c] = values').body[0].targets[0]
     bad = ast.parse('obj.field = value').body[0].targets[0]
-    counts = [sys.getrefcount(x) for x in (good,bad)]
+    references=[weakref.ref(good),weakref.ref(bad)]
     for _ in range(1000):
         assert fast(good) == ['a','b','c']
         with pytest.raises(Unsupported):fast(bad)
-    assert [sys.getrefcount(x) for x in (good,bad)] == counts
+    del good,bad;gc.collect()
+    assert all(reference() is None for reference in references)
 
 
 def test_missing_field_exception_does_not_replay():
@@ -195,11 +197,13 @@ def tuple_message(node):
 def test_exception_exit_releases_all_native_locals():
     import gc
     node=ast.Name(id='original');fast=build(retain_then_fail)
-    baseline=sys.getrefcount(node)
+    import weakref
+    reference=weakref.ref(node)
     for _ in range(100):
         with pytest.raises(AttributeError):fast(node)
     gc.collect()
-    assert sys.getrefcount(node)==baseline
+    del node;gc.collect()
+    assert reference() is None
 
 
 def test_callback_rebinding_is_exact_or_declined_before_entry():

@@ -25,7 +25,14 @@ def imports(source):
                 result.add('recompyler')
     return result
 
-def affected_tests(root,changed):
+def affected_tests(root_or_changed,changed=None,*,root=None):
+    # Both accepted per-run callers use this helper: (root, changed) and
+    # (changed, root=...). Keep one implementation for their shared contract.
+    if root is not None:
+        if changed is not None:raise TypeError('changed paths supplied twice')
+        changed=root_or_changed
+    else:
+        root=root_or_changed
     root=Path(root)
     tests={path.relative_to(root).as_posix():path for path in (root/'tests').glob('test_*.py')}
     dependencies={key:imports(path.read_text(encoding='utf-8-sig')) for key,path in tests.items()}
@@ -38,6 +45,7 @@ def affected_tests(root,changed):
         if path.startswith('src/') and Path(path).suffix in ('.py','.c'):
             module=path[4:].rsplit('.',1)[0].replace('/','.')
             modules.add(module.removesuffix('.__init__'))
+            if module.endswith('_native'):modules.add(module[:-7])
     for name,used in dependencies.items():
         if any(item==module or item.startswith(module+'.') for item in used for module in modules):
             selected.add(name)
