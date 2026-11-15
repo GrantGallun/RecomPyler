@@ -18,7 +18,8 @@ from .. import _source_frames_native as provider
 SUPPORTED={'resume','nop','frame.borrow','frame.load','frame.load_check','frame.borrow_borrow',
            'frame.load_load','frame.store','load_attr','store_attr','store_subscr','contains','binary','branch','jump','return',
            'constant','small_int','null','is','pop','cell.new','cell.copy_free','cell.get','cell.set','cell.delete',
-           'build_tuple','make_function','set_function_attribute'}
+           'build_tuple','make_function','set_function_attribute','build_map','build_set','build_list',
+           'global.load','call','call_kw'}
 BINARY={0:'PyNumber_Add',1:'PyNumber_And',2:'PyNumber_FloorDivide',3:'PyNumber_Lshift',
         4:'PyNumber_MatrixMultiply',5:'PyNumber_Multiply',6:'PyNumber_Remainder',7:'PyNumber_Or',
         9:'PyNumber_Rshift',10:'PyNumber_Subtract',11:'PyNumber_TrueDivide',12:'PyNumber_Xor',
@@ -135,6 +136,7 @@ def lower(graph,*,structure_calls=None,readonly_loops=False,frame_entry=False,en
         body=ir.Function(module,ir.FunctionType(p,[p,p.as_pointer(),word,p]),name='body')
         original,args,nargsf,kwnames=body.args
     builder=ir.IRBuilder(body.append_basic_block('entry'))
+    call_pending=builder.alloca(i32,name='call_pending') if any(op.name in ('call','call_kw') for block in graph.blocks.values() for op in block.operations) else None
     values={}
     null_pointer=ir.Constant(p,None)
     zero=ir.Constant(word,0)
@@ -299,6 +301,23 @@ def lower(graph,*,structure_calls=None,readonly_loops=False,frame_entry=False,en
                 slot=builder.gep(locals_pointer,[integer(arg)])
                 prior=builder.load(slot);builder.store(operands[0],slot)
                 sync(prefix);close(prior)
+            elif name=='global.load':
+                value=helper('global_load',word,[frame,integer(arg>>1)])
+                fail_if(builder.icmp_unsigned('==',value,null_word),before,pc)
+                results=[value]+([null_word] if arg&1 else [])
+            elif name in ('call','call_kw'):
+                result=helper('call_owned',p,[frame,builder.gep(stack_base,[integer(len(prefix))]),integer(arg),ir.Constant(i32,int(name=='call_kw')),call_pending])
+                with builder.if_then(builder.icmp_signed('<',builder.load(call_pending),ir.Constant(i32,0))):
+                    if frame_entry:
+                        clear_executor()
+                        builder.ret(builder.gep(pointer(code),[integer(layout['code_data_offset']+pc)]))
+                    else:builder.ret(helper('resume_python',p,[frame]))
+                sync(prefix)
+                fail_if(builder.icmp_unsigned('==',result,null_pointer),prefix,pc)
+                results=[helper('word_from_owned',word,[result])]
+                sync(prefix+results)
+                with builder.if_then(builder.icmp_signed('!=',builder.load(call_pending),ir.Constant(i32,0))):
+                    periodic(prefix+results,pc)
             elif name=='cell.get':
                 value=helper('cell_load',word,[frame,integer(arg)])
                 fail_if(builder.icmp_unsigned('==',value,null_word),before,pc)
@@ -352,6 +371,55 @@ def lower(graph,*,structure_calls=None,readonly_loops=False,frame_entry=False,en
                     sync(retiring);close(operands[index])
                 sync(prefix)
                 fail_if(builder.icmp_signed('!=',status,ir.Constant(i32,0)),prefix,pc)
+            elif name=='build_map':
+                # The interpreter's own constructor preserves table sizing and
+                # equality effects; repeated PyDict_SetItem is not equivalent.
+                with builder.goto_entry_block():
+                    packed=builder.alloca(p,integer(len(operands)),name='map_items')
+                for index,value in enumerate(operands):
+                    builder.store(raw(value),builder.gep(packed,[integer(index)]))
+                result=call('_PyDict_FromItems',p,[packed,integer(2),builder.gep(packed,[integer(1)]),integer(2),integer(arg)])
+                retiring=list(before)
+                for index in range(len(operands)-1,-1,-1):
+                    retiring[len(prefix)+index]=null_word
+                    sync(retiring);close(operands[index])
+                sync(prefix)
+                fail_if(builder.icmp_unsigned('==',result,null_pointer),prefix,pc)
+                results=[helper('word_from_owned',word,[result])]
+            elif name=='build_list':
+                # Steal on success, leave original words for error cleanup on
+                # allocation failure, exactly like BUILD_LIST.
+                source=builder.gep(stack_base,[integer(len(prefix))])
+                result=call('_PyList_FromStackRefStealOnSuccess',p,[source,integer(arg)])
+                fail_if(builder.icmp_unsigned('==',result,null_pointer),before,pc)
+                results=[helper('word_from_owned',word,[result])]
+            elif name=='build_set':
+                result=call('PySet_New',p,[null_pointer])
+                with builder.if_then(builder.icmp_unsigned('==',result,null_pointer)):
+                    retiring=list(before)
+                    for index in range(len(operands)-1,-1,-1):
+                        retiring[len(prefix)+index]=null_word
+                        sync(retiring);close(operands[index])
+                    sync(prefix)
+                    fail_if(builder.icmp_unsigned('==',result,null_pointer),prefix,pc)
+                status=ir.Constant(i32,0);retiring=list(before)
+                for index,value in enumerate(operands):
+                    retiring[len(prefix)+index]=null_word;sync(retiring)
+                    prior=status
+                    with builder.if_else(builder.icmp_signed('==',prior,ir.Constant(i32,0))) as (insert,cleanup):
+                        with insert:
+                            # AsPyObjectSteal promotes only borrowed words.
+                            borrowed=builder.icmp_unsigned('!=',builder.and_(value,tag),zero)
+                            with builder.if_then(borrowed):call('Py_IncRef',void,[raw(value)])
+                            added=call('_PySet_AddTakeRef',i32,[result,raw(value)])
+                            insert_end=builder.block
+                        with cleanup:
+                            close(value);cleanup_end=builder.block
+                    status=builder.phi(i32);status.add_incoming(added,insert_end);status.add_incoming(prior,cleanup_end)
+                with builder.if_then(builder.icmp_signed('!=',status,ir.Constant(i32,0))):
+                    sync(prefix);call('Py_DecRef',void,[result])
+                fail_if(builder.icmp_signed('!=',status,ir.Constant(i32,0)),prefix,pc)
+                results=[helper('word_from_owned',word,[result])]
             elif name=='binary':
                 if op.attributes.get('lowering')=='structure.getitem':
                     result=structure_calls.getitem(builder,raw(operands[0]),raw(operands[1]))

@@ -422,6 +422,94 @@ static void function_attribute(uintptr_t function_bits, uintptr_t attribute_bits
     assert(*target==NULL);
     *target=PyStackRef_AsPyObjectSteal(attribute_ref);
 }
+/* The interpreter CALL path transfers normal Python operands into its binder.
+ * Keeping them in a borrowed vectorcall array would extend temporary lifetime
+ * until the child returns. Other callables use the same vectorcall conversion
+ * and input retirement as CPython's non-Python CALL path. */
+/* Debug/canonical-vectorcall continuation: relinquish this activation to
+ * Tier 1 at its published original PC without binding or replaying a prefix. */
+static PyObject *resume_python(_PyInterpreterFrame *frame) {
+    if (!current(frame)) return NULL;
+    PyThreadState *thread=PyThreadState_Get();
+    depth--;thread->current_frame=frame->previous;
+    thread->py_recursion_remaining++;Py_LeaveRecursiveCall();
+    return _PyEval_EvalFrameDefault(thread,frame,0);
+}
+static vectorcallfunc standard_function_vectorcall=NULL;
+static uintptr_t global_load(_PyInterpreterFrame *frame, Py_ssize_t index) {
+    _PyStackRef result=PyStackRef_NULL;
+    _PyEval_LoadGlobalStackRef(frame->f_globals,frame->f_builtins,
+        PyTuple_GET_ITEM(_PyFrame_GetCode(frame)->co_names,index),&result);
+    return result.bits;
+}
+static void retire_call(_PyInterpreterFrame *frame, _PyStackRef *base, Py_ssize_t count) {
+    for (Py_ssize_t i=count;i-- > 0;) {
+        _PyStackRef previous=base[i];base[i]=PyStackRef_NULL;
+        PyStackRef_XCLOSE(previous);
+    }
+    frame->stackpointer=base;
+}
+static PyObject *call_owned(_PyInterpreterFrame *frame, _PyStackRef *base,
+        Py_ssize_t nargs, int keywords, int *check_pending) {
+    PyThreadState *thread=PyThreadState_Get();
+    *check_pending=0;
+    Py_ssize_t count=nargs+2+keywords;
+    _PyStackRef *args=base+2;
+    PyObject *names=keywords ? PyStackRef_AsPyObjectBorrow(base[nargs+2]) : NULL;
+    PyObject *callable=PyStackRef_AsPyObjectBorrow(base[0]);
+    if (Py_TYPE(callable)==&PyMethod_Type && PyStackRef_IsNull(base[1])) {
+        _PyStackRef previous=base[0];
+        base[1]=PyStackRef_FromPyObjectNew(((PyMethodObject *)callable)->im_self);
+        base[0]=PyStackRef_FromPyObjectNew(((PyMethodObject *)callable)->im_func);
+        PyStackRef_CLOSE(previous);callable=PyStackRef_AsPyObjectBorrow(base[0]);
+    }
+    Py_ssize_t total=nargs;
+    if (!PyStackRef_IsNull(base[1])) {args--;total++;}
+    if (Py_TYPE(callable)==&PyFunction_Type && thread->interp->eval_frame==NULL &&
+            ((PyFunctionObject *)callable)->vectorcall==standard_function_vectorcall) {
+        _PyThreadStateImpl *state=(_PyThreadStateImpl *)thread;
+        uintptr_t here=_Py_get_machine_stack_pointer();
+        if (!state->c_stack_hard_limit) _Py_InitializeRecursionLimits(thread);
+#if _Py_STACK_GROWS_DOWN
+        int near_limit=here<=state->c_stack_soft_limit+2*_PyOS_STACK_MARGIN_BYTES;
+#else
+        int near_limit=here>=state->c_stack_soft_limit-2*_PyOS_STACK_MARGIN_BYTES;
+#endif
+        if (near_limit) {*check_pending=-1;return NULL;}
+        PyCodeObject *code=(PyCodeObject *)PyFunction_GET_CODE(callable);
+        PyObject *locals=code->co_flags&CO_OPTIMIZED ? NULL : Py_NewRef(PyFunction_GET_GLOBALS(callable));
+        Py_ssize_t positional=total-(names ? PyTuple_GET_SIZE(names) : 0);
+        _PyInterpreterFrame *child=_PyEvalFramePushAndInit(thread,base[0],locals,
+            args,positional,names,frame);
+        /* The canonical binder consumed callable/self/argument references even
+           on failure. Only the keyword tuple remains ours to close. */
+        frame->stackpointer=base;
+        if (keywords) {
+            _PyStackRef previous=base[nargs+2];base[nargs+2]=PyStackRef_NULL;
+            PyStackRef_CLOSE(previous);
+        }
+        if (!child) return NULL;
+        return _PyEval_EvalFrameDefault(thread,child,0);
+    }
+    /* Generic CALL_KW and specialized CALL_KW_NON_PY have different pending
+       boundaries. Let Tier 1 execute the current original instruction, including
+       its adaptive counter/guard, instead of guessing its future specialization. */
+    if (keywords) {*check_pending=-1;return NULL;}
+    *check_pending=1;
+    /* MAX_STACKREF_SCRATCH is 10 in pinned CPython ceval_macros.h; the extra
+       leading slot is reserved by PY_VECTORCALL_ARGUMENTS_OFFSET. */
+    PyObject *scratch[11];
+    PyObject **objects=_PyObjectArray_FromStackRefArray(args,total,scratch+1);
+    PyObject *result=NULL;
+    if (objects) {
+        Py_ssize_t positional=total-(names ? PyTuple_GET_SIZE(names) : 0);
+        result=PyObject_Vectorcall(callable,objects,
+            (size_t)positional|PY_VECTORCALL_ARGUMENTS_OFFSET,names);
+        _PyObjectArray_Free(objects-1,scratch);
+    }
+    retire_call(frame,base,count);
+    return result;
+}
 static PyObject *localsplus_count(PyObject *self, PyObject *code) {
     if (!PyCode_Check(code)) {PyErr_SetString(PyExc_TypeError,"code object required");return NULL;}
     return PyLong_FromLong(((PyCodeObject *)code)->co_nlocalsplus);
@@ -506,6 +594,15 @@ static PyObject *addresses(PyObject *self, PyObject *unused) {
     {PyObject *address=PyLong_FromVoidPtr((void *)(uintptr_t)unbound);
      if (!address || PyDict_SetItemString(result,"unbound",address)<0) {Py_XDECREF(address);Py_DECREF(result);return NULL;}
      Py_DECREF(address);}
+    {PyObject *address=PyLong_FromVoidPtr((void *)(uintptr_t)resume_python);
+     if (!address || PyDict_SetItemString(result,"resume_python",address)<0) {Py_XDECREF(address);Py_DECREF(result);return NULL;}
+     Py_DECREF(address);}
+    {PyObject *address=PyLong_FromVoidPtr((void *)(uintptr_t)global_load);
+     if (!address || PyDict_SetItemString(result,"global_load",address)<0) {Py_XDECREF(address);Py_DECREF(result);return NULL;}
+     Py_DECREF(address);}
+    {PyObject *address=PyLong_FromVoidPtr((void *)(uintptr_t)call_owned);
+     if (!address || PyDict_SetItemString(result,"call_owned",address)<0) {Py_XDECREF(address);Py_DECREF(result);return NULL;}
+     Py_DECREF(address);}
     {PyObject *address=PyLong_FromVoidPtr((void *)(uintptr_t)cell_load);
      if (!address || PyDict_SetItemString(result,"cell_load",address)<0) {Py_XDECREF(address);Py_DECREF(result);return NULL;}
      Py_DECREF(address);}
@@ -556,5 +653,18 @@ static PyMethodDef methods[]={
     {NULL}
 };
 static struct PyModuleDef module={PyModuleDef_HEAD_INIT,"_source_frames_native",NULL,-1,methods};
-PyMODINIT_FUNC PyInit__source_frames_native(void) {return PyModule_Create(&module);}
+PyMODINIT_FUNC PyInit__source_frames_native(void) {
+    /* Capture the pinned runtime's standard pointer once, without retaining a
+       source function/code or allocating anything on a native call path. */
+    PyCodeObject *code=PyCode_NewEmpty("<ir-call-runtime>","<ir-call-runtime>",1);
+    if (!code) return NULL;
+    PyObject *globals=PyDict_New();
+    if (!globals) {Py_DECREF(code);return NULL;}
+    PyObject *function=PyFunction_New((PyObject *)code,globals);
+    Py_DECREF(globals);Py_DECREF(code);
+    if (!function) return NULL;
+    standard_function_vectorcall=((PyFunctionObject *)function)->vectorcall;
+    Py_DECREF(function);
+    return PyModule_Create(&module);
+}
 
