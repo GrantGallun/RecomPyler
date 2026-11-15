@@ -76,28 +76,91 @@ def call_vector(typing_context, callee, arguments, names, positional):
     return signature, codegen
 
 
+def _in_frame(context, builder, signature, args):
+    py = context.get_python_api(builder)
+    actual = borrowed_object(context, builder, args[0])
+    values = _values(context, builder, args[1], len(signature.args[1]))
+    names = borrowed_object(context, builder, args[2]) if signature.args[2] == managed else py.get_null_object()
+    frame, namespace, helper, special = [borrowed_object(context, builder, value) for value in args[4:]]
+    match = ir.Constant(ir.IntType(1), 0)
+    for index in range(6):
+        candidate = py.tuple_getitem(special, index)
+        match = builder.or_(match, builder.icmp_unsigned('==', actual, candidate))
+    result = cgutils.alloca_once_value(builder, py.get_null_object())
+    with builder.if_else(match) as (contextual, ordinary):
+        with contextual:
+            builder.store(_context_call(builder, py, actual, values, names,
+                signature.args[3].literal_value, frame, namespace, helper), result)
+        with ordinary:
+            builder.store(_vectorcall(context, builder, py, actual, values, names,
+                signature.args[3].literal_value), result)
+    return py, builder.load(result)
+
+
 @intrinsic(prefer_literal=True)
 def call_vector_in_frame(typing_context, callee, arguments, names, positional, frame, namespace, helper, special):
     if not _valid(callee, arguments, names, positional) or any(value != managed for value in (frame, namespace, helper, special)):
         return
     signature = types.Tuple((managed, types.boolean))(callee, arguments, names, positional, frame, namespace, helper, special)
     def codegen(context, builder, signature, args):
+        py, result = _in_frame(context, builder, signature, args)
+        return adopt_owned(context, builder, py, result)
+    return signature, codegen
+
+
+def _discard(builder, py, result):
+    ok = cgutils.is_not_null(builder, result)
+    with builder.if_then(ok):
+        # POP_TOP consumes the new reference before the next source effect.
+        py.decref(result)
+    return ok
+
+
+@intrinsic(prefer_literal=True)
+def call_vector_discard(typing_context, callee, arguments, names, positional):
+    """Bare vectorcall plus POP_TOP for operands pinned through both steps.
+
+    Ephemeral source operands use the split result/discard pair instead, so
+    CALL operand cleanup precedes result cleanup exactly as in CPython.
+    """
+    if not _valid(callee, arguments, names, positional):
+        return
+    signature = types.boolean(callee, arguments, names, positional)
+    def codegen(context, builder, signature, args):
         py = context.get_python_api(builder)
         actual = borrowed_object(context, builder, args[0])
         values = _values(context, builder, args[1], len(signature.args[1]))
         names = borrowed_object(context, builder, args[2]) if signature.args[2] == managed else py.get_null_object()
-        frame, namespace, helper, special = [borrowed_object(context, builder, value) for value in args[4:]]
-        match = ir.Constant(ir.IntType(1), 0)
-        for index in range(6):
-            candidate = py.tuple_getitem(special, index)
-            match = builder.or_(match, builder.icmp_unsigned('==', actual, candidate))
-        result = cgutils.alloca_once_value(builder, py.get_null_object())
-        with builder.if_else(match) as (contextual, ordinary):
-            with contextual:
-                builder.store(_context_call(builder, py, actual, values, names,
-                    signature.args[3].literal_value, frame, namespace, helper), result)
-            with ordinary:
-                builder.store(_vectorcall(context, builder, py, actual, values, names,
-                    signature.args[3].literal_value), result)
-        return adopt_owned(context, builder, py, builder.load(result))
+        result = _vectorcall(context, builder, py, actual, values, names, signature.args[3].literal_value)
+        return _discard(builder, py, result)
     return signature, codegen
+
+
+@intrinsic(prefer_literal=True)
+def call_vector_in_frame_result(typing_context, callee, arguments, names, positional, frame, namespace, helper, special):
+    """New C reference in a native stack slot, consumed by discard_vector_result.
+
+    This is an internal call/POP_TOP pair, not an application value or alternate
+    managed object model. The pointer may not escape or cross another effect.
+    Splitting the pair lets Numba release call operands before POP_TOP, as CALL
+    does in CPython. NULL remains the pending-error indicator.
+    """
+    if not _valid(callee, arguments, names, positional) or any(value != managed for value in (frame, namespace, helper, special)):
+        return
+    result_type = types.Tuple((types.voidptr, types.boolean))
+    signature = result_type(callee, arguments, names, positional, frame, namespace, helper, special)
+    def codegen(context, builder, signature, args):
+        py, result = _in_frame(context, builder, signature, args)
+        return context.make_tuple(builder, result_type, [result, cgutils.is_not_null(builder, result)])
+    return signature, codegen
+
+
+@intrinsic
+def discard_vector_result(typing_context, result):
+    if result != types.voidptr:
+        return
+    def codegen(context, builder, signature, args):
+        py = context.get_python_api(builder)
+        _discard(builder, py, args[0])
+        return context.get_dummy_value()
+    return types.void(result), codegen
