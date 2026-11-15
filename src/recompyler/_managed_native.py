@@ -37,6 +37,21 @@ def borrowed_object(context, builder, value):
     return proxy.data
 
 
+def borrow_root(context, builder, reference):
+    """Construct a canonical handle for a non-NULL externally pinned root.
+
+    Only synchronous native entry wrappers may use this constructor. The
+    caller must pin the actual Python object through the complete native call
+    and boxing of its result. Derived handles must not escape in NRT-owned
+    containers or persistent native storage. This does not change ordinary
+    owning unboxing or create an alternate runtime value representation.
+    """
+    proxy=cgutils.create_struct_proxy(managed)(context,builder)
+    proxy.meminfo=ir.Constant(context.get_value_type(types.MemInfoPointer(opaque)),None)
+    proxy.data=reference
+    return proxy._getvalue()
+
+
 def _owned(context, builder, py, obj, borrowed=False):
     """NULL becomes an explicit failed value; all callers propagate before reuse."""
     result_type = types.Tuple((managed, types.boolean))
