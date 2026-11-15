@@ -9,11 +9,13 @@ from recompyler.ir.entry import create_callable
 from recompyler.ir.symbols import CPythonSymbols
 
 
-def frame_entry(function,*,compile_as=None,entry_offset=None,pending_callback=None,interrupt=False,lowering_options=None,graph=None,structure_calls=None):
+def frame_entry(function,*,compile_as=None,entry_offset=None,graph=None,structure_calls=None,
+                pending_callback=None,interrupt=False,lowering_options=None):
     options=dict(lowering_options or {})
-    if entry_offset is not None:options["entry_offset"]=entry_offset
+    if entry_offset is not None:options['entry_offset']=entry_offset
     if structure_calls is not None:options['structure_calls']=structure_calls
-    lowered=lower(build(compile_as or function) if graph is None else graph,frame_entry=True,**options)
+    lowered=lower(build(compile_as or function) if graph is None else graph,
+                  frame_entry=True,**options)
     layout=frames.layout();symbols=CPythonSymbols()
     for name,address in frames.addresses().items():symbols.register_external('existing_test_'+name,address,frames)
     p=ir.IntType(8).as_pointer();n=ir.IntType(64);i=ir.IntType(32)

@@ -446,6 +446,43 @@ static uintptr_t global_load(_PyInterpreterFrame *frame, Py_ssize_t index) {
         PyTuple_GET_ITEM(_PyFrame_GetCode(frame)->co_names,index),&result);
     return result.bits;
 }
+static int global_store(_PyInterpreterFrame *frame, Py_ssize_t index, uintptr_t value) {
+    PyObject *name=PyTuple_GET_ITEM(_PyFrame_GetCode(frame)->co_names,index);
+    return PyDict_SetItem(frame->f_globals,name,PyStackRef_AsPyObjectBorrow((_PyStackRef){value}));
+}
+static int global_delete(_PyInterpreterFrame *frame, Py_ssize_t index) {
+    PyObject *name=PyTuple_GET_ITEM(_PyFrame_GetCode(frame)->co_names,index);
+    int found=PyDict_Pop(frame->f_globals,name,NULL);
+    if(found<0)return -1;
+    if(found)return 0;
+    _PyEval_FormatExcCheckArg(PyThreadState_Get(),PyExc_NameError,"name '%s' is not defined",name);
+    return -1;
+}
+static int dict_expand(PyObject *target, PyObject *update, PyObject *callable) {
+    int status=callable ? _PyDict_MergeEx(target,update,2) : PyDict_Update(target,update);
+    if(status<0) {
+        if(callable)_PyEval_FormatKwargsError(PyThreadState_Get(),callable,update);
+        else if(PyErr_ExceptionMatches(PyExc_AttributeError))
+            PyErr_Format(PyExc_TypeError,"'%.200s' object is not a mapping",Py_TYPE(update)->tp_name);
+    }
+    return status;
+}
+static int iter_next(_PyInterpreterFrame *frame, PyObject *iterator, PyObject **output) {
+    iternextfunc advance=Py_TYPE(iterator)->tp_iternext;
+    *output=NULL;
+    if(!advance) {
+        PyErr_Format(PyExc_TypeError,"'%.100s' object is not an iterator",Py_TYPE(iterator)->tp_name);
+        return -1;
+    }
+    PyObject *value=advance(iterator);
+    if(!value && PyErr_Occurred()) {
+        if(!PyErr_ExceptionMatches(PyExc_StopIteration))return -1;
+        _PyEval_MonitorRaise(PyThreadState_Get(),frame,frame->instr_ptr);
+        PyErr_Clear();
+    }
+    *output=value;
+    return value ? 1 : 0;
+}
 static void retire_call(_PyInterpreterFrame *frame, _PyStackRef *base, Py_ssize_t count) {
     for (Py_ssize_t i=count;i-- > 0;) {
         _PyStackRef previous=base[i];base[i]=PyStackRef_NULL;
@@ -642,6 +679,18 @@ static PyObject *addresses(PyObject *self, PyObject *unused) {
      Py_DECREF(address);}
     {PyObject *address=PyLong_FromVoidPtr((void *)(uintptr_t)observers_active);
      if (!address || PyDict_SetItemString(result,"observers_active",address)<0) {Py_XDECREF(address);Py_DECREF(result);return NULL;}
+     Py_DECREF(address);}
+    {PyObject *address=PyLong_FromVoidPtr((void *)(uintptr_t)global_store);
+     if (!address || PyDict_SetItemString(result,"global_store",address)<0) {Py_XDECREF(address);Py_DECREF(result);return NULL;}
+     Py_DECREF(address);}
+    {PyObject *address=PyLong_FromVoidPtr((void *)(uintptr_t)global_delete);
+     if (!address || PyDict_SetItemString(result,"global_delete",address)<0) {Py_XDECREF(address);Py_DECREF(result);return NULL;}
+     Py_DECREF(address);}
+    {PyObject *address=PyLong_FromVoidPtr((void *)(uintptr_t)dict_expand);
+     if (!address || PyDict_SetItemString(result,"dict_expand",address)<0) {Py_XDECREF(address);Py_DECREF(result);return NULL;}
+     Py_DECREF(address);}
+    {PyObject *address=PyLong_FromVoidPtr((void *)(uintptr_t)iter_next);
+     if (!address || PyDict_SetItemString(result,"iter_next",address)<0) {Py_XDECREF(address);Py_DECREF(result);return NULL;}
      Py_DECREF(address);}
     return result;
 }

@@ -16,10 +16,11 @@ from .symbols import CPythonSymbols
 from .. import _source_frames_native as provider
 
 SUPPORTED={'resume','nop','frame.borrow','frame.load','frame.load_check','frame.borrow_borrow',
-           'frame.load_load','frame.store','load_attr','store_attr','store_subscr','contains','binary','branch','jump','return',
-           'constant','small_int','null','is','pop','cell.new','cell.copy_free','cell.get','cell.set','cell.delete',
-           'build_tuple','make_function','set_function_attribute','build_map','build_set','build_list',
-           'global.load','call','call_kw','import_name','import_from','common_constant','copy','swap','to_bool','compare'}
+           'frame.load_load','frame.store','frame.store_load','frame.store_store','load_attr','store_attr','store_subscr','contains','binary','branch','jump','return',
+           'constant','small_int','null','is','pop','pop_iter','get_iter','for_iter','build_map','build_set','build_list',
+           'cell.new','cell.copy_free','cell.get','cell.set','cell.delete',
+           'build_tuple','make_function','set_function_attribute',
+           'global.load','global.store','global.delete','dict_update','dict_merge','call_ex','call','call_kw','unpack','unpack_ex','load_super_attr','format_simple','format_spec','convert','build_string','common_constant','copy','swap','to_bool','compare','import_name','import_from'}
 BINARY={0:'PyNumber_Add',1:'PyNumber_And',2:'PyNumber_FloorDivide',3:'PyNumber_Lshift',
         4:'PyNumber_MatrixMultiply',5:'PyNumber_Multiply',6:'PyNumber_Remainder',7:'PyNumber_Or',
         9:'PyNumber_Rshift',10:'PyNumber_Subtract',11:'PyNumber_TrueDivide',12:'PyNumber_Xor',
@@ -75,6 +76,8 @@ def lower(graph,*,structure_calls=None,readonly_loops=False,frame_entry=False,en
     code=graph.code
     instructions=list(dis.get_instructions(code))
     next_instruction={left.offset:right.offset for left,right in zip(instructions,instructions[1:])}
+    if code.co_flags & (inspect.CO_GENERATOR|inspect.CO_COROUTINE|inspect.CO_ASYNC_GENERATOR):
+        raise UnsupportedBytecode('suspended generator producer requires native resume lowering')
     resume=next(i.offset for i in dis.get_instructions(code) if i.opname=='RESUME')
     start=resume if entry_offset is None else entry_offset
     if entry_offset is not None and not frame_entry:
@@ -104,13 +107,15 @@ def lower(graph,*,structure_calls=None,readonly_loops=False,frame_entry=False,en
                     seen.add(producer.attributes['oparg']);producer=producers.get(producer.arguments[1].id)
                 if flag not in (1,2,4,8,16) or flag in seen or producer is None or producer.name!='make_function':
                     raise UnsupportedBytecode('function attributes require a fresh original-code function')
+            if op.name=='call_ex' and not frame_entry:
+                raise UnsupportedBytecode('expanded calls require the original existing-frame boundary')
             selected=op.attributes.get('lowering')
             expected={'load_attr':'structure.load_attr','store_attr':'structure.store_attr',
                       'store_subscr':'structure.setitem','contains':'structure.contains',
                       'binary':'structure.getitem' if op.attributes.get('oparg')==26 else None}.get(op.name)
             if selected is not None and (structure_calls is None or selected!=expected):
                 raise UnsupportedBytecode('selected lowering requires matching primitive provider: '+str(selected))
-            if op.name not in SUPPORTED or op.name=='load_attr' and op.attributes['method']:
+            if op.name not in SUPPORTED:
                 raise UnsupportedBytecode('probe missing generic lowering: '+op.name)
             if op.name=='compare' and not 0 <= op.attributes['oparg']>>5 <= 5:
                 raise UnsupportedBytecode('invalid rich comparison operation')
@@ -299,7 +304,7 @@ def lower(graph,*,structure_calls=None,readonly_loops=False,frame_entry=False,en
                 if name=='resume' or op.instruction.opname=='JUMP_BACKWARD':
                     continuation=next_instruction[pc] if name=='resume' else next(edge.target for edge in block.edges if edge.kind!='exception')
                     periodic(before,pc,continuation)
-            elif name.startswith('frame.') and name!='frame.store':
+            elif name in ('frame.borrow','frame.load','frame.load_check','frame.borrow_borrow','frame.load_load'):
                 slots=op.attributes.get('slots',(arg,))
                 for index in slots:
                     value=builder.load(builder.gep(locals_pointer,[integer(index)]))
@@ -310,6 +315,24 @@ def lower(graph,*,structure_calls=None,readonly_loops=False,frame_entry=False,en
                         builder.ret(null_pointer)
                     value=builder.or_(value,tag) if name in ('frame.borrow','frame.borrow_borrow') else helper('word_dup',word,[value])
                     results.append(value)
+            elif name=='frame.store_load':
+                stored,loaded=op.attributes['slots']
+                slot=builder.gep(locals_pointer,[integer(stored)])
+                prior=builder.load(slot);builder.store(operands[0],slot)
+                # The fused CPython opcode captures the loaded reference BEFORE
+                # releasing the old slot, whose finalizer may mutate locals.
+                value=builder.load(builder.gep(locals_pointer,[integer(loaded)]))
+                value=helper('word_dup',word,[value])
+                sync(prefix+[value]);close(prior);results=[value]
+            elif name=='frame.store_store':
+                # The first old local may mutate the second local before its
+                # STORE executes. Publish/shrink and retire each individually.
+                first,second=op.attributes['slots']
+                for index,slot_index in enumerate((first,second)):
+                    slot=builder.gep(locals_pointer,[integer(slot_index)])
+                    prior=builder.load(slot)
+                    builder.store(operands[1-index],slot)
+                    sync(prefix+operands[:1-index]);close(prior)
             elif name=='frame.store':
                 slot=builder.gep(locals_pointer,[integer(arg)])
                 prior=builder.load(slot);builder.store(operands[0],slot)
@@ -318,6 +341,25 @@ def lower(graph,*,structure_calls=None,readonly_loops=False,frame_entry=False,en
                 value=helper('global_load',word,[frame,integer(arg>>1)])
                 fail_if(builder.icmp_unsigned('==',value,null_word),before,pc)
                 results=[value]+([null_word] if arg&1 else [])
+            elif name=='global.store':
+                status=helper('global_store',i32,[frame,integer(arg),operands[0]])
+                sync(prefix);close(operands[0])
+                fail_if(builder.icmp_signed('<',status,ir.Constant(i32,0)),prefix,pc)
+            elif name=='global.delete':
+                status=helper('global_delete',i32,[frame,integer(arg)])
+                fail_if(builder.icmp_signed('<',status,ir.Constant(i32,0)),before,pc)
+            elif name in ('dict_update','dict_merge'):
+                callable=raw(before[-arg-4]) if name=='dict_merge' else null_pointer
+                status=helper('dict_expand',i32,[raw(operands[0]),raw(operands[1]),callable])
+                sync(prefix);close(operands[1])
+                fail_if(builder.icmp_signed('<',status,ir.Constant(i32,0)),prefix,pc)
+            elif name=='call_ex':
+                # CPython's tuple-consuming expanded binder is private. Execute
+                # this original instruction in Tier 1 with its original stack;
+                # completed native prefix effects are never replayed.
+                sync(before);clear_executor()
+                builder.ret(builder.gep(pointer(code),[integer(layout['code_data_offset']+pc)]))
+                break
             elif name=='import_name':
                 result=call('_PyEval_ImportName',p,[thread,frame,pointer(code.co_names[arg]),raw(operands[1]),raw(operands[0])])
                 # IMPORT_NAME clears/closes fromlist, then level, before testing
@@ -369,6 +411,89 @@ def lower(graph,*,structure_calls=None,readonly_loops=False,frame_entry=False,en
             elif name=='set_function_attribute':
                 helper('function_attribute',void,[operands[1],operands[0],ir.Constant(i32,arg)])
                 results=[operands[1]]
+            elif name=='get_iter':
+                result=call('PyObject_GetIter',p,[raw(operands[0])])
+                sync(prefix);close(operands[0])
+                fail_if(builder.icmp_unsigned('==',result,null_pointer),prefix,pc)
+                results=[helper('word_from_owned',word,[result])]
+            elif name=='for_iter':
+                # The canonical adapter retains source StopIteration observation
+                # before clearing exhaustion, matching the original FOR_ITER.
+                with builder.goto_entry_block():
+                    next_slot=builder.alloca(p,name='iterator_result')
+                status=helper('iter_next',i32,[frame,raw(operands[0]),next_slot])
+                fail_if(builder.icmp_signed('<',status,ir.Constant(i32,0)),before,pc)
+                condition=builder.icmp_signed('==',status,ir.Constant(i32,0))
+                result=builder.load(next_slot)
+                results=[helper('word_from_owned',word,[result])]
+            elif name in ('unpack','unpack_ex'):
+                count=len(op.results)
+                # AsPyObjectSteal converts borrowed words to a real owner before
+                # callbacks can replace the source local. The helper owns its
+                # partial-result error cleanup; its output runs downwards into
+                # the real original stack beyond the temporarily shrunk SP.
+                seq=raw(operands[0])
+                with builder.if_then(builder.icmp_unsigned('!=',builder.and_(operands[0],tag),zero)):
+                    call('Py_IncRef',void,[seq])
+                sync(prefix)
+                top=builder.gep(stack_base,[integer(len(prefix)+count)])
+                before_count=arg if name=='unpack' else arg&255
+                after_count=-1 if name=='unpack' else arg>>8
+                status=call('_PyEval_UnpackIterableStackRef',i32,
+                            [thread,seq,ir.Constant(i32,before_count),ir.Constant(i32,after_count),top])
+                call('Py_DecRef',void,[seq])
+                fail_if(builder.icmp_signed('==',status,ir.Constant(i32,0)),prefix,pc)
+                results=[builder.load(builder.gep(stack_base,[integer(len(prefix)+i)])) for i in range(count)]
+            elif name=='load_super_attr':
+                with builder.goto_entry_block():
+                    super_args=builder.alloca(p,integer(2),name='super_arguments')
+                for index,value in enumerate(operands[1:]):
+                    builder.store(raw(value),builder.gep(super_args,[integer(index)]))
+                super_object=call('PyObject_Vectorcall',p,
+                                  [raw(operands[0]),super_args,integer(arg&2),null_pointer])
+                retiring=list(before)
+                for index in range(2,-1,-1):
+                    retiring[len(prefix)+index]=null_word
+                    sync(retiring);close(operands[index])
+                sync(prefix)
+                fail_if(builder.icmp_unsigned('==',super_object,null_pointer),prefix,pc)
+                result=call('PyObject_GetAttr',p,[super_object,pointer(code.co_names[arg>>2])])
+                call('Py_DecRef',void,[super_object])
+                fail_if(builder.icmp_unsigned('==',result,null_pointer),prefix,pc)
+                results=[helper('word_from_owned',word,[result])]
+                if op.attributes['method']:results.append(null_word)
+            elif name in ('format_simple','format_spec','convert','build_string'):
+                if name=='format_simple':
+                    result=call('PyObject_Format',p,[raw(operands[0]),null_pointer])
+                elif name=='format_spec':
+                    result=call('PyObject_Format',p,[raw(operands[0]),raw(operands[1])])
+                elif name=='convert':
+                    conversion={1:'PyObject_Str',2:'PyObject_Repr',3:'PyObject_ASCII'}[arg]
+                    result=call(conversion,p,[raw(operands[0])])
+                else:
+                    with builder.goto_entry_block():
+                        pieces=builder.alloca(p,integer(max(1,arg)),name='string_pieces')
+                    for index,value in enumerate(operands):
+                        builder.store(raw(value),builder.gep(pieces,[integer(index)]))
+                    result=call('_PyUnicode_JoinArray',p,[pointer(''),pieces,integer(arg)])
+                if name in ('format_simple','convert'):
+                    sync(prefix);close(operands[0])
+                else:
+                    retiring=list(before)
+                    for index in range(len(operands)-1,-1,-1):
+                        retiring[len(prefix)+index]=null_word
+                        sync(retiring);close(operands[index])
+                    sync(prefix)
+                fail_if(builder.icmp_unsigned('==',result,null_pointer),prefix,pc)
+                results=[helper('word_from_owned',word,[result])]
+            elif name=='load_attr' and op.attributes['method']:
+                # This exact CPython helper steals the owner on both paths and
+                # preserves the method/self-or-NULL protocol without wrapping.
+                self_slot=builder.gep(stack_base,[integer(len(before))])
+                result=call('_Py_LoadAttr_StackRefSteal',word,
+                            [thread,operands[0],pointer(code.co_names[arg>>1]),self_slot])
+                fail_if(builder.icmp_unsigned('==',result,null_word),prefix,pc)
+                results=[result,builder.load(self_slot)]
             elif name=='load_attr':
                 if op.attributes.get('lowering')=='structure.load_attr':
                     plan=op.attributes.get('attribute_plan')
@@ -495,7 +620,7 @@ def lower(graph,*,structure_calls=None,readonly_loops=False,frame_entry=False,en
             elif name=='constant':results=[helper('word_newref',word,[pointer(code.co_consts[arg])])]
             elif name=='small_int':results=[integer(id(arg)|layout['tag_refcnt'])]
             elif name=='null':results=[null_word]
-            elif name=='pop':sync(prefix);close(operands[0])
+            elif name in ('pop','pop_iter'):sync(prefix);close(operands[0])
             elif name=='branch':
                 spelling=op.instruction.opname
                 target_object=None if spelling.endswith(('IF_NONE','IF_NOT_NONE')) else True
@@ -514,9 +639,15 @@ def lower(graph,*,structure_calls=None,readonly_loops=False,frame_entry=False,en
             else:raise AssertionError(name)
             for result,value in zip(op.results,results):values[result.id]=value
             stack=prefix+results
+            if name=='for_iter':
+                taken=next(edge.target for edge in block.edges if edge.kind=='exhausted')
+                fall=next(edge.target for edge in block.edges if edge.kind=='next')
+                with builder.if_then(condition):observer_resume(prefix,taken)
+                with builder.if_then(builder.not_(condition)):observer_resume(stack,fall)
             if name in {'frame.store','cell.set','cell.delete','make_function','set_function_attribute',
                         'build_tuple','build_list','build_map','build_set','global.load','call','call_kw',
-                        'load_attr','store_attr','store_subscr','binary','contains','is','pop','branch','import_name','import_from','to_bool','compare'}:
+                        'load_attr','store_attr','store_subscr','binary','contains','is','pop','branch','import_name','import_from','to_bool','compare','global.store','global.delete','dict_update','dict_merge','get_iter','unpack','unpack_ex',
+                        'frame.store_load','frame.store_store','pop_iter','load_super_attr','format_simple','format_spec','convert'}:
                 if name=='branch':
                     taken=next(edge.target for edge in block.edges if edge.kind=='taken')
                     fall=next(edge.target for edge in block.edges if edge.kind=='fallthrough')
@@ -526,8 +657,9 @@ def lower(graph,*,structure_calls=None,readonly_loops=False,frame_entry=False,en
         if builder.block.is_terminated:continue
         normal=[e for e in block.edges if e.kind!='exception']
         if len(normal)==2:
-            taken=next(e for e in normal if e.kind=='taken')
-            fall=next(e for e in normal if e.kind=='fallthrough')
+            iterating=block.operations[-1].name=='for_iter'
+            taken=next(e for e in normal if e.kind==('exhausted' if iterating else 'taken'))
+            fall=next(e for e in normal if e.kind==('next' if iterating else 'fallthrough'))
             source=builder.block
             builder.cbranch(condition,llvm_blocks[taken.target],llvm_blocks[fall.target])
             incoming.extend((e,source) for e in normal)

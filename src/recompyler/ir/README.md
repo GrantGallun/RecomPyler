@@ -199,6 +199,18 @@ scope remains the admission bound; this adds no entry installation or public
 admission by itself.
 
 
+## Container construction
+
+`build_map`, `build_set` and `build_list` use the pinned CPython runtime's
+`_PyDict_FromItems`, `_PySet_AddTakeRef` and
+`_PyList_FromStackRefStealOnSuccess` paths in the common emitter. Dictionary
+construction retains CPython table sizing and collision callbacks. Set inputs
+are consumed in forward order, including cleanup after an insertion fails;
+this preserves finalizers that affect later hashes. List construction steals
+stack references only on success. Original source PC, stack publication and
+error cleanup stay with the shared frame machinery. No Numba/NRT owner or
+separate container representation is introduced.
+
 `LoweredFunction.execution_owner` returns a frozen executable-only owner for
 function-watch lifetime management: LLVM module/engine, native provider/library
 handles, primitive cache capsules and immutable attribute plans. It retains no
@@ -230,18 +242,21 @@ ordinary Python call path supplies argument/default/keyword binding. No code or
 cell is cloned, and there is no second binder. Native CALL lowering is a following
 slice; this capability compiles the factories and cell operations themselves.
 
-## Container construction
 
-`build_map`, `build_set` and `build_list` use the pinned CPython runtime's
-`_PyDict_FromItems`, `_PySet_AddTakeRef` and
-`_PyList_FromStackRefStealOnSuccess` paths in the common emitter. Dictionary
-construction retains CPython table sizing and collision callbacks. Set inputs
-are consumed in forward order, including cleanup after an insertion fails;
-this preserves finalizers that affect later hashes. List construction steals
-stack references only on success. Original source PC, stack publication and
-error cleanup stay with the shared frame machinery. No Numba/NRT owner or
-separate container representation is introduced.
+## Generator graphs and ordinary iterator consumption
 
+The shared graph models `RETURN_GENERATOR` and `YIELD_VALUE` as suspension
+barriers with explicit resume edges. Their SSA results arrive on resumption;
+the verifier rejects using them as ordinary pre-suspension values. Graph
+construction keeps the original code and closure cells and never creates or
+starts a generator. Native producer/resume lowering remains explicitly declined.
+
+The common emitter handles ordinary `GET_ITER`, `FOR_ITER` and `POP_ITER`
+through `PyObject_GetIter` and `PyIter_NextItem`. These consume the original
+CPython iterator or generator object, preserve the exhausted edge and original
+stack/PC, and retain canonical backedge pending checks. Fused local store/load
+captures the loaded reference before releasing the overwritten local, as CPython
+does; a finalizer can change that local after the captured value is already safe.
 ## Globals and calls
 
 `global.load` uses `_PyEval_LoadGlobalStackRef` on the original frame globals,
@@ -263,6 +278,21 @@ that the remaining function ran natively. Generic-op coverage has no timing gate
 under S78; actual installation still requires exact observer/resume behavior and
 an independently measured deployment decision.
 
+
+## Generic method attributes and unpacking
+
+Method-form `LOAD_ATTR` uses CPython `_Py_LoadAttr_StackRefSteal` on the original
+owner word and actual stack slot for self-or-NULL. Ordinary instance, custom
+lookup, descriptor, class/static method and failure paths retain CPython's
+ownership and CALL protocol; no bound-method adapter or binder is introduced.
+`UNPACK_SEQUENCE` and `UNPACK_EX` call `_PyEval_UnpackIterableStackRef` into the
+original frame's stack, preserving its reverse output order, partial-result
+cleanup and temporary source lifetime. Borrowed inputs become owned before
+callbacks can replace a source local. Fused two-local stores publish and retire
+each old local separately, so first-local finalizers can affect the second.
+These generic operations add coverage without a specialization/timing gate;
+installation still follows canonical admission and observation handling.
+
 Generic `common_constant` reads the running interpreter's actual `common_consts`
 table, independently of `dis`'s mutable display list. COPY duplicates the existing
 stack reference and SWAP only permutes live words. TO_BOOL calls `PyObject_IsTrue`
@@ -271,3 +301,27 @@ and retires its operand before propagating an error. Rich comparisons use
 flag by truth-testing and retiring the result once. Original source stacks and
 error PCs remain with the same shared emitter. S78 generic coverage requires no
 timing gate; preparation is distinct from verified native deployment.
+
+
+Generic `LOAD_SUPER_ATTR` follows the interpreter's vectorcall of the current
+`super` binding with the original zero/two-argument bit, retires self/class/super
+inputs in order, and reads the attribute before retiring the temporary super
+object. Method form retains the original bound attribute plus NULL protocol.
+Formatting and conversion use `PyObject_Format`/`Str`/`Repr`/`ASCII`; string
+assembly uses `_PyUnicode_JoinArray` with original reverse input retirement.
+The shared emitter preserves exact string result identity and subtype, callback
+source PC/live locals, and failure cleanup. This generic slice does not claim
+native generator producer support or an independently measured installation.
+
+Generic global writes use the original frame's live globals dictionary, and
+DELETE_GLOBAL preserves the interpreter's NameError name and original offset.
+DICT_UPDATE/MERGE use CPython's mapping routines and keyword-error formatter,
+retiring the update at the original stack boundary. Expanded CALL_FUNCTION_EX
+returns the current original PC to Tier 1: CPython owns tuple consumption and
+binding; completed native prefix effects are not replayed. A prepared native body
+with this boundary is not evidence that the expanded call ran in native code.
+
+Callback-capable generic operations check for newly enabled tracing, profiling
+or monitoring before the next opcode. Iterator exhaustion also performs the
+interpreter's StopIteration notification before clearing the exception; observer
+continuations publish the actual exhausted/next successor stack separately.
