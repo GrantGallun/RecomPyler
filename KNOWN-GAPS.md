@@ -45,3 +45,5 @@ Managed library calls: functions carrying future compiler flags decline before e
 - Managed call/structure entries decline before effects while a caller exception is actively handled, preserving CPython exception context until native handled-exception propagation is supported.
 
 - Managed ordinary imports currently decline dotted aliases before entry; import-from attribute extraction is a separate next boundary.
+
+- Managed import-from uses the installed CPython3.14 IMPORT_FROM ABI and declines other runtimes or missing symbols before entry; star imports remain declined.
