@@ -19,7 +19,7 @@ SUPPORTED={'resume','nop','frame.borrow','frame.load','frame.load_check','frame.
            'frame.load_load','frame.store','load_attr','store_attr','store_subscr','contains','binary','branch','jump','return',
            'constant','small_int','null','is','pop','cell.new','cell.copy_free','cell.get','cell.set','cell.delete',
            'build_tuple','make_function','set_function_attribute','build_map','build_set','build_list',
-           'global.load','call','call_kw'}
+           'global.load','call','call_kw','common_constant','copy','swap','to_bool','compare'}
 BINARY={0:'PyNumber_Add',1:'PyNumber_And',2:'PyNumber_FloorDivide',3:'PyNumber_Lshift',
         4:'PyNumber_MatrixMultiply',5:'PyNumber_Multiply',6:'PyNumber_Remainder',7:'PyNumber_Or',
         9:'PyNumber_Rshift',10:'PyNumber_Subtract',11:'PyNumber_TrueDivide',12:'PyNumber_Xor',
@@ -110,6 +110,8 @@ def lower(graph,*,structure_calls=None,readonly_loops=False,frame_entry=False,en
                 raise UnsupportedBytecode('selected lowering requires matching primitive provider: '+str(selected))
             if op.name not in SUPPORTED or op.name=='load_attr' and op.attributes['method']:
                 raise UnsupportedBytecode('probe missing generic lowering: '+op.name)
+            if op.name=='compare' and not 0 <= op.attributes['oparg']>>5 <= 5:
+                raise UnsupportedBytecode('invalid rich comparison operation')
             if op.name=='binary' and op.attributes['oparg'] not in BINARY:
                 raise UnsupportedBytecode('probe missing binary operation')
             if op.name=='branch' and op.instruction.opname not in ('POP_JUMP_IF_NONE','POP_JUMP_IF_NOT_NONE','POP_JUMP_IF_TRUE','POP_JUMP_IF_FALSE'):
@@ -444,6 +446,25 @@ def lower(graph,*,structure_calls=None,readonly_loops=False,frame_entry=False,en
                 if name=='contains':fail_if(builder.icmp_signed('<',status,ir.Constant(i32,0)),prefix,pc)
                 status=builder.xor(status,ir.Constant(i32,arg))
                 results=[builder.select(builder.icmp_signed('!=',status,ir.Constant(i32,0)),integer(id(True)|layout['tag_refcnt']),integer(id(False)|layout['tag_refcnt']))]
+            elif name=='common_constant':results=[helper('common_constant',word,[integer(arg)])]
+            elif name=='copy':results=[helper('word_dup',word,[operands[0]])]
+            elif name=='swap':prefix[-1],prefix[-arg]=prefix[-arg],prefix[-1]
+            elif name=='to_bool':
+                status=call('PyObject_IsTrue',i32,[raw(operands[0])])
+                sync(prefix);close(operands[0])
+                fail_if(builder.icmp_signed('<',status,ir.Constant(i32,0)),prefix,pc)
+                results=[builder.select(builder.icmp_signed('!=',status,ir.Constant(i32,0)),integer(id(True)|layout['tag_refcnt']),integer(id(False)|layout['tag_refcnt']))]
+            elif name=='compare':
+                result=call('PyObject_RichCompare',p,[raw(operands[0]),raw(operands[1]),ir.Constant(i32,arg>>5)])
+                sync(prefix+[operands[0],null_word]);close(operands[1])
+                sync(prefix+[null_word,null_word]);close(operands[0]);sync(prefix)
+                fail_if(builder.icmp_unsigned('==',result,null_pointer),prefix,pc)
+                if arg&16:
+                    status=call('PyObject_IsTrue',i32,[result])
+                    close(helper('word_from_owned',word,[result]))
+                    fail_if(builder.icmp_signed('<',status,ir.Constant(i32,0)),prefix,pc)
+                    results=[builder.select(builder.icmp_signed('!=',status,ir.Constant(i32,0)),integer(id(True)|layout['tag_refcnt']),integer(id(False)|layout['tag_refcnt']))]
+                else:results=[helper('word_from_owned',word,[result])]
             elif name=='constant':results=[helper('word_newref',word,[pointer(code.co_consts[arg])])]
             elif name=='small_int':results=[integer(id(arg)|layout['tag_refcnt'])]
             elif name=='null':results=[null_word]

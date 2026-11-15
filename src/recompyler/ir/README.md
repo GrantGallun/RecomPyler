@@ -262,3 +262,12 @@ registered frame to Tier 1. These are native-prefix continuations, not a claim
 that the remaining function ran natively. Generic-op coverage has no timing gate
 under S78; actual installation still requires exact observer/resume behavior and
 an independently measured deployment decision.
+
+Generic `common_constant` reads the running interpreter's actual `common_consts`
+table, independently of `dis`'s mutable display list. COPY duplicates the existing
+stack reference and SWAP only permutes live words. TO_BOOL calls `PyObject_IsTrue`
+and retires its operand before propagating an error. Rich comparisons use
+`PyObject_RichCompare(oparg >> 5)`, retire right then left, and honor the boolean
+flag by truth-testing and retiring the result once. Original source stacks and
+error PCs remain with the same shared emitter. S78 generic coverage requires no
+timing gate; preparation is distinct from verified native deployment.
