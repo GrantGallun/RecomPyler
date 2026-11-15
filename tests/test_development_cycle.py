@@ -1,0 +1,57 @@
+"""Fast development-cycle selection without importing compiler modules."""
+import importlib.util
+from pathlib import Path
+
+ROOT=Path(__file__).resolve().parents[1]
+SPEC=importlib.util.spec_from_file_location('affected',ROOT/'tools'/'affected_tests.py')
+
+
+def load():
+    module=importlib.util.module_from_spec(SPEC)
+    SPEC.loader.exec_module(module)
+    return module
+
+
+def test_module_imports_and_changed_tests_are_selected(tmp_path):
+    tests=tmp_path/'tests';tests.mkdir()
+    (tests/'test_a.py').write_text('from recompyler import heap\n')
+    (tests/'test_b.py').write_text('from recompyler.ir.entry import create_callable\n')
+    (tests/'test_c.py').write_text('import recompyler.ir.entry as entry\n')
+    assert load().affected_tests(tmp_path,['src/recompyler/ir/entry.py','tests/test_a.py'])==[
+        'tests/test_a.py','tests/test_b.py','tests/test_c.py']
+
+
+def test_slow_selection_follows_helpers_and_fixtures():
+    source='''import subprocess as sp
+
+def build():
+    sp.run(['python'])
+
+def artifact():
+    return build()
+
+def test_build(artifact):
+    pass
+
+def test_fast():
+    return 1
+'''
+    assert load().slow_test_names(source)=={'test_build'}
+
+
+def test_persistent_cache_overrides_inherited_clone_cache(tmp_path):
+    env=load().cache_environment(tmp_path,{'RECOMPYLER_CACHE':'foreign'},force=True)
+    assert env['RECOMPYLER_CACHE']==str(tmp_path/'.cache'/'rc')
+    assert env['NUMBA_CACHE_DIR']==str(tmp_path/'.cache'/'numba')
+
+
+def test_transitive_source_imports_and_dynamic_tool_tests(tmp_path):
+    source=tmp_path/'src'/'recompyler';source.mkdir(parents=True)
+    (source/'heap.py').write_text('from . import _call_bridge\n')
+    (source/'_call_bridge.py').write_text('from ._managed_vector import call\n')
+    tests=tmp_path/'tests';tests.mkdir()
+    (tests/'test_vector.py').write_text('from recompyler import heap\n')
+    (tests/'test_tools.py').write_text("TOOL='affected_tests.py'\n")
+    tool=load()
+    assert tool.affected_tests(tmp_path,['src/recompyler/_managed_vector.py'])==['tests/test_vector.py']
+    assert tool.affected_tests(tmp_path,['tools/affected_tests.py'])==['tests/test_tools.py']
