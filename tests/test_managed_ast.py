@@ -274,3 +274,40 @@ def test_cyclic_recursive_ast_declines_before_native_entry():
     fast=build(L._target_names)
     with pytest.raises(RecursionError):fast(node)
     assert fast.compiled_calls==0 and fast.fallback_calls==1
+
+
+def same_argument_recursion(node):
+    if isinstance(node,ast.Name):return [node.id]
+    return same_argument_recursion(node)
+
+
+def test_native_recursion_requires_a_descending_owner():
+    with pytest.raises(Unsupported,match='recurs.*progress|descend'):
+        build(same_argument_recursion)
+
+class ClassOwnedChild:
+    pass
+CLASS_CHILD = ClassOwnedChild()
+ClassOwnedChild.child = CLASS_CHILD
+
+
+def apparent_field_descent(node):
+    if isinstance(node,ast.Name):return [node.id]
+    return apparent_field_descent(node.child)
+
+
+def primitive_field_descent(node):
+    if isinstance(node,ast.Name):return [node.id]
+    return primitive_field_descent(node.real)
+
+
+def primitive_index_descent(node):
+    if isinstance(node,ast.Name):return [node.id]
+    return primitive_index_descent(node[0])
+
+
+@pytest.mark.parametrize('fn,value',[(apparent_field_descent,CLASS_CHILD),(primitive_field_descent,1.0),(primitive_index_descent,'a')])
+def test_nonphysical_recursive_step_declines_before_replayable_read_only_entry(fn,value):
+    fast=build(fn)
+    with pytest.raises(RecursionError):fast(value)
+    assert fast.compiled_calls==0 and fast.fallback_calls==1

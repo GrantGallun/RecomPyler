@@ -263,3 +263,25 @@ def bool_object(typing_context,value):
         py=context.get_python_api(builder)
         return adopt_owned(context,builder,py,py.bool_from_bool(args[0]))
     return types.Tuple((managed,types.boolean))(value),codegen
+
+
+@intrinsic
+def owned_container(typing_context,value):
+    """Only exact lists/tuples have elements in the guarded owner graph."""
+    if value != managed:return
+    def codegen(context,builder,signature,args):
+        py=context.get_python_api(builder)
+        obj=borrowed_object(context,builder,args[0])
+        cls=py.object_type(obj)
+        valid=ir.Constant(ir.IntType(1),0)
+        for name in ('PyList_Type','PyTuple_Type'):
+            glob=builder.module.globals.get(name)
+            if glob is None:
+                glob=ir.GlobalVariable(builder.module,ir.IntType(8),name)
+                glob.linkage='external'
+                if __import__('sys').platform=='win32':glob.storage_class='dllimport'
+            expected=builder.bitcast(glob,py.pyobj)
+            valid=builder.or_(valid,builder.icmp_unsigned('==',cls,expected))
+        py.decref(cls)
+        return valid
+    return types.boolean(value),codegen
