@@ -1,0 +1,67 @@
+"""CPython calls using the shared NRT-owned managed-reference ABI."""
+from llvmlite import ir
+from numba.core import cgutils, types
+from numba.extending import intrinsic
+from ._managed_native import managed, borrowed_object, adopt_owned, capture_error_into as capture_error
+
+
+@intrinsic
+def call_object(typing_context, callee, positional, keywords):
+    if any(value != managed for value in (callee, positional, keywords)):
+        return
+    signature = types.Tuple((managed, types.boolean))(callee, positional, keywords)
+    def codegen(context, builder, signature, args):
+        py = context.get_python_api(builder)
+        objects = [borrowed_object(context, builder, arg) for arg in args]
+        return adopt_owned(context, builder, py, py.call(*objects))
+    return signature, codegen
+
+
+@intrinsic
+def dict_object(typing_context, arguments):
+    if not isinstance(arguments, types.BaseTuple) or len(arguments) % 2 or any(value != managed for value in arguments):
+        return
+    signature = types.Tuple((managed, types.boolean))(arguments)
+    def codegen(context, builder, signature, args):
+        py = context.get_python_api(builder)
+        args = cgutils.unpack_tuple(builder, args[0], len(signature.args[0]))
+        obj = py.dict_new()
+        valid = cgutils.alloca_once_value(builder, cgutils.is_not_null(builder, obj))
+        for index in range(0, len(args), 2):
+            with builder.if_then(builder.load(valid)):
+                status = py.dict_setitem(obj, borrowed_object(context, builder, args[index]),
+                                        borrowed_object(context, builder, args[index + 1]))
+                builder.store(builder.icmp_signed('>=', status, ir.Constant(status.type, 0)), valid)
+        with builder.if_then(builder.not_(builder.load(valid))):
+            py.decref(obj)
+        selected = builder.select(builder.load(valid), obj, py.get_null_object())
+        return adopt_owned(context, builder, py, selected)
+    return signature, codegen
+
+
+@intrinsic
+def call_in_frame(typing_context, callee, positional, keywords, frame, namespace, helper, special):
+    if any(value != managed for value in (callee, positional, keywords, frame, namespace, helper, special)):
+        return
+    signature = types.Tuple((managed, types.boolean))(*([managed] * 7))
+    def codegen(context, builder, signature, args):
+        py = context.get_python_api(builder)
+        objects = [borrowed_object(context, builder, arg) for arg in args]
+        actual, positional, keywords, frame, namespace, helper, special = objects
+        match = ir.Constant(ir.IntType(1), 0)
+        for index in range(6):
+            candidate = py.tuple_getitem(special, index)
+            match = builder.or_(match, builder.icmp_unsigned('==', actual, candidate))
+        slot = cgutils.alloca_once(builder, py.pyobj)
+        with builder.if_else(match) as (context_call, ordinary):
+            with context_call:
+                packed = py.tuple_pack([actual, positional, keywords, frame, namespace])
+                result = cgutils.alloca_once_value(builder, py.get_null_object())
+                with builder.if_then(cgutils.is_not_null(builder, packed)):
+                    builder.store(py.call(helper, packed), result)
+                    py.decref(packed)
+                builder.store(builder.load(result), slot)
+            with ordinary:
+                builder.store(py.call(actual, positional, keywords), slot)
+        return adopt_owned(context, builder, py, builder.load(slot))
+    return signature, codegen

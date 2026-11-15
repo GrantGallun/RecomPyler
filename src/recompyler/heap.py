@@ -42,6 +42,7 @@ import re
 import struct
 import sys
 import textwrap
+import time as _time
 import types as pytypes
 import weakref
 from types import FunctionType, MethodType
@@ -63,6 +64,31 @@ except ImportError:
 
 # Ints up to this size are exact as floats.
 EXACT = 2 ** 53
+def _performance_clock():
+    # Metadata alone can be copied by a replacement PyCFunction. Compare its
+    # actual C entry and flags with a fresh builtin time module (not sys.modules).
+    target = _time.perf_counter
+    if not (type(target) is pytypes.BuiltinFunctionType
+            and target.__self__ is _time and target.__name__ == "perf_counter"):
+        return None
+    try:
+        import ctypes
+        from importlib.machinery import BuiltinImporter, ModuleSpec
+        spec = ModuleSpec("time", BuiltinImporter)
+        pristine = importlib.util.module_from_spec(spec)
+        BuiltinImporter.exec_module(pristine)
+        entry = ctypes.PYFUNCTYPE(ctypes.c_void_p, ctypes.py_object)(
+            ("PyCFunction_GetFunction", ctypes.pythonapi))
+        flags = ctypes.PYFUNCTYPE(ctypes.c_int, ctypes.py_object)(
+            ("PyCFunction_GetFlags", ctypes.pythonapi))
+        if entry(target) == entry(pristine.perf_counter) and flags(target) == flags(pristine.perf_counter):
+            return target
+    except (AttributeError, ImportError, TypeError):
+        pass
+    return None
+
+
+_PERF_COUNTER = _performance_clock()
 MAX_SIGNATURES = 8
 MAX_SPECIALIZATIONS = 6
 START_SLOTS = 1 << 16
@@ -1193,6 +1219,9 @@ class _Program:
         """Helpers the generated code needs beyond _RUNTIME: the Mersenne Twister
         when a random.Random is used."""
         extra = ""
+        if getattr(self, "clock_used", False):
+            # Keep prepared reconstruction free of Numba imports.
+            extra += "from recompyler._clock import perf_counter as scalar_perf_counter\n"
         if getattr(self, "arrays_used", False):
             from ._nd import IMPORT
             extra += IMPORT
@@ -1609,11 +1638,10 @@ class _InlineYields:
         if isinstance(node, ast.Return):
             return self.leave(node)
         if isinstance(node, (ast.For, ast.AsyncFor, ast.While)):
-            if node.orelse:
-                raise Unsupported(f"a loop with else in a generator at line {node.lineno}")
             copied = copy.copy(node)
             copied.body = self.statements(node.body) or [ast.copy_location(ast.Pass(), node)]
-            return [copied] + ([self.check(node)] if _yields_or_returns(node.body) else [])
+            copied.orelse = self.statements(node.orelse)
+            return [copied] + ([self.check(node)] if _yields_or_returns(node.body + node.orelse) else [])
         if isinstance(node, ast.If):
             copied = copy.copy(node)
             copied.body = self.statements(node.body) or [ast.copy_location(ast.Pass(), node)]
@@ -1634,6 +1662,9 @@ def _inline_generator(consumer, callee, args, receiver, site):
     consumer.inlines = getattr(consumer, "inlines", 0) + 1
     prefix = f"_g{consumer.inlines}_"
     stop = prefix + "stop"
+    occupied = consumer.locals | {item.id for item in ast.walk(consumer.node) if isinstance(item, ast.Name)}
+    while stop in occupied or stop[len(prefix):] in callee.locals:
+        stop += "_"
     fn, params = callee.fn, callee.params
     if fn.__closure__:
         raise Unsupported(f"inlining generator '{fn.__qualname__}' with a closure")
@@ -5896,6 +5927,18 @@ class _Gen(_ContainerGen):
         """A call of ``target``, a module global or module attribute the caller has
         guarded: a function, a class, a math or operator function, or a method of a
         random.Random generator held by a module (``random.random``)."""
+        if target is _PERF_COUNTER and target is not None:
+            if node.args or node.keywords:
+                self.unsupported("perf_counter() with arguments", node)
+            import ctypes
+            if (sys.implementation.name != "cpython" or not all(hasattr(ctypes.pythonapi, name)
+                    for name in ("PyTime_PerfCounterRaw", "PyTime_AsSecondsDouble"))):
+                self.unsupported("CPython scalar performance clock API unavailable", node)
+            self.program.clock_used = True
+            status, value = self.temp("0"), self.temp("0.0")
+            self.emit(f"{status}, {value} = scalar_perf_counter()")
+            self.fail(f"{status} != 0")
+            return FLOAT, [value]
         known = getattr(target, "__name__", None)
         if known in MATH and target is MATH[known]:
             return self.math_call(known, node)
@@ -8236,12 +8279,22 @@ async def _replay(values):
         yield value
 
 
-def lift_region(fn, ahead_of_time=None, seeds=None, prepared=None):
+def lift_calls(fn):
+    """Compile control flow with managed CPython library calls (no entry replay)."""
+    from ._call_bridge import CallRegion
+    return CallRegion(fn)
+
+
+def lift_region(fn, ahead_of_time=None, seeds=None, prepared=None, *, backend=None):
 
     """Compile ``fn`` and everything it reaches as one region. Compilation happens on
     the first call, when the argument types are known; a region that cannot be
     compiled runs as plain Python, and ``problem`` says why. ``ahead_of_time`` maps
     source digests to functions of a module built by ``build_regions``."""
+    if backend == 'managed':
+        return lift_calls(_unwrap(fn))
+    if backend is not None:
+        raise ValueError("unknown region backend: " + str(backend))
     return Region(_unwrap(fn), ahead_of_time, seeds, prepared)
 
 
@@ -8258,7 +8311,7 @@ def _source_digest(source):
     """A hash of a region's generated code (constants included) and of the code that
     generates and runs it, computed without loading Numba."""
     digest = hashlib.sha256(source.encode())
-    for name in ("heap.py", "escape.py", "scalar.py", "numeric_versions.py", "lift.py", "_region_seed.py"):
+    for name in ("heap.py", "escape.py", "scalar.py", "numeric_versions.py", "lift.py", "_region_seed.py", "_clock.py"):
         digest.update(hashlib.sha256((Path(__file__).parent / name).read_bytes()).digest())
     digest.update(sys.version.encode())
     return digest.hexdigest()
