@@ -15,7 +15,7 @@ from .semantics import contract
 from .symbols import CPythonSymbols
 from .. import _source_frames_native as provider
 
-SUPPORTED={'resume','nop','frame.borrow','frame.load','frame.load_check','frame.borrow_borrow',
+SUPPORTED={'map_add','load_build_class','frame.take','frame.delete','raise','reraise','unary','intrinsic_unary','intrinsic_binary','load_special','resume','nop','frame.borrow','frame.load','frame.load_check','frame.borrow_borrow',
            'frame.load_load','frame.store','frame.store_load','frame.store_store','load_attr','store_attr','store_subscr','contains','binary','branch','jump','return',
            'constant','small_int','null','is','pop','pop_iter','get_iter','for_iter','build_map','build_set','build_list',
            'cell.new','cell.copy_free','cell.get','cell.set','cell.delete',
@@ -92,11 +92,25 @@ def lower(graph,*,structure_calls=None,readonly_loops=False,frame_entry=False,en
         raise UnsupportedBytecode('owned readonly traversal requires the existing-frame ABI')
     if start<resume:
         raise UnsupportedBytecode('cell initialization prelude belongs to CPython before native RESUME')
-    if graph.exceptions or (not frame_entry and (code.co_kwonlyargcount or code.co_flags & (inspect.CO_VARARGS|inspect.CO_VARKEYWORDS))):
+    if not frame_entry and (graph.exceptions or code.co_kwonlyargcount or code.co_flags & (inspect.CO_VARARGS|inspect.CO_VARKEYWORDS)):
         raise UnsupportedBytecode('probe requires fixed ordinary unprotected scope')
-    producers={value.id:op for block in graph.blocks.values() for op in block.operations for value in op.results}
-    for block in graph.blocks.values():
+    # Errors leave the actual frame to Tier 1, which reads its original
+    # exception table. Native code covers the normal CFG; exception-only
+    # handler blocks execute in the interpreter after that error handoff.
+    blocks=graph.blocks
+    if graph.exceptions:
+        reachable={graph.entry};pending=[graph.entry]
+        while pending:
+            for edge in graph.blocks[pending.pop()].edges:
+                if edge.kind!='exception' and edge.target not in reachable:
+                    reachable.add(edge.target);pending.append(edge.target)
+        blocks={offset:block for offset,block in graph.blocks.items() if offset in reachable}
+        if start not in blocks:
+            raise UnsupportedBytecode('native entry must reach a normal CFG path')
+    producers={value.id:op for block in blocks.values() for op in block.operations for value in op.results}
+    for block in blocks.values():
         for op in block.operations:
+            if op.name=='exception_state':continue
             if op.name in ('cell.new','cell.copy_free') and op.offset>=resume:
                 raise UnsupportedBytecode('cell initialization must precede native RESUME')
             if op.name=='make_function' and op.arguments[0].type.exact is not types.CodeType:
@@ -143,7 +157,7 @@ def lower(graph,*,structure_calls=None,readonly_loops=False,frame_entry=False,en
         body=ir.Function(module,ir.FunctionType(p,[p,p.as_pointer(),word,p]),name='body')
         original,args,nargsf,kwnames=body.args
     builder=ir.IRBuilder(body.append_basic_block('entry'))
-    call_pending=builder.alloca(i32,name='call_pending') if any(op.name in ('call','call_kw') for block in graph.blocks.values() for op in block.operations) else None
+    call_pending=builder.alloca(i32,name='call_pending') if any(op.name in ('call','call_kw') for block in blocks.values() for op in block.operations) else None
     values={}
     null_pointer=ir.Constant(p,None)
     zero=ir.Constant(word,0)
@@ -175,7 +189,7 @@ def lower(graph,*,structure_calls=None,readonly_loops=False,frame_entry=False,en
                                if op.name=='load_attr' and op.attributes.get('argval')==plan.attribute),None)
                 _emit_readonly(builder,original,args,code,plan,structure_calls,symbols,feedback)
                 return _finish(graph,module,structure_calls,symbols)
-    llvm_blocks={offset:body.append_basic_block('bytecode_'+str(offset)) for offset in graph.blocks}
+    llvm_blocks={offset:body.append_basic_block('bytecode_'+str(offset)) for offset in blocks}
     if not frame_entry:
         resume=next(i.offset for i in dis.get_instructions(code) if i.opname=='RESUME')
         frame=helper('enter',p,[original,pointer(code),args,count,integer(resume)])
@@ -280,14 +294,15 @@ def lower(graph,*,structure_calls=None,readonly_loops=False,frame_entry=False,en
         _emit_borrowed_loop(builder,code,plan,structure_calls,symbols,current,owner,miss,done,
                             backedge=backedge,attribute_feedback=feedback)
 
-    for offset,block in graph.blocks.items():
+    for offset,block in blocks.items():
         builder.position_at_end(llvm_blocks[offset])
         for param in block.parameters:values[param.id]=builder.phi(word,name='stack_'+str(param.id))
     incoming=[]
-    for offset,block in graph.blocks.items():
+    for offset,block in blocks.items():
         builder.position_at_end(llvm_blocks[offset])
         stack=[values[v.id] for v in block.parameters]
         for op in block.operations:
+            if op.name=='exception_state':continue
             pc=op.offset
             builder.store(builder.gep(pointer(code),[integer(layout['code_data_offset']+pc)]),instruction_pointer)
             before=list(stack)
@@ -313,6 +328,49 @@ def lower(graph,*,structure_calls=None,readonly_loops=False,frame_entry=False,en
                         builder.ret(null_pointer)
                     value=builder.or_(value,tag) if name in ('frame.borrow','frame.borrow_borrow') else helper('word_dup',word,[value])
                     results.append(value)
+            elif name=='frame.take':
+                slot=builder.gep(locals_pointer,[integer(arg)])
+                results=[builder.load(slot)];builder.store(null_word,slot)
+            elif name=='frame.delete':
+                slot=builder.gep(locals_pointer,[integer(arg)]);prior=builder.load(slot)
+                with builder.if_then(builder.icmp_unsigned('==',prior,null_word)):
+                    helper('unbound',void,[frame,integer(arg)])
+                    if frame_entry:clear_executor()
+                    else:helper('leave_raw',i32,[frame,ir.Constant(i32,0),integer(pc)])
+                    builder.ret(null_pointer)
+                builder.store(null_word,slot);sync(before);close(prior)
+            elif name in ('raise','reraise'):
+                # do_raise is interpreter-private. Transfer the unchanged actual
+                # operands/current PC, preserving context, causes and monitoring.
+                if frame_entry:
+                    clear_executor()
+                    builder.ret(builder.gep(pointer(code),[integer(layout['code_data_offset']+pc)]))
+                else:builder.ret(helper('resume_python',p,[frame]))
+            elif name=='load_build_class':
+                result=helper('build_class_load',p,[frame])
+                fail_if(builder.icmp_unsigned('==',result,null_pointer),before,pc)
+                results=[helper('word_from_owned',word,[result])]
+            elif name=='load_special':
+                sync(prefix+[null_word,operands[0]])
+                source=builder.gep(stack_base,[integer(len(prefix))])
+                status=helper('special_load',i32,[source,integer(arg)])
+                results=[builder.load(builder.gep(source,[integer(index)])) for index in (0,1)]
+                fail_if(builder.icmp_signed('<=',status,ir.Constant(i32,0)),prefix+results,pc)
+            elif name in ('unary','intrinsic_unary','intrinsic_binary'):
+                if name=='unary' and op.instruction.opname=='UNARY_NOT':
+                    results=[builder.select(builder.icmp_unsigned('==',raw(operands[0]),pointer(False)),integer(id(True)|layout['tag_refcnt']),integer(id(False)|layout['tag_refcnt']))]
+                else:
+                    if name.startswith('intrinsic_'):
+                        result=helper(name,p,[integer(arg)]+[raw(value) for value in operands])
+                    else:
+                        function='PyNumber_Negative' if op.instruction.opname=='UNARY_NEGATIVE' else 'PyNumber_Invert'
+                        result=call(function,p,[raw(operands[0])])
+                    retiring=list(before)
+                    for index in range(len(operands)-1,-1,-1):
+                        retiring[len(prefix)+index]=null_word;sync(retiring);close(operands[index])
+                    sync(prefix)
+                    fail_if(builder.icmp_unsigned('==',result,null_pointer),prefix,pc)
+                    results=[helper('word_from_owned',word,[result])]
             elif name=='frame.store_load':
                 stored,loaded=op.attributes['slots']
                 slot=builder.gep(locals_pointer,[integer(stored)])
@@ -405,6 +463,17 @@ def lower(graph,*,structure_calls=None,readonly_loops=False,frame_entry=False,en
                 condition=builder.icmp_signed('==',status,ir.Constant(i32,0))
                 result=builder.load(next_slot)
                 results=[helper('word_from_owned',word,[result])]
+            elif name=='map_add':
+                # CPython consumes BOTH key and value in this helper on both
+                # paths, retaining the dictionary below the untouched prefix.
+                # Borrowed inputs become owners before Python hash/equality.
+                key,value=raw(operands[1]),raw(operands[2])
+                for operand,result in zip(operands[1:],(key,value)):
+                    with builder.if_then(builder.icmp_unsigned('!=',builder.and_(operand,tag),zero)):
+                        call('Py_IncRef',void,[result])
+                status=call('_PyDict_SetItem_Take2',i32,[raw(operands[0]),key,value])
+                sync(prefix)
+                fail_if(builder.icmp_signed('<',status,ir.Constant(i32,0)),prefix,pc)
             elif name in ('list_append','set_add'):
                 value=raw(operands[1])
                 with builder.if_then(builder.icmp_unsigned('!=',builder.and_(operands[1],tag),zero)):
@@ -643,7 +712,8 @@ def lower(graph,*,structure_calls=None,readonly_loops=False,frame_entry=False,en
             else:raise AssertionError(name)
             for result,value in zip(op.results,results):values[result.id]=value
             stack=prefix+results
-            if name in {'list_append','set_add','list_extend','set_update','delete_attr','delete_subscr',
+            if name in {'map_add','frame.delete','unary','intrinsic_unary','intrinsic_binary','load_special','load_build_class',
+                        'list_append','set_add','list_extend','set_update','delete_attr','delete_subscr',
                         'frame.store_load','frame.store_store','get_iter','for_iter','pop_iter','unpack','unpack_ex',
                         'load_super_attr','format_simple','format_spec','convert','build_string',
                         'frame.store','cell.set','cell.delete','make_function','set_function_attribute',
@@ -664,7 +734,8 @@ def lower(graph,*,structure_calls=None,readonly_loops=False,frame_entry=False,en
         if builder.block.is_terminated:continue
         normal=[e for e in block.edges if e.kind!='exception']
         if len(normal)==2:
-            iterating=block.operations[-1].name=='for_iter'
+            terminator=next(op for op in reversed(block.operations) if op.name!='exception_state')
+            iterating=terminator.name=='for_iter'
             taken=next(e for e in normal if e.kind==('exhausted' if iterating else 'taken'))
             fall=next(e for e in normal if e.kind==('next' if iterating else 'fallthrough'))
             source=builder.block

@@ -23,9 +23,7 @@ def test_compile_returns_original_function_and_real_native_code():
 
 
 def test_unsupported_function_stays_python_without_executing_it():
-    def target(action):
-        try:return action()
-        except Exception:return None
+    async def target(action):return action()
     code=target.__code__
     assert ir.compile_function(target) is target
     assert ir.compilation_info(target) is None and target.__code__ is code

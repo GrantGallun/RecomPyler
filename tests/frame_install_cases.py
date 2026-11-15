@@ -359,5 +359,40 @@ def observer_deletions():
         assert observe(fn,kind,True)==observe(oracle,kind,False)
 
 
+def observer_unary_scope():
+    def source(value):
+        result=None
+        while value is not None:
+            result=(
+                -value
+                + 1
+            )
+            value=None
+        return result
+    def observe(fn,native):
+        events=[];handle=None;owner=None;negations=[]
+        def trace(frame,event,arg):
+            if frame.f_code is fn.__code__:events.append((event,frame.f_lineno))
+            return trace
+        class Value:
+            def __neg__(self):
+                frame=sys._getframe(1);assert frame.f_code is fn.__code__
+                negations.append(frame.f_lasti);frame.f_trace=trace;sys.settrace(trace);return 10
+        value=Value()
+        if native:
+            owner=Keepalive(lower(build(fn),frame_entry=True))
+            handle=install_frame_entry(fn,owner.address,owner,seed_arguments=(value,))
+        try:assert fn(value)==11
+        finally:
+            sys.settrace(None)
+            if handle is not None:handle.close()
+        assert len(negations)==1
+        if native:assert owner.calls.value==1
+        return events
+    oracle=FunctionType(source.__code__.replace(),source.__globals__)
+    fn=FunctionType(source.__code__.replace(),source.__globals__)
+    assert observe(fn,True)==observe(oracle,False)
+
+
 if __name__=='__main__':
     case=sys.argv[1];globals()[case]();print('PASS '+case,flush=True)

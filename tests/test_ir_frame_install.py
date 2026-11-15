@@ -7,7 +7,7 @@ import pytest
 
 pytestmark=pytest.mark.slow
 
-@pytest.mark.parametrize('case',['identity','lifetime','error','defaults','code_change','active_close','cycle','observation','seed_decline','automatic_retention','explicit_resume_offset','measured_policy','install_code_race','observer_transition','observer_finalizers','observer_deletions'])
+@pytest.mark.parametrize('case',['identity','lifetime','error','defaults','code_change','active_close','cycle','observation','seed_decline','automatic_retention','explicit_resume_offset','measured_policy','install_code_race','observer_transition','observer_finalizers','observer_deletions','observer_unary_scope'])
 def test_original_frame_installation(case):
     root=Path(__file__).resolve().parents[1]
     env=dict(os.environ,PYTHON_JIT='1',PYTHONPATH=str(root/'src'))
