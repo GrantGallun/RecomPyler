@@ -74,3 +74,12 @@ firstRESUME entry preserve CPython prelude ownership. Warm fast3570PASS,
 Next consume7996f2f1 containers for keyword-only defaults, then generic globals
 and closure/local calls with canonical CPython argument transfer. Shared census
 82/1827 real IR bodies (0installed); new M1 whole-entry speed unmeasured.
+
+S78 read in full: breadth before further call depth or timing. Current batch
+consumes7996f2f1 containers by git and adds live globals/canonical closure CALL,
+keyword-only defaults and lazy annotations.18new checks/114affectedGREEN;
+fast3598PASS129subtests/5xfail/194slow deselected312.608s3workers,sole review0;
+60s143,967,377native-prefix entries/52,517lifetime/210,065errors0wrong, with
+28,740,959explicit keyword Tier1 continuations separately counted.12next-op
+REDs already recorded: common constants/copy/swap/truth/comparison. Next merge
+public18c35, implement these generic ops and retain owner18 observer correction.

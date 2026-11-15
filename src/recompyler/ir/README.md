@@ -257,3 +257,38 @@ CPython iterator or generator object, preserve the exhausted edge and original
 stack/PC, and retain canonical backedge pending checks. Fused local store/load
 captures the loaded reference before releasing the overwritten local, as CPython
 does; a finalizer can change that local after the captured value is already safe.
+## Globals and calls
+
+`global.load` uses `_PyEval_LoadGlobalStackRef` on the original frame globals,
+builtins and name, including the NULL call sentinel. Ordinary Python CALL and
+CALL_KW transfer their real operand references to `_PyEvalFramePushAndInit`;
+CPython binds positional, keyword, variadic and default arguments and executes
+the actual child frame. Bound methods expand with original function/self owners.
+Other ordinary callables use CPython vectorcall conversion and reverse input
+retirement. Pending checks match the non-Python CALL boundary; a returning Python
+child adds no check that CPython's inlined dispatch would skip.
+
+Non-Python CALL_KW resumes Tier 1 at that same original instruction, preserving
+its adaptive cold/specialized pending behavior. A near-C-stack-limit Python call
+also hands off before binding, avoiding an extra recursive evaluator entry. Both
+paths retain current stack words and prior effects. The existing-frame ABI
+returns that original PC; the canonical diagnostic scope can relinquish its
+registered frame to Tier 1. These are native-prefix continuations, not a claim
+that the remaining function ran natively. Generic-op coverage has no timing gate
+under S78; actual installation still requires exact observer/resume behavior and
+an independently measured deployment decision.
+
+
+## Generic method attributes and unpacking
+
+Method-form `LOAD_ATTR` uses CPython `_Py_LoadAttr_StackRefSteal` on the original
+owner word and actual stack slot for self-or-NULL. Ordinary instance, custom
+lookup, descriptor, class/static method and failure paths retain CPython's
+ownership and CALL protocol; no bound-method adapter or binder is introduced.
+`UNPACK_SEQUENCE` and `UNPACK_EX` call `_PyEval_UnpackIterableStackRef` into the
+original frame's stack, preserving its reverse output order, partial-result
+cleanup and temporary source lifetime. Borrowed inputs become owned before
+callbacks can replace a source local. Fused two-local stores publish and retire
+each old local separately, so first-local finalizers can affect the second.
+These generic operations add coverage without a specialization/timing gate;
+installation still follows canonical admission and observation handling.
