@@ -126,6 +126,9 @@ class _Compiler:
             raise UnsupportedCall('requires an ordinary function')
         self.locals = set(fn.__code__.co_varnames) | set(fn.__code__.co_cellvars)
         self.pool = []
+        self.call_counter_layout = None
+        self._call_kind_vars = {}
+        self._constant_strings = {}
         self.counter = 0
         self.lines = []
         self.intrinsics = {}
@@ -159,14 +162,44 @@ class _Compiler:
         self.line('_capture_error(_errors)')
         self.line('return _errors, False')
         self.indent -= 1
+        if name == '_getattr_object' and len(arguments) == 2:
+            from ._call_kinds import named_kind
+            attribute = self._constant_strings.get(arguments[1])
+            if attribute is not None:
+                self.register_call_kind(result, named_kind(attribute, method=True))
         return result
+
+    def set_call_counter_layout(self, layout):
+        self.call_counter_layout = layout
+        child = getattr(self, 'child', None)
+        if isinstance(child, _Compiler) and child is not self:
+            child.set_call_counter_layout(layout)
+
+    def register_call_kind(self, value, kind):
+        self._call_kind_vars[value] = kind
+        return value
+
+    def record_managed_call(self, kind='function', counted=True):
+        if counted:
+            self.line('_counts[0] += 1')
+        if self.call_counter_layout is not None:
+            source, dispatch = self.call_counter_layout.slots(kind)
+            if counted:
+                self.line(f'_counts[{source}] += 1')
+            self.line(f'_counts[{dispatch}] += 1')
 
     def pooled(self, value):
         index = next((i for i, old in enumerate(self.pool) if old is value), None)
         if index is None:
             index = len(self.pool)
             self.pool.append(value)
-        return self.operation('_pool_item', '_pool', str(index))
+        result = self.operation('_pool_item', '_pool', str(index))
+        if type(value) is str:
+            self._constant_strings[result] = value
+        else:
+            from ._call_kinds import helper_kind
+            self.register_call_kind(result, helper_kind(value))
+        return result
 
     def constant(self, value):
         def key(item):
@@ -187,22 +220,38 @@ class _Compiler:
             return self.pooled(None)
         raise UnsupportedCall('constant has no original-code owner: ' + repr(value))
 
+    def _vector_arguments(self, args, keywords):
+        values = list(args) + [value for key, value in keywords]
+        packed = '(' + ', '.join(values) + (',' if len(values) == 1 else '') + ')'
+        if keywords:
+            try:
+                names = tuple(self._constant_strings[key] for key, value in keywords)
+            except KeyError:
+                raise UnsupportedCall('keyword names require original code owners') from None
+            keyword_names = self.constant(names)
+        else:
+            keyword_names = 'None'
+        return packed, keyword_names
+
+    def runtime_call_direct(self, callee, args, keywords=(), counted=False):
+        """Call without implicit-frame builtins; native children use this on a miss."""
+        packed, names = self._vector_arguments(args, keywords)
+        self.record_managed_call(self._call_kind_vars.get(callee, 'function'), counted)
+        return self.operation('_call_vector', callee, packed, names, str(len(args)))
+
     def runtime_call(self, callee, args, keywords=(), counted=False):
-        positional = self.operation('_tuple_object', *args)
-        keyword_args = []
-        for key, value in keywords:
-            keyword_args += [key, value]
-        keywords = self.operation('_dict_object', *keyword_args)
-        if counted:
-            self.line('_counts[0] += 1')
-        if counted:
-            return self.operation('_call_in_frame', callee, positional, keywords, '_frame', '_namespace',
-                                  self.pooled(_context_call), self.pooled(_CONTEXT_FUNCTIONS))
-        return self.operation('_call_object', callee, positional, keywords)
+        if not counted:
+            return self.runtime_call_direct(callee, args, keywords, counted=False)
+        packed, names = self._vector_arguments(args, keywords)
+        self.record_managed_call(self._call_kind_vars.get(callee, 'function'), counted=True)
+        return self.operation('_call_vector_in_frame', callee, packed, names, str(len(args)),
+                              '_frame', '_namespace', self.pooled(_context_call), self.pooled(_CONTEXT_FUNCTIONS))
 
     def name(self, name):
-        return self.operation('_read_name_native', '_frame', '_namespace', '_builtins',
-                              self.constant(name), str(name in self.locals))
+        from ._call_kinds import named_kind
+        result = self.operation('_read_name_native', '_frame', '_namespace', '_builtins',
+                                self.constant(name), str(name in self.locals))
+        return self.register_call_kind(result, named_kind(name))
 
     def assign(self, target, value):
         if not isinstance(target, ast.Name):
@@ -344,11 +393,13 @@ class _Compiler:
         from . import _managed_native as refs
         from . import _managed_calls as calls
         from . import _managed_names as names
+        from . import _managed_vector as vector
         namespace = {'_capture_error': calls.capture_error, '_call_object': calls.call_object,
                      '_dict_object': calls.dict_object, '_call_in_frame': calls.call_in_frame,
                      '_slice_object': calls.slice_object, '_import_from_object': calls.import_from_object,
                      '_counts_owner': calls.counts_owner,
-                     '_read_name_native': names.read_name, '_store_name_native': names.store_name}
+                     '_read_name_native': names.read_name, '_store_name_native': names.store_name,
+                     '_call_vector': vector.call_vector, '_call_vector_in_frame': vector.call_vector_in_frame}
         for name in ('pool_item', 'tuple_object', 'list_object', 'getattr_object', 'getitem_object',
                      'getiter_object', 'next_object', 'truth_object'):
             namespace['_' + name] = getattr(refs, name)
@@ -392,7 +443,7 @@ class CallRegion:
     compiler_type = _Compiler
     counter_slots = 1
 
-    def __init__(self, fn):
+    def __init__(self, fn, *, call_kinds=False):
         self.original = fn
         self.compiled_calls = self.managed_calls = self.fallback_calls = 0
         self.problem = None
@@ -401,8 +452,18 @@ class CallRegion:
         from ._call_entry import EntryPlan
         self.entry = EntryPlan(fn)
         self._free_scratch = []
+        self.managed_call_counts = {}
+        self.managed_dispatch_counts = {}
+        self.managed_dispatch_calls = 0
+        self.call_counter_layout = None
+        if call_kinds:
+            from ._call_kinds import CounterLayout
+            self.call_counter_layout = CounterLayout(self.counter_slots)
+            self.counter_slots = self.call_counter_layout.width
         try:
-            self.run, self.pool, self.source = self.make_compiler(fn).compile()
+            compiler = self.make_compiler(fn)
+            compiler.set_call_counter_layout(self.call_counter_layout)
+            self.run, self.pool, self.source = compiler.compile()
         except (UnsupportedCall, ValueError, OSError) as exc:
             self.problem = str(exc)
 
@@ -414,6 +475,16 @@ class CallRegion:
 
     def record_counters(self, counts):
         self.managed_calls += int(counts[0])
+        layout = self.call_counter_layout
+        if layout is not None:
+            for kind in layout.kinds:
+                source, dispatch = layout.slots(kind)
+                selected, total = int(counts[source]), int(counts[dispatch])
+                if selected:
+                    self.managed_call_counts[kind] = self.managed_call_counts.get(kind, 0) + selected
+                if total:
+                    self.managed_dispatch_counts[kind] = self.managed_dispatch_counts.get(kind, 0) + total
+                    self.managed_dispatch_calls += total
 
     def __call__(self, /, *args, **kwargs):
         if (not handled_exception_clear() or self.run is None

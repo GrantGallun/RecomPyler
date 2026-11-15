@@ -31,6 +31,12 @@ class ChainCompiler(_StructureCompiler):
         self.live_slots=[]
         self.intrinsics.update(_same_object=same_object,_callee_matches=callee_matches,_context_matches=context_matches,_set_attribute=set_attribute,_cached_load=cached_load,_cached_store=cached_store,_keep_alive=keep_alive,_getitem_object=fast_getitem,_set_item=fast_setitem,_contains_value=contains_value,_compare_value=compare_value,_pool_item=prepared_pool_item)
 
+    def set_call_counter_layout(self, layout):
+        super().set_call_counter_layout(layout)
+        if not self.child:
+            for compiler in self.shared['functions'].values():
+                compiler.set_call_counter_layout(layout)
+
     def line(self,text):
         if text.startswith('return ') and self.live_slots:
             # CPython clears localsplus backwards. Separate last-use sites make
@@ -46,7 +52,12 @@ class ChainCompiler(_StructureCompiler):
 
     def operation(self,name,*args):
         if name=='_getattr_object':
-            return super().operation('_cached_load',*args,self.cache_address())
+            from ._call_kinds import named_kind
+            result = super().operation('_cached_load',*args,self.cache_address())
+            attribute = self._constant_strings.get(args[1])
+            if attribute is not None:
+                self.register_call_kind(result, named_kind(attribute, method=True))
+            return result
         return super().operation(name,*args)
 
     def effect(self,name,*args):
@@ -56,11 +67,14 @@ class ChainCompiler(_StructureCompiler):
 
     def name(self,name):
         if name not in self.locals:
-            return self.runtime_call(self.pooled(_read_name),[self.pooled(None),'_namespace','_builtins',self.constant(name),self.pooled(False)])
+            from ._call_kinds import named_kind
+            value = self.operation('_read_name_native', '_namespace', '_namespace',
+                                   '_builtins', self.constant(name), 'False')
+            return self.register_call_kind(value, named_kind(name))
         value=self.slots[name]
         self.line('if not '+self.flags[name]+':');self.indent+=1
         frame=self.operation('_dict_object')
-        self.runtime_call(self.pooled(_read_name),[frame,'_namespace','_builtins',self.constant(name),self.pooled(True)])
+        self.operation('_read_name_native', frame, '_namespace', '_builtins', self.constant(name), 'True')
         self.indent-=1
         result=self.fresh();self.line(result+' = '+value)
         return result
@@ -103,8 +117,7 @@ class ChainCompiler(_StructureCompiler):
         frame=self.snapshot();self.line('_frame = '+frame)
         actual=super().runtime_call(callee,args,keywords,counted=True);self.line(result+' = '+actual);self.indent-=1
         self.line('else:');self.indent+=1
-        self.line('_counts[0] += 1')
-        actual=super().runtime_call(callee,args,keywords,counted=False);self.line(result+' = '+actual);self.indent-=1
+        actual=super().runtime_call_direct(callee,args,keywords,counted=True);self.line(result+' = '+actual);self.indent-=1
         return result
 
     def expression(self,node):
@@ -179,9 +192,9 @@ class ChainCompiler(_StructureCompiler):
 
 class ChainRegion(CallRegion):
     counter_slots=2
-    def __init__(self,fn,callees=()):
+    def __init__(self,fn,callees=(),*,call_kinds=False):
         self.native_helper_calls=0;self.catalogue=tuple(callees);self.compiler=None
-        super().__init__(fn)
+        super().__init__(fn,call_kinds=call_kinds)
     def make_compiler(self,fn):
         if any(type(child) is not pytypes.FunctionType for child in self.catalogue):
             raise UnsupportedCall('native callees must be plain Python functions')
