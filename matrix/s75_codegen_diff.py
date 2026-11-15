@@ -14,12 +14,12 @@ binding.initialize_native_target();binding.initialize_native_asmprinter()
 target=binding.Target.from_default_triple().create_target_machine(opt=2)
 summary={}
 for name,fn in [('find',heap._find),('canon',heap._Program.canon)]:
-    for lane in ['generic','selected']:
+    for lane in ['generic','selected','readonly']:
         graph=build(fn);adapter=None
-        if lane=='selected':
+        if lane!='generic':
             adapter=StructureCalls(CPythonSymbols(),_structure_ops_native)
             graph=specialize_structure_calls(graph,profile_types={op.offset:((dict,object) if op.name=='binary' else (dict,object) if op.name=='contains' else (heap._Cell,)) for block in graph.blocks.values() for op in block.operations})
-        result=lower(graph,structure_calls=adapter)
+        result=lower(graph,structure_calls=adapter,readonly_loops=lane=='readonly')
         llvm=str(result.native_module);assembly=target.emit_assembly(result.native_module)
         (folder/f'{name}-{lane}.ll').write_text(llvm)
         (folder/f'{name}-{lane}.asm').write_text(assembly)

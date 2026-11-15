@@ -11,6 +11,8 @@
 #include "internal/pycore_interpframe.h"
 #include "internal/pycore_ceval.h"
 #include "internal/pycore_interp.h"
+#include "internal/pycore_opcode_utils.h"
+#include "opcode_ids.h"
 
 #define MAX_NATIVE_DEPTH 1024
 #define MAX_POSITIONAL 64
@@ -22,11 +24,13 @@
 typedef struct {
     PyThreadState *thread;
     _PyInterpreterFrame *frame;
+    int call_claimed;
 } SourceRecord;
 typedef struct Boundary {
     struct Boundary *previous;
     PyThreadState *thread;
     int depth;
+    PyObject *actual_callable; /* borrowed for this native invocation */
 } Boundary;
 static RC_THREAD Boundary *boundary = NULL;
 static RC_THREAD int depth = 0;
@@ -108,7 +112,7 @@ static _PyInterpreterFrame *enter(PyObject *function, PyObject *expected,
     /* MAKE_CELL and COPY_FREE_VARS precede RESUME. Keep the frame incomplete
        during allocation, just as CPython does, then publish its first site. */
     thread->py_recursion_remaining--;
-    records[depth++] = (SourceRecord){thread, frame};
+    records[depth++] = (SourceRecord){thread, frame, 0};
     thread->current_frame = frame;
     int free_index = 0;
     PyObject *closure = PyFunction_GetClosure(function);
@@ -126,6 +130,56 @@ static _PyInterpreterFrame *enter(PyObject *function, PyObject *expected,
     }
     frame->instr_ptr = _PyFrame_GetBytecode(frame) + pc/2;
     return frame;
+}
+/* Narrow ownership handoff for a validated, ordinary unbound interpreter CALL.
+ * This is an internal primitive, not general entry admission. In particular
+ * bound-self C scalars, keyword/expanded calls and synthetic native callers
+ * are not inferred from the borrowed vectorcall input array. */
+static int claim_call_args(_PyInterpreterFrame *frame, PyObject *actual_callable,
+        PyObject *const *args, Py_ssize_t nargs) {
+    if (!current(frame)) return -1;
+    SourceRecord *record = &records[depth-1];
+    if (record->call_claimed || !actual_callable || !args || nargs < 0 ||
+        nargs > MAX_POSITIONAL || nargs != _PyFrame_GetCode(frame)->co_argcount)
+        return 0;
+    _PyInterpreterFrame *caller = frame->previous;
+    if (!caller || caller->owner == FRAME_OWNED_BY_CSTACK || !caller->stackpointer)
+        return 0;
+    /* A generated source frame can describe CALL without the interpreter's
+       live operand cleanup. Do not modify such a caller's SSA-owned words. */
+    for (int i=0; i<depth-1; i++) if (records[i].frame == caller) return 0;
+    int opcode = _Py_OPCODE(*caller->instr_ptr);
+    /* A specialized Python-call guard can miss on NativeEntry while the
+       saved instruction still names CALL_PY_EXACT_ARGS / CALL_PY_GENERAL.
+       The unbound callee/prefix/word proof below is still required in full. */
+    if ((opcode != CALL && opcode != CALL_NON_PY_GENERAL &&
+         opcode != CALL_PY_EXACT_ARGS && opcode != CALL_PY_GENERAL) ||
+        _Py_OPARG(*caller->instr_ptr) != nargs) return 0;
+    _PyStackRef *sp = caller->stackpointer;
+    _PyStackRef *base = _PyFrame_Stackbase(caller);
+    if (sp < base+nargs+2 || sp > base+_PyFrame_GetCode(caller)->co_stacksize)
+        return 0;
+    if (!PyStackRef_IsNull(sp[-nargs-1])) return 0;
+    _PyStackRef callable = sp[-nargs-2];
+    if (PyStackRef_IsNull(callable) || PyStackRef_IsTaggedInt(callable) ||
+        PyStackRef_AsPyObjectBorrow(callable) != actual_callable) return 0;
+    /* Validate every word and its canonical owned local before any mutation. */
+    for (Py_ssize_t i=0; i<nargs; i++) {
+        _PyStackRef value = sp[-nargs+i], local = frame->localsplus[i];
+        if (PyStackRef_IsNull(value) || PyStackRef_IsTaggedInt(value) ||
+            PyStackRef_IsNull(local) || PyStackRef_IsTaggedInt(local) ||
+            PyStackRef_AsPyObjectBorrow(value) != args[i] ||
+            PyStackRef_AsPyObjectBorrow(local) != args[i] ||
+            ((local.bits & Py_TAG_REFCNT) && !_Py_IsImmortal(args[i])))
+            return 0;
+    }
+    record->call_claimed = 1;
+    for (Py_ssize_t i=0; i<nargs; i++) {
+        _PyStackRef previous = sp[-nargs+i];
+        sp[-nargs+i] = PyStackRef_None;
+        PyStackRef_CLOSE(previous);
+    }
+    return 1;
 }
 static int mark(_PyInterpreterFrame *frame, Py_ssize_t pc) {
     if (!current(frame) || !valid_pc(_PyFrame_GetCode(frame), pc)) return -1;
@@ -274,9 +328,9 @@ static int leave_raw(_PyInterpreterFrame *frame, int success, Py_ssize_t pc) {
     return status;
 }
 typedef PyObject *(*RawBody)(PyObject *,PyObject *const *,size_t,PyObject *);
-static PyObject *run_vectorcall(void *body, PyObject *original,
-        PyObject *const *args, size_t nargsf, PyObject *kwnames) {
-    Boundary active={boundary,PyThreadState_Get(),depth};
+static PyObject *run_owned_vectorcall(void *body, PyObject *original,
+        PyObject *const *args, size_t nargsf, PyObject *kwnames, PyObject *actual_callable) {
+    Boundary active={boundary,PyThreadState_Get(),depth,actual_callable};
     boundary=&active;
     PyObject *result=((RawBody)body)(original,args,nargsf,kwnames);
     while (depth>active.depth) {
@@ -287,6 +341,15 @@ static PyObject *run_vectorcall(void *body, PyObject *original,
     }
     boundary=active.previous;
     return result;
+}
+/* The legacy ABI intentionally exposes no actual-callable ownership claim. */
+static PyObject *run_vectorcall(void *body, PyObject *original,
+        PyObject *const *args, size_t nargsf, PyObject *kwnames) {
+    return run_owned_vectorcall(body,original,args,nargsf,kwnames,NULL);
+}
+static PyObject *current_callable(void) {
+    if (!boundary || boundary->thread != PyThreadState_Get()) return NULL;
+    return boundary->actual_callable;
 }
 /* IR values are the actual CPython stack-reference words. No NRT owner or
    second application-value representation is introduced. */
@@ -356,6 +419,15 @@ static PyObject *addresses(PyObject *self, PyObject *unused) {
     {PyObject *address=PyLong_FromVoidPtr((void *)(uintptr_t)run_vectorcall);
      if (!address || PyDict_SetItemString(result,"run_vectorcall",address)<0) {Py_XDECREF(address);Py_DECREF(result);return NULL;}
      Py_DECREF(address);}
+    {PyObject *address=PyLong_FromVoidPtr((void *)(uintptr_t)run_owned_vectorcall);
+     if (!address || PyDict_SetItemString(result,"run_owned_vectorcall",address)<0) {Py_XDECREF(address);Py_DECREF(result);return NULL;}
+     Py_DECREF(address);}
+    {PyObject *address=PyLong_FromVoidPtr((void *)(uintptr_t)current_callable);
+     if (!address || PyDict_SetItemString(result,"current_callable",address)<0) {Py_XDECREF(address);Py_DECREF(result);return NULL;}
+     Py_DECREF(address);}
+    {PyObject *address=PyLong_FromVoidPtr((void *)(uintptr_t)claim_call_args);
+     if (!address || PyDict_SetItemString(result,"claim_call_args",address)<0) {Py_XDECREF(address);Py_DECREF(result);return NULL;}
+     Py_DECREF(address);}
     {PyObject *address=PyLong_FromVoidPtr((void *)(uintptr_t)word_newref);
      if (!address || PyDict_SetItemString(result,"word_newref",address)<0) {Py_XDECREF(address);Py_DECREF(result);return NULL;}
      Py_DECREF(address);}
@@ -382,7 +454,7 @@ static PyObject *run_entry(PyObject *self, PyObject *args) {
     if (!PyCFunction_Check(callable)) {
         PyErr_SetString(PyExc_TypeError,"source barrier requires direct native entry");return NULL;
     }
-    Boundary active={boundary,PyThreadState_Get(),depth};
+    Boundary active={boundary,PyThreadState_Get(),depth,NULL};
     boundary=&active;
     PyObject *result=PyObject_CallObject(callable,arguments);
     while (depth>active.depth) {

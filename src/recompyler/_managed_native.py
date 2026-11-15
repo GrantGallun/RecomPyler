@@ -51,7 +51,6 @@ def borrow_root(context, builder, reference):
     proxy.data=reference
     return proxy._getvalue()
 
-
 def _owned(context, builder, py, obj, borrowed=False):
     """NULL becomes an explicit failed value; all callers propagate before reuse."""
     result_type = types.Tuple((managed, types.boolean))

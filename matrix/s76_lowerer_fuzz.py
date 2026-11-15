@@ -11,12 +11,12 @@ from recompyler.ir.structure_lowerings import StructureCalls,select_structure_ca
 psutil.Process().nice(psutil.BELOW_NORMAL_PRIORITY_CLASS)
 rng=random.Random(76);entries=[]
 for function in [heap._find,heap._Program.canon]:
- for selected in [False,True]:
+ for selected in [False,True,'readonly']:
   graph=build(function);calls=None
   if selected:
    graph=select_structure_calls(graph,{'load_attr','contains','getitem'})
    calls=StructureCalls(CPythonSymbols(),_structure_ops_native)
-  lowered=lower(graph,structure_calls=calls)
+  lowered=lower(graph,structure_calls=calls,readonly_loops=selected=='readonly')
   entry=create_callable(function,lowered.body_address,lowered.keepalive,runner_address=provider.addresses()['run_vectorcall'])
   entries.append((function,entry))
 started=time.monotonic();count=0
@@ -52,4 +52,4 @@ while time.monotonic()-started<60:
   assert events==expected_events,(depth,mode,events,expected_events)
   count+=1
 output={'native_entries':count,'wrong':0,'unchecked':0,'bounded_seconds':60,'shapes':'depth0-11 plain/slots/property/custom-getattribute; class-key dictionaries','known_temporary_call_lifetime':'not covered; separate mandatory RED remains','public_admission':False}
-Path('matrix/s76-lowerer-fuzz-result.json').write_text(json.dumps(output,indent=2)+'\n');print(json.dumps(output),flush=True)
+Path('matrix/s76-readonly-fuzz-result.json').write_text(json.dumps(output,indent=2)+'\n');print(json.dumps(output),flush=True)
