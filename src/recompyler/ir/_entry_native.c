@@ -10,6 +10,7 @@
 #include "internal/pycore_interp_structs.h"
 #include "internal/pycore_instruments.h"
 #include "internal/pycore_ceval.h"
+#include "opcode_ids.h"
 
 typedef int (*Guard)(PyObject *);
 typedef PyObject *(*Runner)(void *,PyObject *,PyObject *const *,size_t,PyObject *);
@@ -30,6 +31,7 @@ struct Entry {
 static Entry *entries=NULL;
 static int watcher=-1;
 static vectorcallfunc standard_vectorcall=NULL;
+static void frame_function_changed(PyFunction_WatchEvent,PyFunctionObject*);
 
 static int changed(PyFunction_WatchEvent event,PyFunctionObject *function,PyObject *new_value) {
     if (event==PyFunction_EVENT_MODIFY_CODE || event==PyFunction_EVENT_MODIFY_DEFAULTS
@@ -37,6 +39,7 @@ static int changed(PyFunction_WatchEvent event,PyFunctionObject *function,PyObje
         for (Entry *entry=entries;entry;entry=entry->next)
             if (entry->original==(PyObject*)function) entry->valid=0;
     }
+    frame_function_changed(event,function);
     return 0;
 }
 
@@ -164,7 +167,227 @@ static PyObject *create(PyObject *module,PyObject *args) {
     entry->next=entries;entries=entry;PyObject_GC_Track(entry);
     return (PyObject*)entry;
 }
-static PyMethodDef methods[]={{"create_callable",create,METH_VARARGS,NULL},{NULL}};
+/* Original functions enter after CPython has bound/owned their real frame.
+ * This table is NON-OWNING: a retained compiler handle controls installation.
+ * Pins live only in the stable C shim while LLVM code can still execute. */
+#include "internal/pycore_interpframe.h"
+#include "internal/pycore_optimizer.h"
+typedef _Py_CODEUNIT *(*FrameBody)(_PyInterpreterFrame *,_PyStackRef *,PyThreadState *);
+typedef struct FrameHandle FrameHandle;
+struct FrameHandle {
+    PyObject_HEAD
+    PyObject *original,*code,*executor,*keepalive,*module,*weakrefs;
+    FrameBody body,saved;
+    FrameHandle *next;
+    int installed;
+};
+#define FRAME_BUCKETS 4096
+static FrameHandle *frame_handles[FRAME_BUCKETS];
+typedef struct FrameMutation {
+    PyObject *function;
+    struct FrameMutation *next;
+} FrameMutation;
+static FrameMutation *frame_mutations=NULL;
+static size_t frame_bucket(PyObject *executor) {return ((uintptr_t)executor>>4)&(FRAME_BUCKETS-1);}
+static FrameHandle *find_frame_handle(PyObject *executor) {
+    for(FrameHandle *item=frame_handles[frame_bucket(executor)];item;item=item->next)
+        if(item->executor==executor)return item;
+    return NULL;
+}
+static _Py_CODEUNIT *frame_dispatch(_PyInterpreterFrame *frame,_PyStackRef *stack,PyThreadState *thread);
+static int frame_clear(FrameHandle *self) {
+    if(self->installed) {
+        FrameHandle **link=&frame_handles[frame_bucket(self->executor)];
+        while(*link && *link!=self)link=&(*link)->next;
+        if(*link)*link=self->next;
+        self->next=NULL;self->installed=0;
+        _PyExecutorObject *executor=(_PyExecutorObject*)self->executor;
+        if(executor->jit_code==(void*)frame_dispatch)executor->jit_code=(void*)self->saved;
+    }
+    /* A running dispatch holds its OWN code keepalive until LLVM returns. */
+    Py_CLEAR(self->keepalive);Py_CLEAR(self->executor);Py_CLEAR(self->code);
+    Py_CLEAR(self->original);Py_CLEAR(self->module);
+    return 0;
+}
+static void frame_function_changed(PyFunction_WatchEvent event,PyFunctionObject *function) {
+    if(event!=PyFunction_EVENT_MODIFY_CODE)return;
+    FrameMutation mutation={(PyObject*)function,frame_mutations};frame_mutations=&mutation;
+    for(;;) {
+        FrameHandle *found=NULL;
+        for(int i=0;i<FRAME_BUCKETS && !found;i++)
+            for(FrameHandle *item=frame_handles[i];item;item=item->next)
+                if(item->original==(PyObject*)function){found=item;break;}
+        if(!found)break;
+        Py_INCREF(found);frame_clear(found);Py_DECREF(found);
+    }
+    /* Callbacks may release the GIL and nest other threads' mutations. */
+    FrameMutation **link=&frame_mutations;
+    while(*link && *link!=&mutation)link=&(*link)->next;
+    if(*link)*link=mutation.next;
+}
+static _Py_CODEUNIT *frame_dispatch(_PyInterpreterFrame *frame,_PyStackRef *stack,PyThreadState *thread) {
+    FrameHandle *self=find_frame_handle((PyObject*)thread->current_executor);
+    if(!self) {PyErr_SetString(PyExc_SystemError,"unregistered frame entry");return NULL;}
+    Py_INCREF(self);
+    PyObject *pin=Py_XNewRef(self->keepalive);
+    FrameBody body=self->body,saved=self->saved;
+    int valid=self->installed && ((_PyExecutorObject*)self->executor)->vm_data.valid
+        && _PyFrame_GetCode(frame)==(PyCodeObject*)self->code
+        && thread->current_frame==frame
+        && !PyStackRef_IsNull(frame->f_funcobj)
+        && PyStackRef_AsPyObjectBorrow(frame->f_funcobj)==self->original
+        && !observed(thread,(PyCodeObject*)self->code)
+        && !(_Py_atomic_load_uintptr_relaxed(&thread->eval_breaker)&_PY_EVAL_EVENTS_MASK);
+    _Py_CODEUNIT *next=(valid?body:saved)(frame,stack,thread);
+    if(!next && !PyErr_Occurred())PyErr_SetString(PyExc_SystemError,"frame body returned NULL without an exception");
+    Py_XDECREF(pin);Py_DECREF(self);
+    return next;
+}
+static int frame_traverse(FrameHandle *self,visitproc visit,void *arg) {
+    Py_VISIT(self->original);Py_VISIT(self->code);Py_VISIT(self->executor);
+    Py_VISIT(self->keepalive);Py_VISIT(self->module);return 0;
+}
+static void frame_dealloc(FrameHandle *self) {
+    PyObject_GC_UnTrack(self);
+    if(self->weakrefs)PyObject_ClearWeakRefs((PyObject*)self);
+    frame_clear(self);Py_TYPE(self)->tp_free((PyObject*)self);
+}
+static PyObject *frame_close(FrameHandle *self,PyObject *ignored) {frame_clear(self);Py_RETURN_NONE;}
+static PyObject *frame_function(FrameHandle *self,void *ignored) {return Py_NewRef(self->original?self->original:Py_None);}
+static PyObject *frame_active(FrameHandle *self,void *ignored) {
+    int active=self->installed && self->executor && ((_PyExecutorObject*)self->executor)->vm_data.valid
+        && ((_PyExecutorObject*)self->executor)->vm_data.code==(PyCodeObject*)self->code
+        && PyFunction_GetCode(self->original)==self->code;
+    return PyBool_FromLong(active);
+}
+static PyMethodDef frame_methods[]={{"close",(PyCFunction)frame_close,METH_NOARGS,NULL},{NULL}};
+static PyGetSetDef frame_getsets[]={
+    {"function",(getter)frame_function,NULL,NULL,NULL},{"active",(getter)frame_active,NULL,NULL,NULL},{NULL}};
+static PyTypeObject FrameHandleType={
+    PyVarObject_HEAD_INIT(NULL,0)
+    .tp_name="recompyler.ir.FrameEntryHandle",.tp_basicsize=sizeof(FrameHandle),
+    .tp_flags=Py_TPFLAGS_DEFAULT|Py_TPFLAGS_HAVE_GC,.tp_dealloc=(destructor)frame_dealloc,
+    .tp_traverse=(traverseproc)frame_traverse,.tp_clear=(inquiry)frame_clear,
+    .tp_methods=frame_methods,.tp_getset=frame_getsets,.tp_weaklistoffset=offsetof(FrameHandle,weakrefs)
+};
+typedef _PyInterpreterFrame *(*SeedEnter)(PyObject*,PyObject*,PyObject*const*,Py_ssize_t,Py_ssize_t);
+typedef int (*SeedLeave)(_PyInterpreterFrame*,int,Py_ssize_t);
+typedef PyObject *(*SeedRun)(void*,PyObject*,PyObject*const*,size_t,PyObject*);
+typedef struct FrameSeed {SeedEnter enter;SeedLeave leave;PyObject *code,*branches;Py_ssize_t pc;struct FrameSeed *previous;} FrameSeed;
+#ifdef _MSC_VER
+static __declspec(thread) FrameSeed *frame_seed=NULL;
+#else
+static _Thread_local FrameSeed *frame_seed=NULL;
+#endif
+static PyObject *seed_frame_body(PyObject *function,PyObject *const *args,size_t nargsf,PyObject *names) {
+    FrameSeed *seed=frame_seed;
+    _PyInterpreterFrame *frame=seed->enter(function,seed->code,args,PyVectorcall_NARGS(nargsf),seed->pc);
+    if(!frame)return NULL;
+    _PyExecutorObject *executor=NULL;
+    int result=_PyOptimizer_Optimize(frame,_PyFrame_GetBytecode(frame)+seed->pc/2,&executor,0);
+    Py_XDECREF(executor);
+    /* A root RETURN ends CPython tracing with refusal. For a loop, neutral
+     * branch HISTORY (not a predicate/result) yields a bounded useful prefix.
+     * Restore all histories before leaving compilation. No opcode is changed.
+     */
+    Py_ssize_t branches=PyTuple_GET_SIZE(seed->branches);
+    if(result==0 && branches) {
+        typedef struct { _Py_CODEUNIT *word;uint16_t previous; } History;
+        History *history=PyMem_Calloc((size_t)branches,sizeof(History));
+        if(!history){PyErr_NoMemory();result=-1;}
+        else {
+            Py_ssize_t saved=0;
+            for(Py_ssize_t i=0;i<branches;i++) {
+                Py_ssize_t offset=PyLong_AsSsize_t(PyTuple_GET_ITEM(seed->branches,i));
+                if(PyErr_Occurred()){result=-1;break;}
+                if(offset<0 || offset+2>=_PyCode_NBYTES((PyCodeObject*)seed->code) || offset&1) {
+                    PyErr_SetString(PyExc_ValueError,"invalid branch feedback offset");result=-1;break;
+                }
+                _Py_CODEUNIT *instruction=_PyFrame_GetBytecode(frame)+offset/2;
+                int op=instruction->op.code;
+                if(op!=POP_JUMP_IF_NONE && op!=POP_JUMP_IF_NOT_NONE && op!=POP_JUMP_IF_FALSE && op!=POP_JUMP_IF_TRUE) {
+                    PyErr_SetString(PyExc_ValueError,"branch feedback changed");result=-1;break;
+                }
+                history[saved++]=(History){instruction+1,instruction[1].cache};
+                instruction[1].cache=0x00ff;
+            }
+            if(result>=0) {
+                executor=NULL;
+                result=_PyOptimizer_Optimize(frame,_PyFrame_GetBytecode(frame)+seed->pc/2,&executor,0);
+                Py_XDECREF(executor);
+            }
+            while(saved){saved--;history[saved].word->cache=history[saved].previous;}
+            PyMem_Free(history);
+        }
+    }
+    if(seed->leave(frame,result>=0,seed->pc)<0)return NULL;
+    if(result<0)return NULL;
+    return PyLong_FromLong(result);
+}
+static PyObject *install_frame(PyObject *module,PyObject *args) {
+    PyObject *function,*address,*keepalive,*values,*enter_address,*leave_address,*run_address,*branches;
+    if(!PyArg_ParseTuple(args,"OOOOOOOO:install_frame_entry",&function,&address,&keepalive,&values,
+                         &enter_address,&leave_address,&run_address,&branches))return NULL;
+    if(!PyFunction_Check(function)||!PyTuple_CheckExact(values)||!PyTuple_CheckExact(branches)) {
+        PyErr_SetString(PyExc_TypeError,"Python function and exact seed argument tuple required");return NULL;
+    }
+    if(PyInterpreterState_GetID(PyInterpreterState_Get())!=0 || !PyThreadState_Get()->interp->jit) {
+        PyErr_SetString(PyExc_RuntimeError,"frame entry requires enabled JIT in the main interpreter");return NULL;
+    }
+    if(((PyFunctionObject*)function)->vectorcall!=standard_vectorcall) {
+        PyErr_SetString(PyExc_RuntimeError,"standard original-function vectorcall required");return NULL;
+    }
+    for(FrameMutation *item=frame_mutations;item;item=item->next)if(item->function==function) {
+        PyErr_SetString(PyExc_RuntimeError,"function code is changing");return NULL;
+    }
+    FrameBody body=(FrameBody)PyLong_AsVoidPtr(address);
+    if(!body){if(!PyErr_Occurred())PyErr_SetString(PyExc_ValueError,"nonzero frame body address required");return NULL;}
+    PyObject *code=Py_NewRef(PyFunction_GetCode(function));
+    for(int i=0;i<FRAME_BUCKETS;i++)for(FrameHandle *item=frame_handles[i];item;item=item->next)
+        if(item->code==code) {Py_DECREF(code);PyErr_SetString(PyExc_ValueError,"frame entry already installed for code");return NULL;}
+    Py_ssize_t pc=((PyCodeObject*)code)->_co_firsttraceable*2;
+    _PyExecutorObject *executor=_Py_GetExecutor((PyCodeObject*)code,(int)pc);
+    if(!executor) {
+        if(!PyErr_ExceptionMatches(PyExc_ValueError)){Py_DECREF(code);return NULL;}
+        PyErr_Clear();
+    }
+    if(executor && (!executor->vm_data.valid || !executor->jit_code))Py_CLEAR(executor);
+    if(!executor) {
+        FrameSeed seed={0};seed.code=code;seed.branches=branches;seed.pc=pc;seed.previous=frame_seed;
+        seed.enter=(SeedEnter)PyLong_AsVoidPtr(enter_address);
+        if(!PyErr_Occurred())seed.leave=(SeedLeave)PyLong_AsVoidPtr(leave_address);
+        SeedRun run=NULL;if(!PyErr_Occurred())run=(SeedRun)PyLong_AsVoidPtr(run_address);
+        if(PyErr_Occurred()||!seed.enter||!seed.leave||!run) {
+            Py_DECREF(code);if(!PyErr_Occurred())PyErr_SetString(PyExc_ValueError,"canonical seed provider required");return NULL;
+        }
+        frame_seed=&seed;
+        PyObject *result=run((void*)seed_frame_body,function,&PyTuple_GET_ITEM(values,0),(size_t)PyTuple_GET_SIZE(values),NULL);
+        frame_seed=seed.previous;
+        if(!result){Py_DECREF(code);return NULL;}
+        int admitted=PyObject_IsTrue(result);Py_DECREF(result);
+        if(admitted<0){Py_DECREF(code);return NULL;}
+        if(!admitted){Py_DECREF(code);PyErr_SetString(PyExc_ValueError,"CPython declined frame entry seed");return NULL;}
+        executor=_Py_GetExecutor((PyCodeObject*)code,(int)pc);
+        if(!executor){Py_DECREF(code);return NULL;}
+    }
+    if(find_frame_handle((PyObject*)executor)) {
+        Py_DECREF(code);Py_DECREF(executor);PyErr_SetString(PyExc_ValueError,"frame entry installed during preparation");return NULL;
+    }
+    if(PyFunction_GetCode(function)!=code || !executor->vm_data.valid || !executor->jit_code) {
+        Py_DECREF(code);Py_DECREF(executor);PyErr_SetString(PyExc_RuntimeError,"function changed during frame preparation");return NULL;
+    }
+    if(watcher<0){watcher=PyFunction_AddWatcher(changed);if(watcher<0){Py_DECREF(code);Py_DECREF(executor);return NULL;}}
+    FrameHandle *self=PyObject_GC_New(FrameHandle,&FrameHandleType);
+    if(!self){Py_DECREF(code);Py_DECREF(executor);return NULL;}
+    self->original=Py_NewRef(function);self->code=code;self->executor=(PyObject*)executor;
+    self->keepalive=Py_NewRef(keepalive);self->module=Py_NewRef(module);self->weakrefs=NULL;
+    self->body=body;self->saved=(FrameBody)executor->jit_code;self->installed=1;
+    size_t bucket=frame_bucket((PyObject*)executor);self->next=frame_handles[bucket];frame_handles[bucket]=self;
+    executor->jit_code=(void*)frame_dispatch;PyObject_GC_Track(self);
+    return (PyObject*)self;
+}
+
+static PyMethodDef methods[]={{"install_frame_entry",install_frame,METH_VARARGS,NULL},{"create_callable",create,METH_VARARGS,NULL},{NULL}};
 static struct PyModuleDef definition={PyModuleDef_HEAD_INIT,"_entry_native",NULL,-1,methods};
 PyMODINIT_FUNC PyInit__entry_native(void) {
     if (Py_Version!=PY_VERSION_HEX) {PyErr_SetString(PyExc_ImportError,"IR entry CPython ABI mismatch");return NULL;}
@@ -181,9 +404,10 @@ PyMODINIT_FUNC PyInit__entry_native(void) {
         standard_vectorcall=((PyFunctionObject*)function)->vectorcall;
         Py_DECREF(function);
     }
-    if (PyType_Ready(&EntryType)<0) return NULL;
+    if (PyType_Ready(&EntryType)<0 || PyType_Ready(&FrameHandleType)<0) return NULL;
     PyObject *module=PyModule_Create(&definition);
     if (!module) return NULL;
     if (PyModule_AddObjectRef(module,"NativeEntry",(PyObject*)&EntryType)<0) {Py_DECREF(module);return NULL;}
+    if (PyModule_AddObjectRef(module,"FrameEntryHandle",(PyObject*)&FrameHandleType)<0) {Py_DECREF(module);return NULL;}
     return module;
 }

@@ -12,6 +12,8 @@
 #include "internal/pycore_ceval.h"
 #include "internal/pycore_interp.h"
 #include "internal/pycore_opcode_utils.h"
+#include "internal/pycore_cell.h"
+#include "internal/pycore_function.h"
 #include "opcode_ids.h"
 
 #define MAX_NATIVE_DEPTH 1024
@@ -168,10 +170,14 @@ static int claim_call_args(_PyInterpreterFrame *frame, PyObject *actual_callable
         _PyStackRef value = sp[-nargs+i], local = frame->localsplus[i];
         if (PyStackRef_IsNull(value) || PyStackRef_IsTaggedInt(value) ||
             PyStackRef_IsNull(local) || PyStackRef_IsTaggedInt(local) ||
-            PyStackRef_AsPyObjectBorrow(value) != args[i] ||
-            PyStackRef_AsPyObjectBorrow(local) != args[i] ||
-            ((local.bits & Py_TAG_REFCNT) && !_Py_IsImmortal(args[i])))
-            return 0;
+            PyStackRef_AsPyObjectBorrow(value) != args[i]) return 0;
+        PyObject *owned_local=PyStackRef_AsPyObjectBorrow(local);
+        unsigned char kind=(unsigned char)PyBytes_AS_STRING(_PyFrame_GetCode(frame)->co_localspluskinds)[i];
+        if (kind & CO_FAST_CELL) {
+            /* MAKE_CELL transferred this argument to the real owning cell. */
+            if (!PyCell_Check(owned_local) || PyCell_GET(owned_local)!=args[i]) return 0;
+        } else if (owned_local!=args[i] ||
+                   ((local.bits & Py_TAG_REFCNT) && !_Py_IsImmortal(args[i]))) return 0;
     }
     record->call_claimed = 1;
     for (Py_ssize_t i=0; i<nargs; i++) {
@@ -374,8 +380,54 @@ static PyObject *word_return(_PyInterpreterFrame *frame, uintptr_t value, Py_ssi
     if (leave_raw(frame,1,pc)<0) {Py_DECREF(result);return NULL;}
     return result;
 }
+/* Closure opcodes use the actual frame's PyCellObject and stackref ownership. */
+static uintptr_t cell_load(_PyInterpreterFrame *frame, Py_ssize_t index) {
+    PyCellObject *cell=(PyCellObject *)PyStackRef_AsPyObjectBorrow(frame->localsplus[index]);
+    _PyStackRef value=_PyCell_GetStackRef(cell);
+    if (PyStackRef_IsNull(value)) unbound(frame,index);
+    return value.bits;
+}
+static void cell_store(_PyInterpreterFrame *frame, Py_ssize_t index, uintptr_t bits) {
+    _PyStackRef value={.bits=bits};
+    PyCellObject *cell=(PyCellObject *)PyStackRef_AsPyObjectBorrow(frame->localsplus[index]);
+    PyCell_SetTakeRef(cell,PyStackRef_AsPyObjectSteal(value));
+}
+static int cell_delete(_PyInterpreterFrame *frame, Py_ssize_t index) {
+    PyCellObject *cell=(PyCellObject *)PyStackRef_AsPyObjectBorrow(frame->localsplus[index]);
+    PyObject *previous=PyCell_SwapTakeRef(cell,NULL);
+    if (!previous) {unbound(frame,index);return -1;}
+    Py_DECREF(previous);return 0;
+}
+static uintptr_t function_new(_PyInterpreterFrame *frame, uintptr_t bits) {
+    _PyStackRef code_ref={.bits=bits};
+    PyCodeObject *code=(PyCodeObject *)PyStackRef_AsPyObjectBorrow(code_ref);
+    PyObject *function=PyFunction_New((PyObject *)code,frame->f_globals);
+    PyStackRef_CLOSE(code_ref);
+    if (!function) return PyStackRef_NULL.bits;
+    _PyFunction_SetVersion((PyFunctionObject *)function,code->co_version);
+    return PyStackRef_FromPyObjectSteal(function).bits;
+}
+static void function_attribute(uintptr_t function_bits, uintptr_t attribute_bits, int flag) {
+    _PyStackRef function_ref={.bits=function_bits}, attribute_ref={.bits=attribute_bits};
+    PyFunctionObject *function=(PyFunctionObject *)PyStackRef_AsPyObjectBorrow(function_ref);
+    PyObject **target=NULL;
+    switch (flag) {
+        case MAKE_FUNCTION_DEFAULTS: target=&function->func_defaults;break;
+        case MAKE_FUNCTION_KWDEFAULTS: target=&function->func_kwdefaults;break;
+        case MAKE_FUNCTION_ANNOTATIONS: target=&function->func_annotations;break;
+        case MAKE_FUNCTION_CLOSURE: target=&function->func_closure;break;
+        case MAKE_FUNCTION_ANNOTATE: target=&function->func_annotate;break;
+        default: Py_FatalError("invalid compiled function attribute");
+    }
+    assert(*target==NULL);
+    *target=PyStackRef_AsPyObjectSteal(attribute_ref);
+}
+static PyObject *localsplus_count(PyObject *self, PyObject *code) {
+    if (!PyCode_Check(code)) {PyErr_SetString(PyExc_TypeError,"code object required");return NULL;}
+    return PyLong_FromLong(((PyCodeObject *)code)->co_nlocalsplus);
+}
 static PyObject *layout(PyObject *self, PyObject *unused) {
-    return Py_BuildValue("{s:n,s:n,s:n,s:n,s:K,s:K,s:n,s:n,s:n,s:n,s:K,s:n,s:n}",
+    return Py_BuildValue("{s:n,s:n,s:n,s:n,s:K,s:K,s:n,s:n,s:n,s:n,s:K,s:n,s:n,s:n}",
         "locals_offset",(Py_ssize_t)offsetof(_PyInterpreterFrame,localsplus),
         "stackpointer_offset",(Py_ssize_t)offsetof(_PyInterpreterFrame,stackpointer),
         "instrptr_offset",(Py_ssize_t)offsetof(_PyInterpreterFrame,instr_ptr),
@@ -388,7 +440,8 @@ static PyObject *layout(PyObject *self, PyObject *unused) {
         "thread_eval_breaker_offset",(Py_ssize_t)offsetof(PyThreadState,eval_breaker),
         "eval_events_mask",(unsigned long long)_PY_EVAL_EVENTS_MASK,
         "object_refcount_offset",(Py_ssize_t)offsetof(PyObject,ob_refcnt),
-        "object_refcount_size",(Py_ssize_t)sizeof(((PyObject *)0)->ob_refcnt));
+        "object_refcount_size",(Py_ssize_t)sizeof(((PyObject *)0)->ob_refcnt),
+        "frame_globals_offset",(Py_ssize_t)offsetof(_PyInterpreterFrame,f_globals));
 }
 static PyObject *addresses(PyObject *self, PyObject *unused) {
     PyObject *result=PyDict_New();
@@ -453,6 +506,21 @@ static PyObject *addresses(PyObject *self, PyObject *unused) {
     {PyObject *address=PyLong_FromVoidPtr((void *)(uintptr_t)unbound);
      if (!address || PyDict_SetItemString(result,"unbound",address)<0) {Py_XDECREF(address);Py_DECREF(result);return NULL;}
      Py_DECREF(address);}
+    {PyObject *address=PyLong_FromVoidPtr((void *)(uintptr_t)cell_load);
+     if (!address || PyDict_SetItemString(result,"cell_load",address)<0) {Py_XDECREF(address);Py_DECREF(result);return NULL;}
+     Py_DECREF(address);}
+    {PyObject *address=PyLong_FromVoidPtr((void *)(uintptr_t)cell_store);
+     if (!address || PyDict_SetItemString(result,"cell_store",address)<0) {Py_XDECREF(address);Py_DECREF(result);return NULL;}
+     Py_DECREF(address);}
+    {PyObject *address=PyLong_FromVoidPtr((void *)(uintptr_t)cell_delete);
+     if (!address || PyDict_SetItemString(result,"cell_delete",address)<0) {Py_XDECREF(address);Py_DECREF(result);return NULL;}
+     Py_DECREF(address);}
+    {PyObject *address=PyLong_FromVoidPtr((void *)(uintptr_t)function_new);
+     if (!address || PyDict_SetItemString(result,"function_new",address)<0) {Py_XDECREF(address);Py_DECREF(result);return NULL;}
+     Py_DECREF(address);}
+    {PyObject *address=PyLong_FromVoidPtr((void *)(uintptr_t)function_attribute);
+     if (!address || PyDict_SetItemString(result,"function_attribute",address)<0) {Py_XDECREF(address);Py_DECREF(result);return NULL;}
+     Py_DECREF(address);}
     return result;
 }
 static PyObject *run_entry(PyObject *self, PyObject *args) {
@@ -482,6 +550,7 @@ static PyObject *state(PyObject *self, PyObject *unused) {
 static PyMethodDef methods[]={
     {"addresses",addresses,METH_NOARGS,NULL},
     {"layout",layout,METH_NOARGS,NULL},
+    {"localsplus_count",localsplus_count,METH_O,NULL},
     {"run_entry",run_entry,METH_VARARGS,NULL},
     {"active_depth",state,METH_NOARGS,NULL},
     {NULL}

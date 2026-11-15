@@ -206,3 +206,24 @@ or restore entry before source destruction/code replacement, and active dispatch
 must pin the owner while the original frame owns its code. The diagnostic
 `LoweredFunction.keepalive` still retains the full graph and is not suitable for
 an automatic function-watcher registry.
+
+
+## Real cells and original-code functions
+
+The bytecode graph splits the original prelude from its first `RESUME`. Ordinary
+function entry leaves `MAKE_CELL`/`COPY_FREE_VARS` to CPython; the canonical test
+provider already performs that same real-cell initialization. Compiled bodies
+start at `RESUME` and reject prelude re-entry or cell initialization later in the
+body. The stack base uses the actual code object's `co_nlocalsplus`, including
+non-argument cells and free variables, rather than only ordinary locals.
+
+`cell.get/set/delete` operate on the existing `PyCellObject`. Stores consume the
+actual operand stackref before replacing the cell value and running old-value
+finalizers. Tuple building uses CPython's stackref-stealing constructor.
+`MAKE_FUNCTION` calls `PyFunction_New` with the original code and actual frame
+globals and sets CPython's function version. Fresh function attributes transfer
+defaults/closure ownership directly into their original CPython fields. Returned
+functions retain their exact code, globals, names and real shared cells; their
+ordinary Python call path supplies argument/default/keyword binding. No code or
+cell is cloned, and there is no second binder. Native CALL lowering is a following
+slice; this capability compiles the factories and cell operations themselves.

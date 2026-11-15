@@ -19,6 +19,7 @@ def _layout(code):
                     for e in dis.Bytecode(code).exception_entries)
     leaders = {instructions[0].offset}
     for i in instructions:
+        if i.opname=='RESUME':leaders.add(i.offset)
         if i.opname in UNCONDITIONAL | CONDITIONAL | {'FOR_ITER'}:
             target = i.jump_target
             if target not in by_offset:
