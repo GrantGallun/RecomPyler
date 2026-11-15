@@ -153,3 +153,84 @@ def test_comparison_chain_evaluates_middle_once_and_short_circuits():
     events.clear()
     assert region(5, middle, last) is False and events == ['middle']
     assert region.compiled_calls == 2 and region.fallback_calls == 0
+
+class StatefulTruth:
+    def __init__(self, first):
+        self.first, self.calls = first, 0
+    def __bool__(self):
+        self.calls += 1
+        return self.first if self.calls == 1 else not self.first
+
+class ComparisonResult:
+    def __init__(self, answer):
+        self.answer = answer
+    def __lt__(self, other):
+        return self.answer
+
+def and_three(a, b, c):
+    return a and b and c
+
+def or_three(a, b, c):
+    return a or b or c
+
+def condition_and(a, b):
+    if a and b:
+        return True
+    return False
+
+def condition_or(a, b):
+    if a or b:
+        return True
+    return False
+
+def condition_chain(a, b, c):
+    if a < b < c:
+        return True
+    return False
+
+@pytest.mark.parametrize('function,first', [(and_three, False), (or_three, True)])
+def test_returned_boolean_expression_short_circuits_once(function, first):
+    region = compile_structure(function)
+    a = StatefulTruth(first)
+    assert region(a, None, object()) is a
+    assert a.calls == 1
+    assert region.compiled_calls == 1 and region.fallback_calls == 0
+
+@pytest.mark.parametrize('function,first', [(condition_and, False), (condition_or, True)])
+def test_condition_boolean_expression_short_circuits_once(function, first):
+    region = compile_structure(function)
+    a = StatefulTruth(first)
+    assert region(a, True) is first
+    assert a.calls == 1
+    assert region.compiled_calls == 1 and region.fallback_calls == 0
+
+def test_conditional_comparison_chain_short_circuits_once():
+    region = compile_structure(condition_chain)
+    answer = StatefulTruth(False)
+    assert region(ComparisonResult(answer), object(), object()) is False
+    assert answer.calls == 1
+    assert region.compiled_calls == 1 and region.fallback_calls == 0
+
+def nested_and(a, b, c):
+    return (a and b) and c
+
+def nested_mixed(a, b, c):
+    return (a and b) or c
+
+def nested_not(a, b):
+    return not (a and b)
+
+@pytest.mark.parametrize('function', [nested_and, nested_mixed, nested_not])
+def test_nested_boolean_decisions_match_cpython(function):
+    region = compile_structure(function)
+    for first in (False, True):
+        actual, expected = StatefulTruth(first), StatefulTruth(first)
+        args = (None, object()) if function is not nested_not else (None,)
+        wanted = function(expected, *args)
+        result = region(actual, *args)
+        assert actual.calls == expected.calls
+        if wanted is expected:
+            assert result is actual
+        else:
+            assert result is wanted
+    assert region.compiled_calls == 2 and region.fallback_calls == 0

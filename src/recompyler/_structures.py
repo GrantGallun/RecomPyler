@@ -42,45 +42,87 @@ class _StructureCompiler(_Compiler):
             return
         raise UnsupportedCall('structure assignment: ' + type(target).__name__)
 
+    def _truth_once(self, value, known, truth):
+        self.line('if not ' + known + ':')
+        self.indent += 1
+        checked = self.operation('_truth_object', value)
+        self.line(truth + ' = ' + checked)
+        self.line(known + ' = True')
+        self.indent -= 1
+        return truth
+
     def condition(self, node):
+        if isinstance(node, ast.UnaryOp) and isinstance(node.op, ast.Not):
+            truth = self.condition(node.operand)
+            result = self.fresh()
+            self.line(result + ' = not ' + truth)
+            return result
+        if isinstance(node, (ast.BoolOp, ast.Compare)):
+            value, known, truth = self.logical(node)
+            return self._truth_once(value, known, truth)
         return self.operation('_truth_object', self.expression(node))
 
-    def expression(self, node):
-        if isinstance(node, ast.Compare):
-            operations = {ast.Is: operator.is_, ast.IsNot: operator.is_not,
-                          ast.Eq: operator.eq, ast.NotEq: operator.ne,
-                          ast.Lt: operator.lt, ast.LtE: operator.le,
-                          ast.Gt: operator.gt, ast.GtE: operator.ge,
-                          ast.In: operator.contains, ast.NotIn: operator.contains}
-            left = self.expression(node.left)
-            result = self.fresh()
-            for index, (op, right_node) in enumerate(zip(node.ops, node.comparators)):
-                if index:
-                    self.line('if ' + self.operation('_truth_object', result) + ':')
-                    self.indent += 1
-                right = self.expression(right_node)
-                fn = operations.get(type(op))
-                if fn is None:raise UnsupportedCall('structure comparison')
-                args = [right, left] if isinstance(op, (ast.In, ast.NotIn)) else [left, right]
-                compared = self.runtime_call(self.pooled(fn), args)
-                if isinstance(op, ast.NotIn):
-                    compared = self.runtime_call(self.pooled(operator.not_), [compared])
-                self.line(result + ' = ' + compared)
-                left = right
-            self.indent -= max(0, len(node.ops) - 1)
-            return result
+    def compare_value(self, op, left, right):
+        operations = {ast.Is: operator.is_, ast.IsNot: operator.is_not,
+                      ast.Eq: operator.eq, ast.NotEq: operator.ne,
+                      ast.Lt: operator.lt, ast.LtE: operator.le,
+                      ast.Gt: operator.gt, ast.GtE: operator.ge,
+                      ast.In: operator.contains, ast.NotIn: operator.contains}
+        fn = operations.get(type(op))
+        if fn is None:raise UnsupportedCall('structure comparison')
+        args = [right, left] if isinstance(op, (ast.In, ast.NotIn)) else [left, right]
+        value = self.runtime_call(self.pooled(fn), args)
+        if isinstance(op, ast.NotIn):
+            value = self.runtime_call(self.pooled(operator.not_), [value])
+        return value
+
+    def logical(self, node):
+        # CPython threads a short-circuit decision through nested boolean and
+        # comparison syntax. Keep that decision beside its object: testing that
+        # same object again can call stateful __bool__ a second time.
+        result, known, truth = self.fresh(), self.fresh(), self.fresh()
         if isinstance(node, ast.BoolOp):
-            result = self.fresh()
-            self.line(result + ' = ' + self.expression(node.values[0]))
-            for value in node.values[1:]:
-                truth = self.operation('_truth_object', result)
+            value, seen, checked = self.logical(node.values[0])
+            self.line(result + ' = ' + value)
+            self.line(known + ' = ' + seen)
+            self.line(truth + ' = ' + checked)
+            for operand in node.values[1:]:
+                self._truth_once(result, known, truth)
                 self.line('if ' + ('not ' if isinstance(node.op, ast.Or) else '') + truth + ':')
                 self.indent += 1
-                following = self.expression(value)
-                self.line(result + ' = ' + following)
-                self.indent -= 1
-            return result
+                value, seen, checked = self.logical(operand)
+                self.line(result + ' = ' + value)
+                self.line(known + ' = ' + seen)
+                self.line(truth + ' = ' + checked)
+            self.indent -= len(node.values) - 1
+        elif isinstance(node, ast.Compare):
+            left = self.expression(node.left)
+            self.line(known + ' = False')
+            self.line(truth + ' = False')
+            for index, (op, operand) in enumerate(zip(node.ops, node.comparators)):
+                if index:
+                    self._truth_once(result, known, truth)
+                    self.line('if ' + truth + ':')
+                    self.indent += 1
+                right = self.expression(operand)
+                value = self.compare_value(op, left, right)
+                self.line(result + ' = ' + value)
+                self.line(known + ' = False')
+                left = right
+            self.indent -= len(node.ops) - 1
+        else:
+            value = self.expression(node)
+            self.line(result + ' = ' + value)
+            self.line(known + ' = False')
+            self.line(truth + ' = False')
+        return result, known, truth
+
+    def expression(self, node):
+        if isinstance(node, (ast.BoolOp, ast.Compare)):
+            return self.logical(node)[0]
         if isinstance(node, ast.UnaryOp) and isinstance(node.op, ast.Not):
+            # Value-context UNARY_NOT tests the returned operand again; only
+            # conditional jump contexts thread the earlier truth decision.
             return self.runtime_call(self.pooled(operator.not_), [self.expression(node.operand)])
         return super().expression(node)
 
