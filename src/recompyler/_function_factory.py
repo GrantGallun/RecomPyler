@@ -24,9 +24,6 @@ class FunctionFactory:
         code=self.original_code(node)
         from ._managed_calls import function_object
         self.intrinsics['_function_object']=function_object
-        if code.co_freevars:
-            closure=self.operation('_tuple_object',*[self.cell_slots[name] for name in code.co_freevars])
-        else:closure=self.pooled(None)
         defaults=self.pooled(None);keywords=self.pooled(None)
         if isinstance(node,ast.FunctionDef):
             args=node.args
@@ -44,6 +41,11 @@ class FunctionFactory:
                     raise UnsupportedCall('original keyword-default key owner is not uniquely bound')
                 items += [self.pooled(candidates[0]),self.expression(value)]
             if items:keywords=self.operation('_dict_object',*items)
+        # CPython evaluates positional/keyword defaults before BUILD_TUPLE
+        # for closure cells. Default callbacks may observe those owners.
+        if code.co_freevars:
+            closure=self.operation('_tuple_object',*[self.cell_slots[name] for name in code.co_freevars])
+        else:closure=self.pooled(None)
         return self.operation('_function_object',self.pooled(code),'_namespace',closure,defaults,keywords)
 
     def generator_value(self, node):
