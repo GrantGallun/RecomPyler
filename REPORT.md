@@ -1,3 +1,17 @@
+# Wave17 current result
+
+| Ordinary pipeline | Result |
+|---|---|
+| Language matrix | 1026 rows:254 native,772 declined,0 wrong/crash |
+| Held-out complete functions | 60/375 native;196 captured,60 verified,0 deployed |
+| Combined correctness gate | 3430 passed,131 subtests,4 existing expected xfails |
+
+Default coverage is unchanged. Canonical shared borrowed references and ordered local/cell ownership are validated; the function/visitor prototype9419f8ec remains **unaccepted**. Three real source-frame lifetime/code obligations are strict expected failures. Native activation availability currently refuses unproved callables. Every measured family case remains slower than CPython; no deployment was enabled.
+
+The one model review and one family review are complete; concrete post-gate ownership/context/callback corrections have focused passes. Final owned complement48passed/3strict frame expected failures. See [the detailed result](matrix/MANAGED-FUNCTION-FAMILY-RESULT.md), [source-frame design and steering request](matrix/SOURCE-FRAME-ACTIVATION-DESIGN.md), and [fresh first-failure rows](matrix/native-family-first-failures.json). Source/test work is committed in the run clone, with no push.
+
+The following material is retained historical evidence.
+
 # wave16-inplace status report
 
 Current S64 inference source `b3db6900` is accepted and integrated at shared `62224c0f`, merged locally as `4b0c03bf`: combined3,273 passed/131 subtests/four expected xfails/zero skips,47focused and fresh six-helper checks with no whole-function fallback. Unchanged `_Program.__init__`, `merge`, `written_set`, `unify`, `widen_cell` and `canon` execute6compiled entries/59managed calls/0whole-function fallbacks (initializer1/26/0,merge1/13/0,written_set1/4/0,unify1/8/0,widen_cell1/8/0,canon1/0/0). Own prior full3,241passed and ten-minute seed6116=759280native/0wrong/unchecked; one review's scope correction is fixed. Shared original slice owners, active-exception entry decline and import handling are retained. Raw own logs: `inplace/s64-inference-{full,fuzz10m,canonical-focused,actual-helpers}.txt` and `s64-exception-context-fixed.txt`.

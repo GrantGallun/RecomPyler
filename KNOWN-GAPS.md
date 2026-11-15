@@ -50,3 +50,5 @@ Managed library calls: functions carrying future compiler flags decline before e
 
 - Protected compiled regions currently support try/finally on CPython with raised-exception transfer (3.12+); except/else and protected break/continue decline before entry. Real Numba startup's import-from still requires the guarded3.14 runtime operation.
 - Native visitors: owned captures rebound through loop targets conservatively decline until alias-safe capture mutation is supported.
+
+- Function creation WIP: actual nested CodeType/default tuple/keyword keys and real cells are preserved; inline comprehensions with cells decline until shared frame scopes are supplied. Nested callable bodies remain managed CPython, not native child control flow.

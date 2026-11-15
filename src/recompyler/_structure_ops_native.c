@@ -201,7 +201,22 @@ static PyObject *hits(PyObject *self,PyObject *capsule) {
     AttrCache *cache=as_cache(capsule);if (!cache) return NULL;
     return PyLong_FromUnsignedLongLong(cache->hits);
 }
+/* Header-derived layout for the shared LLVM fast path. No copied offsets. */
+static PyObject *inline_layout(PyObject *self,PyObject *unused) {
+    return Py_BuildValue("{s:n,s:n,s:n,s:n,s:n,s:n,s:n,s:n,s:n,s:n}",
+        "pointer_size",(Py_ssize_t)sizeof(void *),
+        "object_type",(Py_ssize_t)offsetof(PyObject,ob_type),
+        "type_version",(Py_ssize_t)offsetof(PyTypeObject,tp_version_tag),
+        "type_basicsize",(Py_ssize_t)offsetof(PyTypeObject,tp_basicsize),
+        "cache_name",(Py_ssize_t)offsetof(AttrCache,name),
+        "cache_version",(Py_ssize_t)offsetof(AttrCache,version),
+        "cache_index",(Py_ssize_t)offsetof(AttrCache,index),
+        "values_valid",(Py_ssize_t)offsetof(PyDictValues,valid),
+        "values_capacity",(Py_ssize_t)offsetof(PyDictValues,capacity),
+        "values_items",(Py_ssize_t)offsetof(PyDictValues,values));
+}
 static PyMethodDef methods[]={
+    {"inline_layout",inline_layout,METH_NOARGS,NULL},
     {"new_cache",new_cache,METH_NOARGS,NULL},{"load",load,METH_VARARGS,NULL},
     {"store",store,METH_VARARGS,NULL},{"address",address,METH_O,NULL},{"hits",hits,METH_O,NULL},
     {NULL,NULL,0,NULL}

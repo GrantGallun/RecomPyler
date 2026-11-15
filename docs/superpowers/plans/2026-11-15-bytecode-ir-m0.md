@@ -1,0 +1,39 @@
+# Shared bytecode SSA IR M0 implementation plan
+
+> For agentic workers: execute inline with superpowers:executing-plans. User S58 overrides repeated review/approval gates; one concrete implementation review per capability.
+
+**Goal:** Build the S73 bytecode IR and generic llvmlite path, measuring the approved M0 family against CPython before further growth.
+**Architecture:** Abstractly interpret CPython 3.14.4 instructions into basic blocks and stack SSA, retaining explicit observable frame slots and exception ranges. Generic operations use interpreter C routines and CPython ownership order; wave18 supplies symbol resolution and vectorcall entry.
+**Tech Stack:** Python 3.14.4, dis, llvmlite 0.50, pinned CPython C ABI.
+**Spec:** ../../../../CLAUDE-BRIEF-ir.md and steering S73.
+
+## Global constraints
+Existing front ends stay working and untouched during M0 to M3. No Numba on this path. Generic lowering is exact interpreter behavior. Each milestone requires fuzzer/full suite and CPython/RecomPyler/warm PyPy times. If M0 misses CPython, record DEVIATION before building more. S49 numeric identity exemption only.
+
+## Review focus
+- Stack joins/backedges must have matching depth and typed SSA parameters.
+- NULL call sentinel must never be treated as a Python reference.
+- Exceptions retain handler depth/lasti and source PCs.
+- Reentrant destructors see CPython publication/operand retirement order.
+- Unsupported/version-mismatched bytecode refuses before execution.
+
+## Task 1: core graph and verifier
+Files: src/recompyler/ir/{__init__,types,ops,builder,verifier,passes}.py; tests/test_ir_core.py.
+Interface: build(function)->FunctionIR; verify(graph)->None raising VerificationError; PassManager.run(graph)->FunctionIR. Blocks carry entry stack SSA parameters; outgoing Edge arguments bind these parameters. Operations retain original instruction/offset and explicit result ownership; exception regions retain depth/lasti.
+- [x] Tests first: branches, loops, call sentinel, unbound slots, exception ranges, malformed edge/use/dominance, no source availability dependency.
+- [x] Confirm red, implement graph + builder + verifier, confirm focused green. Core20 tests plus23raw-frame and24backend checks pass after the sole review and post-gate corrections. One combined full completed3581passes/131subtests/5xfail plus a stale resolver failure corrected directly.
+
+## Task 2: generic LLVM lowering and native entry
+Files: ir/lower_llvm.py and operation lowerings; wave18-owned ir/entry.py and symbol resolver.
+Interface: compile generic FunctionIR to native vectorcall ABI; original function/code kept alive, error returns NULL. Agree native entry/argument binding API in REQUESTS before wiring.
+- [ ] Tests first for exact operations, callbacks, lifetime/error order, original behavior.
+- [ ] Implement generic interpreter C calls with ordered ownership; no speculative post-effect guard.
+- [ ] Focused red-to-green and bounded differential fuzz.
+
+## Task 3: M0 acceptance
+Subjects: approved S66 visitor family, heap._find, heap._Program.canon.
+- [ ] One implementation review, correct only concrete wrong/crash cases.
+- [ ] One combined full suite, publish small accepted commit.
+- [ ] One timing lock: CPython/generic IR/warm PyPy, allocations per entry and IR census count. Stop with DEVIATION if floor misses; otherwise proceed M1.
+
+Status: S73 M0 gate failed at root ledger CHECKPOINT75. Matrix-only _find/canon probes are1.195x-2.454xCPython and expose an owner-count mismatch3vs1. No public compile_function or native IR census admission. Further milestone growth stops; foundation validation/commits only.
