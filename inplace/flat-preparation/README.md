@@ -19,3 +19,7 @@ Timing: python inplace/flat-preparation/time_locked.py <label> python inplace/fl
 This holds TIMING.lock, compares unchanged20-loop bodies and complete calls in
 three alternating warmed pairs, records exact boundary traces before timing,
 and writes only a raw output file. Do not overlap your own correctness workers.
+
+Field-only member focused tests: python -m pytest tests/test_flat_members.py -q
+Ten-minute member oracle: python inplace/run_low.py <raw-log.txt> python inplace/flat-preparation/fuzz_members.py 10
+The member type holds no application class metadata; array contents use the checked opaque buffer protocol with byte undo. Original methods and reference stores decline.

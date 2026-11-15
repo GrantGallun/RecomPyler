@@ -2237,7 +2237,7 @@ def _flat_list_type(value):
     # list helpers. It is never an Array and cannot inherit raw ndarray reads.
     module = sys.modules.get("recompyler._flat")
     cls = getattr(module, "FlatListType", None) if module is not None else None
-    return cls is not None and type(value) is cls
+    return cls is not None and type(value) in (cls, getattr(module, "FlatBufferType", None))
 
 
 def _runtime():
@@ -2890,6 +2890,12 @@ def _runtime():
 
     def getattr_for(field):
         def pick(st, obj):
+            module = sys.modules.get("recompyler._flat")
+            getter = getattr(module, "field_getter", None) if module is not None else None
+            if getter is not None:
+                impl = getter(obj, field)
+                if impl is not None:
+                    return impl
             info, position = field_position(obj, field)
             if info is None:
                 return None

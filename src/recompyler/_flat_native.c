@@ -7,6 +7,9 @@
 #include <stdlib.h>
 #include <string.h>
 #include "_guards.h"
+#define Py_BUILD_CORE
+#include "internal/pycore_dict.h"
+#undef Py_BUILD_CORE
 #define SLOTS 64
 typedef struct {
     PyObject_HEAD
@@ -33,6 +36,71 @@ static void rc_flat_close(void *p) {
     if (c->locked) {guard_end();c->locked=0;}
     free(c->undo);c->undo=NULL;c->active=0;c->closed++;
 }
+/* No dictionary materialisation or application lookup protocol. The bounded
+   field-only adapter accepts managed ordinary instances; methods/slots decline. */
+static int name_equal(PyObject *key,const char *name) {
+    if (!PyUnicode_CheckExact(key)) return 0;
+    Py_ssize_t n=(Py_ssize_t)strlen(name);
+    if (PyUnicode_GET_LENGTH(key)!=n) return 0;
+    int kind=PyUnicode_KIND(key);void *data=PyUnicode_DATA(key);
+    for (Py_ssize_t i=0;i<n;i++)
+        if (PyUnicode_READ(kind,data,i)!=(unsigned char)name[i]) return 0;
+    return 1;
+}
+static int dict_field(PyObject *dict,const char *name,PyObject **answer) {
+    if (!dict || !PyDict_CheckExact(dict) || PyDict_GET_SIZE(dict)>64) return 0;
+    Py_ssize_t at=0;PyObject *key,*value;*answer=NULL;
+    while (PyDict_Next(dict,&at,&key,&value)) {
+        if (!PyUnicode_CheckExact(key)) return 0;
+        if (name_equal(key,name)) *answer=value;
+    }
+    return 1;
+}
+static PyObject *member_field(PyObject *obj,const char *name) {
+    /* Selector and decode precede guard_begin: reject a different runtime before
+       touching its private managed/inline-instance layout. */
+    if (Py_Version!=PY_VERSION_HEX || strcmp(Py_GetVersion(),RECOMPYLER_GUARD_BUILD_SIGNATURE)) return NULL;
+    PyTypeObject *tp=Py_TYPE(obj);
+    if (Py_TYPE(tp)!=&PyType_Type || !(tp->tp_flags&Py_TPFLAGS_HEAPTYPE) ||
+        !(tp->tp_flags&Py_TPFLAGS_MANAGED_DICT) || tp->tp_getattro!=PyObject_GenericGetAttr ||
+        !tp->tp_mro || !PyTuple_CheckExact(tp->tp_mro) || PyTuple_GET_SIZE(tp->tp_mro)>8) return NULL;
+    /* Match GenericGetAttr data-descriptor precedence, without invoking it. */
+    for (Py_ssize_t i=0;i<PyTuple_GET_SIZE(tp->tp_mro);i++) {
+        PyObject *base=PyTuple_GET_ITEM(tp->tp_mro,i),*descriptor;
+        if (!PyType_Check(base) || !dict_field(guard_type_dict((PyTypeObject *)base),name,&descriptor)) return NULL;
+        if (descriptor) {
+            if (Py_TYPE(descriptor)->tp_descr_get && Py_TYPE(descriptor)->tp_descr_set) return NULL;
+            break;
+        }
+    }
+    PyDictObject *dict=_PyObject_GetManagedDict(obj);
+    if (dict) {
+        PyObject *value;
+        return dict_field((PyObject *)dict,name,&value)?value:NULL;
+    }
+    if (!(tp->tp_flags&Py_TPFLAGS_INLINE_VALUES)) return NULL;
+    PyDictValues *values=_PyObject_InlineValues(obj);
+    PyDictKeysObject *keys=((PyHeapTypeObject *)tp)->ht_cached_keys;
+    if (!values->valid || !keys || keys->dk_kind!=DICT_KEYS_SPLIT || keys->dk_nentries>64 ||
+        keys->dk_nentries>values->capacity) return NULL;
+    PyDictUnicodeEntry *entries=DK_UNICODE_ENTRIES(keys);PyObject *answer=NULL;
+    for (Py_ssize_t i=0;i<keys->dk_nentries;i++) {
+        PyObject *key=entries[i].me_key;
+        if (!key || !PyUnicode_CheckExact(key)) return NULL;
+        if (name_equal(key,name)) answer=values->values[i];
+    }
+    return answer;
+}
+static int field_name(const char **spec,char name[33]) {
+    int n=0;
+    while (**spec && **spec!=':') {
+        unsigned char ch=(unsigned char)*(*spec)++;
+        if (n>=32 || !((ch>='a'&&ch<='z') || (ch>='A'&&ch<='Z') || ch=='_' || (n && ch>='0'&&ch<='9'))) return 0;
+        name[n++]=(char)ch;
+    }
+    if (!n || **spec!=':') return 0;
+    (*spec)++;name[n]=0;return 1;
+}
 static int decode(FlatCall *c, PyObject *obj, const char **spec, int *slot, int depth) {
     if (depth>16 || *slot>=SLOTS) return 0;
     char ch=*(*spec)++;
@@ -45,6 +113,19 @@ static int decode(FlatCall *c, PyObject *obj, const char **spec, int *slot, int 
         if (**spec!=')' || n!=PyTuple_GET_SIZE(obj)) return 0;
         (*spec)++;return 1;
     }
+    if (ch=='{') {
+        int fields=0;
+        while (**spec && **spec!='}') {
+            char name[33];
+            if (++fields>8 || !field_name(spec,name)) return 0;
+            PyObject *value=member_field(obj,name);
+            if (!value || !(**spec=='i' || **spec=='f' || **spec=='b' || **spec=='n' || **spec=='D' || **spec=='B') ||
+                !decode(c,value,spec,slot,depth+1) || **spec!=';') return 0;
+            (*spec)++;
+        }
+        if (!fields || **spec!='}') return 0;
+        (*spec)++;return 1;
+    }
     int at=(*slot)++;
     if (ch=='n') return obj==Py_None;
     if (ch=='b') {if (!PyBool_Check(obj)) return 0;c->ints[at]=obj==Py_True;return 1;}
@@ -55,9 +136,9 @@ static int decode(FlatCall *c, PyObject *obj, const char **spec, int *slot, int 
         c->ints[at]=(int64_t)v;return 1;
     }
     if (ch=='f') {if (!PyFloat_CheckExact(obj)) return 0;c->floats[at]=PyFloat_AS_DOUBLE(obj);return 1;}
-    if (ch=='I' || ch=='F' || ch=='D') {
+    if (ch=='I' || ch=='F' || ch=='D' || ch=='B') {
         if (c->root) return 0;
-        if (ch=='D') {if (Py_TYPE(obj)!=array_type) return 0;c->kind=3;}
+        if (ch=='D' || ch=='B') {if (Py_TYPE(obj)!=array_type) return 0;c->kind=3;}
         else {if (!PyList_CheckExact(obj)) return 0;c->kind=ch=='I'?1:2;}
         c->root=obj;return 1;
     }
@@ -124,9 +205,19 @@ static int64_t rc_flat_read_i(void *p,int64_t index) {
     c->flag=1;c->failed=1;return 0;
 }
 static double rc_flat_read_f(void *p,int64_t index) {
-    FlatCall *c=p;PyObject *v=item(c,index);
+    FlatCall *c=p;
+    if (c->kind==3) {
+        if (index>=0 && index<c->size) return ((double *)c->view.buf)[index];
+        c->flag=1;c->failed=1;return 0.0;
+    }
+    PyObject *v=item(c,index);
     if (v && PyFloat_CheckExact(v)) return PyFloat_AS_DOUBLE(v);
     c->flag=1;c->failed=1;return 0.0;
+}
+static void rc_flat_write_f(void *p,int64_t index,double value) {
+    FlatCall *c=p;
+    if (c->kind!=3 || index<0 || index>=c->size) {c->flag=1;c->failed=1;return;}
+    ((double *)c->view.buf)[index]=value;
 }
 static int call_traverse(FlatCall *c,visitproc visit,void *arg) {
     Py_VISIT(c->fn);Py_VISIT(c->code);Py_VISIT(c->checks);Py_VISIT(c->maths);Py_VISIT(c->args);Py_VISIT(c->schema);return 0;
@@ -153,7 +244,7 @@ static PyObject *audit(PyObject *self,PyObject *obj) {
 }
 /* Entry selection only: never walk numeric list payloads, call user protocols,
    or hold a borrowed export after returning to Python. Final open revalidates. */
-typedef struct {char text[96];Py_ssize_t used;int owners;} ShapeScan;
+typedef struct {char text[512];Py_ssize_t used;int owners,objects;PyObject *fields;} ShapeScan;
 static int shape_put(ShapeScan *s,char ch) {
     if (s->used>=(Py_ssize_t)sizeof(s->text)) return 0;
     s->text[s->used++]=ch;return 1;
@@ -190,6 +281,24 @@ static int shape_walk(ShapeScan *s,PyObject *v,int depth) {
         if (PyErr_Occurred()) return -1;
         return overflow ? 0 : shape_put(s,'i');
     }
+    if (s->fields) {
+        if (++s->objects>1 || !shape_put(s,'{')) return 0;
+        for (Py_ssize_t i=0;i<PyTuple_GET_SIZE(s->fields);i++) {
+            PyObject *key=PyTuple_GET_ITEM(s->fields,i);
+            const char *name=PyUnicode_AsUTF8(key);
+            if (!name) return -1;
+            PyObject *field=member_field(v,name);
+            if (!field || !(PyLong_CheckExact(field) || PyFloat_CheckExact(field) ||
+                PyBool_Check(field) || field==Py_None || Py_TYPE(field)==array_type)) return 0;
+            for (const char *p=name;*p;p++) if (!shape_put(s,*p)) return 0;
+            if (!shape_put(s,':')) return 0;
+            int answer=shape_walk(s,field,depth+1);
+            if (answer<=0) return answer;
+            if (Py_TYPE(field)==array_type) s->text[s->used-1]='B';
+            if (!shape_put(s,';')) return 0;
+        }
+        return shape_put(s,'}');
+    }
     return 0;
 }
 static PyObject *shape(PyObject *self,PyObject *args) {
@@ -199,10 +308,32 @@ static PyObject *shape(PyObject *self,PyObject *args) {
     if (!ok || scan.owners!=1) Py_RETURN_NONE;
     return PyBytes_FromStringAndSize(scan.text,scan.used);
 }
+static PyObject *member_shape(PyObject *self,PyObject *args) {
+    PyObject *values,*fields;
+    if (!PyArg_ParseTuple(args,"OO",&values,&fields)) return NULL;
+    if (!PyTuple_CheckExact(values) || !PyTuple_CheckExact(fields) ||
+        !PyTuple_GET_SIZE(fields) || PyTuple_GET_SIZE(fields)>8) Py_RETURN_NONE;
+    for (Py_ssize_t i=0;i<PyTuple_GET_SIZE(fields);i++) {
+        PyObject *key=PyTuple_GET_ITEM(fields,i);
+        if (!PyUnicode_CheckExact(key) || !PyUnicode_IS_ASCII(key)) Py_RETURN_NONE;
+        const char *p=PyUnicode_AsUTF8(key);char name[33];
+        if (!p) return NULL;
+        Py_ssize_t length=PyUnicode_GET_LENGTH(key);
+        if (length<1 || length>32) Py_RETURN_NONE;
+        /* Reuse the schema identifier validator on a bounded local copy. */
+        char spec[35];memcpy(spec,p,(size_t)length);spec[length]=':';spec[length+1]=0;
+        const char *at=spec;if (!field_name(&at,name)) Py_RETURN_NONE;
+    }
+    ShapeScan scan={0};scan.fields=fields;
+    int ok=shape_walk(&scan,values,0);
+    if (ok<0 || PyErr_Occurred()) return NULL;
+    if (!ok || scan.owners!=1 || scan.objects!=1) Py_RETURN_NONE;
+    return PyBytes_FromStringAndSize(scan.text,scan.used);
+}
 static PyObject *addresses(PyObject *self,PyObject *unused) {
     PyObject *d=PyDict_New();if (!d) return NULL;
 #define ADD(name) {PyObject *v=PyLong_FromVoidPtr((void *)&name);if (!v || PyDict_SetItemString(d,#name,v)<0) {Py_XDECREF(v);Py_DECREF(d);return NULL;}Py_DECREF(v);}
-    ADD(rc_flat_open);ADD(rc_flat_close);ADD(rc_flat_i);ADD(rc_flat_f);ADD(rc_flat_size);ADD(rc_flat_data);ADD(rc_flat_flag);ADD(rc_flat_enter);ADD(rc_flat_commit);ADD(rc_flat_fail);ADD(rc_flat_read_i);ADD(rc_flat_read_f);
+    ADD(rc_flat_open);ADD(rc_flat_close);ADD(rc_flat_i);ADD(rc_flat_f);ADD(rc_flat_size);ADD(rc_flat_data);ADD(rc_flat_flag);ADD(rc_flat_enter);ADD(rc_flat_commit);ADD(rc_flat_fail);ADD(rc_flat_read_i);ADD(rc_flat_read_f);ADD(rc_flat_write_f);
 #undef ADD
     return d;
 }
@@ -210,7 +341,7 @@ static PyMemberDef call_members[]={{"schema",Py_T_OBJECT_EX,offsetof(FlatCall,sc
 static PyTypeObject FlatCallType={PyVarObject_HEAD_INIT(NULL,0)
     .tp_name="recompyler._flat_native.Call",.tp_basicsize=sizeof(FlatCall),
     .tp_members=call_members,.tp_flags=Py_TPFLAGS_DEFAULT|Py_TPFLAGS_HAVE_GC,.tp_traverse=(traverseproc)call_traverse,.tp_clear=(inquiry)call_clear,.tp_dealloc=(destructor)call_dealloc};
-static PyMethodDef methods[]={{"make_call",make_call,METH_VARARGS,NULL},{"audit",audit,METH_O,NULL},{"shape",shape,METH_O,NULL},{"addresses",addresses,METH_NOARGS,NULL},{NULL,NULL,0,NULL}};
+static PyMethodDef methods[]={{"make_call",make_call,METH_VARARGS,NULL},{"audit",audit,METH_O,NULL},{"shape",shape,METH_O,NULL},{"member_shape",member_shape,METH_VARARGS,NULL},{"addresses",addresses,METH_NOARGS,NULL},{NULL,NULL,0,NULL}};
 static struct PyModuleDef mod={PyModuleDef_HEAD_INIT,"_flat_native",NULL,-1,methods};
 PyMODINIT_FUNC PyInit__flat_native(void) {
     if (!GUARD_AUDIT_CAPABILITY || PyType_Ready(&FlatCallType)<0 || PyType_Ready(&GuardAttributeType)<0) return NULL;

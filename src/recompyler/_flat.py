@@ -40,6 +40,12 @@ class FlatListType(types.IterableType):
         return FlatIterType(self)
 
 
+class FlatBufferType(FlatListType):
+    def __init__(self):
+        self.dtype = types.float64
+        types.IterableType.__init__(self, "flat_checked_buffer(float64)")
+
+
 class FlatIterType(types.SimpleIteratorType):
     def __init__(self, owner):
         self.owner = owner
@@ -48,6 +54,50 @@ class FlatIterType(types.SimpleIteratorType):
     @property
     def key(self):
         return self.owner
+
+
+class FlatObjectType(types.Type):
+    def __init__(self, fields):
+        self.fields = fields
+        self.payload = types.Tuple(tuple(t for name,t in fields))
+        super().__init__("flat_fields(" + repr(fields) + ")")
+
+    @property
+    def key(self):
+        return self.fields
+
+
+@register_model(FlatObjectType)
+class ObjectModel(models.StructModel):
+    def __init__(self, dmm, fe_type):
+        super().__init__(dmm, fe_type, [('payload', fe_type.payload)])
+
+
+@functools.cache
+def _field_reader(field):
+    @intrinsic
+    def read(typingctx, obj):
+        if not isinstance(obj, FlatObjectType):
+            return
+        for index,(name,kind) in enumerate(obj.fields):
+            if name == field:
+                break
+        else:
+            return
+        def codegen(context,builder,sig,args):
+            value=cgutils.create_struct_proxy(sig.args[0])(context,builder,value=args[0])
+            return builder.extract_value(value.payload,index)
+        return kind(obj),codegen
+    return read
+
+
+def field_getter(obj, field):
+    if not isinstance(obj, FlatObjectType) or field not in dict(obj.fields):
+        return
+    read=_field_reader(field)
+    def impl(st,obj):
+        return read(obj)
+    return impl
 
 
 class CallType(types.Type):
@@ -61,6 +111,7 @@ class CallType(types.Type):
         return self.schema
 
 
+@register_model(FlatBufferType)
 @register_model(FlatListType)
 class ListModel(models.StructModel):
     def __init__(self, dmm, fe_type):
@@ -103,9 +154,18 @@ def _call_type(schema):
                 members.append(part())
             position += 1
             return types.Tuple(tuple(members))
+        if letter == '{':
+            fields = []
+            while chr(schema[position]) != '}':
+                end = schema.index(b':',position)
+                name = schema[position:end].decode('ascii');position=end+1
+                fields.append((name,part()))
+                assert schema[position] == ord(';');position+=1
+            position+=1
+            return FlatObjectType(tuple(fields))
         return {'i': types.int64, 'f': types.float64, 'b': types.boolean,
                 'n': types.none, 'I': FlatListType(types.int64),
-                'F': FlatListType(types.float64), 'D': types.Array(types.float64, 1, 'C')}[letter]
+                'F': FlatListType(types.float64), 'B': FlatBufferType(), 'D': types.Array(types.float64, 1, 'C')}[letter]
     arguments = part().types
     assert position == len(schema)
     return CallType(schema, arguments)
@@ -132,6 +192,10 @@ def unbox_call(typ, obj, c):
             nonlocal slot
             if isinstance(kind, types.BaseTuple):
                 return context.make_tuple(builder, kind, [decode(t) for t in kind.types])
+            if isinstance(kind, FlatObjectType):
+                value = cgutils.create_struct_proxy(kind)(context,builder)
+                value.payload = context.make_tuple(builder,kind.payload,[decode(t) for name,t in kind.fields])
+                return value._getvalue()
             at = _I64(slot); slot += 1
             if kind == types.none:
                 return context.get_dummy_value()
@@ -181,6 +245,26 @@ def list_getitem(value, index):
         # independently checks every bound and exact leaf kind/range.
         def impl(value, index):
             return _read(value, index)
+        return impl
+
+
+@intrinsic
+def _write_buffer(typingctx, value, index, item):
+    if not isinstance(value, FlatBufferType) or not isinstance(index, types.Integer) or item != types.float64:
+        return
+    def codegen(context,builder,sig,args):
+        owner=cgutils.create_struct_proxy(sig.args[0])(context,builder,value=args[0])
+        at=context.cast(builder,args[1],sig.args[1],types.int64)
+        _external(builder,'rc_flat_write_f',ir.VoidType(),[_PTR,_I64,ir.DoubleType()],[owner.ctx,at,args[2]])
+        return context.get_dummy_value()
+    return types.none(value,index,item),codegen
+
+
+@overload(operator.setitem)
+def buffer_setitem(value,index,item):
+    if isinstance(value,FlatBufferType) and isinstance(index,types.Integer) and item == types.float64:
+        def impl(value,index,item):
+            _write_buffer(value,index,item)
         return impl
 
 
@@ -270,7 +354,7 @@ _ALLOWED_INTRINSICS = {'llvm.fabs.f64', 'llvm.sqrt.f64', 'llvm.floor.f64',
     'llvm.umul.with.overflow.i64', 'llvm.smax.i64', 'llvm.smin.i64',
     'llvm.sin.f64', 'llvm.cos.f64', 'llvm.cttz.i64',
     'llvm.ctlz.i64', 'llvm.ctpop.i64'}
-_BODY_HELPERS = {'rc_flat_enter', 'rc_flat_commit', 'rc_flat_read_i', 'rc_flat_read_f', 'rc_flat_fail'}
+_BODY_HELPERS = {'rc_flat_enter', 'rc_flat_commit', 'rc_flat_read_i', 'rc_flat_read_f', 'rc_flat_write_f', 'rc_flat_fail'}
 
 
 def _audit(cres):
@@ -300,8 +384,8 @@ def _audit(cres):
     return sorted(seen)
 
 
-def _shape(args):
-    schema = native.shape(args)
+def _shape(args, fields=()):
+    schema = native.member_shape(args, fields) if fields else native.shape(args)
     if schema is None:
         raise lift.Unsupported('flat exact single-owner argument shape declined')
     return schema
@@ -315,6 +399,7 @@ class FlatLifted:
         self.last_audit = {}
         self.problem = None
         self._variants = {}
+        self._fields = tuple(sorted(name for family,name in self.base._unit.names if family == "getattr"))
 
     def _compile(self, schema, args):
         base = self.base
@@ -331,10 +416,14 @@ class FlatLifted:
             if type(value) is array:
                 return array('d', value)
             return value
-        copies = clone(args)
-        packed, shape, boundary = base._pack_call(copies)
-        if shape is None or not base._prepare(shape, packed):
-            raise lift.Unsupported(base.problem or 'flat baseline signature declined')
+        if b'{' not in schema:
+            copies = clone(args)
+            packed, shape, boundary = base._pack_call(copies)
+            if shape is None or not base._prepare(shape, packed):
+                raise lift.Unsupported(base.problem or 'flat baseline signature declined')
+        # Field-only signatures contain no application classes in compiler metadata.
+        # Compile their opaque payload directly; the checked type audit below is
+        # authoritative, and no preparation executes on caller-owned instances.
         if base._records.infos or base._unit.native_sets:
             raise lift.Unsupported('flat records/sets not admitted')
         loaded = base._load(lambda fn: njit(fn, inline='always', _nrt=False), cache=False, build=False)
@@ -386,7 +475,7 @@ class FlatLifted:
         try:
             if full is None:
                 raise lift.Unsupported('flat positional signature')
-            schema = _shape(full)
+            schema = _shape(full, self._fields)
             variant = self._variants.get(schema)
             if variant is None:
                 variant = self._variants[schema] = self._compile(schema, full)
