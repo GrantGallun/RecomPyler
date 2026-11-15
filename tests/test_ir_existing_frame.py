@@ -9,8 +9,9 @@ from recompyler.ir.entry import create_callable
 from recompyler.ir.symbols import CPythonSymbols
 
 
-def frame_entry(function,*,compile_as=None,entry_offset=None,pending_callback=None,interrupt=False):
-    options={} if entry_offset is None else {"entry_offset":entry_offset}
+def frame_entry(function,*,compile_as=None,entry_offset=None,pending_callback=None,interrupt=False,lowering_options=None):
+    options=dict(lowering_options or {})
+    if entry_offset is not None:options["entry_offset"]=entry_offset
     lowered=lower(build(compile_as or function),frame_entry=True,**options)
     layout=frames.layout();symbols=CPythonSymbols()
     for name,address in frames.addresses().items():symbols.register_external('existing_test_'+name,address,frames)

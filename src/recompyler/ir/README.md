@@ -163,3 +163,20 @@ that call so callbacks observe the active original frame and can update locals.
 An interrupt/error uses the same original-PC error handoff as other operations.
 Non-interruptible backedges retain their original behavior. These checks do not
 establish tracing/instrumentation invalidation or general executor admission.
+
+
+`owned_readonly_loops=True` is a separate opt-in for the existing-frame ABI.
+It uses the same callback-free SSA traversal loop as the borrowed-vectorcall
+lane. Attribute traversal requires another strong reference to the initial
+object; with no callbacks/GIL handoff that reference anchors its reachable graph.
+A dictionary traversal instead relies on the unchanged owner local and proved
+exact identity-key dictionary to pin keys/values. Missing locals or pending work
+at entry continue directly through the generic CFG.
+
+The current original local is published before a guard/chunk transition and on
+completion. Cold execution branches to the same frame's generic header/exit,
+without replaying the entry or calling the original through another frame.
+Each fast backedge checks pending event bits; before servicing events it
+materializes the current local/PC and then continues generically, discarding all
+borrowed assumptions. The flag is disabled by default. Entry observation guards,
+executor installation/invalidation and whole-family speed/admission remain open.

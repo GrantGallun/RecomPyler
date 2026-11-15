@@ -43,7 +43,7 @@ class LoweredFunction:
         return (self,)
 
 
-def lower(graph,*,structure_calls=None,readonly_loops=False,frame_entry=False,entry_offset=None):
+def lower(graph,*,structure_calls=None,readonly_loops=False,frame_entry=False,entry_offset=None,owned_readonly_loops=False):
     """Generate code; callers separately establish semantic entry admission."""
     verify(graph)
     start=graph.entry if entry_offset is None else entry_offset
@@ -55,6 +55,8 @@ def lower(graph,*,structure_calls=None,readonly_loops=False,frame_entry=False,en
         raise UnsupportedBytecode('existing-frame block entry requires an empty stack')
     if frame_entry and readonly_loops:
         raise UnsupportedBytecode('borrowed readonly traversal needs an independent owned-frame lifetime proof')
+    if owned_readonly_loops and not frame_entry:
+        raise UnsupportedBytecode('owned readonly traversal requires the existing-frame ABI')
     code=graph.code
     if graph.exceptions or code.co_cellvars or code.co_freevars or code.co_kwonlyargcount or code.co_flags & (inspect.CO_VARARGS|inspect.CO_VARKEYWORDS):
         raise UnsupportedBytecode('probe requires fixed ordinary unprotected scope')
@@ -71,6 +73,14 @@ def lower(graph,*,structure_calls=None,readonly_loops=False,frame_entry=False,en
                 raise UnsupportedBytecode('probe missing binary operation')
             if op.name=='branch' and op.instruction.opname not in ('POP_JUMP_IF_NONE','POP_JUMP_IF_NOT_NONE','POP_JUMP_IF_TRUE','POP_JUMP_IF_FALSE'):
                 raise UnsupportedBytecode('probe missing branch')
+    frame_plan=None
+    if owned_readonly_loops:
+        from .readonly import plan_readonly_loop
+        candidate=plan_readonly_loop(graph)
+        if candidate is not None and start in (graph.entry,candidate.loop_offset):
+            if structure_calls is None:
+                raise UnsupportedBytecode('owned readonly loop requires guarded structure primitives')
+            frame_plan=candidate
     binding.initialize_native_target();binding.initialize_native_asmprinter()
     symbols=CPythonSymbols()
     for name,address in provider.addresses().items():symbols.register_external('rc_ir_frame_'+name,address,provider)
@@ -111,7 +121,10 @@ def lower(graph,*,structure_calls=None,readonly_loops=False,frame_entry=False,en
             if plan is not None:
                 if structure_calls is None:
                     raise UnsupportedBytecode('readonly loop requires guarded structure primitives')
-                _emit_readonly(builder,original,args,code,plan,structure_calls,symbols)
+                feedback=next((op.attributes.get('attribute_plan')
+                               for op in graph.blocks[plan.loop_offset].operations
+                               if op.name=='load_attr' and op.attributes.get('argval')==plan.attribute),None)
+                _emit_readonly(builder,original,args,code,plan,structure_calls,symbols,feedback)
                 return _finish(graph,module,structure_calls,symbols)
     llvm_blocks={offset:body.append_basic_block('bytecode_'+str(offset)) for offset in graph.blocks}
     if not frame_entry:
@@ -161,7 +174,55 @@ def lower(graph,*,structure_calls=None,readonly_loops=False,frame_entry=False,en
             status=call('_Py_HandlePending',i32,[thread])
             fail_if(builder.icmp_signed('<',status,ir.Constant(i32,0)),stack,pc)
     def close(value):helper('word_close',void,[value])
-    builder.branch(llvm_blocks[start])
+    if frame_plan is None:
+        builder.branch(llvm_blocks[start])
+    else:
+        plan=frame_plan
+        state_slot=builder.gep(locals_pointer,[integer(plan.state_slot)])
+        owner_slot=builder.gep(locals_pointer,[integer(plan.owner_slot)])
+        initial=builder.load(state_slot);owner_word=builder.load(owner_slot)
+        breaker=builder.bitcast(builder.gep(thread,[integer(layout['thread_eval_breaker_offset'])]),word.as_pointer())
+        events=builder.and_(builder.load_atomic(breaker,'monotonic',8),integer(layout['eval_events_mask']))
+        ready=builder.and_(builder.icmp_unsigned('!=',initial,null_word),builder.icmp_unsigned('!=',owner_word,null_word))
+        ready=builder.and_(ready,builder.icmp_unsigned('==',events,zero))
+        hot=body.append_basic_block('owned_readonly_anchor')
+        builder.cbranch(ready,hot,llvm_blocks[start]);builder.position_at_end(hot)
+        current=raw(initial);owner=raw(owner_word)
+        if plan.kind=='attribute':
+            # No application callbacks/GIL handoff occur while borrowed. One
+            # additional strong ref anchors the initial object and its graph.
+            ref_type=ir.IntType(layout['object_refcount_size']*8)
+            ref_pointer=builder.bitcast(builder.gep(current,[integer(layout['object_refcount_offset'])]),ref_type.as_pointer())
+            count=builder.load(ref_pointer,name='owned_readonly_refcount')
+            with builder.if_then(builder.icmp_unsigned('<=',count,ir.Constant(ref_type,1))):
+                builder.branch(llvm_blocks[start])
+        header=graph.blocks[plan.loop_offset]
+        exit_offset=next(edge.target for edge in header.edges if edge.kind=='taken')
+        body_offset=next(edge.target for edge in header.edges if edge.kind=='fallthrough')
+        backward=graph.blocks[body_offset].operations[-1].offset
+        def materialize(value):
+            prior=builder.load(state_slot)
+            with builder.if_then(builder.icmp_unsigned('!=',raw(prior),value)):
+                replacement=helper('word_newref',word,[value])
+                builder.store(replacement,state_slot)
+                close(prior)
+        def miss(value):
+            materialize(value);builder.branch(llvm_blocks[plan.loop_offset])
+        def done(value):
+            materialize(value);builder.branch(llvm_blocks[exit_offset])
+        def backedge(value):
+            flags=builder.and_(builder.load_atomic(breaker,'monotonic',8),integer(layout['eval_events_mask']))
+            with builder.if_then(builder.icmp_unsigned('!=',flags,zero)):
+                materialize(value);sync([])
+                builder.store(builder.gep(pointer(code),[integer(layout['code_data_offset']+backward)]),instruction_pointer)
+                periodic([],backward)
+                # Pending work may invalidate any borrowed graph or local.
+                builder.branch(llvm_blocks[plan.loop_offset])
+        feedback=next((op.attributes.get('attribute_plan') for op in header.operations
+                       if op.name=='load_attr' and op.attributes.get('argval')==plan.attribute),None)
+        _emit_borrowed_loop(builder,code,plan,structure_calls,symbols,current,owner,miss,done,
+                            backedge=backedge,attribute_feedback=feedback)
+
     for offset,block in graph.blocks.items():
         builder.position_at_end(llvm_blocks[offset])
         for param in block.parameters:values[param.id]=builder.phi(word,name='stack_'+str(param.id))
@@ -284,31 +345,42 @@ def _finish(graph,module,structure_calls,symbols,*,frame_entry=False,entry_offse
     return LoweredFunction(graph,module,parsed,engine,engine.get_function_address('body'),providers,'frame' if frame_entry else 'vectorcall',graph.entry if entry_offset is None else entry_offset)
 
 
-def _emit_readonly(builder,original,args,code,plan,calls,symbols):
-    """Emit a guarded SSA loop under the borrowed-vectorcall input ABI.
+def _emit_readonly(builder,original,args,code,plan,calls,symbols,attribute_feedback=None):
+    """Borrowed-vectorcall envelope around the shared callback-free loop."""
+    pointer=ir.IntType(8).as_pointer();size=ir.IntType(64)
+    null=ir.Constant(pointer,None)
+    def integer(value):return ir.Constant(size,value)
+    def capi(name,result,arguments):
+        return builder.call(symbols.declare(builder.module,name,result,[v.type for v in arguments]),arguments)
+    current=builder.load(builder.gep(args,[integer(plan.state_slot)]))
+    owner=builder.load(builder.gep(args,[integer(plan.owner_slot)]))
+    with builder.goto_entry_block():
+        packed=builder.alloca(pointer,integer(code.co_argcount),name='resume_arguments')
+    def done(value):builder.ret(capi('Py_NewRef',pointer,[value]))
+    def miss(value):
+        for index in range(code.co_argcount):
+            builder.store(builder.load(builder.gep(args,[integer(index)])),builder.gep(packed,[integer(index)]))
+        builder.store(value,builder.gep(packed,[integer(plan.state_slot)]))
+        builder.ret(capi('PyObject_Vectorcall',pointer,[original,packed,integer(code.co_argcount),null]))
+    _emit_borrowed_loop(builder,code,plan,calls,symbols,current,owner,miss,done,
+                        attribute_feedback=attribute_feedback,fallback_name='readonly_original_current_state')
 
-    Input objects remain borrowed from the caller for this body invocation.
-    This is code generation, not direct-Python-CALL ownership admission. Every
-    traversed object is pinned by an input's plain attribute/dictionary graph;
-    a guard miss calls the original with the current loop local before effects.
-    Bounded chunks return to CPython for pending-work/recursion handling.
-    """
+
+def _emit_borrowed_loop(builder,code,plan,calls,symbols,current,owner,on_miss,on_done,
+                        *,backedge=None,attribute_feedback=None,fallback_name='readonly_generic_current_state'):
+    """One guarded SSA traversal for both separately proved lifetime envelopes."""
     pointer=ir.IntType(8).as_pointer();size=ir.IntType(64);status=ir.IntType(32)
-    module=builder.module;function=builder.function;null=ir.Constant(pointer,None)
+    function=builder.function;null=ir.Constant(pointer,None)
     def integer(value):return ir.Constant(size,value)
     def address(value):return integer(id(value)).inttoptr(pointer)
     def capi(name,result,arguments):
-        return builder.call(symbols.declare(module,name,result,[value.type for value in arguments]),arguments)
-    current=builder.load(builder.gep(args,[integer(plan.state_slot)]))
-    owner=builder.load(builder.gep(args,[integer(plan.owner_slot)]))
-    # Scratch storage is fixed in the entry block, never inside a loop.
-    with builder.goto_entry_block():
-        packed=builder.alloca(pointer,integer(code.co_argcount),name='resume_arguments')
-        found=builder.alloca(pointer,name='lookup_result')
-    for index in range(code.co_argcount):
-        builder.store(builder.load(builder.gep(args,[integer(index)])),builder.gep(packed,[integer(index)]))
+        return builder.call(symbols.declare(builder.module,name,result,[v.type for v in arguments]),arguments)
+    def guarded_attribute(value):
+        if attribute_feedback is not None and hasattr(calls,'try_load_attr_cached'):
+            return calls.try_load_attr_cached(builder,value,address(plan.attribute),attribute_feedback)
+        return calls.try_load_attr(builder,value,address(plan.attribute))
     loop=function.append_basic_block('readonly_loop')
-    fallback=function.append_basic_block('readonly_original_current_state')
+    fallback=function.append_basic_block(fallback_name)
     done=function.append_basic_block('readonly_return')
     misses=[]
     def miss_if(condition,value):
@@ -316,48 +388,32 @@ def _emit_readonly(builder,original,args,code,plan,calls,symbols):
         origin=builder.block;builder.cbranch(condition,fallback,continuation)
         misses.append((value,origin));builder.position_at_end(continuation)
     if plan.kind=='mapping':
-        mapping=calls.try_load_attr(builder,owner,address(plan.attribute))
+        mapping=guarded_attribute(owner)
         miss_if(builder.icmp_unsigned('==',mapping,null),current)
         proof=calls.identity_dict_guard(builder,mapping)
         miss_if(builder.icmp_signed('==',proof,ir.Constant(status,0)),current)
-    origin=builder.block;builder.branch(loop)
-    builder.position_at_end(loop)
+    origin=builder.block;builder.branch(loop);builder.position_at_end(loop)
     state=builder.phi(pointer,name='current');state.add_incoming(current,origin)
     count=builder.phi(size,name='chunk');count.add_incoming(integer(0),origin)
     miss_if(builder.icmp_unsigned('>=',count,integer(128)),state)
     if plan.kind=='attribute':
-        next_value=calls.try_load_attr(builder,state,address(plan.attribute))
+        next_value=guarded_attribute(state)
         miss_if(builder.icmp_unsigned('==',next_value,null),state)
         exhausted=builder.icmp_unsigned('==',next_value,address(None))
     else:
         key_proof=calls.identity_key_guard(builder,state)
         miss_if(builder.icmp_signed('==',key_proof,ir.Constant(status,0)),state)
-        lookup=capi('PyDict_GetItemRef',status,[mapping,state,found])
-        with builder.if_then(builder.icmp_signed('<',lookup,ir.Constant(status,0))):
-            # Keep an unexpected C-API error at the original CONTAINS_OP site.
-            # The canonical provider owns traceback/local materialization.
-            error=capi('PyErr_GetRaisedException',pointer,[])
-            builder.store(state,builder.gep(packed,[integer(plan.state_slot)]))
-            frame=capi('rc_ir_frame_enter',pointer,[original,address(code),packed,integer(code.co_argcount),integer(plan.effect_offset)])
-            with builder.if_then(builder.icmp_unsigned('==',frame,null)):
-                capi('Py_DecRef',ir.VoidType(),[error]);builder.ret(null)
-            capi('PyErr_SetRaisedException',ir.VoidType(),[error])
-            capi('rc_ir_frame_leave_raw',status,[frame,ir.Constant(status,0),integer(plan.effect_offset)])
-            builder.ret(null)
-        exhausted=builder.icmp_signed('==',lookup,ir.Constant(status,0))
+        # Exact identity-hash/equality keys and resident domain: no allocation,
+        # callbacks or exceptions. The unchanged dictionary pins the value.
+        next_value=capi('PyDict_GetItemWithError',pointer,[mapping,state])
+        exhausted=builder.icmp_unsigned('==',next_value,null)
     advance=function.append_basic_block('readonly_advance')
-    builder.cbranch(exhausted,done,advance)
-    builder.position_at_end(advance)
-    if plan.kind=='mapping':
-        next_value=builder.load(found)
-        # The exact dictionary pins the value throughout this no-callback lane.
-        capi('Py_DecRef',ir.VoidType(),[next_value])
+    builder.cbranch(exhausted,done,advance);builder.position_at_end(advance)
+    if backedge is not None:backedge(next_value)
     next_count=builder.add(count,integer(1));back=builder.block;builder.branch(loop)
     state.add_incoming(next_value,back);count.add_incoming(next_count,back)
-    builder.position_at_end(done)
-    builder.ret(capi('Py_NewRef',pointer,[state]))
+    builder.position_at_end(done);on_done(state)
     builder.position_at_end(fallback)
     resume=builder.phi(pointer,name='resume_local')
     for value,block in misses:resume.add_incoming(value,block)
-    builder.store(resume,builder.gep(packed,[integer(plan.state_slot)]))
-    builder.ret(capi('PyObject_Vectorcall',pointer,[original,packed,integer(code.co_argcount),null]))
+    on_miss(resume)
