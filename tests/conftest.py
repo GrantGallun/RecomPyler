@@ -1,30 +1,30 @@
-"""S76 persistent local caches and integration-only slow tier."""
+"""Classify slow integration work without importing test modules twice."""
 import importlib.util
 import os
 from pathlib import Path
 import pytest
 
 ROOT=Path(__file__).resolve().parents[1]
-spec=importlib.util.spec_from_file_location('_recompyler_test_workflow',ROOT/'tools/affected_tests.py')
-workflow=importlib.util.module_from_spec(spec)
-spec.loader.exec_module(workflow)
-for name,value in workflow.cache_environment(ROOT).items():
-    if name in ('RECOMPYLER_CACHE','NUMBA_CACHE_DIR'):
-        os.environ.setdefault(name,value)
+spec=importlib.util.spec_from_file_location('_test_cycle',ROOT/'tools'/'affected_tests.py')
+cycle=importlib.util.module_from_spec(spec)
+spec.loader.exec_module(cycle)
+for name in ("RECOMPYLER_CACHE","NUMBA_CACHE_DIR"):
+    os.environ.setdefault(name,cycle.cache_environment(ROOT)[name])
 
-def is_slow_test(path,name,fixtures=()):
+
+def is_slow_test(path,name):
     path=Path(path)
-    return bool(workflow.SLOW_FILE.search(path.stem) or workflow.SLOW_NAME.search(name)
-                or name in workflow.slow_test_names(path.read_text(encoding='utf-8-sig')))
+    return (path.stem in {'test_aot','test_cli','test_pycc_platform','test_region_reuse'}
+            or bool(cycle.SLOW_NAME.search(name))
+            or name in cycle.slow_test_names(path.read_text(encoding='utf-8-sig')))
 
 
 def pytest_collection_modifyitems(items):
-    by_path={}
+    classified={}
     for item in items:
         path=Path(str(item.path))
-        if path not in by_path:
-            by_path[path]=workflow.slow_test_names(path.read_text(encoding='utf-8-sig'))
-        name=getattr(item,'originalname',None) or item.name.split('[',1)[0]
-        if workflow.SLOW_FILE.search(path.stem) or name in by_path[path]:
+        if path not in classified:
+            classified[path]=cycle.slow_test_names(path.read_text(encoding='utf-8-sig'))
+        name=getattr(item,'originalname',None) or item.name.split('[')[0]
+        if path.stem in {'test_aot','test_cli','test_pycc_platform','test_region_reuse'} or name in classified[path]:
             item.add_marker(pytest.mark.slow)
-

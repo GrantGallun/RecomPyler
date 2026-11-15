@@ -55,4 +55,3 @@ def test_cli_runs_real_pytest_and_forwards_failure_output(tmp_path):
                          capture_output=True,text=True,env=dict(os.environ))
     assert child.returncode==1
     assert '1 failed' in child.stdout,(child.stdout,child.stderr)
-

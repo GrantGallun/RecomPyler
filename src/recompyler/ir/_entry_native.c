@@ -13,12 +13,14 @@
 
 typedef int (*Guard)(PyObject *);
 typedef PyObject *(*Runner)(void *,PyObject *,PyObject *const *,size_t,PyObject *);
+typedef PyObject *(*OwnedRunner)(void *,PyObject *,PyObject *const *,size_t,PyObject *,PyObject *);
 typedef struct Entry Entry;
 struct Entry {
     PyObject_HEAD
     vectorcallfunc vectorcall;
     vectorcallfunc body;
     Runner runner;
+    OwnedRunner owned_runner;
     PyObject *original, *keepalive;
     Guard *guards;
     Py_ssize_t guard_count;
@@ -72,7 +74,9 @@ static PyObject *entry_call(PyObject *object,PyObject *const *args,size_t nargsf
     }
     /* Same CPython stack-limit check; reuse the already-read thread state. */
     if (_Py_EnterRecursiveCallTstate(thread," while calling a Python object")) return NULL;
-    PyObject *result=self->runner
+    PyObject *result=self->owned_runner
+        ? self->owned_runner((void*)self->body,self->original,args,nargsf,names,object)
+        : self->runner
         ? self->runner((void*)self->body,self->original,args,nargsf,names)
         : self->body(self->original,args,nargsf,names);
     _Py_LeaveRecursiveCallTstate(thread);
@@ -123,13 +127,16 @@ static PyTypeObject EntryType={
     .tp_getset=entry_getsets,.tp_descr_get=descriptor,
 };
 static PyObject *create(PyObject *module,PyObject *args) {
-    PyObject *original,*address,*keepalive,*guard_values,*runner_value;
-    if (!PyArg_ParseTuple(args,"OOOOO:create_callable",&original,&address,&keepalive,&guard_values,&runner_value)) return NULL;
+    PyObject *original,*address,*keepalive,*guard_values,*runner_value,*owned_runner_value=NULL;
+    if (!PyArg_ParseTuple(args,"OOOOO|O:create_callable",&original,&address,&keepalive,&guard_values,&runner_value,&owned_runner_value)) return NULL;
     if (!PyFunction_Check(original)) {PyErr_SetString(PyExc_TypeError,"original Python function required");return NULL;}
     void *body=PyLong_AsVoidPtr(address);
     if (!body) {if (!PyErr_Occurred()) PyErr_SetString(PyExc_ValueError,"nonzero body address required");return NULL;}
     Runner runner=(Runner)PyLong_AsVoidPtr(runner_value);
     if (!runner && PyErr_Occurred()) return NULL;
+    OwnedRunner owned_runner=owned_runner_value ? (OwnedRunner)PyLong_AsVoidPtr(owned_runner_value):NULL;
+    if (!owned_runner && PyErr_Occurred()) return NULL;
+    if (runner && owned_runner) {PyErr_SetString(PyExc_ValueError,"runner hooks are mutually exclusive");return NULL;}
     if (!PyTuple_CheckExact(guard_values)) {PyErr_SetString(PyExc_TypeError,"guard address tuple required");return NULL;}
     if (PyInterpreterState_GetID(PyInterpreterState_Get())!=0) {
         PyErr_SetString(PyExc_RuntimeError,"IR native entry currently requires the main interpreter");return NULL;
@@ -151,7 +158,7 @@ static PyObject *create(PyObject *module,PyObject *args) {
     }
     Entry *entry=PyObject_GC_New(Entry,&EntryType);
     if (!entry) {PyMem_Free(guards);return NULL;}
-    entry->vectorcall=entry_call;entry->body=(vectorcallfunc)body;entry->runner=runner;
+    entry->vectorcall=entry_call;entry->body=(vectorcallfunc)body;entry->runner=runner;entry->owned_runner=owned_runner;
     entry->original=Py_NewRef(original);entry->keepalive=Py_NewRef(keepalive);
     entry->guards=guards;entry->guard_count=count;entry->valid=1;
     entry->next=entries;entries=entry;PyObject_GC_Track(entry);

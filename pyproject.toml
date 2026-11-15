@@ -26,4 +26,4 @@ where = ["src"]
 "recompyler.ir" = ["*.c"]
 
 [tool.pytest.ini_options]
-markers = ["slow: AOT builds, subprocess/fresh-process checks and long integration jobs"]
+markers = ["slow: integration-only AOT, subprocess and long fuzz checks"]

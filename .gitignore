@@ -23,5 +23,4 @@ src/recompyler/*.exp
 
 .worktrees/
 
-# S76 persistent per-clone correctness caches
 .cache/

@@ -26,13 +26,14 @@ def main(argv=None):
     for path in sorted(files,key=lambda p:p.stat().st_size,reverse=True):
         index=loads.index(min(loads));shards[index].append(str(path.relative_to(root)))
         loads[index]+=path.stat().st_size
-    env=cache_environment(root)
+    env=cache_environment(root,force=True)
     env['PYTHONPATH']=str(root/'src')
     start=time.monotonic()
     def run(pair):
         index,paths=pair
         log=evidence/(args.label+'-shard'+str(index)+'.log')
         temp=evidence/'temp'/(args.label+'-'+str(index))
+        temp.parent.mkdir(parents=True,exist_ok=True)
         command=[sys.executable,'-m','pytest','-q','--basetemp='+str(temp)]
         if not args.include_slow:command+=['-m','not slow']
         command+=sorted(paths)
