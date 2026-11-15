@@ -1,61 +1,30 @@
-"""Shared warm per-clone test environment and the explicit slow tier (S76)."""
-import ast
-from functools import lru_cache
+"""Classify slow integration work without importing test modules twice."""
+import importlib.util
 import os
 from pathlib import Path
-import re
-import tempfile
 import pytest
 
 ROOT=Path(__file__).resolve().parents[1]
-for variable,folder in (('RECOMPYLER_CACHE','rc'),('NUMBA_CACHE_DIR','numba')):
-    os.environ.setdefault(variable,str(ROOT/'.cache'/folder))
-    Path(os.environ[variable]).mkdir(parents=True,exist_ok=True)
-local_temp=ROOT/'.cache'/'tmp';local_temp.mkdir(parents=True,exist_ok=True)
-for variable in ('TEMP','TMP','TMPDIR'):
-    current=Path(os.environ.get(variable,str(local_temp))).resolve()
-    if not current.is_relative_to(ROOT):os.environ[variable]=str(local_temp)
-tempfile.tempdir=None
-
-SLOW_NAMES=re.compile(r'ahead_of_time|without_numba|disk_cache|new_process|fresh_process|fresh_child|(^|_)aot($|_)|ten_minute')
-SLOW_FILES={'test_cli.py','test_dev_inspect.py','test_region_reuse.py','test_runner_startup.py','test_aot.py'}
-
-def _name(node):
-    if isinstance(node,ast.Name):return node.id
-    if isinstance(node,ast.Attribute):return _name(node.value)+'.'+node.attr
-    return ''
-
-@lru_cache(maxsize=512)
-def _functions(path,mtime):
-    tree=ast.parse(Path(path).read_text(encoding='utf-8-sig'))
-    calls={}
-    for function in ast.walk(tree):
-        if isinstance(function,(ast.FunctionDef,ast.AsyncFunctionDef)):
-            calls.setdefault(function.name,set()).update(_name(n.func) for n in ast.walk(function) if isinstance(n,ast.Call))
-    return calls
+spec=importlib.util.spec_from_file_location('_test_cycle',ROOT/'tools'/'affected_tests.py')
+cycle=importlib.util.module_from_spec(spec)
+spec.loader.exec_module(cycle)
+for name in ("RECOMPYLER_CACHE","NUMBA_CACHE_DIR"):
+    os.environ.setdefault(name,cycle.cache_environment(ROOT)[name])
 
 
-def is_slow_test(path,name,fixtures=()):
+def is_slow_test(path,name):
     path=Path(path)
-    if path.name in SLOW_FILES or SLOW_NAMES.search(name):return True
-    functions=_functions(str(path),path.stat().st_mtime_ns)
-    pending=[name,*fixtures];seen=set()
-    while pending:
-        function=pending.pop()
-        if function in seen:continue
-        seen.add(function)
-        for call in functions.get(function,()):
-            if call.startswith('subprocess.') or call in ('os.system','os.popen'):
-                return True
-            if call.startswith(('compiler.','cc.')) and call.endswith(('.compile','.link_shared_object')):
-                return True
-            helper=call.rsplit('.',1)[-1]
-            if helper in functions:pending.append(helper)
-    return False
+    return (path.stem in {'test_aot','test_cli','test_pycc_platform','test_region_reuse'}
+            or bool(cycle.SLOW_NAME.search(name))
+            or name in cycle.slow_test_names(path.read_text(encoding='utf-8-sig')))
 
 
 def pytest_collection_modifyitems(items):
+    classified={}
     for item in items:
-        name=getattr(item,'originalname',None) or item.name.split('[',1)[0]
-        if is_slow_test(item.path,name,getattr(item,'fixturenames',())):
+        path=Path(str(item.path))
+        if path not in classified:
+            classified[path]=cycle.slow_test_names(path.read_text(encoding='utf-8-sig'))
+        name=getattr(item,'originalname',None) or item.name.split('[')[0]
+        if path.stem in {'test_aot','test_cli','test_pycc_platform','test_region_reuse'} or name in classified[path]:
             item.add_marker(pytest.mark.slow)

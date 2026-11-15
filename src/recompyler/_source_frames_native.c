@@ -14,6 +14,8 @@
 #include "internal/pycore_opcode_utils.h"
 #include "internal/pycore_cell.h"
 #include "internal/pycore_function.h"
+#include "internal/pycore_list.h"
+#include "internal/pycore_instruments.h"
 #include "opcode_ids.h"
 
 #define MAX_NATIVE_DEPTH 1024
@@ -436,6 +438,42 @@ static PyObject *resume_python(_PyInterpreterFrame *frame) {
     return _PyEval_EvalFrameDefault(thread,frame,0);
 }
 static vectorcallfunc standard_function_vectorcall=NULL;
+/* FOR_ITER must report a StopIteration raised after tracing is enabled
+   inside tp_iternext. PyIter_NextItem clears it before that observation. */
+static int iter_next(_PyInterpreterFrame *frame, PyObject *iterator,
+        PyObject **output, Py_ssize_t pc) {
+    PyThreadState *thread=PyThreadState_Get();
+    iternextfunc next=Py_TYPE(iterator)->tp_iternext;
+    *output=NULL;
+    if (next==NULL) {
+        PyErr_Format(PyExc_TypeError,"'%.100s' object is not an iterator",Py_TYPE(iterator)->tp_name);
+        return -1;
+    }
+    *output=next(iterator);
+    if (*output!=NULL)return 1;
+    if (PyErr_Occurred()) {
+        if (!PyErr_ExceptionMatches(PyExc_StopIteration))return -1;
+        _PyEval_MonitorRaise(thread,frame,_PyFrame_GetBytecode(frame)+pc/2);
+        PyErr_Clear();
+    }
+    return 0;
+}
+static int list_append_take_ref(PyObject *list, PyObject *value) {
+    return _PyList_AppendTakeRef((PyListObject *)list,value);
+}
+static int list_extend(PyObject *list, PyObject *iterable) {
+    PyObject *result=_PyList_Extend((PyListObject *)list,iterable);
+    if (result==NULL) {
+        if (PyErr_ExceptionMatches(PyExc_TypeError) &&
+                Py_TYPE(iterable)->tp_iter==NULL && !PySequence_Check(iterable)) {
+            PyErr_Clear();
+            PyErr_Format(PyExc_TypeError,"Value after * must be an iterable, not %.200s",Py_TYPE(iterable)->tp_name);
+        }
+        return -1;
+    }
+    assert(result==Py_None);
+    return 0;
+}
 static uintptr_t common_constant(Py_ssize_t index) {
     return PyStackRef_FromPyObjectNew(PyThreadState_Get()->interp->common_consts[index]).bits;
 }
@@ -534,6 +572,21 @@ static PyObject *layout(PyObject *self, PyObject *unused) {
         "object_refcount_size",(Py_ssize_t)sizeof(((PyObject *)0)->ob_refcnt),
         "frame_globals_offset",(Py_ssize_t)offsetof(_PyInterpreterFrame,f_globals));
 }
+/* Re-enter Tier 1 at the NEXT original opcode when a completed operation
+ * enabled observers. The caller owns the real frame and publishes its stack. */
+static int observers_active(_PyInterpreterFrame *frame) {
+    PyThreadState *thread=PyThreadState_Get();
+    if(thread->c_tracefunc || thread->c_profilefunc)return 1;
+    _PyFrameEvalFunction eval=thread->interp->eval_frame;
+    if(eval && eval!=_PyEval_EvalFrameDefault)return 1;
+    for(int i=0;i<_PY_MONITORING_UNGROUPED_EVENTS;i++)
+        if(thread->interp->monitors.tools[i])return 1;
+    PyCodeObject *code=_PyFrame_GetCode(frame);
+    if(code->_co_monitoring)for(int i=0;i<_PY_MONITORING_LOCAL_EVENTS;i++)
+        if(code->_co_monitoring->local_monitors.tools[i])return 1;
+    return 0;
+}
+
 static PyObject *addresses(PyObject *self, PyObject *unused) {
     PyObject *result=PyDict_New();
     if (!result)return NULL;
@@ -600,6 +653,15 @@ static PyObject *addresses(PyObject *self, PyObject *unused) {
     {PyObject *address=PyLong_FromVoidPtr((void *)(uintptr_t)resume_python);
      if (!address || PyDict_SetItemString(result,"resume_python",address)<0) {Py_XDECREF(address);Py_DECREF(result);return NULL;}
      Py_DECREF(address);}
+    {PyObject *address=PyLong_FromVoidPtr((void *)(uintptr_t)iter_next);
+     if (!address || PyDict_SetItemString(result,"iter_next",address)<0) {Py_XDECREF(address);Py_DECREF(result);return NULL;}
+     Py_DECREF(address);}
+    {PyObject *address=PyLong_FromVoidPtr((void *)(uintptr_t)list_append_take_ref);
+     if (!address || PyDict_SetItemString(result,"list_append_take_ref",address)<0) {Py_XDECREF(address);Py_DECREF(result);return NULL;}
+     Py_DECREF(address);}
+    {PyObject *address=PyLong_FromVoidPtr((void *)(uintptr_t)list_extend);
+     if (!address || PyDict_SetItemString(result,"list_extend",address)<0) {Py_XDECREF(address);Py_DECREF(result);return NULL;}
+     Py_DECREF(address);}
     {PyObject *address=PyLong_FromVoidPtr((void *)(uintptr_t)common_constant);
      if (!address || PyDict_SetItemString(result,"common_constant",address)<0) {Py_XDECREF(address);Py_DECREF(result);return NULL;}
      Py_DECREF(address);}
@@ -623,6 +685,9 @@ static PyObject *addresses(PyObject *self, PyObject *unused) {
      Py_DECREF(address);}
     {PyObject *address=PyLong_FromVoidPtr((void *)(uintptr_t)function_attribute);
      if (!address || PyDict_SetItemString(result,"function_attribute",address)<0) {Py_XDECREF(address);Py_DECREF(result);return NULL;}
+     Py_DECREF(address);}
+    {PyObject *address=PyLong_FromVoidPtr((void *)(uintptr_t)observers_active);
+     if (!address || PyDict_SetItemString(result,"observers_active",address)<0) {Py_XDECREF(address);Py_DECREF(result);return NULL;}
      Py_DECREF(address);}
     return result;
 }

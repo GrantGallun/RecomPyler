@@ -252,7 +252,7 @@ construction keeps the original code and closure cells and never creates or
 starts a generator. Native producer/resume lowering remains explicitly declined.
 
 The common emitter handles ordinary `GET_ITER`, `FOR_ITER` and `POP_ITER`
-through `PyObject_GetIter` and `PyIter_NextItem`. These consume the original
+through `PyObject_GetIter` and the pinned interpreter FOR_ITER path. These consume the original
 CPython iterator or generator object, preserve the exhausted edge and original
 stack/PC, and retain canonical backedge pending checks. Fused local store/load
 captures the loaded reference before releasing the overwritten local, as CPython
@@ -312,3 +312,21 @@ assembly uses `_PyUnicode_JoinArray` with original reverse input retirement.
 The shared emitter preserves exact string result identity and subtype, callback
 source PC/live locals, and failure cleanup. This generic slice does not claim
 native generator producer support or an independently measured installation.
+
+
+List append steals through a thin export of CPython's own inline helper; list
+expansion retains the interpreter's non-iterable TypeError formatting. Set add
+and update use the consuming `_PySet_AddTakeRef` and `_PySet_Update` APIs. Attribute
+and subscript deletion preserve original callback/error and input retirement.
+The shared post-callback observer check covers these operations, fused local
+stores, unpacking, super/formatting and iterator entry/advance/retirement. The
+exhausted iterator edge publishes no next value and resumes its actual successor.
+FOR_ITER observes a raised StopIteration before clearing it, including tracing
+enabled inside __next__. The diagnostic frame fixture hands observed returns to
+Tier 1, matching the actual executor's ownership of original RETURN_VALUE.
+Native producers and unsupported comprehension local scopes remain declined.
+
+The direct `EvalFrameDefault` diagnostic restart has a narrower observer scope:
+its previous and next PCs collapse at the first new line. Deletion transitions
+are validated on genuine original-function executors instead (two counted native
+entries and exact trace events), rather than synthesizing events in the fixture.
