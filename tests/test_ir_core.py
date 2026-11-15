@@ -162,13 +162,13 @@ def test_builds_actual_compiler_helpers_without_invoking_them():
         assert len(graph.blocks)>1
 
 
-def test_suspended_function_declines_before_any_body_effect():
+def test_generator_graph_does_not_execute_any_body_effect():
     effects=[]
     def suspended():
         effects.append(1)
         yield 1
-    with pytest.raises(UnsupportedBytecode,match='suspended'):
-        build(suspended)
+    graph=build(suspended)
+    assert any(op.name=='yield' for block in graph.blocks.values() for op in block.operations)
     assert effects==[]
 
 

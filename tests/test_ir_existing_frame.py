@@ -35,7 +35,7 @@ def frame_entry(function,*,compile_as=None,entry_offset=None,graph=None,structur
     claimed=call('existing_test_claim_call_args',i,[frame,actual,args,count])
     b.store(claimed,number(ctypes.addressof(status)).inttoptr(i.as_pointer()))
     localbase=b.bitcast(b.gep(frame,[number(layout['locals_offset'])]),n.as_pointer())
-    base=b.gep(localbase,[number(function.__code__.co_nlocals)])
+    base=b.gep(localbase,[number(frames.localsplus_count(function.__code__))])
     sp=b.bitcast(b.gep(frame,[number(layout['stackpointer_offset'])]),n.as_pointer().as_pointer())
     ip=b.bitcast(b.gep(frame,[number(layout['instrptr_offset'])]),p.as_pointer())
     thread=call('PyThreadState_Get',p,[])

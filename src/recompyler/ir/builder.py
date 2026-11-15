@@ -19,6 +19,7 @@ def _layout(code):
                     for e in dis.Bytecode(code).exception_entries)
     leaders = {instructions[0].offset}
     for i in instructions:
+        if i.opname=='RESUME':leaders.add(i.offset)
         if i.opname in UNCONDITIONAL | CONDITIONAL | {'FOR_ITER'}:
             target = i.jump_target
             if target not in by_offset:
@@ -28,7 +29,7 @@ def _layout(code):
                     raise UnsupportedBytecode('FOR_ITER target must be END_FOR')
                 target = following[target]
             leaders.add(target)
-        if i.opname in UNCONDITIONAL | CONDITIONAL | TERMINAL | {'FOR_ITER'}:
+        if i.opname in UNCONDITIONAL | CONDITIONAL | TERMINAL | {'FOR_ITER','RETURN_GENERATOR','YIELD_VALUE'}:
             if following[i.offset] is not None: leaders.add(following[i.offset])
         if any(e.start <= i.offset < e.end for e in regions):
             leaders.add(i.offset)
@@ -110,6 +111,10 @@ class _Interpreter:
                 edges.append(Edge(instruction.jump_target,tuple(stack),'taken',instruction.offset))
                 edges.append(Edge(self.following[instruction.offset],tuple(stack),'fallthrough',instruction.offset))
                 return operations, edges
+            if name in ('generator.start','yield'):
+                # The next frame invocation supplies the result on this edge.
+                edges.append(Edge(self.following[instruction.offset],tuple(stack),'resume',instruction.offset))
+                return operations, edges
             if name == 'for_iter':
                 target = self.following[instruction.jump_target]
                 edges.append(Edge(target,before,'exhausted',instruction.offset))
@@ -132,7 +137,7 @@ def build(function):
     if not inspect.isfunction(function):
         raise TypeError('IR builder requires a Python function')
     code = function.__code__
-    if code.co_flags & (inspect.CO_GENERATOR | inspect.CO_COROUTINE | inspect.CO_ASYNC_GENERATOR):
+    if code.co_flags & (inspect.CO_COROUTINE | inspect.CO_ASYNC_GENERATOR):
         raise UnsupportedBytecode('suspended bytecode requires M5 resume lowering')
     entry, raw, following, regions = _layout(code)
     interpreter = _Interpreter(raw,following,regions)

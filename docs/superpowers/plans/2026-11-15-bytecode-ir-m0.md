@@ -64,3 +64,13 @@ cold CFG: callback-free attribute traversal requires a stable external anchor;
 mapping traversal can use the unchanged owner/dictionary graph. Before any
 callback/pending-work/cold transition publish the current original local.
 No second binder, frontend or original-function replay; public IR stays0.
+
+S77 continuation: M0 accepted by the user; no further M0 gate. Original-frame
+entry711c7d72 consumed by git. M1 real cells and tuple/original-code function
+creation13fail-first checks/104affected pass; actual header localsplus and
+firstRESUME entry preserve CPython prelude ownership. Warm fast3570PASS,
+129subtests/5xfail/194slow deselected,440.894s3workers; sole review0concrete;
+60s56,950,039native entries/179,371lifetime/44,843empty errors,0wrong.
+Next consume7996f2f1 containers for keyword-only defaults, then generic globals
+and closure/local calls with canonical CPython argument transfer. Shared census
+82/1827 real IR bodies (0installed); new M1 whole-entry speed unmeasured.

@@ -6,6 +6,7 @@ pass before a public compile_function may expose a body for general use.
 """
 import dis
 import inspect
+import types
 from llvmlite import ir,binding
 from .builder import UnsupportedBytecode
 from .verifier import verify
@@ -15,8 +16,10 @@ from .symbols import CPythonSymbols
 from .. import _source_frames_native as provider
 
 SUPPORTED={'resume','nop','frame.borrow','frame.load','frame.load_check','frame.borrow_borrow',
-           'frame.load_load','frame.store','load_attr','store_attr','store_subscr','contains','binary','branch','jump','return',
-           'constant','small_int','null','is','pop','build_map','build_set','build_list'}
+           'frame.load_load','frame.store','frame.store_load','load_attr','store_attr','store_subscr','contains','binary','branch','jump','return',
+           'constant','small_int','null','is','pop','pop_iter','get_iter','for_iter','build_map','build_set','build_list',
+           'cell.new','cell.copy_free','cell.get','cell.set','cell.delete',
+           'build_tuple','make_function','set_function_attribute'}
 BINARY={0:'PyNumber_Add',1:'PyNumber_And',2:'PyNumber_FloorDivide',3:'PyNumber_Lshift',
         4:'PyNumber_MatrixMultiply',5:'PyNumber_Multiply',6:'PyNumber_Remainder',7:'PyNumber_Or',
         9:'PyNumber_Rshift',10:'PyNumber_Subtract',11:'PyNumber_TrueDivide',12:'PyNumber_Xor',
@@ -25,6 +28,22 @@ BINARY={0:'PyNumber_Add',1:'PyNumber_And',2:'PyNumber_FloorDivide',3:'PyNumber_L
         19:'PyNumber_InPlaceRemainder',20:'PyNumber_InPlaceOr',22:'PyNumber_InPlaceRshift',
         23:'PyNumber_InPlaceSubtract',24:'PyNumber_InPlaceTrueDivide',25:'PyNumber_InPlaceXor',
         26:'PyObject_GetItem'}
+
+
+@dataclass(frozen=True)
+class ExecutionOwner:
+    """Executable resources only; installed original functions own source life."""
+    module: object
+    native_module: object
+    engine: object
+    body_address: int
+    providers: tuple
+    abi: str
+    entry_offset: int
+
+    @property
+    def keepalive(self):
+        return (self,)
 
 
 @dataclass
@@ -37,16 +56,27 @@ class LoweredFunction:
     providers: tuple
     abi: str = "vectorcall"
     entry_offset: int = 0
+    execution_providers: tuple = ()
 
     @property
     def keepalive(self):
         return (self,)
 
+    @property
+    def execution_owner(self):
+        return ExecutionOwner(self.module,self.native_module,self.engine,
+                              self.body_address,self.execution_providers,
+                              self.abi,self.entry_offset)
+
 
 def lower(graph,*,structure_calls=None,readonly_loops=False,frame_entry=False,entry_offset=None,owned_readonly_loops=False):
     """Generate code; callers separately establish semantic entry admission."""
     verify(graph)
-    start=graph.entry if entry_offset is None else entry_offset
+    code=graph.code
+    if code.co_flags & (inspect.CO_GENERATOR|inspect.CO_COROUTINE|inspect.CO_ASYNC_GENERATOR):
+        raise UnsupportedBytecode('suspended generator producer requires native resume lowering')
+    resume=next(i.offset for i in dis.get_instructions(code) if i.opname=='RESUME')
+    start=resume if entry_offset is None else entry_offset
     if entry_offset is not None and not frame_entry:
         raise UnsupportedBytecode('explicit block entry requires the existing-frame ABI')
     if type(start) is not int or start not in graph.blocks:
@@ -57,11 +87,23 @@ def lower(graph,*,structure_calls=None,readonly_loops=False,frame_entry=False,en
         raise UnsupportedBytecode('borrowed readonly traversal needs an independent owned-frame lifetime proof')
     if owned_readonly_loops and not frame_entry:
         raise UnsupportedBytecode('owned readonly traversal requires the existing-frame ABI')
-    code=graph.code
-    if graph.exceptions or code.co_cellvars or code.co_freevars or code.co_kwonlyargcount or code.co_flags & (inspect.CO_VARARGS|inspect.CO_VARKEYWORDS):
+    if start<resume:
+        raise UnsupportedBytecode('cell initialization prelude belongs to CPython before native RESUME')
+    if graph.exceptions or (not frame_entry and (code.co_kwonlyargcount or code.co_flags & (inspect.CO_VARARGS|inspect.CO_VARKEYWORDS))):
         raise UnsupportedBytecode('probe requires fixed ordinary unprotected scope')
+    producers={value.id:op for block in graph.blocks.values() for op in block.operations for value in op.results}
     for block in graph.blocks.values():
         for op in block.operations:
+            if op.name in ('cell.new','cell.copy_free') and op.offset>=resume:
+                raise UnsupportedBytecode('cell initialization must precede native RESUME')
+            if op.name=='make_function' and op.arguments[0].type.exact is not types.CodeType:
+                raise UnsupportedBytecode('MAKE_FUNCTION requires a proven original code object')
+            if op.name=='set_function_attribute':
+                flag=op.attributes['oparg'];producer=producers.get(op.arguments[1].id);seen=set()
+                while producer is not None and producer.name=='set_function_attribute':
+                    seen.add(producer.attributes['oparg']);producer=producers.get(producer.arguments[1].id)
+                if flag not in (1,2,4,8,16) or flag in seen or producer is None or producer.name!='make_function':
+                    raise UnsupportedBytecode('function attributes require a fresh original-code function')
             selected=op.attributes.get('lowering')
             expected={'load_attr':'structure.load_attr','store_attr':'structure.store_attr',
                       'store_subscr':'structure.setitem','contains':'structure.contains',
@@ -136,7 +178,7 @@ def lower(graph,*,structure_calls=None,readonly_loops=False,frame_entry=False,en
     if not frame_entry:
         thread=call('PyThreadState_Get',p,[])
     locals_pointer=builder.bitcast(builder.gep(frame,[integer(layout['locals_offset'])]),word.as_pointer())
-    stack_base=builder.gep(locals_pointer,[integer(code.co_nlocals)])
+    stack_base=builder.gep(locals_pointer,[integer(provider.localsplus_count(code))])
     stack_pointer=builder.bitcast(builder.gep(frame,[integer(layout['stackpointer_offset'])]),word.as_pointer().as_pointer())
     instruction_pointer=builder.bitcast(builder.gep(frame,[integer(layout['instrptr_offset'])]),p.as_pointer())
     def clear_executor():
@@ -241,10 +283,11 @@ def lower(graph,*,structure_calls=None,readonly_loops=False,frame_entry=False,en
             operands=[values[v.id] for v in op.arguments]
             results=[]
             name=op.name;arg=op.attributes['oparg'] or 0
-            if name in ('resume','nop','jump'):
+            if name in ('cell.new','cell.copy_free'):pass  # Original CPython-owned pre-RESUME initialization.
+            elif name in ('resume','nop','jump'):
                 if name=='resume' or op.instruction.opname=='JUMP_BACKWARD':
                     periodic(before,pc)
-            elif name.startswith('frame.') and name!='frame.store':
+            elif name in ('frame.borrow','frame.load','frame.load_check','frame.borrow_borrow','frame.load_load'):
                 slots=op.attributes.get('slots',(arg,))
                 for index in slots:
                     value=builder.load(builder.gep(locals_pointer,[integer(index)]))
@@ -255,10 +298,56 @@ def lower(graph,*,structure_calls=None,readonly_loops=False,frame_entry=False,en
                         builder.ret(null_pointer)
                     value=builder.or_(value,tag) if name in ('frame.borrow','frame.borrow_borrow') else helper('word_dup',word,[value])
                     results.append(value)
+            elif name=='frame.store_load':
+                stored,loaded=op.attributes['slots']
+                slot=builder.gep(locals_pointer,[integer(stored)])
+                prior=builder.load(slot);builder.store(operands[0],slot)
+                # The fused CPython opcode captures the loaded reference BEFORE
+                # releasing the old slot, whose finalizer may mutate locals.
+                value=builder.load(builder.gep(locals_pointer,[integer(loaded)]))
+                value=helper('word_dup',word,[value])
+                sync(prefix+[value]);close(prior);results=[value]
             elif name=='frame.store':
                 slot=builder.gep(locals_pointer,[integer(arg)])
                 prior=builder.load(slot);builder.store(operands[0],slot)
                 sync(prefix);close(prior)
+            elif name=='cell.get':
+                value=helper('cell_load',word,[frame,integer(arg)])
+                fail_if(builder.icmp_unsigned('==',value,null_word),before,pc)
+                results=[value]
+            elif name=='cell.set':
+                sync(prefix)
+                helper('cell_store',void,[frame,integer(arg),operands[0]])
+            elif name=='cell.delete':
+                status=helper('cell_delete',i32,[frame,integer(arg)])
+                fail_if(builder.icmp_signed('<',status,ir.Constant(i32,0)),before,pc)
+            elif name=='build_tuple':
+                result=call('_PyTuple_FromStackRefStealOnSuccess',p,[builder.gep(stack_base,[integer(len(prefix))]),integer(arg)])
+                fail_if(builder.icmp_unsigned('==',result,null_pointer),before,pc)
+                results=[helper('word_from_owned',word,[result])]
+            elif name=='make_function':
+                value=helper('function_new',word,[frame,operands[0]])
+                sync(prefix)
+                fail_if(builder.icmp_unsigned('==',value,null_word),prefix,pc)
+                results=[value]
+            elif name=='set_function_attribute':
+                helper('function_attribute',void,[operands[1],operands[0],ir.Constant(i32,arg)])
+                results=[operands[1]]
+            elif name=='get_iter':
+                result=call('PyObject_GetIter',p,[raw(operands[0])])
+                sync(prefix);close(operands[0])
+                fail_if(builder.icmp_unsigned('==',result,null_pointer),prefix,pc)
+                results=[helper('word_from_owned',word,[result])]
+            elif name=='for_iter':
+                # GET_ITER established the real iterator; the C API invokes its
+                # exact tp_iternext and clears only StopIteration on exhaustion.
+                with builder.goto_entry_block():
+                    next_slot=builder.alloca(p,name='iterator_result')
+                status=call('PyIter_NextItem',i32,[raw(operands[0]),next_slot])
+                fail_if(builder.icmp_signed('<',status,ir.Constant(i32,0)),before,pc)
+                condition=builder.icmp_signed('==',status,ir.Constant(i32,0))
+                result=builder.load(next_slot)
+                results=[helper('word_from_owned',word,[result])]
             elif name=='load_attr':
                 if op.attributes.get('lowering')=='structure.load_attr':
                     plan=op.attributes.get('attribute_plan')
@@ -366,7 +455,7 @@ def lower(graph,*,structure_calls=None,readonly_loops=False,frame_entry=False,en
             elif name=='constant':results=[helper('word_newref',word,[pointer(code.co_consts[arg])])]
             elif name=='small_int':results=[integer(id(arg)|layout['tag_refcnt'])]
             elif name=='null':results=[null_word]
-            elif name=='pop':sync(prefix);close(operands[0])
+            elif name in ('pop','pop_iter'):sync(prefix);close(operands[0])
             elif name=='branch':
                 spelling=op.instruction.opname
                 target_object=None if spelling.endswith(('IF_NONE','IF_NOT_NONE')) else True
@@ -388,8 +477,9 @@ def lower(graph,*,structure_calls=None,readonly_loops=False,frame_entry=False,en
         if builder.block.is_terminated:continue
         normal=[e for e in block.edges if e.kind!='exception']
         if len(normal)==2:
-            taken=next(e for e in normal if e.kind=='taken')
-            fall=next(e for e in normal if e.kind=='fallthrough')
+            iterating=block.operations[-1].name=='for_iter'
+            taken=next(e for e in normal if e.kind==('exhausted' if iterating else 'taken'))
+            fall=next(e for e in normal if e.kind==('next' if iterating else 'fallthrough'))
             source=builder.block
             builder.cbranch(condition,llvm_blocks[taken.target],llvm_blocks[fall.target])
             incoming.extend((e,source) for e in normal)
@@ -409,9 +499,11 @@ def _finish(graph,module,structure_calls,symbols,*,frame_entry=False,entry_offse
     engine=binding.create_mcjit_compiler(binding.parse_assembly(''),target)
     engine.add_module(parsed);engine.finalize_object()
     providers=(provider,symbols)
+    execution_providers=(provider,symbols.library)
     if structure_calls is not None:
         providers+=(structure_calls,structure_calls.keepalive)
-    return LoweredFunction(graph,module,parsed,engine,engine.get_function_address('body'),providers,'frame' if frame_entry else 'vectorcall',graph.entry if entry_offset is None else entry_offset)
+        execution_providers+=structure_calls.keepalive
+    return LoweredFunction(graph,module,parsed,engine,engine.get_function_address('body'),providers,'frame' if frame_entry else 'vectorcall',graph.entry if entry_offset is None else entry_offset,execution_providers)
 
 
 def _emit_readonly(builder,original,args,code,plan,calls,symbols,attribute_feedback=None):

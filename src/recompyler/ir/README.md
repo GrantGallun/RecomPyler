@@ -182,6 +182,7 @@ borrowed assumptions. The flag is disabled by default. Entry observation guards,
 executor installation/invalidation and whole-family speed/admission remain open.
 
 
+
 ## Attribute and subscript stores
 
 The common emitter lowers `store_attr` and `store_subscr` through
@@ -209,3 +210,50 @@ this preserves finalizers that affect later hashes. List construction steals
 stack references only on success. Original source PC, stack publication and
 error cleanup stay with the shared frame machinery. No Numba/NRT owner or
 separate container representation is introduced.
+
+`LoweredFunction.execution_owner` returns a frozen executable-only owner for
+function-watch lifetime management: LLVM module/engine, native provider/library
+handles, primitive cache capsules and immutable attribute plans. It retains no
+IR graph, original function/code, or mutable adapter/profile object. Its body
+pointers borrow original source objects; installed-function watchers must retire
+or restore entry before source destruction/code replacement, and active dispatch
+must pin the owner while the original frame owns its code. The diagnostic
+`LoweredFunction.keepalive` still retains the full graph and is not suitable for
+an automatic function-watcher registry.
+
+
+## Real cells and original-code functions
+
+The bytecode graph splits the original prelude from its first `RESUME`. Ordinary
+function entry leaves `MAKE_CELL`/`COPY_FREE_VARS` to CPython; the canonical test
+provider already performs that same real-cell initialization. Compiled bodies
+start at `RESUME` and reject prelude re-entry or cell initialization later in the
+body. The stack base uses the actual code object's `co_nlocalsplus`, including
+non-argument cells and free variables, rather than only ordinary locals.
+
+`cell.get/set/delete` operate on the existing `PyCellObject`. Stores consume the
+actual operand stackref before replacing the cell value and running old-value
+finalizers. Tuple building uses CPython's stackref-stealing constructor.
+`MAKE_FUNCTION` calls `PyFunction_New` with the original code and actual frame
+globals and sets CPython's function version. Fresh function attributes transfer
+defaults/closure ownership directly into their original CPython fields. Returned
+functions retain their exact code, globals, names and real shared cells; their
+ordinary Python call path supplies argument/default/keyword binding. No code or
+cell is cloned, and there is no second binder. Native CALL lowering is a following
+slice; this capability compiles the factories and cell operations themselves.
+
+
+## Generator graphs and ordinary iterator consumption
+
+The shared graph models `RETURN_GENERATOR` and `YIELD_VALUE` as suspension
+barriers with explicit resume edges. Their SSA results arrive on resumption;
+the verifier rejects using them as ordinary pre-suspension values. Graph
+construction keeps the original code and closure cells and never creates or
+starts a generator. Native producer/resume lowering remains explicitly declined.
+
+The common emitter handles ordinary `GET_ITER`, `FOR_ITER` and `POP_ITER`
+through `PyObject_GetIter` and `PyIter_NextItem`. These consume the original
+CPython iterator or generator object, preserve the exhausted edge and original
+stack/PC, and retain canonical backedge pending checks. Fused local store/load
+captures the loaded reference before releasing the overwritten local, as CPython
+does; a finalizer can change that local after the captured value is already safe.

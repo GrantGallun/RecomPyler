@@ -64,6 +64,14 @@ def contract(instruction):
     """Return consumed count, result types and semantic name for one opcode."""
     name, arg = instruction.opname, instruction.arg or 0
     attrs = {'oparg': instruction.arg, 'argval': instruction.argval}
+    # These results arrive from CPython when this generator frame resumes;
+    # they are not values produced during the preceding body invocation.
+    if name == 'RETURN_GENERATOR':
+        return 0, (exact_type(type(None)),), 'generator.start', {**attrs,'resume_only':True}
+    if name == 'YIELD_VALUE':
+        return 1, (PYOBJECT,), 'yield', {**attrs,'resume_only':True}
+    if name == 'CALL_INTRINSIC_1' and arg == 3:
+        return 1, (PYOBJECT,), 'generator.stop_error', attrs
     if name == 'PUSH_NULL': return 0, (NULL,), 'null', attrs
     if name == 'LOAD_CONST': return 0, (exact_type(type(instruction.argval)),), 'constant', attrs
     if name == 'LOAD_SMALL_INT': return 0, (exact_type(int),), 'small_int', attrs
