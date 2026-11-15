@@ -53,12 +53,12 @@ def _store_name(frame, name, value):
     frame[name] = value
 
 
-def _import_name(namespace, builtins, name):
+def _import_name(namespace, builtins, name, fromlist=None, level=0):
     if '__import__' not in builtins:
         raise ImportError('__import__ not found')
     importer = builtins['__import__']
     # Optimized ordinary CPython function frames pass None as import locals.
-    return importer(name, namespace, None, None, 0)
+    return importer(name, namespace, None, fromlist, level)
 
 
 def _context_functions():
@@ -270,6 +270,22 @@ class _Compiler:
             if isinstance(statement, ast.Return):
                 value = self.expression(statement.value) if statement.value is not None else self.pooled(None)
                 self.line(f'return {value}, True')
+            elif isinstance(statement, ast.ImportFrom):
+                # This private interpreter ABI is versioned and checked before
+                # execution; other runtimes decline the whole entry safely.
+                import ctypes
+                if (sys.implementation.name != 'cpython' or sys.version_info[:2] != (3, 14)
+                        or not hasattr(ctypes.pythonapi, '_PyEval_ImportFrom')):
+                    raise UnsupportedCall('import-from requires the CPython 3.14 runtime operation')
+                if any(alias.name == '*' for alias in statement.names):
+                    raise UnsupportedCall('star import is unsupported')
+                names = self.constant(tuple(alias.name for alias in statement.names))
+                module = self.runtime_call(self.pooled(_import_name),
+                    ['_namespace', '_builtins', self.constant(statement.module or ''), names,
+                     self.pooled(statement.level)], counted=True)
+                for alias in statement.names:
+                    value = self.operation('_import_from_object', module, self.constant(alias.name))
+                    self.assign(ast.Name(id=alias.asname or alias.name, ctx=ast.Store()), value)
             elif isinstance(statement, ast.Import):
                 for alias in statement.names:
                     if alias.asname is not None and '.' in alias.name:
@@ -314,7 +330,7 @@ class _Compiler:
         from . import _managed_calls as calls
         namespace = {'_capture_error': calls.capture_error, '_call_object': calls.call_object,
                      '_dict_object': calls.dict_object, '_call_in_frame': calls.call_in_frame,
-                     '_slice_object': calls.slice_object}
+                     '_slice_object': calls.slice_object, '_import_from_object': calls.import_from_object}
         for name in ('pool_item', 'tuple_object', 'list_object', 'getattr_object', 'getitem_object',
                      'getiter_object', 'next_object', 'truth_object'):
             namespace['_' + name] = getattr(refs, name)
