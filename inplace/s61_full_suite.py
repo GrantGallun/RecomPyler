@@ -8,8 +8,10 @@ import sys
 root = Path(__file__).resolve().parents[1]
 label = sys.argv[1]
 files = sorted((root / 'tests').glob('test_*.py'))
-shards = [[] for _ in range(4)]
-loads = [0] * 4
+workers = int(os.environ.get('WAVE16_CORRECTNESS_WORKERS', '4'))
+assert 1 <= workers <= 4
+shards = [[] for _ in range(workers)]
+loads = [0] * workers
 for path in sorted(files, key=lambda p:p.stat().st_size, reverse=True):
     index = loads.index(min(loads))
     shards[index].append(str(path.relative_to(root)))
@@ -27,6 +29,6 @@ def run(pair):
     print('shard', index, 'exit', result.returncode, 'files', len(paths), 'log', log.name, flush=True)
     return result.returncode
 
-with ThreadPoolExecutor(max_workers=4) as pool:
+with ThreadPoolExecutor(max_workers=workers) as pool:
     codes = list(pool.map(run, enumerate(shards)))
 sys.exit(max(codes))
