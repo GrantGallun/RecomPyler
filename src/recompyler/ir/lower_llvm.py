@@ -15,11 +15,12 @@ from .semantics import contract
 from .symbols import CPythonSymbols
 from .. import _source_frames_native as provider
 
-SUPPORTED={'resume','nop','frame.borrow','frame.load','frame.load_check','frame.borrow_borrow',
-           'frame.load_load','frame.store','frame.store_load','load_attr','store_attr','store_subscr','contains','binary','branch','jump','return',
-           'constant','small_int','null','is','pop','pop_iter','get_iter','for_iter','cell.new','cell.copy_free','cell.get','cell.set','cell.delete',
-           'build_tuple','make_function','set_function_attribute','build_map','build_set','build_list',
-           'global.load','call','call_kw','common_constant','copy','swap','to_bool','compare'}
+SUPPORTED={'load_build_class','frame.take','frame.delete','raise','reraise','unary','intrinsic_unary','intrinsic_binary','load_special','resume','nop','frame.borrow','frame.load','frame.load_check','frame.borrow_borrow',
+           'frame.load_load','frame.store','frame.store_load','frame.store_store','load_attr','store_attr','store_subscr','contains','binary','branch','jump','return',
+           'constant','small_int','null','is','pop','pop_iter','get_iter','for_iter','build_map','build_set','build_list',
+           'cell.new','cell.copy_free','cell.get','cell.set','cell.delete',
+           'build_tuple','make_function','set_function_attribute',
+           'global.load','call','call_kw','unpack','unpack_ex','load_super_attr','format_simple','format_spec','convert','build_string','common_constant','copy','swap','to_bool','compare'}
 BINARY={0:'PyNumber_Add',1:'PyNumber_And',2:'PyNumber_FloorDivide',3:'PyNumber_Lshift',
         4:'PyNumber_MatrixMultiply',5:'PyNumber_Multiply',6:'PyNumber_Remainder',7:'PyNumber_Or',
         9:'PyNumber_Rshift',10:'PyNumber_Subtract',11:'PyNumber_TrueDivide',12:'PyNumber_Xor',
@@ -124,7 +125,7 @@ def lower(graph,*,structure_calls=None,readonly_loops=False,frame_entry=False,en
                       'binary':'structure.getitem' if op.attributes.get('oparg')==26 else None}.get(op.name)
             if selected is not None and (structure_calls is None or selected!=expected):
                 raise UnsupportedBytecode('selected lowering requires matching primitive provider: '+str(selected))
-            if op.name not in SUPPORTED or op.name=='load_attr' and op.attributes['method']:
+            if op.name not in SUPPORTED:
                 raise UnsupportedBytecode('probe missing generic lowering: '+op.name)
             if op.name=='compare' and not 0 <= op.attributes['oparg']>>5 <= 5:
                 raise UnsupportedBytecode('invalid rich comparison operation')
@@ -316,6 +317,49 @@ def lower(graph,*,structure_calls=None,readonly_loops=False,frame_entry=False,en
                         builder.ret(null_pointer)
                     value=builder.or_(value,tag) if name in ('frame.borrow','frame.borrow_borrow') else helper('word_dup',word,[value])
                     results.append(value)
+            elif name=='frame.take':
+                slot=builder.gep(locals_pointer,[integer(arg)])
+                results=[builder.load(slot)];builder.store(null_word,slot)
+            elif name=='frame.delete':
+                slot=builder.gep(locals_pointer,[integer(arg)]);prior=builder.load(slot)
+                with builder.if_then(builder.icmp_unsigned('==',prior,null_word)):
+                    helper('unbound',void,[frame,integer(arg)])
+                    if frame_entry:clear_executor()
+                    else:helper('leave_raw',i32,[frame,ir.Constant(i32,0),integer(pc)])
+                    builder.ret(null_pointer)
+                builder.store(null_word,slot);sync(before);close(prior)
+            elif name in ('raise','reraise'):
+                # do_raise is interpreter-private. Transfer the unchanged actual
+                # operands/current PC, preserving context, causes and monitoring.
+                if frame_entry:
+                    clear_executor()
+                    builder.ret(builder.gep(pointer(code),[integer(layout['code_data_offset']+pc)]))
+                else:builder.ret(helper('resume_python',p,[frame]))
+            elif name=='load_build_class':
+                result=helper('build_class_load',p,[frame])
+                fail_if(builder.icmp_unsigned('==',result,null_pointer),before,pc)
+                results=[helper('word_from_owned',word,[result])]
+            elif name=='load_special':
+                sync(prefix+[null_word,operands[0]])
+                source=builder.gep(stack_base,[integer(len(prefix))])
+                status=helper('special_load',i32,[source,integer(arg)])
+                results=[builder.load(builder.gep(source,[integer(index)])) for index in (0,1)]
+                fail_if(builder.icmp_signed('<=',status,ir.Constant(i32,0)),prefix+results,pc)
+            elif name in ('unary','intrinsic_unary','intrinsic_binary'):
+                if name=='unary' and op.instruction.opname=='UNARY_NOT':
+                    results=[builder.select(builder.icmp_unsigned('==',raw(operands[0]),pointer(False)),integer(id(True)|layout['tag_refcnt']),integer(id(False)|layout['tag_refcnt']))]
+                else:
+                    if name.startswith('intrinsic_'):
+                        result=helper(name,p,[integer(arg)]+[raw(value) for value in operands])
+                    else:
+                        function='PyNumber_Negative' if op.instruction.opname=='UNARY_NEGATIVE' else 'PyNumber_Invert'
+                        result=call(function,p,[raw(operands[0])])
+                    retiring=list(before)
+                    for index in range(len(operands)-1,-1,-1):
+                        retiring[len(prefix)+index]=null_word;sync(retiring);close(operands[index])
+                    sync(prefix)
+                    fail_if(builder.icmp_unsigned('==',result,null_pointer),prefix,pc)
+                    results=[helper('word_from_owned',word,[result])]
             elif name=='frame.store_load':
                 stored,loaded=op.attributes['slots']
                 slot=builder.gep(locals_pointer,[integer(stored)])
@@ -325,6 +369,15 @@ def lower(graph,*,structure_calls=None,readonly_loops=False,frame_entry=False,en
                 value=builder.load(builder.gep(locals_pointer,[integer(loaded)]))
                 value=helper('word_dup',word,[value])
                 sync(prefix+[value]);close(prior);results=[value]
+            elif name=='frame.store_store':
+                # The first old local may mutate the second local before its
+                # STORE executes. Publish/shrink and retire each individually.
+                first,second=op.attributes['slots']
+                for index,slot_index in enumerate((first,second)):
+                    slot=builder.gep(locals_pointer,[integer(slot_index)])
+                    prior=builder.load(slot)
+                    builder.store(operands[1-index],slot)
+                    sync(prefix+operands[:1-index]);close(prior)
             elif name=='frame.store':
                 slot=builder.gep(locals_pointer,[integer(arg)])
                 prior=builder.load(slot);builder.store(operands[0],slot)
@@ -383,6 +436,74 @@ def lower(graph,*,structure_calls=None,readonly_loops=False,frame_entry=False,en
                 condition=builder.icmp_signed('==',status,ir.Constant(i32,0))
                 result=builder.load(next_slot)
                 results=[helper('word_from_owned',word,[result])]
+            elif name in ('unpack','unpack_ex'):
+                count=len(op.results)
+                # AsPyObjectSteal converts borrowed words to a real owner before
+                # callbacks can replace the source local. The helper owns its
+                # partial-result error cleanup; its output runs downwards into
+                # the real original stack beyond the temporarily shrunk SP.
+                seq=raw(operands[0])
+                with builder.if_then(builder.icmp_unsigned('!=',builder.and_(operands[0],tag),zero)):
+                    call('Py_IncRef',void,[seq])
+                sync(prefix)
+                top=builder.gep(stack_base,[integer(len(prefix)+count)])
+                before_count=arg if name=='unpack' else arg&255
+                after_count=-1 if name=='unpack' else arg>>8
+                status=call('_PyEval_UnpackIterableStackRef',i32,
+                            [thread,seq,ir.Constant(i32,before_count),ir.Constant(i32,after_count),top])
+                call('Py_DecRef',void,[seq])
+                fail_if(builder.icmp_signed('==',status,ir.Constant(i32,0)),prefix,pc)
+                results=[builder.load(builder.gep(stack_base,[integer(len(prefix)+i)])) for i in range(count)]
+            elif name=='load_super_attr':
+                with builder.goto_entry_block():
+                    super_args=builder.alloca(p,integer(2),name='super_arguments')
+                for index,value in enumerate(operands[1:]):
+                    builder.store(raw(value),builder.gep(super_args,[integer(index)]))
+                super_object=call('PyObject_Vectorcall',p,
+                                  [raw(operands[0]),super_args,integer(arg&2),null_pointer])
+                retiring=list(before)
+                for index in range(2,-1,-1):
+                    retiring[len(prefix)+index]=null_word
+                    sync(retiring);close(operands[index])
+                sync(prefix)
+                fail_if(builder.icmp_unsigned('==',super_object,null_pointer),prefix,pc)
+                result=call('PyObject_GetAttr',p,[super_object,pointer(code.co_names[arg>>2])])
+                call('Py_DecRef',void,[super_object])
+                fail_if(builder.icmp_unsigned('==',result,null_pointer),prefix,pc)
+                results=[helper('word_from_owned',word,[result])]
+                if op.attributes['method']:results.append(null_word)
+            elif name in ('format_simple','format_spec','convert','build_string'):
+                if name=='format_simple':
+                    result=call('PyObject_Format',p,[raw(operands[0]),null_pointer])
+                elif name=='format_spec':
+                    result=call('PyObject_Format',p,[raw(operands[0]),raw(operands[1])])
+                elif name=='convert':
+                    conversion={1:'PyObject_Str',2:'PyObject_Repr',3:'PyObject_ASCII'}[arg]
+                    result=call(conversion,p,[raw(operands[0])])
+                else:
+                    with builder.goto_entry_block():
+                        pieces=builder.alloca(p,integer(max(1,arg)),name='string_pieces')
+                    for index,value in enumerate(operands):
+                        builder.store(raw(value),builder.gep(pieces,[integer(index)]))
+                    result=call('_PyUnicode_JoinArray',p,[pointer(''),pieces,integer(arg)])
+                if name in ('format_simple','convert'):
+                    sync(prefix);close(operands[0])
+                else:
+                    retiring=list(before)
+                    for index in range(len(operands)-1,-1,-1):
+                        retiring[len(prefix)+index]=null_word
+                        sync(retiring);close(operands[index])
+                    sync(prefix)
+                fail_if(builder.icmp_unsigned('==',result,null_pointer),prefix,pc)
+                results=[helper('word_from_owned',word,[result])]
+            elif name=='load_attr' and op.attributes['method']:
+                # This exact CPython helper steals the owner on both paths and
+                # preserves the method/self-or-NULL protocol without wrapping.
+                self_slot=builder.gep(stack_base,[integer(len(before))])
+                result=call('_Py_LoadAttr_StackRefSteal',word,
+                            [thread,operands[0],pointer(code.co_names[arg>>1]),self_slot])
+                fail_if(builder.icmp_unsigned('==',result,null_word),prefix,pc)
+                results=[result,builder.load(self_slot)]
             elif name=='load_attr':
                 if op.attributes.get('lowering')=='structure.load_attr':
                     plan=op.attributes.get('attribute_plan')

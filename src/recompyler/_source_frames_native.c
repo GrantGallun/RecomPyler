@@ -14,6 +14,8 @@
 #include "internal/pycore_opcode_utils.h"
 #include "internal/pycore_cell.h"
 #include "internal/pycore_function.h"
+#include "internal/pycore_object.h"
+#include "internal/pycore_intrinsics.h"
 #include "opcode_ids.h"
 
 #define MAX_NATIVE_DEPTH 1024
@@ -379,6 +381,30 @@ static PyObject *word_return(_PyInterpreterFrame *frame, uintptr_t value, Py_ssi
     if (leave_raw(frame,1,pc)<0) {Py_DECREF(result);return NULL;}
     return result;
 }
+static PyObject *build_class_load(_PyInterpreterFrame *frame) {
+    PyObject *result=NULL;
+    if (PyMapping_GetOptionalItem(frame->f_builtins,&_Py_ID(__build_class__),&result)<0) return NULL;
+    if (!result) PyErr_SetString(PyExc_NameError,"__build_class__ not found");
+    return result;
+}
+/* Intrinsics and special lookups use the interpreter's own dispatch tables. */
+static PyObject *intrinsic_unary(Py_ssize_t index, PyObject *value) {
+    return _PyIntrinsics_UnaryFunctions[index].func(PyThreadState_Get(),value);
+}
+static PyObject *intrinsic_binary(Py_ssize_t index, PyObject *left, PyObject *right) {
+    return _PyIntrinsics_BinaryFunctions[index].func(PyThreadState_Get(),left,right);
+}
+static int special_load(uintptr_t *words, Py_ssize_t index) {
+    _PyStackRef *pair=(_PyStackRef *)words;
+    int status=_PyObject_LookupSpecialMethod(_Py_SpecialMethods[index].name,pair);
+    if (status==0) {
+        PyObject *owner=PyStackRef_AsPyObjectBorrow(pair[1]);
+        const char *format=_PyEval_SpecialMethodCanSuggest(owner,(int)index)
+            ? _Py_SpecialMethods[index].error_suggestion : _Py_SpecialMethods[index].error;
+        PyErr_Format(PyExc_TypeError,format,owner);
+    }
+    return status;
+}
 /* Closure opcodes use the actual frame's PyCellObject and stackref ownership. */
 static uintptr_t cell_load(_PyInterpreterFrame *frame, Py_ssize_t index) {
     PyCellObject *cell=(PyCellObject *)PyStackRef_AsPyObjectBorrow(frame->localsplus[index]);
@@ -613,6 +639,18 @@ static PyObject *addresses(PyObject *self, PyObject *unused) {
      Py_DECREF(address);}
     {PyObject *address=PyLong_FromVoidPtr((void *)(uintptr_t)cell_store);
      if (!address || PyDict_SetItemString(result,"cell_store",address)<0) {Py_XDECREF(address);Py_DECREF(result);return NULL;}
+     Py_DECREF(address);}
+    {PyObject *address=PyLong_FromVoidPtr((void *)(uintptr_t)build_class_load);
+     if (!address || PyDict_SetItemString(result,"build_class_load",address)<0) {Py_XDECREF(address);Py_DECREF(result);return NULL;}
+     Py_DECREF(address);}
+    {PyObject *address=PyLong_FromVoidPtr((void *)(uintptr_t)intrinsic_unary);
+     if (!address || PyDict_SetItemString(result,"intrinsic_unary",address)<0) {Py_XDECREF(address);Py_DECREF(result);return NULL;}
+     Py_DECREF(address);}
+    {PyObject *address=PyLong_FromVoidPtr((void *)(uintptr_t)intrinsic_binary);
+     if (!address || PyDict_SetItemString(result,"intrinsic_binary",address)<0) {Py_XDECREF(address);Py_DECREF(result);return NULL;}
+     Py_DECREF(address);}
+    {PyObject *address=PyLong_FromVoidPtr((void *)(uintptr_t)special_load);
+     if (!address || PyDict_SetItemString(result,"special_load",address)<0) {Py_XDECREF(address);Py_DECREF(result);return NULL;}
      Py_DECREF(address);}
     {PyObject *address=PyLong_FromVoidPtr((void *)(uintptr_t)cell_delete);
      if (!address || PyDict_SetItemString(result,"cell_delete",address)<0) {Py_XDECREF(address);Py_DECREF(result);return NULL;}

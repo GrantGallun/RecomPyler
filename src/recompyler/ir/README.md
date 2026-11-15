@@ -300,3 +300,59 @@ normal-path preparation with interpreted handler continuations, not a native
 handler or whole-function speed claim. The synthetic vectorcall diagnostic lane
 continues to decline protected scopes. Branch classification ignores exception
 metadata, preserving protected iterator exhaustion and next edges.
+
+
+## Generic method attributes and unpacking
+
+Method-form `LOAD_ATTR` uses CPython `_Py_LoadAttr_StackRefSteal` on the original
+owner word and actual stack slot for self-or-NULL. Ordinary instance, custom
+lookup, descriptor, class/static method and failure paths retain CPython's
+ownership and CALL protocol; no bound-method adapter or binder is introduced.
+`UNPACK_SEQUENCE` and `UNPACK_EX` call `_PyEval_UnpackIterableStackRef` into the
+original frame's stack, preserving its reverse output order, partial-result
+cleanup and temporary source lifetime. Borrowed inputs become owned before
+callbacks can replace a source local. Fused two-local stores publish and retire
+each old local separately, so first-local finalizers can affect the second.
+These generic operations add coverage without a specialization/timing gate;
+installation still follows canonical admission and observation handling.
+
+Generic `common_constant` reads the running interpreter's actual `common_consts`
+table, independently of `dis`'s mutable display list. COPY duplicates the existing
+stack reference and SWAP only permutes live words. TO_BOOL calls `PyObject_IsTrue`
+and retires its operand before propagating an error. Rich comparisons use
+`PyObject_RichCompare(oparg >> 5)`, retire right then left, and honor the boolean
+flag by truth-testing and retiring the result once. Original source stacks and
+error PCs remain with the same shared emitter. S78 generic coverage requires no
+timing gate; preparation is distinct from verified native deployment.
+
+
+Generic `LOAD_SUPER_ATTR` follows the interpreter's vectorcall of the current
+`super` binding with the original zero/two-argument bit, retires self/class/super
+inputs in order, and reads the attribute before retiring the temporary super
+object. Method form retains the original bound attribute plus NULL protocol.
+Formatting and conversion use `PyObject_Format`/`Str`/`Repr`/`ASCII`; string
+assembly uses `_PyUnicode_JoinArray` with original reverse input retirement.
+The shared emitter preserves exact string result identity and subtype, callback
+source PC/live locals, and failure cleanup. This generic slice does not claim
+native generator producer support or an independently measured installation.
+
+
+## Local scopes, intrinsics and canonical raise boundaries
+
+LOAD_FAST_AND_CLEAR transfers its actual stackref, including NULL, out of the
+original local slot. The matching nullable restore assembles to ordinary
+STORE_FAST and uses its existing transfer semantics. DELETE_FAST clears that
+slot before retiring its previous value and preserves checked-unbound errors.
+Unary operations call CPython's numeric protocol. CALL_INTRINSIC_1/2 use its
+exported intrinsic tables; type parameters and lazy aliases remain real runtime
+objects. LOAD_SPECIAL uses its special-method table and lookup routine with the
+original method/self stack pair and missing-protocol diagnostics. LOAD_BUILD_CLASS
+reads the original frame builtins through PyMapping_GetOptionalItem.
+
+RAISE_VARARGS/RERAISE retain their unchanged actual operands and return the
+original current PC to Tier 1. CPython's private do_raise remains responsible for
+normalization, causes, active exceptions, traceback and monitoring. These are
+explicit native-prefix boundaries, not native exception-handler or whole-body
+speed claims. No-active-exception reraise has a counted native-prefix check. Active-exception
+entries are explicitly guarded to Python by the shared entry observer predicate;
+their exact behavior is tested as fallback, without claiming native admission.
