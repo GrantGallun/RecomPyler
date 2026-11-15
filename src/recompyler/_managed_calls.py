@@ -99,6 +99,31 @@ def import_from_object(typing_context, module, name):
 
 
 @intrinsic
+def function_object(typing_context, code, namespace, closure, defaults, keyword_defaults):
+    """Create a real CPython function from original code and owned metadata."""
+    if any(value != managed for value in (code, namespace, closure, defaults, keyword_defaults)):
+        return
+    signature = types.Tuple((managed, types.boolean))(*([managed] * 5))
+    def codegen(context, builder, signature, args):
+        py = context.get_python_api(builder)
+        values = [borrowed_object(context, builder, arg) for arg in args]
+        create = cgutils.get_or_insert_function(builder.module,
+            ir.FunctionType(py.pyobj, [py.pyobj] * 2), 'PyFunction_New')
+        value = builder.call(create, values[:2])
+        slot = cgutils.alloca_once_value(builder, value)
+        for name, metadata in zip(('PyFunction_SetClosure','PyFunction_SetKwDefaults','PyFunction_SetDefaults'),(values[2],values[4],values[3])):
+            with builder.if_then(cgutils.is_not_null(builder, builder.load(slot))):
+                setter = cgutils.get_or_insert_function(builder.module,
+                    ir.FunctionType(ir.IntType(32), [py.pyobj] * 2), name)
+                status = builder.call(setter, [value, metadata])
+                with builder.if_then(builder.icmp_signed('<', status, ir.Constant(status.type, 0))):
+                    py.decref(value)
+                    builder.store(py.get_null_object(), slot)
+        return adopt_owned(context, builder, py, builder.load(slot))
+    return signature, codegen
+
+
+@intrinsic
 def counts_owner(typing_context, counts):
     if counts != types.Array(types.int64, 1, 'C'):
         return

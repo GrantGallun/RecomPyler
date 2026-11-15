@@ -291,7 +291,8 @@ def _admitted_arguments(values, attributes=None, physical_fields=()):
             continue
         if type(cls) is not type:return False
         mro=mros.__get__(cls)
-        if ast.AST not in mro and cls.__module__=='builtins':return False
+        module=cls.__module__
+        if ast.AST not in mro and type(module) is str and module=='builtins':return False
         fields=[];dictionary=None
         for base in mro:
             namespace=dictionaries.__get__(base)
@@ -313,6 +314,7 @@ def _admitted_arguments(values, attributes=None, physical_fields=()):
                 if type(descriptor) is types.MemberDescriptorType:
                     try:fields.append(descriptor.__get__(value,cls))
                     except AttributeError:pass
+                    except TypeError:return False
         if dictionary is not None:
             data=dictionary.__get__(value,cls)
             if type(data) is not dict or any(type(key) is not str for key in data):return False
@@ -389,15 +391,25 @@ class ManagedLifted:
 
 
 def lift_managed(fn):
-    """Compile a supported managed body without executing an application probe."""
+    """Compile managed control flow, using native visitors where proved safe."""
     try:return ManagedLifted(fn)
     except Unsupported as original:
         if type(fn) is not types.FunctionType:raise
         try:binding=provenance.bind_source(fn)
         except (ValueError,OSError,SyntaxError,TypeError):raise original from None
-        if not any(isinstance(part,ast.FunctionDef) and part is not binding.node for part in ast.walk(binding.node)):raise
-        from ._visitors import lift_visitors
-        region=lift_visitors(fn)
+        # An original whole-helper self-call is not a substitute for proving
+        # native recursion. Keep those declined rather than counting replay.
+        for part in ast.walk(binding.node):
+            if isinstance(part,ast.Call) and isinstance(part.func,ast.Name):
+                name=part.func.id
+                namespace=fn.__globals__ if name in fn.__globals__ else fn.__builtins__
+                if namespace.get(name) is fn:raise original from None
+        if any(isinstance(part,ast.FunctionDef) and part is not binding.node for part in ast.walk(binding.node)):
+            from ._visitors import lift_visitors
+            region=lift_visitors(fn)
+            if region.run is not None:return region
+        from ._functions import lift_functions
+        region=lift_functions(fn)
         if region.run is None:raise Unsupported(region.problem) from None
         return region
 

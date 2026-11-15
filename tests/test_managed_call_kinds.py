@@ -68,9 +68,9 @@ def test_native_visitor_child_shares_optional_kind_layout():
     node = ast.Name(id='owned')
     result = region(node)
     assert result[0] is node.id
-    assert region.native_helper_calls == 1 and region.managed_calls == 1
-    assert region.managed_call_counts == {'append': 1}
-    assert region.managed_dispatch_calls >= 1 and region.fallback_calls == 0
+    assert region.native_helper_calls == 1 and region.managed_calls == 0
+    assert region.managed_call_counts == {}
+    assert region.managed_dispatch_calls == 0 and region.fallback_calls == 0
 
 
 def test_default_entry_does_not_collect_kind_counters():

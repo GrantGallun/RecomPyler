@@ -190,6 +190,12 @@ class _StructureCompiler(_Compiler):
             return self.runtime_call(self.pooled(operator.not_), [self.expression(node.operand)])
         return super().expression(node)
 
+    def comprehension_frame(self):
+        return self.runtime_call(self.pooled(dict), ['_frame'])
+
+    def clear_comprehension_name(self,frame,name):
+        self.runtime_call(self.pooled(dict.pop),[frame,self.constant(name),self.pooled(None)])
+
     def set_comprehension(self, node):
         if any(gen.is_async for gen in node.generators):
             raise UnsupportedCall('async set comprehension')
@@ -198,10 +204,10 @@ class _StructureCompiler(_Compiler):
         outer = self.operation('_getiter_object', self.expression(node.generators[0].iter))
         saved = self.fresh()
         self.line(saved + ' = _frame')
-        copied = self.runtime_call(self.pooled(dict), ['_frame'])
+        copied = self.comprehension_frame()
         bound = {name.id for gen in node.generators for name in ast.walk(gen.target) if isinstance(name, ast.Name)}
         for name in sorted(bound):
-            self.runtime_call(self.pooled(dict.pop), [copied, self.constant(name), self.pooled(None)])
+            self.clear_comprehension_name(copied,name)
         self.line('_frame = ' + copied)
         enclosing_locals = self.locals
         self.locals = enclosing_locals | bound
@@ -296,4 +302,9 @@ class StructureRegion(CallRegion):
 
 
 def lift_structures(fn, *, call_kinds=False):
-    return StructureRegion(fn, call_kinds=call_kinds)
+    import types
+    if type(fn) is types.FunctionType and (fn.__code__.co_cellvars or fn.__code__.co_freevars or any(type(value) is types.CodeType for value in fn.__code__.co_consts)):
+        from ._generators import GeneratorRegion
+        return GeneratorRegion(fn,call_kinds=call_kinds)
+    return StructureRegion(fn,call_kinds=call_kinds)
+

@@ -517,9 +517,9 @@ class CallRegion:
 
     def make_frame(self, passed):
         from ._managed_frames import Frame
-        return Frame(self.original, zip(self.entry.names, passed))
+        return Frame(self.original,zip(self.entry.names,passed))
 
-    def native_frame(self, owner):
+    def native_frame(self,owner):
         return owner.native_data
 
     def record_counters(self, counts):
@@ -536,30 +536,32 @@ class CallRegion:
                     self.managed_dispatch_calls += total
 
     def __call__(self, /, *args, **kwargs):
+        # Match a live CPython frame: callbacks may replace region.original.
+        original = self.original
         if (not handled_exception_clear() or self.run is None
-                or self.original.__code__ is not self.code or not self.entry.supported):
+                or original.__code__ is not self.code or not self.entry.supported):
             self.fallback_calls += 1
-            return self.original(*args, **kwargs)
+            return original(*args, **kwargs)
         try:
             scratch = self._free_scratch.pop()
         except IndexError:
             from ._call_entry import CallScratch
             scratch = CallScratch(self.entry, self.counter_slots)
         try:
-            passed = self.entry.bind(self.original, args, kwargs, scratch)
+            passed = self.entry.bind(original, args, kwargs, scratch)
             if passed is None or not self.admit_entry(passed):
                 self.fallback_calls += 1
-                return self.original(*args, **kwargs)
+                return original(*args, **kwargs)
             # A CPython call target/frame pins its function through return and
             # any retained traceback, even if application code replaces original.
-            active_original = self.original
+            active_original = original
             frame_owner = self.make_frame(passed)
             frame = self.native_frame(frame_owner)
             errors = [None]
             self.compiled_calls += 1
             try:
-                scratch.results.extend(self.run(self.pool, frame, active_original.__globals__,
-                                                active_original.__builtins__, errors, scratch.counts))
+                scratch.results.extend(self.run(self.pool, frame, original.__globals__,
+                                                original.__builtins__, errors, scratch.counts))
             finally:
                 self.record_counters(scratch.counts)
             if not scratch.results.pop():
