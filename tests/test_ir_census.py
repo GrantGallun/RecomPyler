@@ -1,0 +1,47 @@
+"""IR graph construction is never counted as native self-compilation."""
+import importlib.util
+from pathlib import Path
+import sys
+from types import SimpleNamespace
+
+
+def load_census():
+    spec=importlib.util.spec_from_file_location('ir_census_tool',Path(__file__).parents[1]/'tools/self_census.py')
+    module=importlib.util.module_from_spec(spec);spec.loader.exec_module(module)
+    return module
+
+
+def ir_target(action):return action()
+
+
+def test_ir_builder_graph_and_missing_compiler_never_count_as_native(monkeypatch):
+    from recompyler import ir
+    census=load_census()
+    monkeypatch.delattr(ir,'compile_function',raising=False)
+    assert census.attempt_ir(ir_target)['status']=='unavailable'
+    calls=[]
+    def graph_only(fn):calls.append(fn);return SimpleNamespace(blocks=[])
+    monkeypatch.setattr(ir,'compile_function',graph_only,raising=False)
+    result=census.attempt_ir(ir_target)
+    assert result['status']=='error' and result['native_compiled'] is False
+    assert calls==[ir_target]
+
+
+def test_ir_native_admission_does_not_execute_target_body(monkeypatch):
+    from recompyler import ir
+    from recompyler.ir.entry import create_callable
+    from test_ir_entry import NativeBody
+    census=load_census();body=NativeBody('forward')
+    calls=[]
+    def compile_only(fn):
+        calls.append(fn)
+        return create_callable(fn,body.address,body)
+    monkeypatch.setattr(ir,'compile_function',compile_only,raising=False)
+    result=census.attempt_ir(ir_target)
+    assert result['status']=='compiled' and result['native_compiled'] is True
+    assert result['execution_verified'] is False and calls==[ir_target]
+    rows=[dict(status='declined',family='closures-functions-cells',nested=False,ir_path=result),
+          dict(status='compiled',nested=False,ir_path=dict(status='unavailable',native_compiled=False))]
+    summary=census.summarize(rows)
+    assert summary['compiled']==1
+    assert summary['ir_path']['compiled']==1 and summary['ir_path']['unavailable']==1

@@ -103,12 +103,15 @@ def test_resume_keeps_verdicts_but_rejects_a_different_source_population():
                  status='not-attempted'),
             dict(path='src/recompyler/sample.py', index=1, qualname='later', line=3,
                  status='not-attempted')]
-    previous = dict(commit='same', functions=[dict(rows[0], status='compiled')])
+    previous = dict(commit='same', functions=[dict(rows[0], status='compiled'),dict(rows[1])])
     restored = census.restore_previous(previous, rows, 'same')
     assert [row['status'] for row in restored] == ['compiled', 'not-attempted']
     import pytest
     with pytest.raises(ValueError, match='commit'):
         census.restore_previous(previous, rows, 'different')
+    added=dict(path='src/recompyler/new_ir.py',index=0,qualname='new_helper',line=1,status='not-attempted')
+    with pytest.raises(ValueError,match='population'):
+        census.restore_previous(previous,rows+[added],'same')
     previous['functions'][0]['qualname'] = 'renamed'
     with pytest.raises(ValueError, match='population'):
         census.restore_previous(previous, rows, 'same')

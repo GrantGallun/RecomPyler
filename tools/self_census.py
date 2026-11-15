@@ -148,12 +148,40 @@ def attempt(fn):
                 execution_verified=False, attempts=attempts)
 
 
+
+def attempt_ir(fn):
+    """Only a successfully lowered native entry counts, never a builder graph."""
+    base=dict(native_compiled=False,execution_verified=False)
+    try:
+        from recompyler import ir
+        compiler=getattr(ir,'compile_function',None)
+        if compiler is None:
+            return dict(base,status='unavailable',reason='shared native IR compiler entry not published')
+        try:
+            from recompyler.ir.semantics import UnsupportedBytecode
+            refusals=(NotImplementedError,UnsupportedBytecode)
+        except ImportError:
+            refusals=(NotImplementedError,)
+        try:
+            result=compiler(fn)
+        except refusals as error:
+            return dict(base,status='declined',reason=str(error)[:1500])
+        from recompyler.ir._entry_native import NativeEntry
+        if type(result) is not NativeEntry:
+            return dict(base,status='error',reason='IR compiler did not return a native entry; graphs are not native compilation')
+        return dict(base,status='compiled',native_compiled=True,reason=None)
+    except Exception as error:
+        return dict(base,status='error',reason=type(error).__name__+': '+str(error)[:1500])
+
 def summarize(rows):
     counts = Counter(r['status'] for r in rows)
     families = Counter(r['family'] for r in rows if r['status'] == 'declined')
     nested = [r for r in rows if r['nested']]
+    ir_counts=Counter(r.get('ir_path',{}).get('status','not-attempted') for r in rows)
     return dict(total=len(rows), compiled=counts['compiled'], declined=counts['declined'],
         errors=counts['error'], not_attempted=counts['not-attempted'],
+        ir_path=dict(total=len(rows),compiled=ir_counts['compiled'],declined=ir_counts['declined'],
+            errors=ir_counts['error'],unavailable=ir_counts['unavailable'],not_attempted=ir_counts['not-attempted']),
         nested=dict(total=len(nested), compiled=sum(r['status'] == 'compiled' for r in nested)),
         ranked_families=[dict(family=label, functions=count,
             nested=sum(r['nested'] and r.get('family') == label and r['status'] == 'declined' for r in rows),
@@ -194,6 +222,7 @@ def worker(repo, relative, skip_indices=()):
         row.update(path=relative, namespace=mode, import_error=import_error,
                    closure_values='unbound' if fn.__closure__ else 'none')
         row.update(attempt(fn))
+        row['ir_path']=attempt_ir(fn)
         print(json.dumps(row), flush=True)
 
 
@@ -212,11 +241,13 @@ def publish(output, rows, repo, complete=False):
     table = ['# Self-compilation admission census', '',
         f"Compiled {summary['compiled']}/{summary['total']}; declined {summary['declined']}; errors {summary['errors']}; unattempted {summary['not_attempted']}.",
         f"Nested: {summary['nested']['compiled']}/{summary['nested']['total']} compiled.", '',
+        f"IR native: {summary['ir_path']['compiled']}/{summary['total']} compiled; builder-only graphs never count.", '',
         'Admission only; no execution parity or speed claim. A family fix may expose another refusal.', '',
-        '| First refusal family | Functions | Nested | Completion upper bound | Proven completions |',
-        '|---|---:|---:|---:|---:|']
+        '| Legacy first refusal family | Functions | Nested | Completion upper bound | Proven completions | IR native admitted |',
+        '|---|---:|---:|---:|---:|---:|']
     for row in summary['ranked_families']:
-        table.append(f"| {row['family']} | {row['functions']} | {row['nested']} | {row['completion_upper_bound']} | 0 |")
+        ir_admitted=sum(r.get('family')==row['family'] and r.get('ir_path',{}).get('status')=='compiled' for r in rows)
+        table.append(f"| {row['family']} | {row['functions']} | {row['nested']} | {row['completion_upper_bound']} | 0 | {ir_admitted} |")
     (output / 'SELF-CENSUS.md').write_text('\n'.join(table) + '\n', encoding='utf-8')
     return result
 
@@ -225,6 +256,9 @@ def restore_previous(previous, rows, commit):
     if previous['commit'] != commit:
         raise ValueError('resume commit differs; run a fresh census')
     current = {(r['path'], r['index']): r for r in rows}
+    old_keys={(r['path'],r['index']) for r in previous['functions']}
+    if set(current)!=old_keys or len(previous['functions'])!=len(current):
+        raise ValueError('resume source population differs')
     for old in previous['functions']:
         key = (old['path'], old['index'])
         if key not in current or any(old[field] != current[key][field] for field in ('qualname', 'line')):
@@ -270,7 +304,7 @@ def main(argv=None):
     if args.resume:
         previous = json.loads((output / 'self-census.json').read_text(encoding='utf-8'))
         head = subprocess.check_output(['git', '-c', 'safe.directory=*', 'rev-parse', 'HEAD'], cwd=repo, text=True).strip()
-        dirty = subprocess.check_output(['git', '-c', 'safe.directory=*', 'diff', '--name-only', 'HEAD', '--', 'src/recompyler'], cwd=repo, text=True).strip()
+        dirty = subprocess.check_output(['git', '-c', 'safe.directory=*', 'status', '--porcelain', '--untracked-files=all', '--', 'src/recompyler'], cwd=repo, text=True).strip()
         if dirty:
             raise ValueError('resume requires unchanged compiler source')
         restored = restore_previous(previous, list(all_rows.values()), head)

@@ -1,0 +1,83 @@
+# Native IR backend contract
+
+This is the direct llvmlite path from CLAUDE-BRIEF-ir.md. It requires release,
+GIL-enabled 64-bit CPython 3.14.4. It does not use Numba or NRT. Existing
+frontends retain their own admission paths. This scaffold alone does not admit
+source functions or establish the M0 performance gate.
+
+## Native entry
+
+    create_callable(original_function, body_address, keepalive, guards=(),
+                    *, runner_address=0)
+
+The result is a GC-tracked NativeEntry with a real vectorcall slot and a method
+descriptor. keepalive must retain every machine-code module/provider referenced
+by the body, runner and guards. The entry retains the original function but does
+not retain retired default tuples. CPython function watchers invalidate code,
+default and kwdefault replacements. The original function must still have the
+standard CPython vectorcall slot. Closure/default contents used generically must
+be read live; specialized assumptions need explicit guards.
+
+Body ABI, with the GIL held:
+
+    PyObject *body(PyObject *original, PyObject *const *args,
+                   size_t nargsf, PyObject *kwnames);
+
+Original, vectorcall operands and names are borrowed. The result is a NEW
+reference, or NULL with a pending Python exception. nargsf retains its offset
+flag; borrowed args[-1] may only be changed/restored when that flag permits it.
+The body owns binding, operand retirement, error cleanup and source semantics.
+Do not expose a raw test body as semantic compilation without those checks.
+
+Each guard is a native int guard(PyObject *original), free of application
+effects: 1 enters, 0 vectorcalls the original before any effect, -1 propagates a
+pending error. Guards must not retain borrowed inputs. Active tracing, profiling,
+monitoring, handled exceptions and custom evaluation hooks take the original
+path. The entry checks native recursion limits around the body/runner.
+
+A canonical source-frame barrier uses:
+
+    PyObject *runner(void *body_address, PyObject *original,
+                     PyObject *const *args, size_t nargsf, PyObject *kwnames);
+
+The shared source-frame provider owns argument binding, original source slots,
+PC/error mapping, traceback materialization and mandatory unwinding. A native C
+array is not a source frame. runner_address=0 is useful for isolated ABI tests;
+it does not prove arbitrary callback/frame semantics. No new frame model or
+second argument binder is introduced here.
+
+## CPython and helper exports
+
+CPythonSymbols.declare(module, name, result_type, argument_types) registers the
+actual CPython address with LLVM and returns a checked function declaration.
+declare_global(module, name, value_type) declares exported storage, such as the
+PyObject* slot PyExc_ValueError; load it to obtain the exception class.
+
+register_external(name, address, keepalive, aot_library=None) shares the same
+resolver for native helper DLLs. The registry pins the provider for process
+symbol lifetime and rejects conflicting addresses. aot_libraries(names) rejects
+helpers lacking declared import linkage. No helper import library is invented.
+
+emit_object(module) verifies and emits a native AOT object. On Windows it selects
+codemodel='default' for COFF; llvmlite's jitdefault deliberately emits ELF for
+MCJIT. It marks declared exported data as dllimport in the AOT copy. aot_linkage()
+returns the actual development include/import-library paths. The tests link and
+execute both a function and exported exception storage against python314.lib.
+A pure LLVM DLL without a CRT entry point is linked with /NOENTRY.
+
+Local build and checks (from the clone):
+
+    python tools/build_ir_entry.py
+    python -m pytest tests/test_ir_entry.py tests/test_ir_symbols.py
+
+The normal optional-extension build also includes the native entry. No global
+installation is required.
+
+## Census
+
+The legacy admission count and each function's ir_path are separate. Only
+ir.compile_function returning an actual NativeEntry counts as native IR
+compilation. Builder graphs never count. No census target body executes, and
+all native counts remain admission-only until independent execution/fuzz and
+self-host gates pass. Resume requires the exact source population and unchanged
+tracked/untracked compiler source.
