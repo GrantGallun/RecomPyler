@@ -367,31 +367,35 @@ def bind_source(fn):
         if isinstance(n,ast.Tuple) and type(value) is tuple and len(n.elts)==len(value):
             for index,item in enumerate(n.elts):
                 constant(item,path+(index,))
-    for ins in dis.get_instructions(fn):
-        if ins.opname not in ('LOAD_CONST','LOAD_SMALL_INT'):
-            continue
-        pos = getattr(ins,'positions',None)
-        if pos is None or pos.lineno is None or pos.col_offset is None:
-            raise _PositionsUnavailable('instruction positions unavailable')
-        span = (pos.lineno-first+1,pos.col_offset-indent,pos.end_lineno-first+1,pos.end_col_offset-indent)
-        if ins.opname == 'LOAD_CONST':
-            for n in code_spans.get(span,()):
-                if not isinstance(n,ast.FunctionDef):continue
-                if type(ins.argval) is tuple and n.args.defaults and all(foldable(value) for value in n.args.defaults):
-                    definition_defaults.setdefault(site(n),ins.argval)
-                elif type(ins.argval) is str:
-                    definition_keywords.setdefault(site(n),[]).append(ins.argval)
-        if ins.opname == 'LOAD_CONST' and type(ins.argval) is types.CodeType:
-            for n in code_spans.get(span,()):
-                key=site(n)
-                if key not in nested_codes:nested_codes[key]=ins.argval
-                elif nested_codes[key] is not ins.argval:nested_codes[key]=None
-        for n in spans.get(span,()):
-            if not foldable(n):continue
+    try:
+        for ins in dis.get_instructions(fn):
+            if ins.opname not in ('LOAD_CONST','LOAD_SMALL_INT'):
+                continue
+            pos = getattr(ins,'positions',None)
+            if pos is None or pos.lineno is None or pos.col_offset is None:
+                raise _PositionsUnavailable('instruction positions unavailable')
+            span = (pos.lineno-first+1,pos.col_offset-indent,pos.end_lineno-first+1,pos.end_col_offset-indent)
             if ins.opname == 'LOAD_CONST':
-                constant(n,(ins.arg,))
-            elif type(ins.argval) is int:
-                constants[site(n)] = Value(frozenset((Origin('operation',site(n),scope=id(fn.__code__)),)))
+                for n in code_spans.get(span,()):
+                    if not isinstance(n,ast.FunctionDef):continue
+                    if type(ins.argval) is tuple and n.args.defaults and all(foldable(value) for value in n.args.defaults):
+                        definition_defaults.setdefault(site(n),ins.argval)
+                    elif type(ins.argval) is str:
+                        definition_keywords.setdefault(site(n),[]).append(ins.argval)
+            if ins.opname == 'LOAD_CONST' and type(ins.argval) is types.CodeType:
+                for n in code_spans.get(span,()):
+                    key=site(n)
+                    if key not in nested_codes:nested_codes[key]=ins.argval
+                    elif nested_codes[key] is not ins.argval:nested_codes[key]=None
+            for n in spans.get(span,()):
+                if not foldable(n):continue
+                if ins.opname == 'LOAD_CONST':
+                    constant(n,(ins.arg,))
+                elif type(ins.argval) is int:
+                    constants[site(n)] = Value(frozenset((Origin('operation',site(n),scope=id(fn.__code__)),)))
+    finally:
+        # Break temporary recursive helper cycles, including their source owner.
+        constant = foldable = None
     return SourceBinding(node, constants, first, nested_codes, definition_defaults, definition_keywords)
 
 

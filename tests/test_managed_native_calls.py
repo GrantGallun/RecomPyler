@@ -19,9 +19,9 @@ def test_real_unify_uses_two_native_find_children(factory):
     assert region.compiled_calls == 1 and region.fallback_calls == 0
     assert region.native_helper_calls == 2
     assert region.managed_calls == 0 and region.managed_call_counts == {}
-    # Simultaneous assignment still uses the shared Python unpack helper.
-    assert region.managed_dispatch_calls == 1
-    assert region.managed_dispatch_counts == {"helper": 1}
+    # Exact tuple unpack uses the shared native snapshot operation.
+    assert region.managed_dispatch_calls == 0
+    assert region.managed_dispatch_counts == {}
 
 
 def child(values, action):
@@ -40,8 +40,8 @@ def test_child_fallback_counters_share_the_root_layout():
     assert region(values, lambda: marker) == 1
     assert values[0] is marker
     assert region.native_helper_calls == 1 and region.fallback_calls == 0
-    assert region.managed_calls == 3
-    assert region.managed_call_counts == {"append": 1, "function": 1, "len": 1}
+    assert region.managed_calls == 2
+    assert region.managed_call_counts == {"function": 1, "len": 1}
     assert region.managed_dispatch_counts == region.managed_call_counts
 
 

@@ -6,6 +6,7 @@
 #endif
 #define Py_BUILD_CORE
 #include "internal/pycore_dict.h"
+#include "internal/pycore_interp_structs.h"
 #undef Py_BUILD_CORE
 
 typedef struct {
@@ -14,6 +15,51 @@ typedef struct {
     Py_ssize_t index;
     unsigned long long hits;
 } AttrCache;
+
+/* Same interpreter-initialized identity used by CPython specialization.
+ * Module/name metadata and mutable builtins dictionaries cannot authenticate it. */
+__declspec(dllexport) int rc_structure_isinstance_builtin(PyObject *callee) {
+    return callee==PyInterpreterState_Get()->callable_cache.isinstance;
+}
+
+static PyCFunction append_function, add_function, get_function;
+static int append_flags, add_flags, get_flags;
+
+/* Inspect the captured callable after argument evaluation. Names are irrelevant. */
+__declspec(dllexport) int rc_structure_method_kind(PyObject *callee) {
+    if (!PyCFunction_Check(callee)) return 0;
+    PyObject *self=PyCFunction_GET_SELF(callee);
+    if (!self) return 0;
+    PyCFunction function=PyCFunction_GET_FUNCTION(callee);
+    int flags=PyCFunction_GET_FLAGS(callee);
+    if (function==append_function && flags==append_flags && PyList_CheckExact(self)) return 1;
+    if (function==add_function && flags==add_flags && PySet_CheckExact(self)) return 2;
+    if (function==get_function && flags==get_flags && PyDict_CheckExact(self)) return 3;
+    return 0;
+}
+__declspec(dllexport) PyObject *rc_structure_method_value(PyObject *callee,PyObject *first,PyObject *second,int kind) {
+    PyObject *self=PyCFunction_GET_SELF(callee);
+    if (kind==1) {
+        if (PyList_Append(self,first)<0) return NULL;
+        return Py_NewRef(Py_None);
+    }
+    if (kind==2) {
+        if (PySet_Add(self,first)<0) return NULL;
+        return Py_NewRef(Py_None);
+    }
+    PyObject *value=NULL;
+    int found=PyDict_GetItemRef(self,first,&value);
+    if (found<0) return NULL;
+    return found ? value : Py_NewRef(second);
+}
+__declspec(dllexport) int rc_structure_sequence_matches(PyObject *value,Py_ssize_t count) {
+    return (PyTuple_CheckExact(value) && PyTuple_GET_SIZE(value)==count) ||
+           (PyList_CheckExact(value) && PyList_GET_SIZE(value)==count);
+}
+__declspec(dllexport) PyObject *rc_structure_unpack(PyObject *value) {
+    /* Snapshot every value before the first target store can run a callback. */
+    return PyTuple_CheckExact(value) ? Py_NewRef(value) : PyList_AsTuple(value);
+}
 
 static void drop_cache(PyObject *capsule) {
     AttrCache *cache=PyCapsule_GetPointer(capsule,"recompyler.attribute-cache");
@@ -98,6 +144,17 @@ __declspec(dllexport) PyObject *rc_structure_getitem(PyObject *owner,PyObject *k
         }
         return NULL;
     }
+    if ((PyList_CheckExact(owner) || PyTuple_CheckExact(owner)) && PyLong_CheckExact(key)) {
+        Py_ssize_t index=PyNumber_AsSsize_t(key,PyExc_IndexError);
+        if (index==-1 && PyErr_Occurred()) return NULL;
+        Py_ssize_t size=Py_SIZE(owner);
+        if (index<0) index+=size;
+        if (index<0 || index>=size) {
+            PyErr_SetString(PyExc_IndexError,PyList_CheckExact(owner) ? "list index out of range" : "tuple index out of range");
+            return NULL;
+        }
+        return Py_NewRef(PyList_CheckExact(owner) ? PyList_GET_ITEM(owner,index) : PyTuple_GET_ITEM(owner,index));
+    }
     return PyObject_GetItem(owner,key);
 }
 __declspec(dllexport) int rc_structure_setitem(PyObject *owner,PyObject *key,PyObject *value) {
@@ -140,5 +197,18 @@ static PyMethodDef methods[]={
 static struct PyModuleDef module={PyModuleDef_HEAD_INIT,"_structure_ops_native",NULL,-1,methods};
 PyMODINIT_FUNC PyInit__structure_ops_native(void) {
     if (Py_Version!=PY_VERSION_HEX) {PyErr_SetString(PyExc_ImportError,"structure cache ABI mismatch");return NULL;}
+    PyObject *list=PyList_New(0),*set=PySet_New(NULL),*dict=PyDict_New();
+    if (!list || !set || !dict) {Py_XDECREF(list);Py_XDECREF(set);Py_XDECREF(dict);return NULL;}
+    PyObject *append=PyObject_GetAttrString(list,"append"),*add=PyObject_GetAttrString(set,"add"),*get=PyObject_GetAttrString(dict,"get");
+    if (append && add && get) {
+        append_function=PyCFunction_GET_FUNCTION(append);
+        add_function=PyCFunction_GET_FUNCTION(add);
+        get_function=PyCFunction_GET_FUNCTION(get);
+        append_flags=PyCFunction_GET_FLAGS(append);
+        add_flags=PyCFunction_GET_FLAGS(add);
+        get_flags=PyCFunction_GET_FLAGS(get);
+    }
+    Py_XDECREF(append);Py_XDECREF(add);Py_XDECREF(get);Py_DECREF(list);Py_DECREF(set);Py_DECREF(dict);
+    if (!append_function || !add_function || !get_function) return NULL;
     return PyModule_Create(&module);
 }
