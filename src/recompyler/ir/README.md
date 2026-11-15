@@ -242,18 +242,6 @@ stack references only on success. Original source PC, stack publication and
 error cleanup stay with the shared frame machinery. No Numba/NRT owner or
 separate container representation is introduced.
 
-The shared graph models `RETURN_GENERATOR` and `YIELD_VALUE` as suspension
-barriers with explicit resume edges. Their SSA results arrive on resumption;
-the verifier rejects using them as ordinary pre-suspension values. Graph
-construction keeps the original code and closure cells and never creates or
-starts a generator. Native producer/resume lowering remains explicitly declined.
-
-The common emitter handles ordinary `GET_ITER`, `FOR_ITER` and `POP_ITER`
-through `PyObject_GetIter` and the pinned interpreter FOR_ITER path. These consume the original
-CPython iterator or generator object, preserve the exhausted edge and original
-stack/PC, and retain canonical backedge pending checks. Fused local store/load
-captures the loaded reference before releasing the overwritten local, as CPython
-does; a finalizer can change that local after the captured value is already safe.
 ## Globals and calls
 
 `global.load` uses `_PyEval_LoadGlobalStackRef` on the original frame globals,
@@ -328,15 +316,6 @@ each old local separately, so first-local finalizers can affect the second.
 These generic operations add coverage without a specialization/timing gate;
 installation still follows canonical admission and observation handling.
 
-Generic `common_constant` reads the running interpreter's actual `common_consts`
-table, independently of `dis`'s mutable display list. COPY duplicates the existing
-stack reference and SWAP only permutes live words. TO_BOOL calls `PyObject_IsTrue`
-and retires its operand before propagating an error. Rich comparisons use
-`PyObject_RichCompare(oparg >> 5)`, retire right then left, and honor the boolean
-flag by truth-testing and retiring the result once. Original source stacks and
-error PCs remain with the same shared emitter. S78 generic coverage requires no
-timing gate; preparation is distinct from verified native deployment.
-
 
 Generic `LOAD_SUPER_ATTR` follows the interpreter's vectorcall of the current
 `super` binding with the original zero/two-argument bit, retires self/class/super
@@ -349,22 +328,6 @@ source PC/live locals, and failure cleanup. This generic slice does not claim
 native generator producer support or an independently measured installation.
 
 
-List append steals through a thin export of CPython's own inline helper; list
-expansion retains the interpreter's non-iterable TypeError formatting. Set add
-and update use the consuming `_PySet_AddTakeRef` and `_PySet_Update` APIs. Attribute
-and subscript deletion preserve original callback/error and input retirement.
-The shared post-callback observer check covers these operations, fused local
-stores, unpacking, super/formatting and iterator entry/advance/retirement. The
-exhausted iterator edge publishes no next value and resumes its actual successor.
-FOR_ITER observes a raised StopIteration before clearing it, including tracing
-enabled inside __next__. The diagnostic frame fixture hands observed returns to
-Tier 1, matching the actual executor's ownership of original RETURN_VALUE.
-Native generator producers remain explicitly declined.
-
-The direct `EvalFrameDefault` diagnostic restart has a narrower observer scope:
-its previous and next PCs collapse at the first new line. Deletion transitions
-are validated on genuine original-function executors instead (two counted native
-entries and exact trace events), rather than synthesizing events in the fixture.
 ## Local scopes, intrinsics and canonical raise boundaries
 
 LOAD_FAST_AND_CLEAR transfers its actual stackref, including NULL, out of the
@@ -396,3 +359,47 @@ their original functions and frames; recursive/helper calls still use CPython's
 canonical child path. Observer hooks include merged local deletion, unary and
 intrinsic/special-method/class-boundary operations. Coverage is distinct from
 speed or public measured installation.
+
+Generic global writes use the original frame's live globals dictionary, and
+DELETE_GLOBAL preserves the interpreter's NameError name and original offset.
+DICT_UPDATE/MERGE use CPython's mapping routines and keyword-error formatter,
+retiring the update at the original stack boundary. Expanded CALL_FUNCTION_EX
+returns the current original PC to Tier 1: CPython owns tuple consumption and
+binding; completed native prefix effects are not replayed. A prepared native body
+with this boundary is not evidence that the expanded call ran in native code.
+
+Callback-capable generic operations check for newly enabled tracing, profiling
+or monitoring before the next opcode. Iterator exhaustion also performs the
+interpreter's StopIteration notification before clearing the exception; observer
+continuations publish the actual exhausted/next successor stack separately.
+
+
+List append steals through a thin export of CPython's own inline helper; list
+expansion retains the interpreter's non-iterable TypeError formatting. Set add
+and update use the consuming `_PySet_AddTakeRef` and `_PySet_Update` APIs. Attribute
+and subscript deletion preserve original callback/error and input retirement.
+The shared post-callback observer check covers these operations, fused local
+stores, unpacking, super/formatting and iterator entry/advance/retirement. The
+exhausted iterator edge publishes no next value and resumes its actual successor.
+FOR_ITER observes a raised StopIteration before clearing it, including tracing
+enabled inside __next__. The diagnostic frame fixture hands observed returns to
+Tier 1, matching the actual executor's ownership of original RETURN_VALUE.
+Native generator producers remain explicitly declined.
+
+The direct `EvalFrameDefault` diagnostic restart has a narrower observer scope:
+its previous and next PCs collapse at the first new line. Deletion transitions
+are validated on genuine original-function executors instead (two counted native
+entries and exact trace events), rather than synthesizing events in the fixture.
+
+
+## Factories across protected CFG boundaries
+
+Fresh-function attribute proofs follow exact normal-edge stack parameters and
+retain every earlier field flag. Unknown producers, cyclic provenance and
+repeated fields remain declined. Exception-only paths do not establish native
+freshness. MAKE_CELL inside an inlined comprehension now calls PyCell_New on
+the actual saved/cleared local and replaces that slot before retiring its old
+word; pre-RESUME initialization stays with CPython. Comprehension closures share
+their new cell and restore the outer local, with distinct cells on later calls.
+Generic power and in-place power use the original numeric protocols with None
+as the modulus, preserving arbitrary object results and canonical errors.
