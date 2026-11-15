@@ -132,6 +132,7 @@ def main(argv=None):
         print('\n'.join(tests));return 0
     if not tests:
         print('No affected tests.');return 0
+    (args.root/'lift-evidence'/'temp').mkdir(parents=True,exist_ok=True)
     flags=0x4000|0x08000000 if os.name=='nt' else 0
     return subprocess.call([sys.executable,'-m','pytest','-q','-m','not slow',
                             '--basetemp='+str(args.root/'lift-evidence'/'temp'/'affected'),*tests],

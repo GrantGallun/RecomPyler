@@ -33,6 +33,7 @@ def main(argv=None):
         index,paths=pair
         log=evidence/(args.label+'-shard'+str(index)+'.log')
         temp=evidence/'temp'/(args.label+'-'+str(index))
+        temp.parent.mkdir(parents=True,exist_ok=True)
         command=[sys.executable,'-m','pytest','-q','--basetemp='+str(temp)]
         if not args.include_slow:command+=['-m','not slow']
         command+=sorted(paths)

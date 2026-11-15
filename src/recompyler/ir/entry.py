@@ -19,3 +19,30 @@ def create_callable(original_function,body_address,keepalive,guards=(),*,runner_
     require_runtime()
     from . import _entry_native
     return _entry_native.create_callable(original_function,body_address,keepalive,tuple(guards),runner_address,owned_runner_address)
+
+
+def install_frame_entry(original_function,body_address,keepalive,*,seed_arguments=()):
+    """Install a low-level real-frame body while preserving the original function.
+
+    Requires process-enabled CPython JIT. Keep the returned non-callable handle
+    alive and call the ORIGINAL function. close()/GC restores CPython's executor;
+    active code stays pinned until it returns. A body has (frame, stack, thread)
+    ABI and returns an original continuation PC, or NULL with an error. Seeding
+    uses the canonical provider and does not invoke the target body. CPython may
+    decline a seed (for example a root-return-only or specialized-property trace);
+    this raises before installing native code. This API
+    does not establish semantic admission or permit borrowed-input loop bodies.
+    """
+    require_runtime()
+    import sys
+    if not sys._jit.is_enabled():
+        raise RuntimeError('frame entry requires process-enabled CPython JIT')
+    from .. import _source_frames_native
+    from . import _entry_native
+    import dis
+    addresses=_source_frames_native.addresses()
+    branches=tuple(op.offset for op in dis.get_instructions(original_function)
+                   if op.opname in ('POP_JUMP_IF_NONE','POP_JUMP_IF_NOT_NONE',
+                                    'POP_JUMP_IF_FALSE','POP_JUMP_IF_TRUE'))
+    return _entry_native.install_frame_entry(original_function,body_address,keepalive,
+        tuple(seed_arguments),addresses['enter'],addresses['leave_raw'],addresses['run_vectorcall'],branches)
