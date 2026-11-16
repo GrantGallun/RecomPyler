@@ -96,12 +96,20 @@ def main(argv=None):
     deps.add_argument("--json", type=Path, help="also save the map as JSON")
     deps.add_argument("script", type=Path)
     run = commands.add_parser("run", help="run a script with the compiled versions a profile recommended")
-    run.add_argument("--plan", type=Path, required=True, help="a JSON report from recompyler profile")
+    run.add_argument("--plan", type=Path, help="a JSON report from recompyler profile")
+    run.add_argument("--cache-dir", type=Path, help="library decision and native artifact cache")
+    run.add_argument("--library-package", action="append", default=[], help="limit opt-in imports to this package (repeatable)")
+    run.add_argument("--library-profile", action="store_true", help="count library calls without retaining arguments")
     run.add_argument("--json", type=Path, help="also save the call counts as JSON")
     run.add_argument("--force", action="store_true",
                      help="use the recommended functions even if loading the compiler costs more than they save")
     run.add_argument("script", type=Path)
     run.add_argument("script_args", nargs=argparse.REMAINDER)
+    aot = commands.add_parser("compile", help="prepare native artifacts for loaded package definitions")
+    aot.add_argument("--cache-dir", type=Path)
+    aot.add_argument("--json", type=Path)
+    aot.add_argument("--budget", type=positive, default=120)
+    aot.add_argument("package")
     bench = commands.add_parser("benchmark", help="compare CPU and CUDA on a particle simulation")
     bench.add_argument("--json", type=Path, help="also save the results as JSON")
     bench.add_argument("--sizes", nargs="+", type=positive, default=[32, 512, 4096, 32768])
@@ -118,11 +126,35 @@ def main(argv=None):
         script = args.script.resolve()
         if not script.is_file():
             parser.error(f"script does not exist: {script}")
-        if not args.plan.is_file():
-            parser.error(f"plan does not exist: {args.plan}")
         forwarded = args.script_args[1:] if args.script_args[:1] == ["--"] else args.script_args
-        report = run_script(script, forwarded, args.plan.resolve(), args.force)
-        print_run(report)
+        if args.plan is None:
+            if args.force: parser.error('--force requires --plan')
+            if args.json and (args.json==script or args.json.exists() and args.json.samefile(script)):
+                parser.error('the report path must differ from the script path')
+            from .libraries.cli import run_script as run_library_script, ensure_entry_backend
+            if argv is None: ensure_entry_backend()
+            report=run_library_script(script,forwarded,cache_dir=args.cache_dir,
+                                      packages=args.library_package,profile=args.library_profile,restore=False)
+        else:
+            if not args.plan.is_file(): parser.error(f"plan does not exist: {args.plan}")
+            report = run_script(script, forwarded, args.plan.resolve(), args.force)
+            print_run(report)
+    elif args.command == "compile":
+        import importlib.util
+        if args.json:
+            spec=importlib.util.find_spec(args.package)
+            if spec and spec.origin and Path(spec.origin).is_file():
+                source=Path(spec.origin).resolve()
+                if args.json==source or args.json.exists() and args.json.samefile(source):
+                    parser.error('the report path must differ from the package source')
+        from .libraries.cli import compile_package
+        report=compile_package(args.package,cache_dir=args.cache_dir,budget=args.budget)
+        if args.json:
+            for filename in report['source_files']:
+                source=Path(filename)
+                if args.json==source or args.json.exists() and source.exists() and args.json.samefile(source):
+                    parser.error('the report path must differ from package source files')
+        print(f"recompyler: prepared {report['prepared']}/{report['total']}, portable {report['portable']}, installed {report['installed']}",file=sys.stderr)
     elif args.command == "map":
         from .depmap import main_map
 
@@ -174,6 +206,9 @@ def main(argv=None):
                                  encoding="utf-8")
         except OSError as exc:
             parser.error(f"could not write report: {exc}")
+    if args.command == 'run' and args.plan is None:
+        if report.get('exit_message') is not None: print(report['exit_message'],file=sys.stderr)
+        return report['exit_code'] if report['exit_code'] is not None else 0
     if args.command == "run" and report["exit_code"] not in (None, 0):
         return report["exit_code"] if isinstance(report["exit_code"], int) else 1
     return 0

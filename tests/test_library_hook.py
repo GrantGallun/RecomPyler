@@ -1,0 +1,140 @@
+"""Import delivery preserves Python imports and rejects cold/slower decisions."""
+import importlib
+import sys
+import pytest
+
+
+def delivery():
+    try: return importlib.import_module('recompyler.libraries.hook')
+    except ModuleNotFoundError: pytest.fail('opt-in library import hook is missing')
+
+
+def test_cold_import_runs_once_with_original_loader_and_can_be_disabled(tmp_path, monkeypatch):
+    source = tmp_path/'fixture_cold_lib.py'
+    source.write_text('events=["import"]\ndef f(x): return x+1\n')
+    monkeypatch.syspath_prepend(str(tmp_path))
+    api = delivery()
+    from recompyler.libraries.cache import DecisionCache
+    cache = DecisionCache(tmp_path/'cache',compiler_tag='fixture')
+    session = api.enable(packages=('fixture_cold_lib',), cache=cache, profile=True)
+    try:
+        assert api.enable(packages=('fixture_cold_lib',),cache=cache,profile=True) is session
+        module = importlib.import_module('fixture_cold_lib')
+        assert module.events == ['import']
+        for _ in range(120): assert module.f(2) == 3
+        assert session.hotness(module.f) == 120
+        assert type(module.__loader__).__name__ == 'SourceFileLoader'
+        assert module.__spec__.loader is module.__loader__
+        assert session.report['installed'] == 0
+    finally:
+        api.disable()
+        sys.modules.pop('fixture_cold_lib',None)
+    assert session.finder not in sys.meta_path
+    assert session.closed
+
+
+def test_failed_module_import_preserves_its_original_exception(tmp_path,monkeypatch):
+    (tmp_path/'fixture_broken_lib.py').write_text('raise RuntimeError("literal import failure")\n')
+    monkeypatch.syspath_prepend(str(tmp_path))
+    api = delivery()
+    from recompyler.libraries.cache import DecisionCache
+    session = api.enable(packages=('fixture_broken_lib',),cache=DecisionCache(tmp_path/'cache',compiler_tag='fixture'))
+    try:
+        with pytest.raises(RuntimeError,match='literal import failure'):
+            importlib.import_module('fixture_broken_lib')
+        assert 'fixture_broken_lib' not in sys.modules
+        assert session.report['installed'] == 0
+    finally: api.disable()
+
+
+def test_public_enable_is_lazy_and_exposes_disable():
+    import recompyler
+    assert callable(getattr(recompyler,'enable',None)), 'public enable API is missing'
+    assert callable(getattr(recompyler,'disable',None)), 'public disable API is missing'
+
+
+def test_profiling_does_not_keep_removed_functions_alive(tmp_path,monkeypatch):
+    import gc, weakref
+    (tmp_path/'fixture_lifetime_lib.py').write_text('def f(): return 1\n')
+    monkeypatch.syspath_prepend(str(tmp_path))
+    api = delivery()
+    from recompyler.libraries.cache import DecisionCache
+    session = api.enable(packages=('fixture_lifetime_lib',),cache=DecisionCache(tmp_path/'cache',compiler_tag='fixture'),profile=True)
+    try:
+        module = importlib.import_module('fixture_lifetime_lib')
+        function_ref, code_ref = weakref.ref(module.f), weakref.ref(module.f.__code__)
+        del module.f
+        gc.collect()
+        assert function_ref() is None and code_ref() is None
+    finally:
+        api.disable();sys.modules.pop('fixture_lifetime_lib',None)
+
+
+def test_persistent_receipt_does_not_measure_a_new_native_body(tmp_path):
+    import os, subprocess, textwrap
+    from pathlib import Path
+    source = textwrap.dedent('''
+        import sys,types
+        from pathlib import Path
+        from recompyler.libraries.cache import DecisionCache
+        from recompyler.libraries.hook import enable,disable
+        from recompyler.ir import compile_function,compilation_info,_entry_native
+        from recompyler.ir.compiler import _install_prepared
+        m=types.ModuleType('fixture_eligible_lib')
+        exec('def f(x):\\n while x.parent is not None: x=x.parent\\n return x',m.__dict__)
+        marker=type('Value',(),{'parent':None})()
+        sys.modules[m.__name__]=m
+        for _ in range(32): assert m.f(marker) is marker
+        compile_function(m.f,strict=True)
+        assert _install_prepared(m.f), 'fixture needs a seedable body'
+        _entry_native.forget_compilation(m.f)
+        cache=DecisionCache(Path(sys.argv[1]),compiler_tag='fixture')
+        cache.record(m.f,calls=100,cpython_ns=10,native_ns=5,verified=True)
+        session=enable(packages=(m.__name__,),cache=cache)
+        try:
+            assert not compilation_info(m.f)['installed'], 'cached times were assigned to an unmeasured body'
+            assert m.f(marker) is marker
+        finally: disable()
+    ''')
+    env=dict(os.environ,PYTHON_JIT='1')
+    result=subprocess.run([sys.executable,'-c',source,str(tmp_path/'cache')],env=env,capture_output=True,text=True)
+    assert result.returncode==0,result.stdout+result.stderr
+
+
+
+
+def test_cold_import_does_not_execute_metaclass_dictionary_descriptor(tmp_path, monkeypatch):
+    (tmp_path/'fixture_meta_lib.py').write_text('''
+events = []
+class Meta(type):
+    @property
+    def __dict__(cls):
+        events.append('descriptor')
+        raise RuntimeError('metaclass descriptor executed')
+class Box(metaclass=Meta):
+    def f(self): return 42
+''')
+    monkeypatch.syspath_prepend(str(tmp_path))
+    api = delivery()
+    from recompyler.libraries.cache import DecisionCache
+    api.enable(packages=('fixture_meta_lib',), cache=DecisionCache(tmp_path/'cache',compiler_tag='fixture'))
+    try:
+        module = importlib.import_module('fixture_meta_lib')
+        assert module.Box().f() == 42
+        assert module.events == []
+    finally:
+        api.disable();sys.modules.pop('fixture_meta_lib',None)
+
+
+def test_loader_creation_preserves_original_specification(tmp_path):
+    from importlib.machinery import ModuleSpec, SourceFileLoader
+    api = delivery()
+    class CustomLoader(SourceFileLoader):
+        def create_module(self, spec):
+            assert spec.loader is self
+            return None
+    original = CustomLoader('fixture_custom_lib',str(tmp_path/'unused.py'))
+    wrapper = api._Loader(original, None)
+    spec = ModuleSpec('fixture_custom_lib',wrapper)
+    assert wrapper.create_module(spec) is None
+    assert spec.loader is wrapper

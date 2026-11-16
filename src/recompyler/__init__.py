@@ -1,6 +1,6 @@
 """Report-first optimization experiments for Python workloads."""
 
-__all__ = ["optimize"]
+__all__ = ["optimize", "enable", "disable"]
 
 
 def __getattr__(name):
@@ -10,4 +10,8 @@ def __getattr__(name):
         from ._optimize import optimize
 
         return optimize
+    if name in ('enable', 'disable'):
+        from .libraries.hook import enable, disable
+        return enable if name == 'enable' else disable
     raise AttributeError(f"module 'recompyler' has no attribute {name!r}")
+
