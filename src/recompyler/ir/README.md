@@ -441,6 +441,30 @@ plumbing alone does not admit partial producer lowering to the public census.
 NativeEntry supports weak references so dependency subscriptions need not retain
 an entry that already owns its subscription; weak targets clear before the
 entry retires its source function and executable owner.
+Generic BUILD_SLICE keeps the original start/stop/step objects and closes its
+input words top to bottom after PySlice_New. BINARY_SLICE/STORE_SLICE use small
+canonical provider adapters over the original source stack: bounds are consumed,
+SP shrinks during the item protocol, then the slice and container/value retire
+at their interpreter sites. python314.dll does not export the internal consuming
+slice constructor; PySlice_New uses that same allocator, and the adapter retires
+its original bounds in the constructor's start/stop order. No user index
+conversion, private slice representation, or whole-function replay is added.
+
+
+`_entry_native.invalidation_api()` exposes the C capsule ABI declared in
+entry_invalidator.h. Dependency watchers validate an exact NativeEntry or
+FrameEntryHandle once, then invalidate only its dispatch flag during mutation.
+Invalidation neither releases code/dependencies nor calls Python. Frame handles
+keep installation ownership separately, so close still restores the original
+executor; a running dispatch retains its executable pin. Invalidated prepared
+handles cannot supply executable owners for later installation. The private
+_compilation_handle(original) snapshot lets subscriptions retain a managed
+handle without introducing an owning reference back to the source function.
+
+Prepared-to-installed promotion preserves the same handle object that a watcher
+subscription bound. Native installation revalidates its function, code, body,
+owner and live flag before seeding and immediately before publication. A stale
+or invalidated snapshot cannot create a fresh enabled entry from old assumptions.
 
 ## Async graph and iterator protocol preparation
 
@@ -455,28 +479,30 @@ at the first suspension boundary; subsequent execution belongs to CPython.
 Native-body preparation and measured deployment remain separate from this graph
 and slot-adapter slice.
 
-## Explicit ordinary-generator resume slices
+## Original-frame suspended prefixes
 
-The shared lowerer accepts an explicit original RESUME offset with the existing
-frame ABI. It emits the normal CFG reachable before the next suspension;
-exception handlers and resume edges stay in the original graph. Initial stack
-parameters come directly from the real generator frame, including sent values
-and retained iterators or expression operands, without duplicating owners.
-YIELD_VALUE publishes its unchanged pre-yield stack and original current PC,
-then returns to Tier 1. CPython alone performs suspension, heap-safe result
-transfer, exception-state linking, throw/close and final return. Lowering and
-compile-only seeding never run the generator body.
+The shared lowerer accepts the first original RESUME offset of a generator,
+coroutine or async generator with the existing-frame ABI. It emits the normal
+CFG reachable before YIELD_VALUE or SEND; exception handlers and later resume
+edges remain in the original graph. Initial parameters come from the real
+CPython frame as stackrefs, without a private binder or duplicate owners.
 
-Each slice is an explicit low-level capability. Default producer preparation
-stays declined; a first segment cannot represent a complete generator or raise
-the whole-function census. An unsupported operation fails preparation before
-installation. Runtime continuations publish the exact current source stack and
-PC and resume that operation once, preserving prior effects. Actual original
-`depmap._own_nodes` and multi-resume identity/lifetime checks exercise the same
-native frame entry and emitter.
+YIELD_VALUE and SEND publish the unchanged pre-operation stack and original
+current PC, then return to Tier 1. CPython performs delegation, suspension,
+heap-safe result transfer, exception-state linking, throw/close and final
+return. GET_YIELD_FROM_ITER, GET_AITER, GET_ANEXT and GET_AWAITABLE use canonical
+CPython protocols, preserving operand retirement, callback frames and errors.
+Lowering and compile-only seeding never run the application body.
 
-SEND has a shared graph contract with the original return/yield successors and
-receiver/result stack pair. END_SEND transfers its result while retiring the
-receiver; CLEANUP_THROW describes the original exception-only cleanup path.
-These graph contracts support compiler delegation helpers without claiming
-native SEND emission or asynchronous producer admission in this slice.
+These bodies are native-prefix capabilities and can be counted with that
+label without claiming native execution after the first suspension. Explicit
+later ordinary-generator slices remain experimental; later async RESUME entry
+is declined. No interpreter-wide eval-frame hook or private executor setter is
+installed. Measured deployment remains separate from machine-code preparation.
+
+Initial coroutine and async-generator seeding uses exact real PyCoroObject and
+PyAsyncGenObject frames. Created coroutine seeds close through CPython's existing
+METH_NOARGS implementation before release, including optimizer-refusal paths,
+so compilation emits no unawaited-coroutine warning. No await, send or
+async-generator first-iteration hook runs during seeding. Runtime object and
+frame identities, lifetimes, exception links and continuation remain CPython's.
