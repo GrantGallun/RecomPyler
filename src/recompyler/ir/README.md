@@ -454,3 +454,29 @@ does not itself admit a suspended producer. S80 targets a native prefix ending
 at the first suspension boundary; subsequent execution belongs to CPython.
 Native-body preparation and measured deployment remain separate from this graph
 and slot-adapter slice.
+
+## Explicit ordinary-generator resume slices
+
+The shared lowerer accepts an explicit original RESUME offset with the existing
+frame ABI. It emits the normal CFG reachable before the next suspension;
+exception handlers and resume edges stay in the original graph. Initial stack
+parameters come directly from the real generator frame, including sent values
+and retained iterators or expression operands, without duplicating owners.
+YIELD_VALUE publishes its unchanged pre-yield stack and original current PC,
+then returns to Tier 1. CPython alone performs suspension, heap-safe result
+transfer, exception-state linking, throw/close and final return. Lowering and
+compile-only seeding never run the generator body.
+
+Each slice is an explicit low-level capability. Default producer preparation
+stays declined; a first segment cannot represent a complete generator or raise
+the whole-function census. An unsupported operation fails preparation before
+installation. Runtime continuations publish the exact current source stack and
+PC and resume that operation once, preserving prior effects. Actual original
+`depmap._own_nodes` and multi-resume identity/lifetime checks exercise the same
+native frame entry and emitter.
+
+SEND has a shared graph contract with the original return/yield successors and
+receiver/result stack pair. END_SEND transfers its result while retiring the
+receiver; CLEANUP_THROW describes the original exception-only cleanup path.
+These graph contracts support compiler delegation helpers without claiming
+native SEND emission or asynchronous producer admission in this slice.

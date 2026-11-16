@@ -38,8 +38,12 @@ def verify(graph):
                     f'edge stack argument depth differs at {key}->{edge.target}')
         normal=[e for e in block.edges if e.kind!='exception']
         semantic=[op for op in block.operations if op.name!='exception_state'][-1]
-        expected=0 if semantic.name in ('return','raise','reraise') else 2 if semantic.name in ('branch','for_iter') else 1
+        expected=0 if semantic.name in ('return','raise','reraise') else 2 if semantic.name in ('branch','for_iter','send') else 1
         require(len(normal)==expected,f'block {key} terminator requires {expected} normal edges')
+        if semantic.name=='send':
+            require({edge.kind for edge in normal}=={'send_return','send_yield'},'SEND requires return/yield edges')
+            require(all(edge.target==(semantic.instruction.jump_target if edge.kind=='send_return' else following[semantic.offset])
+                        for edge in normal),'SEND must retain its original successors')
         if semantic.name in ('generator.start','yield'):
             require(len(normal)==1 and normal[0].kind=='resume', 'suspension requires one resume edge')
             require(normal[0].source_offset==semantic.offset and normal[0].target==following.get(semantic.offset),
