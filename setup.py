@@ -2,6 +2,34 @@ import json
 import sys
 
 from setuptools import Extension, setup
+from setuptools.command.build_ext import build_ext
+
+
+class RuntimeBuildExt(build_ext):
+    """Refresh local runtime bytecode after the standard native extension build."""
+
+    def run(self):
+        super().run()
+        if self.dry_run:
+            return
+        # Keep the hook self-contained so source distributions need no tools import.
+        import compileall
+        from pathlib import Path
+        from py_compile import PycInvalidationMode
+
+        package = Path(__file__).resolve().parent / "src" / "recompyler"
+        prefix = sys.pycache_prefix
+        try:
+            sys.pycache_prefix = None
+            if not compileall.compile_dir(
+                str(package), quiet=1, force=True, optimize=[0, 1, 2],
+                invalidation_mode=PycInvalidationMode.CHECKED_HASH,
+                limit_sl_dest=str(package),
+            ):
+                raise RuntimeError("runtime bytecode precompilation failed")
+        finally:
+            sys.pycache_prefix = prefix
+
 
 # The C halves of recompyler.monitor and recompyler.heap. Optional: without a
 # compiler both fall back to the same code written in Python.
@@ -29,4 +57,4 @@ else:
     extensions.append(Extension("recompyler.libraries._numpy_native",
                                 ["src/recompyler/libraries/_numpy_native.c"],
                                 include_dirs=[numpy.get_include()],optional=True))
-setup(ext_modules=extensions)
+setup(ext_modules=extensions, cmdclass={"build_ext": RuntimeBuildExt})

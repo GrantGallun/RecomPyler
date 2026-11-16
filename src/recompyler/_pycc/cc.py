@@ -73,6 +73,7 @@ class CC(object):
         self._output_dir = os.path.dirname(self._source_path)
         self._output_file = self._toolchain.get_ext_filename(extension_name)
         self._use_nrt = True
+        self._use_numpy = True
         self._target_cpu = ''
 
     @property
@@ -111,6 +112,28 @@ class CC(object):
     @use_nrt.setter
     def use_nrt(self, value):
         self._use_nrt = value
+
+    @property
+    def use_numpy(self):
+        return self._use_numpy
+
+    @use_numpy.setter
+    def use_numpy(self,value):
+        if type(value) is not bool:raise TypeError('use_numpy must be a bool')
+        self._use_numpy=value
+
+    def _validate_numpy_free(self):
+        from numba import types
+        def primitive(kind):
+            return isinstance(kind,(types.Integer,types.Float,types.Boolean,types.NoneType))
+        def safe(kind,*,argument=False):
+            if primitive(kind):return True
+            if isinstance(kind,types.BaseTuple):return all(safe(part) for part in kind)
+            return (argument and type(kind) is types.MemoryView and kind.ndim==1
+                    and kind.layout=='C' and kind.dtype in (types.float64,types.int64,types.uint8))
+        for entry in self._export_entries:
+            if not safe(entry.signature.return_type) or not all(safe(kind,argument=True) for kind in entry.signature.args):
+                raise ValueError('NumPy-free exports require primitive results and primitive or 1D buffer inputs')
 
     @property
     def target_cpu(self):
@@ -167,9 +190,11 @@ class CC(object):
 
     def _get_mixin_defines(self):
         # Macro definitions required by modulemixin.c
+        if not self._use_numpy:self._validate_numpy_free()
         return [
             ('PYCC_MODULE_NAME', self._basename),
             ('PYCC_USE_NRT', int(self._use_nrt)),
+            ('PYCC_USE_NUMPY', int(self._use_numpy)),
             ]
 
     def _get_extra_cflags(self):
