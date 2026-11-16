@@ -70,7 +70,7 @@ class LoweredFunction:
                               self.abi,self.entry_offset)
 
 
-def lower(graph,*,structure_calls=None,readonly_loops=False,frame_entry=False,entry_offset=None,owned_readonly_loops=False):
+def lower(graph,*,structure_calls=None,readonly_loops=False,frame_entry=False,entry_offset=None,owned_readonly_loops=False,inline_returns=False,inline_counter_address=0):
     """Generate code; callers separately establish semantic entry admission."""
     verify(graph)
     code=graph.code
@@ -170,6 +170,10 @@ def lower(graph,*,structure_calls=None,readonly_loops=False,frame_entry=False,en
                 raise UnsupportedBytecode('probe missing binary operation')
             if op.name=='branch' and op.instruction.opname not in ('POP_JUMP_IF_NONE','POP_JUMP_IF_NOT_NONE','POP_JUMP_IF_TRUE','POP_JUMP_IF_FALSE'):
                 raise UnsupportedBytecode('probe missing branch')
+    inline_sites={}
+    if inline_returns:
+        from .inline_returns import local_return_sites
+        inline_sites=local_return_sites(graph)
     frame_plan=None
     if owned_readonly_loops:
         from .readonly import plan_readonly_loop
@@ -503,7 +507,14 @@ def lower(graph,*,structure_calls=None,readonly_loops=False,frame_entry=False,en
                 fail_if(builder.icmp_unsigned('==',result,null_pointer),before,pc)
                 results=[helper('word_from_owned',word,[result])]
             elif name in ('call','call_kw'):
-                result=helper('call_owned',p,[frame,builder.gep(stack_base,[integer(len(prefix))]),integer(arg),ir.Constant(i32,int(name=='call_kw')),call_pending])
+                call_base=builder.gep(stack_base,[integer(len(prefix))])
+                def canonical_call():return helper('call_owned',p,[frame,call_base,integer(arg),ir.Constant(i32,int(name=='call_kw')),call_pending])
+                if name=='call' and pc in inline_sites:
+                    from .inline_returns import emit
+                    result=emit(builder,inline_sites[pc],operands,frame=frame,base=call_base,nargs=arg,pending=call_pending,
+                                canonical=canonical_call,helper=helper,integer=integer,pointer=pointer,raw=raw,p=p,word=word,i32=i32,
+                                counter_address=inline_counter_address)
+                else:result=canonical_call()
                 with builder.if_then(builder.icmp_signed('<',builder.load(call_pending),ir.Constant(i32,0))):
                     if frame_entry:
                         clear_executor()
