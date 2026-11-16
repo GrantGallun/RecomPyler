@@ -28,7 +28,7 @@ def run_gate(root,label,*,workers=1,batches=8,run=subprocess.run):
     if not label or Path(label).name!=label:raise ValueError('label must be a filename component')
     root=Path(root).resolve();groups=plan_batches(root,batches)
     if not groups:raise ValueError('no fast-suite test files')
-    evidence=root/'bench'/'libs'/'results';evidence.mkdir(parents=True,exist_ok=True)
+    evidence=root/'.cache'/'evidence'/'libs';evidence.mkdir(parents=True,exist_ok=True)
     env=cache_environment(root,force=True)
     env["PYTEST_ADDOPTS"]=""
     start=time.monotonic()

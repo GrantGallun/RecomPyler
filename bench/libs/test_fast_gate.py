@@ -31,7 +31,10 @@ def test_gate_keeps_cache_flags_and_reports_a_crash_as_failure(tmp_path):
         assert command[command.index('-m',3)+1]=='not slow'
         assert Path(kwargs['env']['RECOMPYLER_CACHE'])==tmp_path/'.cache'/'rc'
         assert Path(kwargs['env']['NUMBA_CACHE_DIR'])==tmp_path/'.cache'/'numba'
+        assert Path(kwargs['stdout'].name).is_relative_to(tmp_path/'.cache')
         assert kwargs['cwd']==tmp_path
+        base=next(value.split('=',1)[1] for value in command if value.startswith('--basetemp='))
+        assert Path(base).is_relative_to(tmp_path/'.cache')
     assert sorted(row['returncode'] for row in report['batches'])==[-11,0,0]
 
 

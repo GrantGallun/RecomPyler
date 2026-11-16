@@ -1,4 +1,0 @@
-{
-  "instrumented": true,
-  "error": "ValueError: target is not selected or is ambiguous; select one function/line in the plan"
-}

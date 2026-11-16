@@ -186,7 +186,8 @@ def main(argv=None):
     parser.add_argument('--worker',action='store_true')
     args=parser.parse_args(argv)
     repo=Path(__file__).resolve().parents[1]
-    args.report=(args.report or repo/'lift-evidence'/(args.label+'-'+args.module+'.json')).resolve()
+    args.report=(args.report or repo/'.cache/evidence'/(args.label+'-'+args.module+'.json')).resolve()
+    args.report.parent.mkdir(parents=True,exist_ok=True)
     if os.name=='nt':
         import ctypes
         ctypes.windll.kernel32.SetPriorityClass(ctypes.windll.kernel32.GetCurrentProcess(),0x4000)

@@ -1,0 +1,9 @@
+# Entry and deoptimization
+
+[entry.py](../src/recompyler/ir/entry.py) exposes two entry mechanisms implemented in [_entry_native.c](../src/recompyler/ir/_entry_native.c). Frame entry starts from a real CPython frame and uses the interpreter executor path; it requires the appropriate CPython JIT support. Frameless vectorcall can enter an admitted native body without first creating that frame. Its eligibility and owner requirements are intentionally narrow; [frameless.py](../src/recompyler/ir/frameless.py) certifies the currently admitted callback-free shapes.
+
+Preparing a body is distinct from installing it. The [compiler](../src/recompyler/ir/compiler.py) tracks the exact body and code object. The [workload selector](../tools/default_installation.py) temporarily installs candidates during explicit replayable training, checks complete outputs, and retains measured winners. Stale code or measurements must not authorize a replacement body. Handles keep executable memory alive and restore the original path when closed.
+
+A frameless body must own or safely borrow every object it uses. Argument ownership cannot be inferred from a numeric reference-count observation. When code needs Python frame state, the [source-frame bridge](../src/recompyler/_source_frames_native.c) and [deopt maps](../src/recompyler/ir/deopt.py) reconstruct the current locals, operand stack and original instruction. Fallback must continue at that instruction; replaying earlier effects changes Python behavior.
+
+Tracebacks, closures, weakrefs, finalizers and frame observation are part of the contract. Stock CPython generators and async functions keep real Python objects and hand off at suspension; compiled prefix coverage does not imply native resume. No interpreter-wide PEP 523 hook is installed. The separate fork can offer additional entry points; see [FORK](FORK.md).

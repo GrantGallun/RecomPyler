@@ -1,0 +1,4106 @@
+[
+  {
+    "id": "statement.if_else",
+    "verdict": "native"
+  },
+  {
+    "id": "statement.for_else",
+    "verdict": "native"
+  },
+  {
+    "id": "statement.for_break",
+    "verdict": "native"
+  },
+  {
+    "id": "statement.while_else",
+    "verdict": "native"
+  },
+  {
+    "id": "statement.while_break",
+    "verdict": "native"
+  },
+  {
+    "id": "statement.continue",
+    "verdict": "native"
+  },
+  {
+    "id": "statement.pass",
+    "verdict": "native"
+  },
+  {
+    "id": "statement.assert",
+    "verdict": "native"
+  },
+  {
+    "id": "statement.assert_error",
+    "verdict": "declined"
+  },
+  {
+    "id": "statement.raise",
+    "verdict": "declined"
+  },
+  {
+    "id": "statement.raise_from",
+    "verdict": "declined"
+  },
+  {
+    "id": "statement.raise_reraise",
+    "verdict": "declined"
+  },
+  {
+    "id": "statement.try_except",
+    "verdict": "declined"
+  },
+  {
+    "id": "statement.try_else",
+    "verdict": "native"
+  },
+  {
+    "id": "statement.try_finally",
+    "verdict": "native"
+  },
+  {
+    "id": "statement.try_all",
+    "verdict": "native"
+  },
+  {
+    "id": "statement.except_star",
+    "verdict": "declined"
+  },
+  {
+    "id": "statement.with_single",
+    "verdict": "declined"
+  },
+  {
+    "id": "statement.with_multiple",
+    "verdict": "declined"
+  },
+  {
+    "id": "statement.global",
+    "verdict": "declined"
+  },
+  {
+    "id": "statement.nonlocal",
+    "verdict": "declined"
+  },
+  {
+    "id": "statement.del_name",
+    "verdict": "declined"
+  },
+  {
+    "id": "statement.del_item",
+    "verdict": "declined"
+  },
+  {
+    "id": "statement.del_slice",
+    "verdict": "declined"
+  },
+  {
+    "id": "statement.del_attr",
+    "verdict": "declined"
+  },
+  {
+    "id": "statement.import",
+    "verdict": "declined"
+  },
+  {
+    "id": "statement.import_alias",
+    "verdict": "declined"
+  },
+  {
+    "id": "statement.import_from",
+    "verdict": "declined"
+  },
+  {
+    "id": "statement.import_from_alias",
+    "verdict": "declined"
+  },
+  {
+    "id": "statement.class",
+    "verdict": "declined"
+  },
+  {
+    "id": "statement.function_def",
+    "verdict": "declined"
+  },
+  {
+    "id": "statement.annotated_assign",
+    "verdict": "declined"
+  },
+  {
+    "id": "statement.annotation_only",
+    "verdict": "declined"
+  },
+  {
+    "id": "statement.yield",
+    "verdict": "native"
+  },
+  {
+    "id": "statement.yield_from",
+    "verdict": "native"
+  },
+  {
+    "id": "statement.lambda",
+    "verdict": "declined"
+  },
+  {
+    "id": "statement.boolean_roles",
+    "verdict": "native"
+  },
+  {
+    "id": "statement.none",
+    "verdict": "native"
+  },
+  {
+    "id": "statement.return",
+    "verdict": "native"
+  },
+  {
+    "id": "statement.elif",
+    "verdict": "native"
+  },
+  {
+    "id": "statement.not",
+    "verdict": "native"
+  },
+  {
+    "id": "statement.type_alias",
+    "verdict": "declined"
+  },
+  {
+    "id": "statement.type_parameters",
+    "verdict": "declined"
+  },
+  {
+    "id": "statement.type_var_tuple",
+    "verdict": "declined"
+  },
+  {
+    "id": "statement.param_spec",
+    "verdict": "declined"
+  },
+  {
+    "id": "statement.walrus",
+    "verdict": "declined"
+  },
+  {
+    "id": "statement.conditional",
+    "verdict": "native"
+  },
+  {
+    "id": "statement.unpack_assign",
+    "verdict": "native"
+  },
+  {
+    "id": "statement.star_assign",
+    "verdict": "declined"
+  },
+  {
+    "id": "pattern.value",
+    "verdict": "declined"
+  },
+  {
+    "id": "pattern.singleton",
+    "verdict": "declined"
+  },
+  {
+    "id": "pattern.sequence",
+    "verdict": "declined"
+  },
+  {
+    "id": "pattern.mapping",
+    "verdict": "declined"
+  },
+  {
+    "id": "pattern.class",
+    "verdict": "declined"
+  },
+  {
+    "id": "pattern.star",
+    "verdict": "declined"
+  },
+  {
+    "id": "pattern.as",
+    "verdict": "declined"
+  },
+  {
+    "id": "pattern.or",
+    "verdict": "declined"
+  },
+  {
+    "id": "pattern.wildcard",
+    "verdict": "declined"
+  },
+  {
+    "id": "pattern.guard",
+    "verdict": "declined"
+  },
+  {
+    "id": "async.async_def",
+    "verdict": "native"
+  },
+  {
+    "id": "async.await",
+    "verdict": "native"
+  },
+  {
+    "id": "async.async_for",
+    "verdict": "declined"
+  },
+  {
+    "id": "async.async_with",
+    "verdict": "declined"
+  },
+  {
+    "id": "async.async_comprehension",
+    "verdict": "declined"
+  },
+  {
+    "id": "async.async_generator",
+    "verdict": "native"
+  },
+  {
+    "id": "operator.int.binary0",
+    "verdict": "native"
+  },
+  {
+    "id": "operator.int.augmented0",
+    "verdict": "native"
+  },
+  {
+    "id": "operator.int.binary1",
+    "verdict": "native"
+  },
+  {
+    "id": "operator.int.augmented1",
+    "verdict": "native"
+  },
+  {
+    "id": "operator.int.binary2",
+    "verdict": "native"
+  },
+  {
+    "id": "operator.int.augmented2",
+    "verdict": "native"
+  },
+  {
+    "id": "operator.int.binary3",
+    "verdict": "native"
+  },
+  {
+    "id": "operator.int.augmented3",
+    "verdict": "native"
+  },
+  {
+    "id": "operator.int.binary4",
+    "verdict": "native"
+  },
+  {
+    "id": "operator.int.augmented4",
+    "verdict": "native"
+  },
+  {
+    "id": "operator.int.binary5",
+    "verdict": "native"
+  },
+  {
+    "id": "operator.int.augmented5",
+    "verdict": "native"
+  },
+  {
+    "id": "operator.int.binary6",
+    "verdict": "native"
+  },
+  {
+    "id": "operator.int.augmented6",
+    "verdict": "native"
+  },
+  {
+    "id": "operator.int.binary7",
+    "verdict": "native"
+  },
+  {
+    "id": "operator.int.augmented7",
+    "verdict": "native"
+  },
+  {
+    "id": "operator.int.binary8",
+    "verdict": "native"
+  },
+  {
+    "id": "operator.int.augmented8",
+    "verdict": "native"
+  },
+  {
+    "id": "operator.int.binary9",
+    "verdict": "native"
+  },
+  {
+    "id": "operator.int.augmented9",
+    "verdict": "native"
+  },
+  {
+    "id": "operator.int.binary10",
+    "verdict": "native"
+  },
+  {
+    "id": "operator.int.augmented10",
+    "verdict": "native"
+  },
+  {
+    "id": "operator.int.binary11",
+    "verdict": "native"
+  },
+  {
+    "id": "operator.int.augmented11",
+    "verdict": "native"
+  },
+  {
+    "id": "operator.int.binary12",
+    "verdict": "declined"
+  },
+  {
+    "id": "operator.int.augmented12",
+    "verdict": "declined"
+  },
+  {
+    "id": "operator.int.compare0",
+    "verdict": "native"
+  },
+  {
+    "id": "operator.int.compare1",
+    "verdict": "native"
+  },
+  {
+    "id": "operator.int.compare2",
+    "verdict": "native"
+  },
+  {
+    "id": "operator.int.compare3",
+    "verdict": "native"
+  },
+  {
+    "id": "operator.int.compare4",
+    "verdict": "native"
+  },
+  {
+    "id": "operator.int.compare5",
+    "verdict": "native"
+  },
+  {
+    "id": "operator.int.compare6",
+    "verdict": "declined"
+  },
+  {
+    "id": "operator.int.compare7",
+    "verdict": "declined"
+  },
+  {
+    "id": "operator.int.compare8",
+    "verdict": "declined"
+  },
+  {
+    "id": "operator.int.compare9",
+    "verdict": "declined"
+  },
+  {
+    "id": "operator.int.unary0",
+    "verdict": "native"
+  },
+  {
+    "id": "operator.int.unary1",
+    "verdict": "native"
+  },
+  {
+    "id": "operator.int.unary2",
+    "verdict": "native"
+  },
+  {
+    "id": "operator.int.unary3",
+    "verdict": "native"
+  },
+  {
+    "id": "operator.int.chain",
+    "verdict": "native"
+  },
+  {
+    "id": "operator.int.and",
+    "verdict": "declined"
+  },
+  {
+    "id": "operator.int.or",
+    "verdict": "declined"
+  },
+  {
+    "id": "operator.float.binary0",
+    "verdict": "native"
+  },
+  {
+    "id": "operator.float.augmented0",
+    "verdict": "native"
+  },
+  {
+    "id": "operator.float.binary1",
+    "verdict": "native"
+  },
+  {
+    "id": "operator.float.augmented1",
+    "verdict": "native"
+  },
+  {
+    "id": "operator.float.binary2",
+    "verdict": "native"
+  },
+  {
+    "id": "operator.float.augmented2",
+    "verdict": "native"
+  },
+  {
+    "id": "operator.float.binary3",
+    "verdict": "native"
+  },
+  {
+    "id": "operator.float.augmented3",
+    "verdict": "native"
+  },
+  {
+    "id": "operator.float.binary4",
+    "verdict": "native"
+  },
+  {
+    "id": "operator.float.augmented4",
+    "verdict": "native"
+  },
+  {
+    "id": "operator.float.binary5",
+    "verdict": "native"
+  },
+  {
+    "id": "operator.float.augmented5",
+    "verdict": "native"
+  },
+  {
+    "id": "operator.float.binary6",
+    "verdict": "native"
+  },
+  {
+    "id": "operator.float.augmented6",
+    "verdict": "native"
+  },
+  {
+    "id": "operator.float.binary7",
+    "verdict": "declined"
+  },
+  {
+    "id": "operator.float.augmented7",
+    "verdict": "declined"
+  },
+  {
+    "id": "operator.float.binary8",
+    "verdict": "declined"
+  },
+  {
+    "id": "operator.float.augmented8",
+    "verdict": "declined"
+  },
+  {
+    "id": "operator.float.binary9",
+    "verdict": "declined"
+  },
+  {
+    "id": "operator.float.augmented9",
+    "verdict": "declined"
+  },
+  {
+    "id": "operator.float.binary10",
+    "verdict": "declined"
+  },
+  {
+    "id": "operator.float.augmented10",
+    "verdict": "declined"
+  },
+  {
+    "id": "operator.float.binary11",
+    "verdict": "declined"
+  },
+  {
+    "id": "operator.float.augmented11",
+    "verdict": "declined"
+  },
+  {
+    "id": "operator.float.binary12",
+    "verdict": "declined"
+  },
+  {
+    "id": "operator.float.augmented12",
+    "verdict": "declined"
+  },
+  {
+    "id": "operator.float.compare0",
+    "verdict": "native"
+  },
+  {
+    "id": "operator.float.compare1",
+    "verdict": "native"
+  },
+  {
+    "id": "operator.float.compare2",
+    "verdict": "native"
+  },
+  {
+    "id": "operator.float.compare3",
+    "verdict": "native"
+  },
+  {
+    "id": "operator.float.compare4",
+    "verdict": "native"
+  },
+  {
+    "id": "operator.float.compare5",
+    "verdict": "native"
+  },
+  {
+    "id": "operator.float.compare6",
+    "verdict": "declined"
+  },
+  {
+    "id": "operator.float.compare7",
+    "verdict": "declined"
+  },
+  {
+    "id": "operator.float.compare8",
+    "verdict": "declined"
+  },
+  {
+    "id": "operator.float.compare9",
+    "verdict": "declined"
+  },
+  {
+    "id": "operator.float.unary0",
+    "verdict": "native"
+  },
+  {
+    "id": "operator.float.unary1",
+    "verdict": "native"
+  },
+  {
+    "id": "operator.float.unary2",
+    "verdict": "declined"
+  },
+  {
+    "id": "operator.float.unary3",
+    "verdict": "native"
+  },
+  {
+    "id": "operator.float.chain",
+    "verdict": "native"
+  },
+  {
+    "id": "operator.float.and",
+    "verdict": "declined"
+  },
+  {
+    "id": "operator.float.or",
+    "verdict": "declined"
+  },
+  {
+    "id": "operator.bool.binary0",
+    "verdict": "native"
+  },
+  {
+    "id": "operator.bool.augmented0",
+    "verdict": "native"
+  },
+  {
+    "id": "operator.bool.binary1",
+    "verdict": "native"
+  },
+  {
+    "id": "operator.bool.augmented1",
+    "verdict": "native"
+  },
+  {
+    "id": "operator.bool.binary2",
+    "verdict": "native"
+  },
+  {
+    "id": "operator.bool.augmented2",
+    "verdict": "native"
+  },
+  {
+    "id": "operator.bool.binary3",
+    "verdict": "declined"
+  },
+  {
+    "id": "operator.bool.augmented3",
+    "verdict": "declined"
+  },
+  {
+    "id": "operator.bool.binary4",
+    "verdict": "declined"
+  },
+  {
+    "id": "operator.bool.augmented4",
+    "verdict": "declined"
+  },
+  {
+    "id": "operator.bool.binary5",
+    "verdict": "declined"
+  },
+  {
+    "id": "operator.bool.augmented5",
+    "verdict": "declined"
+  },
+  {
+    "id": "operator.bool.binary6",
+    "verdict": "native"
+  },
+  {
+    "id": "operator.bool.augmented6",
+    "verdict": "native"
+  },
+  {
+    "id": "operator.bool.binary7",
+    "verdict": "native"
+  },
+  {
+    "id": "operator.bool.augmented7",
+    "verdict": "native"
+  },
+  {
+    "id": "operator.bool.binary8",
+    "verdict": "native"
+  },
+  {
+    "id": "operator.bool.augmented8",
+    "verdict": "native"
+  },
+  {
+    "id": "operator.bool.binary9",
+    "verdict": "native"
+  },
+  {
+    "id": "operator.bool.augmented9",
+    "verdict": "native"
+  },
+  {
+    "id": "operator.bool.binary10",
+    "verdict": "native"
+  },
+  {
+    "id": "operator.bool.augmented10",
+    "verdict": "native"
+  },
+  {
+    "id": "operator.bool.binary11",
+    "verdict": "native"
+  },
+  {
+    "id": "operator.bool.augmented11",
+    "verdict": "native"
+  },
+  {
+    "id": "operator.bool.binary12",
+    "verdict": "declined"
+  },
+  {
+    "id": "operator.bool.augmented12",
+    "verdict": "declined"
+  },
+  {
+    "id": "operator.bool.compare0",
+    "verdict": "native"
+  },
+  {
+    "id": "operator.bool.compare1",
+    "verdict": "native"
+  },
+  {
+    "id": "operator.bool.compare2",
+    "verdict": "native"
+  },
+  {
+    "id": "operator.bool.compare3",
+    "verdict": "native"
+  },
+  {
+    "id": "operator.bool.compare4",
+    "verdict": "native"
+  },
+  {
+    "id": "operator.bool.compare5",
+    "verdict": "native"
+  },
+  {
+    "id": "operator.bool.compare6",
+    "verdict": "declined"
+  },
+  {
+    "id": "operator.bool.compare7",
+    "verdict": "declined"
+  },
+  {
+    "id": "operator.bool.compare8",
+    "verdict": "declined"
+  },
+  {
+    "id": "operator.bool.compare9",
+    "verdict": "declined"
+  },
+  {
+    "id": "operator.bool.unary0",
+    "verdict": "native"
+  },
+  {
+    "id": "operator.bool.unary1",
+    "verdict": "native"
+  },
+  {
+    "id": "operator.bool.unary2",
+    "verdict": "native"
+  },
+  {
+    "id": "operator.bool.unary3",
+    "verdict": "native"
+  },
+  {
+    "id": "operator.bool.chain",
+    "verdict": "native"
+  },
+  {
+    "id": "operator.bool.and",
+    "verdict": "native"
+  },
+  {
+    "id": "operator.bool.or",
+    "verdict": "native"
+  },
+  {
+    "id": "operator.complex.binary0",
+    "verdict": "declined"
+  },
+  {
+    "id": "operator.complex.augmented0",
+    "verdict": "declined"
+  },
+  {
+    "id": "operator.complex.binary1",
+    "verdict": "declined"
+  },
+  {
+    "id": "operator.complex.augmented1",
+    "verdict": "declined"
+  },
+  {
+    "id": "operator.complex.binary2",
+    "verdict": "declined"
+  },
+  {
+    "id": "operator.complex.augmented2",
+    "verdict": "declined"
+  },
+  {
+    "id": "operator.complex.binary3",
+    "verdict": "declined"
+  },
+  {
+    "id": "operator.complex.augmented3",
+    "verdict": "declined"
+  },
+  {
+    "id": "operator.complex.binary4",
+    "verdict": "declined"
+  },
+  {
+    "id": "operator.complex.augmented4",
+    "verdict": "declined"
+  },
+  {
+    "id": "operator.complex.binary5",
+    "verdict": "declined"
+  },
+  {
+    "id": "operator.complex.augmented5",
+    "verdict": "declined"
+  },
+  {
+    "id": "operator.complex.binary6",
+    "verdict": "declined"
+  },
+  {
+    "id": "operator.complex.augmented6",
+    "verdict": "declined"
+  },
+  {
+    "id": "operator.complex.binary7",
+    "verdict": "declined"
+  },
+  {
+    "id": "operator.complex.augmented7",
+    "verdict": "declined"
+  },
+  {
+    "id": "operator.complex.binary8",
+    "verdict": "declined"
+  },
+  {
+    "id": "operator.complex.augmented8",
+    "verdict": "declined"
+  },
+  {
+    "id": "operator.complex.binary9",
+    "verdict": "declined"
+  },
+  {
+    "id": "operator.complex.augmented9",
+    "verdict": "declined"
+  },
+  {
+    "id": "operator.complex.binary10",
+    "verdict": "declined"
+  },
+  {
+    "id": "operator.complex.augmented10",
+    "verdict": "declined"
+  },
+  {
+    "id": "operator.complex.binary11",
+    "verdict": "declined"
+  },
+  {
+    "id": "operator.complex.augmented11",
+    "verdict": "declined"
+  },
+  {
+    "id": "operator.complex.binary12",
+    "verdict": "declined"
+  },
+  {
+    "id": "operator.complex.augmented12",
+    "verdict": "declined"
+  },
+  {
+    "id": "operator.complex.compare0",
+    "verdict": "declined"
+  },
+  {
+    "id": "operator.complex.compare1",
+    "verdict": "declined"
+  },
+  {
+    "id": "operator.complex.compare2",
+    "verdict": "declined"
+  },
+  {
+    "id": "operator.complex.compare3",
+    "verdict": "declined"
+  },
+  {
+    "id": "operator.complex.compare4",
+    "verdict": "declined"
+  },
+  {
+    "id": "operator.complex.compare5",
+    "verdict": "declined"
+  },
+  {
+    "id": "operator.complex.compare6",
+    "verdict": "declined"
+  },
+  {
+    "id": "operator.complex.compare7",
+    "verdict": "declined"
+  },
+  {
+    "id": "operator.complex.compare8",
+    "verdict": "declined"
+  },
+  {
+    "id": "operator.complex.compare9",
+    "verdict": "declined"
+  },
+  {
+    "id": "operator.complex.unary0",
+    "verdict": "declined"
+  },
+  {
+    "id": "operator.complex.unary1",
+    "verdict": "declined"
+  },
+  {
+    "id": "operator.complex.unary2",
+    "verdict": "declined"
+  },
+  {
+    "id": "operator.complex.unary3",
+    "verdict": "declined"
+  },
+  {
+    "id": "operator.complex.chain",
+    "verdict": "declined"
+  },
+  {
+    "id": "operator.complex.and",
+    "verdict": "declined"
+  },
+  {
+    "id": "operator.complex.or",
+    "verdict": "declined"
+  },
+  {
+    "id": "operator.str.binary0",
+    "verdict": "declined"
+  },
+  {
+    "id": "operator.str.augmented0",
+    "verdict": "declined"
+  },
+  {
+    "id": "operator.str.binary1",
+    "verdict": "declined"
+  },
+  {
+    "id": "operator.str.augmented1",
+    "verdict": "declined"
+  },
+  {
+    "id": "operator.str.binary2",
+    "verdict": "declined"
+  },
+  {
+    "id": "operator.str.augmented2",
+    "verdict": "declined"
+  },
+  {
+    "id": "operator.str.binary3",
+    "verdict": "declined"
+  },
+  {
+    "id": "operator.str.augmented3",
+    "verdict": "declined"
+  },
+  {
+    "id": "operator.str.binary4",
+    "verdict": "declined"
+  },
+  {
+    "id": "operator.str.augmented4",
+    "verdict": "declined"
+  },
+  {
+    "id": "operator.str.binary5",
+    "verdict": "declined"
+  },
+  {
+    "id": "operator.str.augmented5",
+    "verdict": "declined"
+  },
+  {
+    "id": "operator.str.binary6",
+    "verdict": "declined"
+  },
+  {
+    "id": "operator.str.augmented6",
+    "verdict": "declined"
+  },
+  {
+    "id": "operator.str.binary7",
+    "verdict": "declined"
+  },
+  {
+    "id": "operator.str.augmented7",
+    "verdict": "declined"
+  },
+  {
+    "id": "operator.str.binary8",
+    "verdict": "declined"
+  },
+  {
+    "id": "operator.str.augmented8",
+    "verdict": "declined"
+  },
+  {
+    "id": "operator.str.binary9",
+    "verdict": "declined"
+  },
+  {
+    "id": "operator.str.augmented9",
+    "verdict": "declined"
+  },
+  {
+    "id": "operator.str.binary10",
+    "verdict": "declined"
+  },
+  {
+    "id": "operator.str.augmented10",
+    "verdict": "declined"
+  },
+  {
+    "id": "operator.str.binary11",
+    "verdict": "declined"
+  },
+  {
+    "id": "operator.str.augmented11",
+    "verdict": "declined"
+  },
+  {
+    "id": "operator.str.binary12",
+    "verdict": "declined"
+  },
+  {
+    "id": "operator.str.augmented12",
+    "verdict": "declined"
+  },
+  {
+    "id": "operator.str.compare0",
+    "verdict": "native"
+  },
+  {
+    "id": "operator.str.compare1",
+    "verdict": "native"
+  },
+  {
+    "id": "operator.str.compare2",
+    "verdict": "native"
+  },
+  {
+    "id": "operator.str.compare3",
+    "verdict": "native"
+  },
+  {
+    "id": "operator.str.compare4",
+    "verdict": "native"
+  },
+  {
+    "id": "operator.str.compare5",
+    "verdict": "native"
+  },
+  {
+    "id": "operator.str.compare6",
+    "verdict": "declined"
+  },
+  {
+    "id": "operator.str.compare7",
+    "verdict": "declined"
+  },
+  {
+    "id": "operator.str.compare8",
+    "verdict": "native"
+  },
+  {
+    "id": "operator.str.compare9",
+    "verdict": "native"
+  },
+  {
+    "id": "operator.str.unary0",
+    "verdict": "declined"
+  },
+  {
+    "id": "operator.str.unary1",
+    "verdict": "declined"
+  },
+  {
+    "id": "operator.str.unary2",
+    "verdict": "declined"
+  },
+  {
+    "id": "operator.str.unary3",
+    "verdict": "native"
+  },
+  {
+    "id": "operator.str.chain",
+    "verdict": "native"
+  },
+  {
+    "id": "operator.str.and",
+    "verdict": "declined"
+  },
+  {
+    "id": "operator.str.or",
+    "verdict": "declined"
+  },
+  {
+    "id": "operator.bytes.binary0",
+    "verdict": "declined"
+  },
+  {
+    "id": "operator.bytes.augmented0",
+    "verdict": "declined"
+  },
+  {
+    "id": "operator.bytes.binary1",
+    "verdict": "declined"
+  },
+  {
+    "id": "operator.bytes.augmented1",
+    "verdict": "declined"
+  },
+  {
+    "id": "operator.bytes.binary2",
+    "verdict": "declined"
+  },
+  {
+    "id": "operator.bytes.augmented2",
+    "verdict": "declined"
+  },
+  {
+    "id": "operator.bytes.binary3",
+    "verdict": "declined"
+  },
+  {
+    "id": "operator.bytes.augmented3",
+    "verdict": "declined"
+  },
+  {
+    "id": "operator.bytes.binary4",
+    "verdict": "declined"
+  },
+  {
+    "id": "operator.bytes.augmented4",
+    "verdict": "declined"
+  },
+  {
+    "id": "operator.bytes.binary5",
+    "verdict": "declined"
+  },
+  {
+    "id": "operator.bytes.augmented5",
+    "verdict": "declined"
+  },
+  {
+    "id": "operator.bytes.binary6",
+    "verdict": "declined"
+  },
+  {
+    "id": "operator.bytes.augmented6",
+    "verdict": "declined"
+  },
+  {
+    "id": "operator.bytes.binary7",
+    "verdict": "declined"
+  },
+  {
+    "id": "operator.bytes.augmented7",
+    "verdict": "declined"
+  },
+  {
+    "id": "operator.bytes.binary8",
+    "verdict": "declined"
+  },
+  {
+    "id": "operator.bytes.augmented8",
+    "verdict": "declined"
+  },
+  {
+    "id": "operator.bytes.binary9",
+    "verdict": "declined"
+  },
+  {
+    "id": "operator.bytes.augmented9",
+    "verdict": "declined"
+  },
+  {
+    "id": "operator.bytes.binary10",
+    "verdict": "declined"
+  },
+  {
+    "id": "operator.bytes.augmented10",
+    "verdict": "declined"
+  },
+  {
+    "id": "operator.bytes.binary11",
+    "verdict": "declined"
+  },
+  {
+    "id": "operator.bytes.augmented11",
+    "verdict": "declined"
+  },
+  {
+    "id": "operator.bytes.binary12",
+    "verdict": "declined"
+  },
+  {
+    "id": "operator.bytes.augmented12",
+    "verdict": "declined"
+  },
+  {
+    "id": "operator.bytes.compare0",
+    "verdict": "declined"
+  },
+  {
+    "id": "operator.bytes.compare1",
+    "verdict": "declined"
+  },
+  {
+    "id": "operator.bytes.compare2",
+    "verdict": "declined"
+  },
+  {
+    "id": "operator.bytes.compare3",
+    "verdict": "declined"
+  },
+  {
+    "id": "operator.bytes.compare4",
+    "verdict": "declined"
+  },
+  {
+    "id": "operator.bytes.compare5",
+    "verdict": "declined"
+  },
+  {
+    "id": "operator.bytes.compare6",
+    "verdict": "declined"
+  },
+  {
+    "id": "operator.bytes.compare7",
+    "verdict": "declined"
+  },
+  {
+    "id": "operator.bytes.compare8",
+    "verdict": "declined"
+  },
+  {
+    "id": "operator.bytes.compare9",
+    "verdict": "declined"
+  },
+  {
+    "id": "operator.bytes.unary0",
+    "verdict": "declined"
+  },
+  {
+    "id": "operator.bytes.unary1",
+    "verdict": "declined"
+  },
+  {
+    "id": "operator.bytes.unary2",
+    "verdict": "declined"
+  },
+  {
+    "id": "operator.bytes.unary3",
+    "verdict": "declined"
+  },
+  {
+    "id": "operator.bytes.chain",
+    "verdict": "declined"
+  },
+  {
+    "id": "operator.bytes.and",
+    "verdict": "declined"
+  },
+  {
+    "id": "operator.bytes.or",
+    "verdict": "declined"
+  },
+  {
+    "id": "operator.list.binary0",
+    "verdict": "declined"
+  },
+  {
+    "id": "operator.list.augmented0",
+    "verdict": "declined"
+  },
+  {
+    "id": "operator.list.binary1",
+    "verdict": "declined"
+  },
+  {
+    "id": "operator.list.augmented1",
+    "verdict": "declined"
+  },
+  {
+    "id": "operator.list.binary2",
+    "verdict": "declined"
+  },
+  {
+    "id": "operator.list.augmented2",
+    "verdict": "declined"
+  },
+  {
+    "id": "operator.list.binary3",
+    "verdict": "declined"
+  },
+  {
+    "id": "operator.list.augmented3",
+    "verdict": "declined"
+  },
+  {
+    "id": "operator.list.binary4",
+    "verdict": "declined"
+  },
+  {
+    "id": "operator.list.augmented4",
+    "verdict": "declined"
+  },
+  {
+    "id": "operator.list.binary5",
+    "verdict": "declined"
+  },
+  {
+    "id": "operator.list.augmented5",
+    "verdict": "declined"
+  },
+  {
+    "id": "operator.list.binary6",
+    "verdict": "declined"
+  },
+  {
+    "id": "operator.list.augmented6",
+    "verdict": "declined"
+  },
+  {
+    "id": "operator.list.binary7",
+    "verdict": "declined"
+  },
+  {
+    "id": "operator.list.augmented7",
+    "verdict": "declined"
+  },
+  {
+    "id": "operator.list.binary8",
+    "verdict": "declined"
+  },
+  {
+    "id": "operator.list.augmented8",
+    "verdict": "declined"
+  },
+  {
+    "id": "operator.list.binary9",
+    "verdict": "declined"
+  },
+  {
+    "id": "operator.list.augmented9",
+    "verdict": "declined"
+  },
+  {
+    "id": "operator.list.binary10",
+    "verdict": "declined"
+  },
+  {
+    "id": "operator.list.augmented10",
+    "verdict": "declined"
+  },
+  {
+    "id": "operator.list.binary11",
+    "verdict": "declined"
+  },
+  {
+    "id": "operator.list.augmented11",
+    "verdict": "declined"
+  },
+  {
+    "id": "operator.list.binary12",
+    "verdict": "declined"
+  },
+  {
+    "id": "operator.list.augmented12",
+    "verdict": "declined"
+  },
+  {
+    "id": "operator.list.compare0",
+    "verdict": "declined"
+  },
+  {
+    "id": "operator.list.compare1",
+    "verdict": "declined"
+  },
+  {
+    "id": "operator.list.compare2",
+    "verdict": "declined"
+  },
+  {
+    "id": "operator.list.compare3",
+    "verdict": "declined"
+  },
+  {
+    "id": "operator.list.compare4",
+    "verdict": "declined"
+  },
+  {
+    "id": "operator.list.compare5",
+    "verdict": "declined"
+  },
+  {
+    "id": "operator.list.compare6",
+    "verdict": "native"
+  },
+  {
+    "id": "operator.list.compare7",
+    "verdict": "native"
+  },
+  {
+    "id": "operator.list.compare8",
+    "verdict": "declined"
+  },
+  {
+    "id": "operator.list.compare9",
+    "verdict": "declined"
+  },
+  {
+    "id": "operator.list.unary0",
+    "verdict": "declined"
+  },
+  {
+    "id": "operator.list.unary1",
+    "verdict": "declined"
+  },
+  {
+    "id": "operator.list.unary2",
+    "verdict": "declined"
+  },
+  {
+    "id": "operator.list.unary3",
+    "verdict": "native"
+  },
+  {
+    "id": "operator.list.chain",
+    "verdict": "declined"
+  },
+  {
+    "id": "operator.list.and",
+    "verdict": "declined"
+  },
+  {
+    "id": "operator.list.or",
+    "verdict": "declined"
+  },
+  {
+    "id": "operator.tuple.binary0",
+    "verdict": "native"
+  },
+  {
+    "id": "operator.tuple.augmented0",
+    "verdict": "declined"
+  },
+  {
+    "id": "operator.tuple.binary1",
+    "verdict": "declined"
+  },
+  {
+    "id": "operator.tuple.augmented1",
+    "verdict": "declined"
+  },
+  {
+    "id": "operator.tuple.binary2",
+    "verdict": "declined"
+  },
+  {
+    "id": "operator.tuple.augmented2",
+    "verdict": "declined"
+  },
+  {
+    "id": "operator.tuple.binary3",
+    "verdict": "declined"
+  },
+  {
+    "id": "operator.tuple.augmented3",
+    "verdict": "declined"
+  },
+  {
+    "id": "operator.tuple.binary4",
+    "verdict": "declined"
+  },
+  {
+    "id": "operator.tuple.augmented4",
+    "verdict": "declined"
+  },
+  {
+    "id": "operator.tuple.binary5",
+    "verdict": "declined"
+  },
+  {
+    "id": "operator.tuple.augmented5",
+    "verdict": "declined"
+  },
+  {
+    "id": "operator.tuple.binary6",
+    "verdict": "declined"
+  },
+  {
+    "id": "operator.tuple.augmented6",
+    "verdict": "declined"
+  },
+  {
+    "id": "operator.tuple.binary7",
+    "verdict": "declined"
+  },
+  {
+    "id": "operator.tuple.augmented7",
+    "verdict": "declined"
+  },
+  {
+    "id": "operator.tuple.binary8",
+    "verdict": "declined"
+  },
+  {
+    "id": "operator.tuple.augmented8",
+    "verdict": "declined"
+  },
+  {
+    "id": "operator.tuple.binary9",
+    "verdict": "declined"
+  },
+  {
+    "id": "operator.tuple.augmented9",
+    "verdict": "declined"
+  },
+  {
+    "id": "operator.tuple.binary10",
+    "verdict": "declined"
+  },
+  {
+    "id": "operator.tuple.augmented10",
+    "verdict": "declined"
+  },
+  {
+    "id": "operator.tuple.binary11",
+    "verdict": "declined"
+  },
+  {
+    "id": "operator.tuple.augmented11",
+    "verdict": "declined"
+  },
+  {
+    "id": "operator.tuple.binary12",
+    "verdict": "declined"
+  },
+  {
+    "id": "operator.tuple.augmented12",
+    "verdict": "declined"
+  },
+  {
+    "id": "operator.tuple.compare0",
+    "verdict": "native"
+  },
+  {
+    "id": "operator.tuple.compare1",
+    "verdict": "native"
+  },
+  {
+    "id": "operator.tuple.compare2",
+    "verdict": "native"
+  },
+  {
+    "id": "operator.tuple.compare3",
+    "verdict": "native"
+  },
+  {
+    "id": "operator.tuple.compare4",
+    "verdict": "native"
+  },
+  {
+    "id": "operator.tuple.compare5",
+    "verdict": "native"
+  },
+  {
+    "id": "operator.tuple.compare6",
+    "verdict": "declined"
+  },
+  {
+    "id": "operator.tuple.compare7",
+    "verdict": "declined"
+  },
+  {
+    "id": "operator.tuple.compare8",
+    "verdict": "declined"
+  },
+  {
+    "id": "operator.tuple.compare9",
+    "verdict": "declined"
+  },
+  {
+    "id": "operator.tuple.unary0",
+    "verdict": "declined"
+  },
+  {
+    "id": "operator.tuple.unary1",
+    "verdict": "declined"
+  },
+  {
+    "id": "operator.tuple.unary2",
+    "verdict": "declined"
+  },
+  {
+    "id": "operator.tuple.unary3",
+    "verdict": "native"
+  },
+  {
+    "id": "operator.tuple.chain",
+    "verdict": "native"
+  },
+  {
+    "id": "operator.tuple.and",
+    "verdict": "declined"
+  },
+  {
+    "id": "operator.tuple.or",
+    "verdict": "declined"
+  },
+  {
+    "id": "operator.dict.binary0",
+    "verdict": "declined"
+  },
+  {
+    "id": "operator.dict.augmented0",
+    "verdict": "declined"
+  },
+  {
+    "id": "operator.dict.binary1",
+    "verdict": "declined"
+  },
+  {
+    "id": "operator.dict.augmented1",
+    "verdict": "declined"
+  },
+  {
+    "id": "operator.dict.binary2",
+    "verdict": "declined"
+  },
+  {
+    "id": "operator.dict.augmented2",
+    "verdict": "declined"
+  },
+  {
+    "id": "operator.dict.binary3",
+    "verdict": "declined"
+  },
+  {
+    "id": "operator.dict.augmented3",
+    "verdict": "declined"
+  },
+  {
+    "id": "operator.dict.binary4",
+    "verdict": "declined"
+  },
+  {
+    "id": "operator.dict.augmented4",
+    "verdict": "declined"
+  },
+  {
+    "id": "operator.dict.binary5",
+    "verdict": "declined"
+  },
+  {
+    "id": "operator.dict.augmented5",
+    "verdict": "declined"
+  },
+  {
+    "id": "operator.dict.binary6",
+    "verdict": "declined"
+  },
+  {
+    "id": "operator.dict.augmented6",
+    "verdict": "declined"
+  },
+  {
+    "id": "operator.dict.binary7",
+    "verdict": "declined"
+  },
+  {
+    "id": "operator.dict.augmented7",
+    "verdict": "declined"
+  },
+  {
+    "id": "operator.dict.binary8",
+    "verdict": "declined"
+  },
+  {
+    "id": "operator.dict.augmented8",
+    "verdict": "declined"
+  },
+  {
+    "id": "operator.dict.binary9",
+    "verdict": "declined"
+  },
+  {
+    "id": "operator.dict.augmented9",
+    "verdict": "declined"
+  },
+  {
+    "id": "operator.dict.binary10",
+    "verdict": "declined"
+  },
+  {
+    "id": "operator.dict.augmented10",
+    "verdict": "declined"
+  },
+  {
+    "id": "operator.dict.binary11",
+    "verdict": "declined"
+  },
+  {
+    "id": "operator.dict.augmented11",
+    "verdict": "declined"
+  },
+  {
+    "id": "operator.dict.binary12",
+    "verdict": "declined"
+  },
+  {
+    "id": "operator.dict.augmented12",
+    "verdict": "declined"
+  },
+  {
+    "id": "operator.dict.compare0",
+    "verdict": "declined"
+  },
+  {
+    "id": "operator.dict.compare1",
+    "verdict": "declined"
+  },
+  {
+    "id": "operator.dict.compare2",
+    "verdict": "declined"
+  },
+  {
+    "id": "operator.dict.compare3",
+    "verdict": "declined"
+  },
+  {
+    "id": "operator.dict.compare4",
+    "verdict": "declined"
+  },
+  {
+    "id": "operator.dict.compare5",
+    "verdict": "declined"
+  },
+  {
+    "id": "operator.dict.compare6",
+    "verdict": "native"
+  },
+  {
+    "id": "operator.dict.compare7",
+    "verdict": "native"
+  },
+  {
+    "id": "operator.dict.compare8",
+    "verdict": "declined"
+  },
+  {
+    "id": "operator.dict.compare9",
+    "verdict": "declined"
+  },
+  {
+    "id": "operator.dict.unary0",
+    "verdict": "declined"
+  },
+  {
+    "id": "operator.dict.unary1",
+    "verdict": "declined"
+  },
+  {
+    "id": "operator.dict.unary2",
+    "verdict": "declined"
+  },
+  {
+    "id": "operator.dict.unary3",
+    "verdict": "native"
+  },
+  {
+    "id": "operator.dict.chain",
+    "verdict": "declined"
+  },
+  {
+    "id": "operator.dict.and",
+    "verdict": "declined"
+  },
+  {
+    "id": "operator.dict.or",
+    "verdict": "declined"
+  },
+  {
+    "id": "operator.set.binary0",
+    "verdict": "declined"
+  },
+  {
+    "id": "operator.set.augmented0",
+    "verdict": "declined"
+  },
+  {
+    "id": "operator.set.binary1",
+    "verdict": "declined"
+  },
+  {
+    "id": "operator.set.augmented1",
+    "verdict": "declined"
+  },
+  {
+    "id": "operator.set.binary2",
+    "verdict": "declined"
+  },
+  {
+    "id": "operator.set.augmented2",
+    "verdict": "declined"
+  },
+  {
+    "id": "operator.set.binary3",
+    "verdict": "declined"
+  },
+  {
+    "id": "operator.set.augmented3",
+    "verdict": "declined"
+  },
+  {
+    "id": "operator.set.binary4",
+    "verdict": "declined"
+  },
+  {
+    "id": "operator.set.augmented4",
+    "verdict": "declined"
+  },
+  {
+    "id": "operator.set.binary5",
+    "verdict": "declined"
+  },
+  {
+    "id": "operator.set.augmented5",
+    "verdict": "declined"
+  },
+  {
+    "id": "operator.set.binary6",
+    "verdict": "declined"
+  },
+  {
+    "id": "operator.set.augmented6",
+    "verdict": "declined"
+  },
+  {
+    "id": "operator.set.binary7",
+    "verdict": "declined"
+  },
+  {
+    "id": "operator.set.augmented7",
+    "verdict": "declined"
+  },
+  {
+    "id": "operator.set.binary8",
+    "verdict": "declined"
+  },
+  {
+    "id": "operator.set.augmented8",
+    "verdict": "declined"
+  },
+  {
+    "id": "operator.set.binary9",
+    "verdict": "declined"
+  },
+  {
+    "id": "operator.set.augmented9",
+    "verdict": "declined"
+  },
+  {
+    "id": "operator.set.binary10",
+    "verdict": "declined"
+  },
+  {
+    "id": "operator.set.augmented10",
+    "verdict": "declined"
+  },
+  {
+    "id": "operator.set.binary11",
+    "verdict": "declined"
+  },
+  {
+    "id": "operator.set.augmented11",
+    "verdict": "declined"
+  },
+  {
+    "id": "operator.set.binary12",
+    "verdict": "declined"
+  },
+  {
+    "id": "operator.set.augmented12",
+    "verdict": "declined"
+  },
+  {
+    "id": "operator.set.compare0",
+    "verdict": "native"
+  },
+  {
+    "id": "operator.set.compare1",
+    "verdict": "native"
+  },
+  {
+    "id": "operator.set.compare2",
+    "verdict": "native"
+  },
+  {
+    "id": "operator.set.compare3",
+    "verdict": "native"
+  },
+  {
+    "id": "operator.set.compare4",
+    "verdict": "native"
+  },
+  {
+    "id": "operator.set.compare5",
+    "verdict": "native"
+  },
+  {
+    "id": "operator.set.compare6",
+    "verdict": "native"
+  },
+  {
+    "id": "operator.set.compare7",
+    "verdict": "native"
+  },
+  {
+    "id": "operator.set.compare8",
+    "verdict": "declined"
+  },
+  {
+    "id": "operator.set.compare9",
+    "verdict": "declined"
+  },
+  {
+    "id": "operator.set.unary0",
+    "verdict": "declined"
+  },
+  {
+    "id": "operator.set.unary1",
+    "verdict": "declined"
+  },
+  {
+    "id": "operator.set.unary2",
+    "verdict": "declined"
+  },
+  {
+    "id": "operator.set.unary3",
+    "verdict": "native"
+  },
+  {
+    "id": "operator.set.chain",
+    "verdict": "native"
+  },
+  {
+    "id": "operator.set.and",
+    "verdict": "declined"
+  },
+  {
+    "id": "operator.set.or",
+    "verdict": "declined"
+  },
+  {
+    "id": "operator.none.binary0",
+    "verdict": "declined"
+  },
+  {
+    "id": "operator.none.augmented0",
+    "verdict": "declined"
+  },
+  {
+    "id": "operator.none.binary1",
+    "verdict": "declined"
+  },
+  {
+    "id": "operator.none.augmented1",
+    "verdict": "declined"
+  },
+  {
+    "id": "operator.none.binary2",
+    "verdict": "declined"
+  },
+  {
+    "id": "operator.none.augmented2",
+    "verdict": "declined"
+  },
+  {
+    "id": "operator.none.binary3",
+    "verdict": "declined"
+  },
+  {
+    "id": "operator.none.augmented3",
+    "verdict": "declined"
+  },
+  {
+    "id": "operator.none.binary4",
+    "verdict": "declined"
+  },
+  {
+    "id": "operator.none.augmented4",
+    "verdict": "declined"
+  },
+  {
+    "id": "operator.none.binary5",
+    "verdict": "declined"
+  },
+  {
+    "id": "operator.none.augmented5",
+    "verdict": "declined"
+  },
+  {
+    "id": "operator.none.binary6",
+    "verdict": "declined"
+  },
+  {
+    "id": "operator.none.augmented6",
+    "verdict": "declined"
+  },
+  {
+    "id": "operator.none.binary7",
+    "verdict": "declined"
+  },
+  {
+    "id": "operator.none.augmented7",
+    "verdict": "declined"
+  },
+  {
+    "id": "operator.none.binary8",
+    "verdict": "declined"
+  },
+  {
+    "id": "operator.none.augmented8",
+    "verdict": "declined"
+  },
+  {
+    "id": "operator.none.binary9",
+    "verdict": "declined"
+  },
+  {
+    "id": "operator.none.augmented9",
+    "verdict": "declined"
+  },
+  {
+    "id": "operator.none.binary10",
+    "verdict": "declined"
+  },
+  {
+    "id": "operator.none.augmented10",
+    "verdict": "declined"
+  },
+  {
+    "id": "operator.none.binary11",
+    "verdict": "declined"
+  },
+  {
+    "id": "operator.none.augmented11",
+    "verdict": "declined"
+  },
+  {
+    "id": "operator.none.binary12",
+    "verdict": "declined"
+  },
+  {
+    "id": "operator.none.augmented12",
+    "verdict": "declined"
+  },
+  {
+    "id": "operator.none.compare0",
+    "verdict": "native"
+  },
+  {
+    "id": "operator.none.compare1",
+    "verdict": "native"
+  },
+  {
+    "id": "operator.none.compare2",
+    "verdict": "declined"
+  },
+  {
+    "id": "operator.none.compare3",
+    "verdict": "declined"
+  },
+  {
+    "id": "operator.none.compare4",
+    "verdict": "declined"
+  },
+  {
+    "id": "operator.none.compare5",
+    "verdict": "declined"
+  },
+  {
+    "id": "operator.none.compare6",
+    "verdict": "native"
+  },
+  {
+    "id": "operator.none.compare7",
+    "verdict": "native"
+  },
+  {
+    "id": "operator.none.compare8",
+    "verdict": "declined"
+  },
+  {
+    "id": "operator.none.compare9",
+    "verdict": "declined"
+  },
+  {
+    "id": "operator.none.unary0",
+    "verdict": "declined"
+  },
+  {
+    "id": "operator.none.unary1",
+    "verdict": "declined"
+  },
+  {
+    "id": "operator.none.unary2",
+    "verdict": "declined"
+  },
+  {
+    "id": "operator.none.unary3",
+    "verdict": "native"
+  },
+  {
+    "id": "operator.none.chain",
+    "verdict": "native"
+  },
+  {
+    "id": "operator.none.and",
+    "verdict": "native"
+  },
+  {
+    "id": "operator.none.or",
+    "verdict": "native"
+  },
+  {
+    "id": "literal.int64",
+    "verdict": "declined"
+  },
+  {
+    "id": "literal.bigint",
+    "verdict": "declined"
+  },
+  {
+    "id": "literal.negative_bigint",
+    "verdict": "declined"
+  },
+  {
+    "id": "literal.float",
+    "verdict": "native"
+  },
+  {
+    "id": "literal.inf",
+    "verdict": "declined"
+  },
+  {
+    "id": "literal.nan",
+    "verdict": "declined"
+  },
+  {
+    "id": "literal.negative_zero",
+    "verdict": "native"
+  },
+  {
+    "id": "literal.complex",
+    "verdict": "declined"
+  },
+  {
+    "id": "literal.str",
+    "verdict": "native"
+  },
+  {
+    "id": "literal.bytes",
+    "verdict": "declined"
+  },
+  {
+    "id": "literal.list",
+    "verdict": "native"
+  },
+  {
+    "id": "literal.tuple",
+    "verdict": "native"
+  },
+  {
+    "id": "literal.dict",
+    "verdict": "native"
+  },
+  {
+    "id": "literal.set",
+    "verdict": "native"
+  },
+  {
+    "id": "literal.list_star",
+    "verdict": "declined"
+  },
+  {
+    "id": "literal.tuple_star",
+    "verdict": "declined"
+  },
+  {
+    "id": "literal.set_star",
+    "verdict": "declined"
+  },
+  {
+    "id": "literal.dict_unpack",
+    "verdict": "declined"
+  },
+  {
+    "id": "literal.slice_step",
+    "verdict": "native"
+  },
+  {
+    "id": "literal.slice_negative",
+    "verdict": "native"
+  },
+  {
+    "id": "literal.slice_store",
+    "verdict": "native"
+  },
+  {
+    "id": "literal.fstring",
+    "verdict": "declined"
+  },
+  {
+    "id": "literal.fstring_s",
+    "verdict": "declined"
+  },
+  {
+    "id": "literal.fstring_r",
+    "verdict": "declined"
+  },
+  {
+    "id": "literal.fstring_a",
+    "verdict": "declined"
+  },
+  {
+    "id": "literal.fstring_spec",
+    "verdict": "declined"
+  },
+  {
+    "id": "literal.fstring_nested",
+    "verdict": "declined"
+  },
+  {
+    "id": "literal.fstring_debug",
+    "verdict": "declined"
+  },
+  {
+    "id": "literal.template",
+    "verdict": "declined"
+  },
+  {
+    "id": "statement.slice_store",
+    "verdict": "native"
+  },
+  {
+    "id": "operator.matmul_valid",
+    "verdict": "declined"
+  },
+  {
+    "id": "comprehension.list",
+    "verdict": "native"
+  },
+  {
+    "id": "comprehension.set",
+    "verdict": "declined"
+  },
+  {
+    "id": "comprehension.dict",
+    "verdict": "declined"
+  },
+  {
+    "id": "comprehension.generator",
+    "verdict": "native"
+  },
+  {
+    "id": "comprehension.list_nested",
+    "verdict": "native"
+  },
+  {
+    "id": "comprehension.set_nested",
+    "verdict": "declined"
+  },
+  {
+    "id": "comprehension.dict_nested",
+    "verdict": "declined"
+  },
+  {
+    "id": "comprehension.generator_nested",
+    "verdict": "native"
+  },
+  {
+    "id": "call.positional",
+    "verdict": "native"
+  },
+  {
+    "id": "call.keyword",
+    "verdict": "native"
+  },
+  {
+    "id": "call.defaults",
+    "verdict": "native"
+  },
+  {
+    "id": "call.varargs",
+    "verdict": "declined"
+  },
+  {
+    "id": "call.varkw",
+    "verdict": "declined"
+  },
+  {
+    "id": "call.kwonly",
+    "verdict": "native"
+  },
+  {
+    "id": "call.posonly",
+    "verdict": "native"
+  },
+  {
+    "id": "call.star",
+    "verdict": "declined"
+  },
+  {
+    "id": "call.double_star",
+    "verdict": "declined"
+  },
+  {
+    "id": "call.method",
+    "verdict": "native"
+  },
+  {
+    "id": "call.bound_value",
+    "verdict": "declined"
+  },
+  {
+    "id": "call.function_value",
+    "verdict": "native"
+  },
+  {
+    "id": "call.closure",
+    "verdict": "declined"
+  },
+  {
+    "id": "call.recursion",
+    "verdict": "native"
+  },
+  {
+    "id": "call.decorator",
+    "verdict": "declined"
+  },
+  {
+    "id": "builtin.ArithmeticError",
+    "verdict": "declined"
+  },
+  {
+    "id": "builtin.AssertionError",
+    "verdict": "declined"
+  },
+  {
+    "id": "builtin.AttributeError",
+    "verdict": "declined"
+  },
+  {
+    "id": "builtin.BaseException",
+    "verdict": "declined"
+  },
+  {
+    "id": "builtin.BaseExceptionGroup",
+    "verdict": "declined"
+  },
+  {
+    "id": "builtin.BlockingIOError",
+    "verdict": "declined"
+  },
+  {
+    "id": "builtin.BrokenPipeError",
+    "verdict": "declined"
+  },
+  {
+    "id": "builtin.BufferError",
+    "verdict": "declined"
+  },
+  {
+    "id": "builtin.BytesWarning",
+    "verdict": "declined"
+  },
+  {
+    "id": "builtin.ChildProcessError",
+    "verdict": "declined"
+  },
+  {
+    "id": "builtin.ConnectionAbortedError",
+    "verdict": "declined"
+  },
+  {
+    "id": "builtin.ConnectionError",
+    "verdict": "declined"
+  },
+  {
+    "id": "builtin.ConnectionRefusedError",
+    "verdict": "declined"
+  },
+  {
+    "id": "builtin.ConnectionResetError",
+    "verdict": "declined"
+  },
+  {
+    "id": "builtin.DeprecationWarning",
+    "verdict": "declined"
+  },
+  {
+    "id": "builtin.EOFError",
+    "verdict": "declined"
+  },
+  {
+    "id": "builtin.EncodingWarning",
+    "verdict": "declined"
+  },
+  {
+    "id": "builtin.EnvironmentError",
+    "verdict": "declined"
+  },
+  {
+    "id": "builtin.Exception",
+    "verdict": "declined"
+  },
+  {
+    "id": "builtin.ExceptionGroup",
+    "verdict": "declined"
+  },
+  {
+    "id": "builtin.FileExistsError",
+    "verdict": "declined"
+  },
+  {
+    "id": "builtin.FileNotFoundError",
+    "verdict": "declined"
+  },
+  {
+    "id": "builtin.FloatingPointError",
+    "verdict": "declined"
+  },
+  {
+    "id": "builtin.FutureWarning",
+    "verdict": "declined"
+  },
+  {
+    "id": "builtin.GeneratorExit",
+    "verdict": "declined"
+  },
+  {
+    "id": "builtin.IOError",
+    "verdict": "declined"
+  },
+  {
+    "id": "builtin.ImportError",
+    "verdict": "declined"
+  },
+  {
+    "id": "builtin.ImportWarning",
+    "verdict": "declined"
+  },
+  {
+    "id": "builtin.IndentationError",
+    "verdict": "declined"
+  },
+  {
+    "id": "builtin.IndexError",
+    "verdict": "declined"
+  },
+  {
+    "id": "builtin.InterruptedError",
+    "verdict": "declined"
+  },
+  {
+    "id": "builtin.IsADirectoryError",
+    "verdict": "declined"
+  },
+  {
+    "id": "builtin.KeyError",
+    "verdict": "declined"
+  },
+  {
+    "id": "builtin.KeyboardInterrupt",
+    "verdict": "declined"
+  },
+  {
+    "id": "builtin.LookupError",
+    "verdict": "declined"
+  },
+  {
+    "id": "builtin.MemoryError",
+    "verdict": "declined"
+  },
+  {
+    "id": "builtin.ModuleNotFoundError",
+    "verdict": "declined"
+  },
+  {
+    "id": "builtin.NameError",
+    "verdict": "declined"
+  },
+  {
+    "id": "builtin.NotADirectoryError",
+    "verdict": "declined"
+  },
+  {
+    "id": "builtin.NotImplementedError",
+    "verdict": "declined"
+  },
+  {
+    "id": "builtin.OSError",
+    "verdict": "declined"
+  },
+  {
+    "id": "builtin.OverflowError",
+    "verdict": "declined"
+  },
+  {
+    "id": "builtin.PendingDeprecationWarning",
+    "verdict": "declined"
+  },
+  {
+    "id": "builtin.PermissionError",
+    "verdict": "declined"
+  },
+  {
+    "id": "builtin.ProcessLookupError",
+    "verdict": "declined"
+  },
+  {
+    "id": "builtin.PythonFinalizationError",
+    "verdict": "declined"
+  },
+  {
+    "id": "builtin.RecursionError",
+    "verdict": "declined"
+  },
+  {
+    "id": "builtin.ReferenceError",
+    "verdict": "declined"
+  },
+  {
+    "id": "builtin.ResourceWarning",
+    "verdict": "declined"
+  },
+  {
+    "id": "builtin.RuntimeError",
+    "verdict": "declined"
+  },
+  {
+    "id": "builtin.RuntimeWarning",
+    "verdict": "declined"
+  },
+  {
+    "id": "builtin.StopAsyncIteration",
+    "verdict": "declined"
+  },
+  {
+    "id": "builtin.StopIteration",
+    "verdict": "declined"
+  },
+  {
+    "id": "builtin.SyntaxError",
+    "verdict": "declined"
+  },
+  {
+    "id": "builtin.SyntaxWarning",
+    "verdict": "declined"
+  },
+  {
+    "id": "builtin.SystemError",
+    "verdict": "declined"
+  },
+  {
+    "id": "builtin.SystemExit",
+    "verdict": "declined"
+  },
+  {
+    "id": "builtin.TabError",
+    "verdict": "declined"
+  },
+  {
+    "id": "builtin.TimeoutError",
+    "verdict": "declined"
+  },
+  {
+    "id": "builtin.TypeError",
+    "verdict": "declined"
+  },
+  {
+    "id": "builtin.UnboundLocalError",
+    "verdict": "declined"
+  },
+  {
+    "id": "builtin.UnicodeDecodeError",
+    "verdict": "declined"
+  },
+  {
+    "id": "builtin.UnicodeEncodeError",
+    "verdict": "declined"
+  },
+  {
+    "id": "builtin.UnicodeError",
+    "verdict": "declined"
+  },
+  {
+    "id": "builtin.UnicodeTranslateError",
+    "verdict": "declined"
+  },
+  {
+    "id": "builtin.UnicodeWarning",
+    "verdict": "declined"
+  },
+  {
+    "id": "builtin.UserWarning",
+    "verdict": "declined"
+  },
+  {
+    "id": "builtin.ValueError",
+    "verdict": "declined"
+  },
+  {
+    "id": "builtin.Warning",
+    "verdict": "declined"
+  },
+  {
+    "id": "builtin.WindowsError",
+    "verdict": "declined"
+  },
+  {
+    "id": "builtin.ZeroDivisionError",
+    "verdict": "declined"
+  },
+  {
+    "id": "builtin.abs",
+    "verdict": "native"
+  },
+  {
+    "id": "builtin.aiter",
+    "verdict": "declined"
+  },
+  {
+    "id": "builtin.all",
+    "verdict": "native"
+  },
+  {
+    "id": "builtin.anext",
+    "verdict": "declined"
+  },
+  {
+    "id": "builtin.any",
+    "verdict": "native"
+  },
+  {
+    "id": "builtin.ascii",
+    "verdict": "declined"
+  },
+  {
+    "id": "builtin.bin",
+    "verdict": "declined"
+  },
+  {
+    "id": "builtin.bool",
+    "verdict": "declined"
+  },
+  {
+    "id": "builtin.breakpoint",
+    "verdict": "declined"
+  },
+  {
+    "id": "builtin.bytearray",
+    "verdict": "declined"
+  },
+  {
+    "id": "builtin.bytes",
+    "verdict": "declined"
+  },
+  {
+    "id": "builtin.callable",
+    "verdict": "declined"
+  },
+  {
+    "id": "builtin.chr",
+    "verdict": "declined"
+  },
+  {
+    "id": "builtin.classmethod",
+    "verdict": "declined"
+  },
+  {
+    "id": "builtin.compile",
+    "verdict": "declined"
+  },
+  {
+    "id": "builtin.complex",
+    "verdict": "declined"
+  },
+  {
+    "id": "builtin.copyright",
+    "verdict": "declined"
+  },
+  {
+    "id": "builtin.credits",
+    "verdict": "declined"
+  },
+  {
+    "id": "builtin.delattr",
+    "verdict": "declined"
+  },
+  {
+    "id": "builtin.dict",
+    "verdict": "declined"
+  },
+  {
+    "id": "builtin.dir",
+    "verdict": "declined"
+  },
+  {
+    "id": "builtin.divmod",
+    "verdict": "declined"
+  },
+  {
+    "id": "builtin.enumerate",
+    "verdict": "native"
+  },
+  {
+    "id": "builtin.eval",
+    "verdict": "declined"
+  },
+  {
+    "id": "builtin.exec",
+    "verdict": "declined"
+  },
+  {
+    "id": "builtin.exit",
+    "verdict": "declined"
+  },
+  {
+    "id": "builtin.filter",
+    "verdict": "declined"
+  },
+  {
+    "id": "builtin.float",
+    "verdict": "native"
+  },
+  {
+    "id": "builtin.format",
+    "verdict": "declined"
+  },
+  {
+    "id": "builtin.frozenset",
+    "verdict": "declined"
+  },
+  {
+    "id": "builtin.getattr",
+    "verdict": "declined"
+  },
+  {
+    "id": "builtin.globals",
+    "verdict": "declined"
+  },
+  {
+    "id": "builtin.hasattr",
+    "verdict": "declined"
+  },
+  {
+    "id": "builtin.hash",
+    "verdict": "declined"
+  },
+  {
+    "id": "builtin.help",
+    "verdict": "declined"
+  },
+  {
+    "id": "builtin.hex",
+    "verdict": "declined"
+  },
+  {
+    "id": "builtin.id",
+    "verdict": "declined"
+  },
+  {
+    "id": "builtin.input",
+    "verdict": "declined"
+  },
+  {
+    "id": "builtin.int",
+    "verdict": "declined"
+  },
+  {
+    "id": "builtin.isinstance",
+    "verdict": "native"
+  },
+  {
+    "id": "builtin.issubclass",
+    "verdict": "declined"
+  },
+  {
+    "id": "builtin.iter",
+    "verdict": "declined"
+  },
+  {
+    "id": "builtin.len",
+    "verdict": "native"
+  },
+  {
+    "id": "builtin.license",
+    "verdict": "declined"
+  },
+  {
+    "id": "builtin.list",
+    "verdict": "native"
+  },
+  {
+    "id": "builtin.locals",
+    "verdict": "declined"
+  },
+  {
+    "id": "builtin.map",
+    "verdict": "declined"
+  },
+  {
+    "id": "builtin.max",
+    "verdict": "native"
+  },
+  {
+    "id": "builtin.memoryview",
+    "verdict": "declined"
+  },
+  {
+    "id": "builtin.min",
+    "verdict": "native"
+  },
+  {
+    "id": "builtin.next",
+    "verdict": "declined"
+  },
+  {
+    "id": "builtin.object",
+    "verdict": "declined"
+  },
+  {
+    "id": "builtin.oct",
+    "verdict": "declined"
+  },
+  {
+    "id": "builtin.open",
+    "verdict": "declined"
+  },
+  {
+    "id": "builtin.ord",
+    "verdict": "native"
+  },
+  {
+    "id": "builtin.pow",
+    "verdict": "declined"
+  },
+  {
+    "id": "builtin.print",
+    "verdict": "declined"
+  },
+  {
+    "id": "builtin.property",
+    "verdict": "declined"
+  },
+  {
+    "id": "builtin.quit",
+    "verdict": "declined"
+  },
+  {
+    "id": "builtin.range",
+    "verdict": "native"
+  },
+  {
+    "id": "builtin.repr",
+    "verdict": "declined"
+  },
+  {
+    "id": "builtin.reversed",
+    "verdict": "declined"
+  },
+  {
+    "id": "builtin.round",
+    "verdict": "declined"
+  },
+  {
+    "id": "builtin.set",
+    "verdict": "native"
+  },
+  {
+    "id": "builtin.setattr",
+    "verdict": "declined"
+  },
+  {
+    "id": "builtin.slice",
+    "verdict": "declined"
+  },
+  {
+    "id": "builtin.sorted",
+    "verdict": "declined"
+  },
+  {
+    "id": "builtin.staticmethod",
+    "verdict": "declined"
+  },
+  {
+    "id": "builtin.str",
+    "verdict": "declined"
+  },
+  {
+    "id": "builtin.sum",
+    "verdict": "native"
+  },
+  {
+    "id": "builtin.super",
+    "verdict": "declined"
+  },
+  {
+    "id": "builtin.tuple",
+    "verdict": "declined"
+  },
+  {
+    "id": "builtin.type",
+    "verdict": "declined"
+  },
+  {
+    "id": "builtin.vars",
+    "verdict": "declined"
+  },
+  {
+    "id": "builtin.zip",
+    "verdict": "declined"
+  },
+  {
+    "id": "method.str.capitalize",
+    "verdict": "declined"
+  },
+  {
+    "id": "method.str.casefold",
+    "verdict": "declined"
+  },
+  {
+    "id": "method.str.center",
+    "verdict": "declined"
+  },
+  {
+    "id": "method.str.count",
+    "verdict": "native"
+  },
+  {
+    "id": "method.str.encode",
+    "verdict": "declined"
+  },
+  {
+    "id": "method.str.endswith",
+    "verdict": "native"
+  },
+  {
+    "id": "method.str.expandtabs",
+    "verdict": "declined"
+  },
+  {
+    "id": "method.str.find",
+    "verdict": "native"
+  },
+  {
+    "id": "method.str.format",
+    "verdict": "declined"
+  },
+  {
+    "id": "method.str.format_map",
+    "verdict": "declined"
+  },
+  {
+    "id": "method.str.index",
+    "verdict": "native"
+  },
+  {
+    "id": "method.str.isalnum",
+    "verdict": "native"
+  },
+  {
+    "id": "method.str.isalpha",
+    "verdict": "native"
+  },
+  {
+    "id": "method.str.isascii",
+    "verdict": "native"
+  },
+  {
+    "id": "method.str.isdecimal",
+    "verdict": "native"
+  },
+  {
+    "id": "method.str.isdigit",
+    "verdict": "native"
+  },
+  {
+    "id": "method.str.isidentifier",
+    "verdict": "native"
+  },
+  {
+    "id": "method.str.islower",
+    "verdict": "native"
+  },
+  {
+    "id": "method.str.isnumeric",
+    "verdict": "native"
+  },
+  {
+    "id": "method.str.isprintable",
+    "verdict": "native"
+  },
+  {
+    "id": "method.str.isspace",
+    "verdict": "native"
+  },
+  {
+    "id": "method.str.istitle",
+    "verdict": "native"
+  },
+  {
+    "id": "method.str.isupper",
+    "verdict": "native"
+  },
+  {
+    "id": "method.str.join",
+    "verdict": "declined"
+  },
+  {
+    "id": "method.str.ljust",
+    "verdict": "declined"
+  },
+  {
+    "id": "method.str.lower",
+    "verdict": "declined"
+  },
+  {
+    "id": "method.str.lstrip",
+    "verdict": "declined"
+  },
+  {
+    "id": "method.str.maketrans",
+    "verdict": "declined"
+  },
+  {
+    "id": "method.str.partition",
+    "verdict": "declined"
+  },
+  {
+    "id": "method.str.removeprefix",
+    "verdict": "declined"
+  },
+  {
+    "id": "method.str.removesuffix",
+    "verdict": "declined"
+  },
+  {
+    "id": "method.str.replace",
+    "verdict": "declined"
+  },
+  {
+    "id": "method.str.rfind",
+    "verdict": "native"
+  },
+  {
+    "id": "method.str.rindex",
+    "verdict": "native"
+  },
+  {
+    "id": "method.str.rjust",
+    "verdict": "declined"
+  },
+  {
+    "id": "method.str.rpartition",
+    "verdict": "declined"
+  },
+  {
+    "id": "method.str.rsplit",
+    "verdict": "declined"
+  },
+  {
+    "id": "method.str.rstrip",
+    "verdict": "declined"
+  },
+  {
+    "id": "method.str.split",
+    "verdict": "declined"
+  },
+  {
+    "id": "method.str.splitlines",
+    "verdict": "declined"
+  },
+  {
+    "id": "method.str.startswith",
+    "verdict": "native"
+  },
+  {
+    "id": "method.str.strip",
+    "verdict": "declined"
+  },
+  {
+    "id": "method.str.swapcase",
+    "verdict": "declined"
+  },
+  {
+    "id": "method.str.title",
+    "verdict": "declined"
+  },
+  {
+    "id": "method.str.translate",
+    "verdict": "declined"
+  },
+  {
+    "id": "method.str.upper",
+    "verdict": "declined"
+  },
+  {
+    "id": "method.str.zfill",
+    "verdict": "declined"
+  },
+  {
+    "id": "method.bytes.capitalize",
+    "verdict": "declined"
+  },
+  {
+    "id": "method.bytes.center",
+    "verdict": "declined"
+  },
+  {
+    "id": "method.bytes.count",
+    "verdict": "declined"
+  },
+  {
+    "id": "method.bytes.decode",
+    "verdict": "declined"
+  },
+  {
+    "id": "method.bytes.endswith",
+    "verdict": "declined"
+  },
+  {
+    "id": "method.bytes.expandtabs",
+    "verdict": "declined"
+  },
+  {
+    "id": "method.bytes.find",
+    "verdict": "declined"
+  },
+  {
+    "id": "method.bytes.fromhex",
+    "verdict": "declined"
+  },
+  {
+    "id": "method.bytes.hex",
+    "verdict": "declined"
+  },
+  {
+    "id": "method.bytes.index",
+    "verdict": "declined"
+  },
+  {
+    "id": "method.bytes.isalnum",
+    "verdict": "declined"
+  },
+  {
+    "id": "method.bytes.isalpha",
+    "verdict": "declined"
+  },
+  {
+    "id": "method.bytes.isascii",
+    "verdict": "declined"
+  },
+  {
+    "id": "method.bytes.isdigit",
+    "verdict": "declined"
+  },
+  {
+    "id": "method.bytes.islower",
+    "verdict": "declined"
+  },
+  {
+    "id": "method.bytes.isspace",
+    "verdict": "declined"
+  },
+  {
+    "id": "method.bytes.istitle",
+    "verdict": "declined"
+  },
+  {
+    "id": "method.bytes.isupper",
+    "verdict": "declined"
+  },
+  {
+    "id": "method.bytes.join",
+    "verdict": "declined"
+  },
+  {
+    "id": "method.bytes.ljust",
+    "verdict": "declined"
+  },
+  {
+    "id": "method.bytes.lower",
+    "verdict": "declined"
+  },
+  {
+    "id": "method.bytes.lstrip",
+    "verdict": "declined"
+  },
+  {
+    "id": "method.bytes.maketrans",
+    "verdict": "declined"
+  },
+  {
+    "id": "method.bytes.partition",
+    "verdict": "declined"
+  },
+  {
+    "id": "method.bytes.removeprefix",
+    "verdict": "declined"
+  },
+  {
+    "id": "method.bytes.removesuffix",
+    "verdict": "declined"
+  },
+  {
+    "id": "method.bytes.replace",
+    "verdict": "declined"
+  },
+  {
+    "id": "method.bytes.rfind",
+    "verdict": "declined"
+  },
+  {
+    "id": "method.bytes.rindex",
+    "verdict": "declined"
+  },
+  {
+    "id": "method.bytes.rjust",
+    "verdict": "declined"
+  },
+  {
+    "id": "method.bytes.rpartition",
+    "verdict": "declined"
+  },
+  {
+    "id": "method.bytes.rsplit",
+    "verdict": "declined"
+  },
+  {
+    "id": "method.bytes.rstrip",
+    "verdict": "declined"
+  },
+  {
+    "id": "method.bytes.split",
+    "verdict": "declined"
+  },
+  {
+    "id": "method.bytes.splitlines",
+    "verdict": "declined"
+  },
+  {
+    "id": "method.bytes.startswith",
+    "verdict": "declined"
+  },
+  {
+    "id": "method.bytes.strip",
+    "verdict": "declined"
+  },
+  {
+    "id": "method.bytes.swapcase",
+    "verdict": "declined"
+  },
+  {
+    "id": "method.bytes.title",
+    "verdict": "declined"
+  },
+  {
+    "id": "method.bytes.translate",
+    "verdict": "declined"
+  },
+  {
+    "id": "method.bytes.upper",
+    "verdict": "declined"
+  },
+  {
+    "id": "method.bytes.zfill",
+    "verdict": "declined"
+  },
+  {
+    "id": "method.bytearray.append",
+    "verdict": "declined"
+  },
+  {
+    "id": "method.bytearray.capitalize",
+    "verdict": "declined"
+  },
+  {
+    "id": "method.bytearray.center",
+    "verdict": "declined"
+  },
+  {
+    "id": "method.bytearray.clear",
+    "verdict": "declined"
+  },
+  {
+    "id": "method.bytearray.copy",
+    "verdict": "declined"
+  },
+  {
+    "id": "method.bytearray.count",
+    "verdict": "declined"
+  },
+  {
+    "id": "method.bytearray.decode",
+    "verdict": "declined"
+  },
+  {
+    "id": "method.bytearray.endswith",
+    "verdict": "declined"
+  },
+  {
+    "id": "method.bytearray.expandtabs",
+    "verdict": "declined"
+  },
+  {
+    "id": "method.bytearray.extend",
+    "verdict": "declined"
+  },
+  {
+    "id": "method.bytearray.find",
+    "verdict": "declined"
+  },
+  {
+    "id": "method.bytearray.fromhex",
+    "verdict": "declined"
+  },
+  {
+    "id": "method.bytearray.hex",
+    "verdict": "declined"
+  },
+  {
+    "id": "method.bytearray.index",
+    "verdict": "declined"
+  },
+  {
+    "id": "method.bytearray.insert",
+    "verdict": "declined"
+  },
+  {
+    "id": "method.bytearray.isalnum",
+    "verdict": "declined"
+  },
+  {
+    "id": "method.bytearray.isalpha",
+    "verdict": "declined"
+  },
+  {
+    "id": "method.bytearray.isascii",
+    "verdict": "declined"
+  },
+  {
+    "id": "method.bytearray.isdigit",
+    "verdict": "declined"
+  },
+  {
+    "id": "method.bytearray.islower",
+    "verdict": "declined"
+  },
+  {
+    "id": "method.bytearray.isspace",
+    "verdict": "declined"
+  },
+  {
+    "id": "method.bytearray.istitle",
+    "verdict": "declined"
+  },
+  {
+    "id": "method.bytearray.isupper",
+    "verdict": "declined"
+  },
+  {
+    "id": "method.bytearray.join",
+    "verdict": "declined"
+  },
+  {
+    "id": "method.bytearray.ljust",
+    "verdict": "declined"
+  },
+  {
+    "id": "method.bytearray.lower",
+    "verdict": "declined"
+  },
+  {
+    "id": "method.bytearray.lstrip",
+    "verdict": "declined"
+  },
+  {
+    "id": "method.bytearray.maketrans",
+    "verdict": "declined"
+  },
+  {
+    "id": "method.bytearray.partition",
+    "verdict": "declined"
+  },
+  {
+    "id": "method.bytearray.pop",
+    "verdict": "declined"
+  },
+  {
+    "id": "method.bytearray.remove",
+    "verdict": "declined"
+  },
+  {
+    "id": "method.bytearray.removeprefix",
+    "verdict": "declined"
+  },
+  {
+    "id": "method.bytearray.removesuffix",
+    "verdict": "declined"
+  },
+  {
+    "id": "method.bytearray.replace",
+    "verdict": "declined"
+  },
+  {
+    "id": "method.bytearray.resize",
+    "verdict": "declined"
+  },
+  {
+    "id": "method.bytearray.reverse",
+    "verdict": "declined"
+  },
+  {
+    "id": "method.bytearray.rfind",
+    "verdict": "declined"
+  },
+  {
+    "id": "method.bytearray.rindex",
+    "verdict": "declined"
+  },
+  {
+    "id": "method.bytearray.rjust",
+    "verdict": "declined"
+  },
+  {
+    "id": "method.bytearray.rpartition",
+    "verdict": "declined"
+  },
+  {
+    "id": "method.bytearray.rsplit",
+    "verdict": "declined"
+  },
+  {
+    "id": "method.bytearray.rstrip",
+    "verdict": "declined"
+  },
+  {
+    "id": "method.bytearray.split",
+    "verdict": "declined"
+  },
+  {
+    "id": "method.bytearray.splitlines",
+    "verdict": "declined"
+  },
+  {
+    "id": "method.bytearray.startswith",
+    "verdict": "declined"
+  },
+  {
+    "id": "method.bytearray.strip",
+    "verdict": "declined"
+  },
+  {
+    "id": "method.bytearray.swapcase",
+    "verdict": "declined"
+  },
+  {
+    "id": "method.bytearray.title",
+    "verdict": "declined"
+  },
+  {
+    "id": "method.bytearray.translate",
+    "verdict": "declined"
+  },
+  {
+    "id": "method.bytearray.upper",
+    "verdict": "declined"
+  },
+  {
+    "id": "method.bytearray.zfill",
+    "verdict": "declined"
+  },
+  {
+    "id": "method.list.append",
+    "verdict": "native"
+  },
+  {
+    "id": "method.list.clear",
+    "verdict": "native"
+  },
+  {
+    "id": "method.list.copy",
+    "verdict": "declined"
+  },
+  {
+    "id": "method.list.count",
+    "verdict": "native"
+  },
+  {
+    "id": "method.list.extend",
+    "verdict": "native"
+  },
+  {
+    "id": "method.list.index",
+    "verdict": "native"
+  },
+  {
+    "id": "method.list.insert",
+    "verdict": "native"
+  },
+  {
+    "id": "method.list.pop",
+    "verdict": "native"
+  },
+  {
+    "id": "method.list.remove",
+    "verdict": "native"
+  },
+  {
+    "id": "method.list.reverse",
+    "verdict": "native"
+  },
+  {
+    "id": "method.list.sort",
+    "verdict": "declined"
+  },
+  {
+    "id": "method.tuple.count",
+    "verdict": "declined"
+  },
+  {
+    "id": "method.tuple.index",
+    "verdict": "declined"
+  },
+  {
+    "id": "method.dict.clear",
+    "verdict": "native"
+  },
+  {
+    "id": "method.dict.copy",
+    "verdict": "native"
+  },
+  {
+    "id": "method.dict.fromkeys",
+    "verdict": "declined"
+  },
+  {
+    "id": "method.dict.get",
+    "verdict": "native"
+  },
+  {
+    "id": "method.dict.items",
+    "verdict": "declined"
+  },
+  {
+    "id": "method.dict.keys",
+    "verdict": "declined"
+  },
+  {
+    "id": "method.dict.pop",
+    "verdict": "native"
+  },
+  {
+    "id": "method.dict.popitem",
+    "verdict": "declined"
+  },
+  {
+    "id": "method.dict.setdefault",
+    "verdict": "native"
+  },
+  {
+    "id": "method.dict.update",
+    "verdict": "native"
+  },
+  {
+    "id": "method.dict.values",
+    "verdict": "declined"
+  },
+  {
+    "id": "method.set.add",
+    "verdict": "native"
+  },
+  {
+    "id": "method.set.clear",
+    "verdict": "native"
+  },
+  {
+    "id": "method.set.copy",
+    "verdict": "declined"
+  },
+  {
+    "id": "method.set.difference",
+    "verdict": "declined"
+  },
+  {
+    "id": "method.set.difference_update",
+    "verdict": "declined"
+  },
+  {
+    "id": "method.set.discard",
+    "verdict": "native"
+  },
+  {
+    "id": "method.set.intersection",
+    "verdict": "declined"
+  },
+  {
+    "id": "method.set.intersection_update",
+    "verdict": "declined"
+  },
+  {
+    "id": "method.set.isdisjoint",
+    "verdict": "declined"
+  },
+  {
+    "id": "method.set.issubset",
+    "verdict": "declined"
+  },
+  {
+    "id": "method.set.issuperset",
+    "verdict": "declined"
+  },
+  {
+    "id": "method.set.pop",
+    "verdict": "declined"
+  },
+  {
+    "id": "method.set.remove",
+    "verdict": "native"
+  },
+  {
+    "id": "method.set.symmetric_difference",
+    "verdict": "declined"
+  },
+  {
+    "id": "method.set.symmetric_difference_update",
+    "verdict": "declined"
+  },
+  {
+    "id": "method.set.union",
+    "verdict": "declined"
+  },
+  {
+    "id": "method.set.update",
+    "verdict": "declined"
+  },
+  {
+    "id": "method.frozenset.copy",
+    "verdict": "declined"
+  },
+  {
+    "id": "method.frozenset.difference",
+    "verdict": "declined"
+  },
+  {
+    "id": "method.frozenset.intersection",
+    "verdict": "declined"
+  },
+  {
+    "id": "method.frozenset.isdisjoint",
+    "verdict": "declined"
+  },
+  {
+    "id": "method.frozenset.issubset",
+    "verdict": "declined"
+  },
+  {
+    "id": "method.frozenset.issuperset",
+    "verdict": "declined"
+  },
+  {
+    "id": "method.frozenset.symmetric_difference",
+    "verdict": "declined"
+  },
+  {
+    "id": "method.frozenset.union",
+    "verdict": "declined"
+  },
+  {
+    "id": "method.int.as_integer_ratio",
+    "verdict": "declined"
+  },
+  {
+    "id": "method.int.bit_count",
+    "verdict": "native"
+  },
+  {
+    "id": "method.int.bit_length",
+    "verdict": "declined"
+  },
+  {
+    "id": "method.int.conjugate",
+    "verdict": "declined"
+  },
+  {
+    "id": "method.int.from_bytes",
+    "verdict": "declined"
+  },
+  {
+    "id": "method.int.is_integer",
+    "verdict": "declined"
+  },
+  {
+    "id": "method.int.to_bytes",
+    "verdict": "declined"
+  },
+  {
+    "id": "method.float.as_integer_ratio",
+    "verdict": "declined"
+  },
+  {
+    "id": "method.float.conjugate",
+    "verdict": "declined"
+  },
+  {
+    "id": "method.float.from_number",
+    "verdict": "declined"
+  },
+  {
+    "id": "method.float.fromhex",
+    "verdict": "declined"
+  },
+  {
+    "id": "method.float.hex",
+    "verdict": "declined"
+  },
+  {
+    "id": "method.float.is_integer",
+    "verdict": "declined"
+  },
+  {
+    "id": "stdlib.math.sqrt",
+    "verdict": "native"
+  },
+  {
+    "id": "stdlib.math.frexp",
+    "verdict": "declined"
+  },
+  {
+    "id": "stdlib.math.gcd",
+    "verdict": "declined"
+  },
+  {
+    "id": "stdlib.math.sin",
+    "verdict": "native"
+  },
+  {
+    "id": "stdlib.itertools.chain",
+    "verdict": "declined"
+  },
+  {
+    "id": "stdlib.itertools.repeat",
+    "verdict": "declined"
+  },
+  {
+    "id": "stdlib.itertools.product",
+    "verdict": "declined"
+  },
+  {
+    "id": "stdlib.functools.reduce",
+    "verdict": "declined"
+  },
+  {
+    "id": "stdlib.functools.partial",
+    "verdict": "declined"
+  },
+  {
+    "id": "stdlib.collections.Counter",
+    "verdict": "declined"
+  },
+  {
+    "id": "stdlib.collections.deque",
+    "verdict": "declined"
+  },
+  {
+    "id": "stdlib.collections.defaultdict",
+    "verdict": "declined"
+  },
+  {
+    "id": "stdlib.operator.add",
+    "verdict": "native"
+  },
+  {
+    "id": "stdlib.operator.itemgetter",
+    "verdict": "declined"
+  },
+  {
+    "id": "stdlib.re.match",
+    "verdict": "declined"
+  },
+  {
+    "id": "stdlib.re.sub",
+    "verdict": "declined"
+  },
+  {
+    "id": "stdlib.struct.pack",
+    "verdict": "declined"
+  },
+  {
+    "id": "stdlib.struct.unpack",
+    "verdict": "declined"
+  },
+  {
+    "id": "statement.bare_except",
+    "verdict": "declined"
+  },
+  {
+    "id": "statement.except_as",
+    "verdict": "declined"
+  },
+  {
+    "id": "statement.raise_suppressed",
+    "verdict": "declined"
+  },
+  {
+    "id": "statement.raise_context",
+    "verdict": "declined"
+  },
+  {
+    "id": "statement.generator_return",
+    "verdict": "declined"
+  },
+  {
+    "id": "async.with_multiple",
+    "verdict": "declined"
+  },
+  {
+    "id": "async.for_else",
+    "verdict": "declined"
+  },
+  {
+    "id": "builtin.anext_default",
+    "verdict": "declined"
+  },
+  {
+    "id": "builtin.anext_exhausted",
+    "verdict": "declined"
+  },
+  {
+    "id": "literal.format",
+    "verdict": "declined"
+  },
+  {
+    "id": "literal.format_map",
+    "verdict": "declined"
+  },
+  {
+    "id": "comparison.chain_true",
+    "verdict": "native"
+  },
+  {
+    "id": "boundary.int_overflow",
+    "verdict": "declined"
+  },
+  {
+    "id": "boundary.int_large",
+    "verdict": "declined"
+  },
+  {
+    "id": "boundary.divide_zero",
+    "verdict": "declined"
+  },
+  {
+    "id": "boundary.negative_shift",
+    "verdict": "declined"
+  },
+  {
+    "id": "boundary.index",
+    "verdict": "declined"
+  },
+  {
+    "id": "alias.return_argument",
+    "verdict": "native"
+  },
+  {
+    "id": "alias.mutation",
+    "verdict": "native"
+  },
+  {
+    "id": "order.arguments",
+    "verdict": "native"
+  },
+  {
+    "id": "order.and",
+    "verdict": "declined"
+  },
+  {
+    "id": "order.or",
+    "verdict": "declined"
+  },
+  {
+    "id": "order.conditional",
+    "verdict": "native"
+  },
+  {
+    "id": "order.chain",
+    "verdict": "native"
+  },
+  {
+    "id": "order.chain_short",
+    "verdict": "native"
+  },
+  {
+    "id": "order.dict",
+    "verdict": "native"
+  },
+  {
+    "id": "order.unpack",
+    "verdict": "declined"
+  },
+  {
+    "id": "stdlib.re.compile",
+    "verdict": "declined"
+  },
+  {
+    "id": "stdlib.re.escape",
+    "verdict": "declined"
+  },
+  {
+    "id": "stdlib.re.findall",
+    "verdict": "declined"
+  },
+  {
+    "id": "stdlib.re.finditer",
+    "verdict": "declined"
+  },
+  {
+    "id": "stdlib.re.purge",
+    "verdict": "declined"
+  },
+  {
+    "id": "stdlib.re.search",
+    "verdict": "declined"
+  },
+  {
+    "id": "stdlib.re.split",
+    "verdict": "declined"
+  },
+  {
+    "id": "stdlib.collections.namedtuple",
+    "verdict": "declined"
+  },
+  {
+    "id": "stdlib.functools.cache",
+    "verdict": "declined"
+  },
+  {
+    "id": "stdlib.functools.lru_cache",
+    "verdict": "declined"
+  },
+  {
+    "id": "stdlib.functools.wraps",
+    "verdict": "declined"
+  },
+  {
+    "id": "stdlib.functools.update_wrapper",
+    "verdict": "declined"
+  },
+  {
+    "id": "stdlib.functools.singledispatch",
+    "verdict": "declined"
+  },
+  {
+    "id": "stdlib.functools.cached_property",
+    "verdict": "declined"
+  },
+  {
+    "id": "stdlib.functools.total_ordering",
+    "verdict": "declined"
+  },
+  {
+    "id": "review.mixed0.eq",
+    "verdict": "declined"
+  },
+  {
+    "id": "review.mixed0.gt",
+    "verdict": "declined"
+  },
+  {
+    "id": "review.mixed0.le",
+    "verdict": "declined"
+  },
+  {
+    "id": "review.mixed1.eq",
+    "verdict": "declined"
+  },
+  {
+    "id": "review.mixed1.gt",
+    "verdict": "declined"
+  },
+  {
+    "id": "review.mixed1.le",
+    "verdict": "declined"
+  },
+  {
+    "id": "review.tuple_nan_shared",
+    "verdict": "declined"
+  },
+  {
+    "id": "review.literal_index_high",
+    "verdict": "declined"
+  },
+  {
+    "id": "review.literal_index_low",
+    "verdict": "declined"
+  },
+  {
+    "id": "review.chain_call.0",
+    "verdict": "native"
+  },
+  {
+    "id": "review.chain_call.1",
+    "verdict": "native"
+  },
+  {
+    "id": "review.chain_call.2",
+    "verdict": "native"
+  },
+  {
+    "id": "review.identity.float_or",
+    "verdict": "declined"
+  },
+  {
+    "id": "review.identity.negative_zero_and",
+    "verdict": "declined"
+  },
+  {
+    "id": "review.identity.int_or",
+    "verdict": "declined"
+  },
+  {
+    "id": "review.identity.float_right",
+    "verdict": "declined"
+  },
+  {
+    "id": "range_value.assigned",
+    "verdict": "native"
+  },
+  {
+    "id": "range_value.repeated",
+    "verdict": "native"
+  },
+  {
+    "id": "range_value.argument",
+    "verdict": "native"
+  },
+  {
+    "id": "range_value.internal_argument",
+    "verdict": "native"
+  },
+  {
+    "id": "range_value.internal_return",
+    "verdict": "native"
+  },
+  {
+    "id": "range_value.length",
+    "verdict": "native"
+  },
+  {
+    "id": "range_value.index",
+    "verdict": "native"
+  },
+  {
+    "id": "range_value.contains",
+    "verdict": "native"
+  },
+  {
+    "id": "range_value.zero_step_unused",
+    "verdict": "declined"
+  },
+  {
+    "id": "range_value.huge",
+    "verdict": "declined"
+  }
+]

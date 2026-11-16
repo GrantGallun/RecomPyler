@@ -4,11 +4,11 @@ from pathlib import Path
 import sys
 import pytest
 R=Path(__file__).resolve().parents[1]
-sys.path.insert(0,str(R/'matrix'))
+sys.path.insert(0,str(R/'tests/support/language_matrix'))
 from catalogue import cases
 from run_matrix import run_case
 ROWS={r.id:r for r in cases()}
-PINS=json.loads((R/'matrix/matrix.json').read_text(encoding='utf-8'))['rows']
+PINS=json.loads((R/'tests/support/language_matrix/verdicts.json').read_text(encoding='utf-8'))
 
 @pytest.mark.parametrize('pin',PINS,ids=lambda p:p['id'])
 def test_construct_verdict(pin):

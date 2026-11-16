@@ -2,7 +2,7 @@
 import hashlib,importlib.util,json
 from pathlib import Path
 R=Path(__file__).resolve().parents[1]
-spec=importlib.util.spec_from_file_location('wave17_positive_audit',R/'matrix/provenance_positive.py')
+spec=importlib.util.spec_from_file_location('wave17_positive_audit',R/'tests/support/language_matrix/provenance_positive.py')
 audit=importlib.util.module_from_spec(spec);spec.loader.exec_module(audit)
 
 
@@ -39,7 +39,7 @@ def test_positive_proof_rejects_wrong_path_root_and_scope():
 
 
 def test_corpus_snapshot_survives_live_addition_but_detects_copy_mutation(tmp_path,monkeypatch):
-    spec=importlib.util.spec_from_file_location('snapshot_inputs',R/'matrix/correctness_inputs.py')
+    spec=importlib.util.spec_from_file_location('snapshot_inputs',R/'tests/support/language_matrix/correctness_inputs.py')
     module=importlib.util.module_from_spec(spec);spec.loader.exec_module(module)
     clone=tmp_path/'clone';clone.mkdir();live=tmp_path/'provenance-cases';live.mkdir()
     (live/'sample.py').write_text('original')

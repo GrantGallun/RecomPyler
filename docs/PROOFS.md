@@ -1,0 +1,9 @@
+# Proofs and semantic boundaries
+
+A fast path needs a fact that holds at the original operation. [Provenance](../src/recompyler/provenance.py) tracks possible owners and their source paths; [IR types](../src/recompyler/ir/types.py) distinguish representation from Python type. [Readonly recognition](../src/recompyler/ir/readonly.py) proves traversal shape only: runtime guards and entry ownership are separate obligations.
+
+Use a static proof when the code establishes a fact. Otherwise guard it and preserve a correct continuation on failure. [Watchers](../src/recompyler/ir/watchers.py) and [preloads](../src/recompyler/ir/preload.py) must invalidate assumptions when dependencies change. Unknown callbacks, descriptors and mutations can erase a fact. A counter that never observed a failure is a candidate for proof, not a proof.
+
+[Reference-count analysis](../src/recompyler/ir/refcount.py) and [effect descriptions](../src/recompyler/ir/refcount_effects.py) must preserve object lifetime. Observed sys.getrefcount numbers are exempt, but destruction time, finalizer order, weakrefs, and the objects retained by frames, tracebacks and closures remain exact. Removing a refcount operation is valid only when its lifetime effect is proved irrelevant.
+
+The later mathematical layer is developed separately and must be merged by Git before use here. Integer rewrite proofs must state their numeric domain; signed machine range does not establish Python range or a tagged-int range. Any consumer must match the actual graph, original operation and operands. Keep copied upstream license notices intact. [Pass verification](../src/recompyler/ir/passes.py), tests against CPython, self-host and stdlib execution all remain required; a theorem about one arithmetic expression cannot certify arbitrary callback or ownership behavior.

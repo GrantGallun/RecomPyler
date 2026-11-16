@@ -365,7 +365,7 @@ def worker(args):
               'ir_executed',report['ir_executed'],'active',report['ir_active_now'],
               'memory_mb',report['working_set_mb'],flush=True)
     results = Results(repo, activate=activate, refresh=refresh, progress=progress)
-    arguments = ['-q', '--tb=short', '--basetemp='+str(repo/'lift-evidence/temp'/args.label)]
+    arguments = ['-q', '--tb=short', '--basetemp='+str(repo/'.cache/evidence/temp'/args.label)]
     if not args.include_slow: arguments += ['-m', 'not slow']
     if args.maxfail: arguments += ['--maxfail='+str(args.maxfail)]
     arguments += args.tests or ['tests']
@@ -407,7 +407,8 @@ def main(argv=None):
     parser.add_argument('tests', nargs='*')
     args = parser.parse_args(argv)
     args.repo = args.repo.resolve()
-    args.report = (args.report or args.repo/'lift-evidence'/(args.label+'.json')).resolve()
+    args.report = (args.report or args.repo/'.cache/evidence'/(args.label+'.json')).resolve()
+    args.report.parent.mkdir(parents=True,exist_ok=True)
     if os.name == 'nt':
         import ctypes
         ctypes.windll.kernel32.SetPriorityClass(ctypes.windll.kernel32.GetCurrentProcess(), 0x4000)

@@ -194,7 +194,7 @@ def test_first_argument_variant_preserves_positional_keyword_alias():
 
 def test_inventory_resolves_catalogue_sibling_imports_and_restores_path(tmp_path):
     from difffuzz.catalog import discover
-    folder=tmp_path/'matrix';folder.mkdir()
+    folder=tmp_path/'tests/support/language_matrix';folder.mkdir(parents=True)
     (folder/'wave17_catalogue_helper.py').write_text('ROWS=[]\n')
     (folder/'catalogue.py').write_text('from wave17_catalogue_helper import ROWS\ndef cases(): return ROWS\n')
     before=sys.path[:]
@@ -242,3 +242,12 @@ def test_anchor_addresses_keep_their_original_objects_alive():
     gc.collect()
     assert reference() is not None
     assert id(reference()) in external
+
+
+def test_driver_default_evidence_stays_in_ignored_cache(tmp_path,monkeypatch):
+    from difffuzz import driver
+    monkeypatch.setattr(driver,'__file__',str(tmp_path/'tools/difffuzz/driver.py'))
+    assert driver.main(['--minutes','0.001','--sources',''])==0
+    reports=list(tmp_path.rglob('report.json'))
+    assert len(reports)==1 and reports[0].is_relative_to(tmp_path/'.cache')
+    assert not (tmp_path/'matrix').exists()

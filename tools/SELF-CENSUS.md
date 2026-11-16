@@ -30,7 +30,7 @@ self-census.json contains per-function attempts and the normalized first refusal
 SELF-CENSUS.md ranks those first refusals. Completion counts are explicitly upper
 bounds; a fix can expose a later refusal, so none is a proven completion forecast.
 The final summary is appended to history.jsonl, and the command is rerun after an
-accepted integration. Worker output lives in the clone's lift-evidence/s70-census.
+accepted integration. Worker output lives in the clone's ignored .cache/evidence/s70-census.
 
 To finish a bounded run without redoing completed attempts, use --resume and
 raise --budget-seconds / --module-timeout. Resume requires the same commit and

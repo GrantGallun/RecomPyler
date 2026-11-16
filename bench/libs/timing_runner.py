@@ -16,7 +16,9 @@ from bench.libs.runner import ROOT,timing_lock
 class Resident:
     def __init__(self,name,mode,executable=None,*,worker_module="bench.libs.timing_worker"):
         self.mode=mode
-        self.log=(ROOT/'bench/libs/results'/('resident-'+name+'-'+mode+'.log')).open('w')
+        evidence=ROOT/'.cache/evidence/libs'
+        evidence.mkdir(parents=True,exist_ok=True)
+        self.log=(evidence/('resident-'+name+'-'+mode+'.log')).open('w')
         env=dict(os.environ,PYTHONHASHSEED='0',PYTHONPATH=str(ROOT/'src')+os.pathsep+str(ROOT),
                  PYTHON_JIT='1' if mode in ('native','jit') else '0',RECOMPYLER_CACHE=str(ROOT/'.cache/rc'),
                  NUMBA_CACHE_DIR=str(ROOT/'.cache/numba'),NUMBA_NUM_THREADS='2')

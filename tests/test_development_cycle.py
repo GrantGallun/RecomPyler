@@ -68,6 +68,7 @@ def test_fast_gate_creates_pytest_temp_parent_before_starting_workers(tmp_path,m
     def run(command,**kwargs):
         base=next(value.split('=',1)[1] for value in command if value.startswith('--basetemp='))
         assert Path(base).parent.is_dir()
+        assert Path(base).is_relative_to(root/'.cache'), 'generated evidence must stay untracked'
         return SimpleNamespace(returncode=0)
     monkeypatch.setattr(full_suite.subprocess,'run',run)
     assert full_suite.main(['fresh','--workers','1'])==0
@@ -123,3 +124,26 @@ def test_s94_gate_defaults_to_two_workers(tmp_path, monkeypatch):
     monkeypatch.setattr(full_suite,'ThreadPoolExecutor',pool)
     assert full_suite.main(['default-workers'])==0
     assert pools==[2]
+
+import pytest
+
+@pytest.mark.parametrize('filename,extra',[
+    ('ir_self_host.py', []),
+    ('self_host.py', []),
+    ('stdlib_self_host.py', ['--module','json']),
+])
+def test_self_host_tools_create_default_report_parent_in_fresh_clone(tmp_path,monkeypatch,filename,extra):
+    spec=importlib.util.spec_from_file_location('fresh_report_tool',ROOT/'tools'/filename)
+    runner=importlib.util.module_from_spec(spec);spec.loader.exec_module(runner)
+    root=tmp_path/'checkout';root.mkdir()
+    monkeypatch.setattr(runner,'__file__',str(root/'tools'/filename))
+    monkeypatch.chdir(root)
+    reports=[]
+    def worker(args):
+        args.report.write_text('{}',encoding='utf-8')
+        reports.append(args.report)
+        return 0
+    monkeypatch.setattr(runner,'worker',worker)
+    assert runner.main(['--worker',*extra])==0
+    assert len(reports)==1 and reports[0].is_relative_to(root/'.cache')
+    assert reports[0].is_file()
