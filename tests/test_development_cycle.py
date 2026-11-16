@@ -71,3 +71,22 @@ def test_fast_gate_creates_pytest_temp_parent_before_starting_workers(tmp_path,m
         return SimpleNamespace(returncode=0)
     monkeypatch.setattr(full_suite.subprocess,'run',run)
     assert full_suite.main(['fresh','--workers','1'])==0
+
+
+def test_gate_can_bound_retained_memory_with_fresh_chunks(tmp_path,monkeypatch):
+    from types import SimpleNamespace
+    monkeypatch.syspath_prepend(str(ROOT/'tools'))
+    import full_suite
+    root=tmp_path/'checkout';(root/'tests').mkdir(parents=True)
+    files=['tests/test_one.py','tests/test_two.py','tests/test_three.py','tests/test_four.py']
+    for name in files:(root/name).write_text('def test_ok():pass\n')
+    monkeypatch.setattr(full_suite,'__file__',str(root/'tools/full_suite.py'))
+    commands=[]
+    def run(command,**kwargs):
+        commands.append(command)
+        return SimpleNamespace(returncode=0)
+    monkeypatch.setattr(full_suite.subprocess,'run',run)
+    assert full_suite.main(['chunks','--workers','1','--chunks','3','--include-slow'])==0
+    assert len(commands)==3
+    assert sorted(value.replace('\\','/') for command in commands for value in command if value.endswith('.py'))==sorted(files)
+    assert len({next(value for value in command if value.startswith('--basetemp=')) for command in commands})==3

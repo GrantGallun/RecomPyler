@@ -1,4 +1,4 @@
-﻿# Compiler-source admission census
+ï»¿# Compiler-source admission census
 
 Run from the workspace root:
 
@@ -68,3 +68,20 @@ Cold eviction or explicit invalidation can reduce the active count during tests;
 active_before_tests and active_after_tests make that visible. No candidate here
 is measured for deployment. suite_seconds stays null during correctness work;
 reported performance comparisons require TIMING.lock.
+
+The runner collects tests before preparation, releases diagnostic IR trees after
+code generation, and bounds its working set with --memory-mb (8192 by default).
+Before each test it retries valid cold entries. A tracing/monitoring transition
+can temporarily prevent CPython from seeding an entry until the next ordinary
+application call; this is retried without invoking a target during seeding.
+Permanent first-seed declines remain explicit. Matrix failure reports preserve
+the full literal row, including internal compiler errors.
+
+CPython stdlib execution comparisons use:
+
+    python tools/stdlib_self_host.py --module json --mode both --label stdlib
+
+Each mode runs in a separate fresh process. Reports compare complete unittest
+counts and failure identities and count actual native execution. A module with
+zero native entries is explicitly not verified. --module lists the supported
+module groups. This check never changes default deployment.
