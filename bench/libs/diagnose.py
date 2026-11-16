@@ -76,17 +76,17 @@ def entry_state(function):
                 native_prefix=bool(info.get('native_prefix')))
 
 
-def diagnose(name, *, limit=128, journal=None, after_correctness=None):
+def diagnose(name, *, limit=128, journal=None, after_correctness=None, cases=None):
     from bench.libs.workloads import workloads, output_digest
     from bench.libs.census import journal_event
     from recompyler.ir import compile_function
     from recompyler.ir._entry_native import _compilation_owner, forget_compilation, prepare_frame_entry
     from tools.ir_self_host import CountedBody, install_candidate
-    case = workloads()[name]
+    case = (workloads() if cases is None else cases)[name]
     run = case.prepare()
     expected = output_digest(run())
     for _ in range(8): assert output_digest(run()) == expected
-    output, observed = collect_calls(run, case.package, include_driver=name == 'numpy_loop')
+    output, observed = collect_calls(run, case.package, include_driver=name == 'numpy_loop' or case.package=='bench')
     assert output_digest(output) == expected
     for _ in range(8): assert output_digest(run()) == expected
     selected, excluded = select_targets(observed, limit)

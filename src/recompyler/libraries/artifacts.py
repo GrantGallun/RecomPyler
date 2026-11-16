@@ -132,14 +132,19 @@ def _engine(text, descriptors, code, object_bytes=None):
     binding,symbols,calls=_runtime()
     native=binding.parse_assembly(text);native.verify()
     if native.triple!=binding.get_process_triple(): raise UnportableBody('native target mismatch')
-    target=binding.Target.from_default_triple().create_target_machine(opt=2)
+    target=binding.Target.from_default_triple().create_target_machine(opt=3)
+    from recompyler.ir.llvm_semantics import optimize_module
+    optimize_module(native,target)
     engine=binding.create_mcjit_compiler(binding.parse_assembly(''),target)
     engine.add_module(native)
     addresses=_resolve(code,descriptors,calls)
+    globals_by_name={value.name:value for value in native.global_variables}
     for index,address in enumerate(addresses):
-        engine.add_global_mapping(native.get_global_variable('rc_library_object_'+str(index)),address)
+        value=globals_by_name.get('rc_library_object_'+str(index))
+        if value is not None:engine.add_global_mapping(value,address)
     for value in list(native.functions)+list(native.global_variables):
-        if value.is_declaration and not value.name.startswith('rc_library_object_'):
+        if (value.is_declaration and not value.name.startswith('rc_library_object_')
+                and not (value.is_function and value.name.startswith('llvm.'))):
             engine.add_global_mapping(value,symbols.resolve(value.name))
     captured=[]; hits=[]
     def notify(module, data):

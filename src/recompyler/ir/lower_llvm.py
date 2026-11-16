@@ -61,6 +61,7 @@ class LoweredFunction:
     execution_providers: tuple = ()
     reference_plan: object = None
     refcount_stats: dict | None = None
+    optimization_level: int = 3
 
     @property
     def keepalive(self):
@@ -73,7 +74,7 @@ class LoweredFunction:
                               self.abi,self.entry_offset)
 
 
-def lower(graph,*,structure_calls=None,readonly_loops=False,frame_entry=False,entry_offset=None,owned_readonly_loops=False,inline_returns=False,inline_counter_address=0,refcounts=True,builtin_calls=False,constant_words=True,native_calls=None,allow_async_resume=False,numeric_ops=None):
+def lower(graph,*,structure_calls=None,readonly_loops=False,frame_entry=False,entry_offset=None,owned_readonly_loops=False,inline_returns=False,inline_counter_address=0,refcounts=True,builtin_calls=False,constant_words=True,native_calls=None,allow_async_resume=False,numeric_ops=None,frameless=False,frameless_deopt=None):
     """Generate code; callers separately establish semantic entry admission."""
     if type(allow_async_resume) is not bool:
         raise TypeError('allow_async_resume must be bool')
@@ -84,7 +85,19 @@ def lower(graph,*,structure_calls=None,readonly_loops=False,frame_entry=False,en
     if numeric_ops is not None and (not builtins.callable(getattr(numeric_ops, 'emit_binary', None))
                                     or not isinstance(getattr(numeric_ops, 'keepalive', None), tuple)):
         raise TypeError('numeric_ops requires emit_binary and a keepalive tuple')
+    if type(frameless) is not bool:raise TypeError('frameless must be a bool')
+    if frameless and (frame_entry or owned_readonly_loops):
+        raise UnsupportedBytecode('frameless body conflicts with the existing-frame ABI')
+    if frameless and not builtins.callable(frameless_deopt):
+        raise UnsupportedBytecode('frameless traversal requires a cold deopt emitter')
     verify(graph)
+    frameless_plan=None
+    if frameless:
+        from .readonly import plan_readonly_loop
+        frameless_plan=plan_readonly_loop(graph)
+        if frameless_plan is None:
+            raise UnsupportedBytecode('frameless body requires a proved readonly traversal')
+        readonly_loops=True
     code=graph.code
     native_calls=dict(native_calls or {})
     if native_calls:
@@ -223,12 +236,14 @@ def lower(graph,*,structure_calls=None,readonly_loops=False,frame_entry=False,en
     module=ir.Module(name='generic_floor')
     module.triple=binding.get_process_triple()
     p=ir.IntType(8).as_pointer();word=ir.IntType(64);i32=ir.IntType(32);void=ir.VoidType()
+    saved_vectorcall=None
     if frame_entry:
         body=ir.Function(module,ir.FunctionType(p,[p,word.as_pointer(),p]),name='body')
         frame,incoming_stack,thread=body.args
     else:
-        body=ir.Function(module,ir.FunctionType(p,[p,p.as_pointer(),word,p]),name='body')
-        original,args,nargsf,kwnames=body.args
+        body=ir.Function(module,ir.FunctionType(p,[p,p.as_pointer(),word,p]+([p] if frameless else [])),name='body')
+        if frameless:original,args,nargsf,kwnames,saved_vectorcall=body.args
+        else:original,args,nargsf,kwnames=body.args
     builder=ir.IRBuilder(body.append_basic_block('entry'))
     call_pending=builder.alloca(i32,name='call_pending') if any(op.name in ('call','call_kw') for block in blocks.values() for op in block.operations) else None
     mapping_result=builder.alloca(p,name='mapping_lookup_result') if any(op.name=='load_dict_or_globals' for block in blocks.values() for op in block.operations) else None
@@ -250,19 +265,27 @@ def lower(graph,*,structure_calls=None,readonly_loops=False,frame_entry=False,en
         eligible=builder.and_(builder.icmp_unsigned('==',count,integer(code.co_argcount)),builder.icmp_unsigned('==',kwnames,null_pointer))
         builder.cbranch(eligible,native_block,fallback_block)
         builder.position_at_end(fallback_block)
-        builder.ret(call('PyObject_Vectorcall',p,[original,args,nargsf,kwnames]))
+        if saved_vectorcall is None:
+            builder.ret(call('PyObject_Vectorcall',p,[original,args,nargsf,kwnames]))
+        else:
+            signature=ir.FunctionType(p,[p,p.as_pointer(),word,p])
+            target=builder.bitcast(saved_vectorcall,signature.as_pointer())
+            builder.ret(builder.call(target,[original,args,nargsf,kwnames]))
         builder.position_at_end(native_block)
         if readonly_loops:
             from .readonly import plan_readonly_loop
-            plan=plan_readonly_loop(graph)
+            plan=frameless_plan or plan_readonly_loop(graph)
             if plan is not None:
                 if structure_calls is None:
                     raise UnsupportedBytecode('readonly loop requires guarded structure primitives')
                 feedback=next((op.attributes.get('attribute_plan')
                                for op in graph.blocks[plan.loop_offset].operations
                                if op.name=='load_attr' and op.attributes.get('argval')==plan.attribute),None)
-                _emit_readonly(builder,original,args,code,plan,structure_calls,symbols,feedback)
-                return _finish(graph,module,structure_calls,symbols,numeric_ops=numeric_ops)
+                leases=[]
+                _emit_readonly(builder,original,args,code,plan,structure_calls,symbols,feedback,
+                    saved_vectorcall=saved_vectorcall,frameless_deopt=frameless_deopt,deopt_owners=leases)
+                return _finish(graph,module,structure_calls,symbols,numeric_ops=numeric_ops,
+                    abi='frameless' if frameless else None,execution_owners=tuple(leases))
     llvm_blocks={offset:body.append_basic_block('bytecode_'+str(offset)) for offset in blocks}
     if not frame_entry:
         resume=next(i.offset for i in dis.get_instructions(code) if i.opname=='RESUME')
@@ -529,8 +552,8 @@ def lower(graph,*,structure_calls=None,readonly_loops=False,frame_entry=False,en
                 status=helper('global_delete',i32,[frame,integer(arg)])
                 fail_if(builder.icmp_signed('<',status,ir.Constant(i32,0)),before,pc)
             elif name in ('dict_update','dict_merge'):
-                callable=raw(before[-arg-4]) if name=='dict_merge' else null_pointer
-                status=helper('dict_expand',i32,[raw(operands[0]),raw(operands[1]),callable])
+                merge_callable=raw(before[-arg-4]) if name=='dict_merge' else null_pointer
+                status=helper('dict_expand',i32,[raw(operands[0]),raw(operands[1]),merge_callable])
                 sync(prefix);close(operands[1])
                 fail_if(builder.icmp_signed('<',status,ir.Constant(i32,0)),prefix,pc)
             elif name=='call_ex':
@@ -998,25 +1021,34 @@ def lower(graph,*,structure_calls=None,readonly_loops=False,frame_entry=False,en
     return lowered
 
 
-def _finish(graph,module,structure_calls,symbols,*,frame_entry=False,entry_offset=None,reference_plan=None,refcount_stats=None,numeric_ops=None):
-    target=binding.Target.from_default_triple().create_target_machine(opt=2)
+def _finish(graph,module,structure_calls,symbols,*,frame_entry=False,entry_offset=None,reference_plan=None,refcount_stats=None,numeric_ops=None,abi=None,execution_owners=()):
+    target=binding.Target.from_default_triple().create_target_machine(opt=3)
     module.data_layout=str(target.target_data)
-    parsed=binding.parse_assembly(str(module));parsed.verify()
+    parsed=binding.parse_assembly(str(module))
+    from .llvm_semantics import optimize_module
+    optimize_module(parsed,target)
     engine=binding.create_mcjit_compiler(binding.parse_assembly(''),target)
     engine.add_module(parsed);engine.finalize_object()
-    providers=(provider,symbols)
-    execution_providers=(provider,symbols.library)
+    providers=(provider,symbols)+execution_owners
+    execution_providers=(provider,symbols.library)+execution_owners
     if structure_calls is not None:
         providers+=(structure_calls,structure_calls.keepalive)
         execution_providers+=structure_calls.keepalive
     if numeric_ops is not None:
         resources=(numeric_ops,)+numeric_ops.keepalive
         providers+=resources;execution_providers+=resources
-    return LoweredFunction(graph,module,parsed,engine,engine.get_function_address('body'),providers,'frame' if frame_entry else 'vectorcall',graph.entry if entry_offset is None else entry_offset,execution_providers,reference_plan,refcount_stats or {'active':False,'noop_closes':0,'noop_dups':0})
+    return LoweredFunction(graph,module,parsed,engine,engine.get_function_address('body'),providers,abi or ('frame' if frame_entry else 'vectorcall'),graph.entry if entry_offset is None else entry_offset,execution_providers,reference_plan,refcount_stats or {'active':False,'noop_closes':0,'noop_dups':0})
 
 
-def _emit_readonly(builder,original,args,code,plan,calls,symbols,attribute_feedback=None):
-    """Borrowed-vectorcall envelope around the shared callback-free loop."""
+def _emit_readonly(builder,original,args,code,plan,calls,symbols,attribute_feedback=None,
+                   *,saved_vectorcall=None,frameless_deopt=None,deopt_owners=None):
+    """Borrowed vectorcall producer; semantic admission belongs to its entry.
+
+    The saved-pointer ABI requires a cold emitter, which must terminate the
+    block and may return a tuple of executable resource leases. It receives
+    borrowed live locals and original byte offsets; it owns frame reification,
+    caller-argument claims and source-independent plan lifetime.
+    """
     pointer=ir.IntType(8).as_pointer();size=ir.IntType(64)
     null=ir.Constant(pointer,None)
     def integer(value):return ir.Constant(size,value)
@@ -1026,14 +1058,50 @@ def _emit_readonly(builder,original,args,code,plan,calls,symbols,attribute_feedb
     owner=builder.load(builder.gep(args,[integer(plan.owner_slot)]))
     with builder.goto_entry_block():
         packed=builder.alloca(pointer,integer(code.co_argcount),name='resume_arguments')
-    def done(value):builder.ret(capi('Py_NewRef',pointer,[value]))
-    def miss(value):
+    def saved_call(arguments):
+        signature=ir.FunctionType(pointer,[pointer,pointer.as_pointer(),size,pointer])
+        target=builder.bitcast(saved_vectorcall,signature.as_pointer())
+        return builder.call(target,[original,arguments,integer(code.co_argcount),null])
+    def done(value):
+        if saved_vectorcall is not None and hasattr(calls,'new_reference'):
+            builder.ret(calls.new_reference(builder,value))
+        else:builder.ret(capi('Py_NewRef',pointer,[value]))
+    def miss(value,*,cause_offset=None,next_offset=None):
+        live=[]
         for index in range(code.co_argcount):
-            builder.store(builder.load(builder.gep(args,[integer(index)])),builder.gep(packed,[integer(index)]))
-        builder.store(value,builder.gep(packed,[integer(plan.state_slot)]))
-        builder.ret(capi('PyObject_Vectorcall',pointer,[original,packed,integer(code.co_argcount),null]))
+            item=builder.load(builder.gep(args,[integer(index)]))
+            live.append(value if index==plan.state_slot else item)
+            builder.store(live[-1],builder.gep(packed,[integer(index)]))
+        if saved_vectorcall is None:
+            builder.ret(capi('PyObject_Vectorcall',pointer,[original,packed,integer(code.co_argcount),null]))
+            return
+        leases=frameless_deopt(builder,original=original,args=args,fallback_args=packed,
+            saved_vectorcall=saved_vectorcall,code=code,localsplus=tuple(live),symbols=symbols,
+            cause_offset=plan.loop_offset if cause_offset is None else cause_offset,
+            next_offset=plan.loop_offset if next_offset is None else next_offset)
+        if not builder.block.is_terminated:
+            raise ValueError('cold deopt emitter must terminate its block')
+        if leases is not None:
+            if type(leases) is not tuple:raise TypeError('cold deopt leases must be a tuple')
+            deopt_owners.extend(leases)
+    backedge=None
+    if saved_vectorcall is not None:
+        layout=provider.layout()
+        thread=capi('PyThreadState_Get',pointer,[])
+        breaker=builder.bitcast(builder.gep(thread,[integer(layout['thread_eval_breaker_offset'])]),size.as_pointer())
+        def pending():
+            flags=builder.and_(builder.load_atomic(breaker,'monotonic',8),integer(layout['eval_events_mask']))
+            return builder.icmp_unsigned('!=',flags,integer(0))
+        # Before any native iteration, the saved original entry preserves its
+        # ordinary RESUME/binding/observation behavior.
+        with builder.if_then(pending()):builder.ret(saved_call(args))
+        backward=next(op.offset for op in dis.get_instructions(code) if op.opname=='JUMP_BACKWARD')
+        def backedge(value):
+            with builder.if_then(pending()):
+                miss(value,cause_offset=backward,next_offset=backward)
     _emit_borrowed_loop(builder,code,plan,calls,symbols,current,owner,miss,done,
-                        attribute_feedback=attribute_feedback,fallback_name='readonly_original_current_state')
+        backedge=backedge,attribute_feedback=attribute_feedback,
+        fallback_name='readonly_original_current_state')
 
 
 def _emit_borrowed_loop(builder,code,plan,calls,symbols,current,owner,on_miss,on_done,
@@ -1045,7 +1113,9 @@ def _emit_borrowed_loop(builder,code,plan,calls,symbols,current,owner,on_miss,on
     def address(value):return integer(id(value)).inttoptr(pointer)
     def capi(name,result,arguments):
         return builder.call(symbols.declare(builder.module,name,result,[v.type for v in arguments]),arguments)
+    loop_attribute=None
     def guarded_attribute(value):
+        if loop_attribute is not None:return calls.try_load_attr_loop(builder,value,loop_attribute)
         if attribute_feedback is not None and hasattr(calls,'try_load_attr_cached'):
             return calls.try_load_attr_cached(builder,value,address(plan.attribute),attribute_feedback)
         return calls.try_load_attr(builder,value,address(plan.attribute))
@@ -1057,15 +1127,22 @@ def _emit_borrowed_loop(builder,code,plan,calls,symbols,current,owner,on_miss,on
         continuation=function.append_basic_block('readonly_guard_hit')
         origin=builder.block;builder.cbranch(condition,fallback,continuation)
         misses.append((value,origin));builder.position_at_end(continuation)
+        from .llvm_semantics import assume
+        assume(builder,builder.not_(condition))
     if plan.kind=='mapping':
         mapping=guarded_attribute(owner)
         miss_if(builder.icmp_unsigned('==',mapping,null),current)
         proof=calls.identity_dict_guard(builder,mapping)
         miss_if(builder.icmp_signed('==',proof,ir.Constant(status,0)),current)
+    if plan.kind=='attribute' and attribute_feedback is not None and hasattr(calls,'prepare_attribute_loop'):
+        loop_attribute,ready=calls.prepare_attribute_loop(builder,current,attribute_feedback)
+        miss_if(builder.not_(ready),current)
     origin=builder.block;builder.branch(loop);builder.position_at_end(loop)
     state=builder.phi(pointer,name='current');state.add_incoming(current,origin)
-    count=builder.phi(size,name='chunk');count.add_incoming(integer(0),origin)
-    miss_if(builder.icmp_unsigned('>=',count,integer(128)),state)
+    count=None
+    if backedge is None:
+        count=builder.phi(size,name='chunk');count.add_incoming(integer(0),origin)
+        miss_if(builder.icmp_unsigned('>=',count,integer(128)),state)
     if plan.kind=='attribute':
         next_value=guarded_attribute(state)
         miss_if(builder.icmp_unsigned('==',next_value,null),state)
@@ -1075,13 +1152,16 @@ def _emit_borrowed_loop(builder,code,plan,calls,symbols,current,owner,on_miss,on
         miss_if(builder.icmp_signed('==',key_proof,ir.Constant(status,0)),state)
         # Exact identity-hash/equality keys and resident domain: no allocation,
         # callbacks or exceptions. The unchanged dictionary pins the value.
-        next_value=capi('PyDict_GetItemWithError',pointer,[mapping,state])
+        if hasattr(calls,'identity_dict_getitem'):
+            next_value=calls.identity_dict_getitem(builder,mapping,state)
+        else:next_value=capi('PyDict_GetItemWithError',pointer,[mapping,state])
         exhausted=builder.icmp_unsigned('==',next_value,null)
     advance=function.append_basic_block('readonly_advance')
     builder.cbranch(exhausted,done,advance);builder.position_at_end(advance)
     if backedge is not None:backedge(next_value)
-    next_count=builder.add(count,integer(1));back=builder.block;builder.branch(loop)
-    state.add_incoming(next_value,back);count.add_incoming(next_count,back)
+    next_count=builder.add(count,integer(1)) if count is not None else None
+    back=builder.block;builder.branch(loop);state.add_incoming(next_value,back)
+    if count is not None:count.add_incoming(next_count,back)
     builder.position_at_end(done);on_done(state)
     builder.position_at_end(fallback)
     resume=builder.phi(pointer,name='resume_local')

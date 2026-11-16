@@ -40,7 +40,7 @@ def _upper_ratio(python,native):
     return estimates[1950]
 
 
-def select_workload(*,run,functions,measure,digest,prepare=None,minimum_calls=100,pairs=5):
+def select_workload(*,run,functions,measure,digest,prepare=None,minimum_calls=100,pairs=5,publish=None):
     """Select hot, exercised winners in this process; return a closable session.
 
     functions contains (function or weakref, profiled call count) pairs, with an
@@ -128,6 +128,14 @@ def select_workload(*,run,functions,measure,digest,prepare=None,minimum_calls=10
         # winner. Count only live ordinary handles, never preparation attempts.
         for candidate,reference,code,row in winners:
             if row['status']=='selected' and not candidate.active: row['status']='inactive'
+        if publish is not None:
+            for candidate,reference,code,row in winners:
+                if row['status']=='selected' and candidate.active:
+                    function=reference()
+                    if function is None or function.__code__ is not code():
+                        candidate.close();row['status']='changed';continue
+                    publish(function,candidate,row)
+                    function=None
         return selection
     except BaseException:
         for candidate in reversed(touched): candidate.close()
@@ -167,6 +175,8 @@ def select_profiled_workload(run,package,*,lock,run_name='wave18-lift',repeats=6
                              minimum_calls=100,include_driver=False,prepare=None):
     """Explicit TRAIN fixture replay, never an automatic replay of application calls."""
     from bench.libs.diagnose import collect_calls,public_row
+    canonical=prepare is None
+    if canonical:prepare=canonical_prepare
     from bench.libs.workloads import output_digest
     if type(repeats) is not int or repeats<1:raise ValueError('positive profile repeats required')
     expected=output_digest(run());observed={}
@@ -181,6 +191,33 @@ def select_profiled_workload(run,package,*,lock,run_name='wave18-lift',repeats=6
             else:observed[key]=dict(row)
     functions=[(row['function'],row['calls'],row['code']) for row in sorted(observed.values(),key=lambda row:-row['calls'])]
     selected=select_workload(run=run,functions=functions,prepare=prepare,
-        measure=workload_timer(lock,run_name),digest=output_digest,minimum_calls=minimum_calls,pairs=pairs)
+        measure=workload_timer(lock,run_name),digest=output_digest,minimum_calls=minimum_calls,pairs=pairs,
+        publish=publish_canonical_measurement if canonical else None)
     selected._report.update(profile_repeats=repeats,profile=[public_row(row) for row in observed.values()])
     return selected
+
+
+def canonical_prepare(function,*,counted=False):
+    """Time the same ordinary candidate retained by the public compiler policy."""
+    from recompyler.ir.frameless import prepare_frameless
+    if counted:return prepare_frameless(function,counted=True)
+    from recompyler.ir import compile_function,compilation_info
+    from recompyler.ir.compiler import _frameless_candidates
+    compile_function(function,strict=True)
+    candidate=_frameless_candidates.get(function)
+    info=compilation_info(function)
+    if (candidate is None or info is None or not candidate.source_matches(function)
+        or candidate.counted or info['deployment_body_address']!=candidate.body_address):return None
+    return candidate
+
+
+def publish_canonical_measurement(function,candidate,row):
+    """Publish only this measured ordinary body; never transfer a receipt."""
+    from recompyler.ir import compilation_info
+    from recompyler.ir.compiler import _frameless_candidates,_record_measurement
+    if candidate.counted or not candidate.source_matches(function) or _frameless_candidates.get(function) is not candidate:
+        raise ValueError('measured candidate source or owner changed')
+    info=compilation_info(function)
+    if info is None or info['deployment_body_address']!=candidate.body_address:
+        raise ValueError('measured body is no longer the canonical deployment candidate')
+    _record_measurement(function,median(row['python_seconds'])*1e9,median(row['native_seconds'])*1e9)
