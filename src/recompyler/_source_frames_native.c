@@ -20,6 +20,7 @@
 #include "internal/pycore_object.h"
 #include "internal/pycore_intrinsics.h"
 #include "opcode_ids.h"
+#include "ir/generator_ops.h"
 
 #define MAX_NATIVE_DEPTH 1024
 #define MAX_POSITIONAL 64
@@ -798,6 +799,9 @@ static PyObject *addresses(PyObject *self, PyObject *unused) {
      Py_DECREF(address);}
     {PyObject *address=PyLong_FromVoidPtr((void *)(uintptr_t)slice_set);
      if (!address || PyDict_SetItemString(result,"slice_set",address)<0) {Py_XDECREF(address);Py_DECREF(result);return NULL;}
+     Py_DECREF(address);}
+    {PyObject *address=PyLong_FromVoidPtr((void *)(uintptr_t)generator_get_iter);
+     if (!address || PyDict_SetItemString(result,"generator_get_iter",address)<0) {Py_XDECREF(address);Py_DECREF(result);return NULL;}
      Py_DECREF(address);}
     return result;
 }

@@ -15,7 +15,7 @@ from .semantics import contract
 from .symbols import CPythonSymbols
 from .. import _source_frames_native as provider
 
-SUPPORTED={'yield','list_append','set_add','list_extend','set_update','delete_attr','delete_subscr','map_add','load_build_class','frame.take','frame.delete','raise','reraise','unary','intrinsic_unary','intrinsic_binary','load_special','resume','nop','frame.borrow','frame.load','frame.load_check','frame.borrow_borrow',
+SUPPORTED={'get_yield_from_iter','send','yield','list_append','set_add','list_extend','set_update','delete_attr','delete_subscr','map_add','load_build_class','frame.take','frame.delete','raise','reraise','unary','intrinsic_unary','intrinsic_binary','load_special','resume','nop','frame.borrow','frame.load','frame.load_check','frame.borrow_borrow',
            'frame.load_load','frame.store','frame.store_load','frame.store_store','load_attr','store_attr','store_subscr','contains','binary','branch','jump','return',
            'constant','small_int','null','is','pop','pop_iter','get_iter','for_iter','build_map','build_set','build_list',
            'cell.new','cell.copy_free','cell.get','cell.set','cell.delete',
@@ -107,7 +107,9 @@ def lower(graph,*,structure_calls=None,readonly_loops=False,frame_entry=False,en
         root=start if generator else graph.entry
         reachable={root};pending=[root]
         while pending:
-            for edge in graph.blocks[pending.pop()].edges:
+            current=graph.blocks[pending.pop()]
+            if any(op.name=='send' for op in current.operations):continue
+            for edge in current.edges:
                 if edge.kind not in ('exception','resume') and edge.target not in reachable:
                     reachable.add(edge.target);pending.append(edge.target)
         blocks={offset:block for offset,block in graph.blocks.items() if offset in reachable}
@@ -360,7 +362,7 @@ def lower(graph,*,structure_calls=None,readonly_loops=False,frame_entry=False,en
                 builder.store(helper('word_from_owned',word,[result]),slot)
                 sync(before);close(prior)
             elif name in ('resume','nop','jump'):
-                if name=='resume' or op.instruction.opname=='JUMP_BACKWARD':
+                if name=='resume' and (arg&3)<2 or op.instruction.opname=='JUMP_BACKWARD':
                     continuation=next_instruction[pc] if name=='resume' else next(edge.target for edge in block.edges if edge.kind!='exception')
                     periodic(before,pc,continuation)
             elif name in ('frame.borrow','frame.load','frame.load_check','frame.borrow_borrow','frame.load_load'):
@@ -532,6 +534,17 @@ def lower(graph,*,structure_calls=None,readonly_loops=False,frame_entry=False,en
             elif name=='set_function_attribute':
                 helper('function_attribute',void,[operands[1],operands[0],ir.Constant(i32,arg)])
                 results=[operands[1]]
+            elif name=='get_yield_from_iter':
+                source=builder.gep(stack_base,[integer(len(prefix))])
+                status=helper('generator_get_iter',i32,[frame,source])
+                fail_if(builder.icmp_signed('<',status,ir.Constant(i32,0)),before,pc)
+                results=[builder.load(source)]
+            elif name=='send':
+                # Keep CPython's inline delegation and exception-state linkage.
+                # This is the first suspension boundary, with no prefix replay.
+                sync(before);clear_executor()
+                builder.ret(builder.gep(pointer(code),[integer(layout['code_data_offset']+pc)]))
+                break
             elif name=='get_iter':
                 result=call('PyObject_GetIter',p,[raw(operands[0])])
                 sync(prefix);close(operands[0])
@@ -807,7 +820,7 @@ def lower(graph,*,structure_calls=None,readonly_loops=False,frame_entry=False,en
                 fall=next(edge.target for edge in block.edges if edge.kind=='next')
                 with builder.if_then(condition):observer_resume(prefix,taken)
                 with builder.if_then(builder.not_(condition)):observer_resume(stack,fall)
-            if name in {'cell.new','map_add','frame.delete','unary','intrinsic_unary','intrinsic_binary','load_special','load_build_class',
+            if name in {'get_yield_from_iter','cell.new','map_add','frame.delete','unary','intrinsic_unary','intrinsic_binary','load_special','load_build_class',
                         'list_append','set_add','list_extend','set_update','delete_attr','delete_subscr',
                         'frame.store_load','frame.store_store','get_iter','for_iter','pop_iter','unpack','unpack_ex',
                         'load_super_attr','format_simple','format_spec','convert','build_string',

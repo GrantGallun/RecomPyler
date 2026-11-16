@@ -455,3 +455,11 @@ receiver/result stack pair. END_SEND transfers its result while retiring the
 receiver; CLEANUP_THROW describes the original exception-only cleanup path.
 These graph contracts support compiler delegation helpers without claiming
 native SEND emission or asynchronous producer admission in this slice.
+
+Initial coroutine and async-generator RESUME seeding uses the corresponding
+exact real PyCoroObject or PyAsyncGenObject with the same frame/body ABI. Created
+coroutine seeds close through CPython's existing METH_NOARGS implementation
+before release, including optimizer-refusal paths, so compilation emits no
+unawaited-coroutine warning. No await, send or async-generator first-iteration
+hook runs during seeding. Runtime throw/close and exception links remain CPython's.
+This plumbing does not admit a partial async producer or supply a private binder.
