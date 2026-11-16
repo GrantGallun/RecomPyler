@@ -259,3 +259,28 @@ def test_shared_timing_lock_reports_the_callers_name(tmp_path):
         assert (lock/'owner.txt').read_text().splitlines()[0]=='wave17-matrix'
     assert not lock.exists()
     assert 'acquire' in ledger.read_text() and 'release' in ledger.read_text()
+
+
+def test_counter_sites_bind_code_pc_and_distinguish_same_line_guards():
+    import dis,hashlib,marshal
+    from bench.libs.redundancy import instrument
+    from recompyler.ir import build
+    from recompyler.ir.lower_llvm import lower
+    def add(x,y): return x+y
+    binary_pc=next(i.offset for i in dis.get_instructions(add) if i.opname=='BINARY_OP')
+    with instrument(add.__code__) as counters: lower(build(add))
+    rows=counters.rows()
+    expected=hashlib.sha256(marshal.dumps(add.__code__)).hexdigest()
+    assert all(row['code_sha256']==expected for row in rows)
+    assert len({row['site_index'] for row in rows})==len(rows)
+    guards=[row for row in rows if row['kind']=='guard' and row['original_pc']==binary_pc]
+    assert guards and all(row['predicate_llvm'] and row['proof_required'] for row in guards)
+    assert all(row['graph_sha256'] is None for row in rows)
+
+
+def test_native_package_dll_is_identified_without_inventing_internal_symbols():
+    from bench.libs.attribution import classify
+    dll='C:/Users/user/site-packages/llvmlite/binding/llvmlite.dll'
+    assert classify([{'name':'0x1234','file':dll}],[])==('c_extensions',None)
+    assert classify([{'name':'0x1234','file':'C:/Windows/System32/VCRUNTIME140.dll'}],[])==('unknown',None)
+    assert classify([{'name':'0x1234','file':dll}],[dict(start=0x1234,size=1,function='body')])==('compiled_body','body')

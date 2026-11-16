@@ -15,7 +15,9 @@ from .artifacts import ArtifactCache
 
 
 def cache_directory(directory=None):
-    return Path(directory) if directory is not None else Path(os.environ.get('RECOMPYLER_CACHE','.recompyler-cache'))/'libraries'
+    if directory is not None: return Path(directory)
+    configured=os.environ.get('RECOMPYLER_LIBRARY_CACHE')
+    return Path(configured) if configured else Path(os.environ.get('RECOMPYLER_CACHE','.recompyler-cache'))/'libraries'
 
 
 def ensure_entry_backend():
