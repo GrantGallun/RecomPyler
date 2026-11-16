@@ -13,7 +13,7 @@ def affine(array,output):
 
 
 def test_plan_comes_from_shared_ssa_and_retains_no_function_or_code():
-    from bench.libs.gpu_loops import plan_loop
+    from recompyler.libraries.gpu import plan_loop
     def local(array,output):
         for index in range(len(array)):
             output[index]=array[index]*2.0+1.0
@@ -30,7 +30,7 @@ def test_plan_comes_from_shared_ssa_and_retains_no_function_or_code():
 
 
 def test_plan_declines_sequential_reduction_neighbor_reads_and_python_effects():
-    from bench.libs.gpu_loops import plan_loop,LoopDeclined
+    from recompyler.libraries.gpu import plan_loop,LoopDeclined
     def reduction(array,output):
         total=0.0
         for index in range(len(array)):total+=array[index]
@@ -49,7 +49,7 @@ def test_plan_declines_sequential_reduction_neighbor_reads_and_python_effects():
 
 
 def test_guards_reject_aliases_layouts_callbacks_nonfinite_and_overflow():
-    from bench.libs.gpu_loops import plan_loop
+    from recompyler.libraries.gpu import plan_loop
     plan=plan_loop(build(affine));array=np.arange(8,dtype='float64');out=np.zeros_like(array)
     assert plan.guard(affine,(array,out)) is None
     assert plan.guard(affine,(array,array))=='overlapping arrays'
@@ -73,7 +73,7 @@ def test_guards_reject_aliases_layouts_callbacks_nonfinite_and_overflow():
 
 
 def test_gpu_arithmetic_matches_signed_zero_subnormal_and_rounding_bits():
-    from bench.libs.gpu_loops import plan_loop,GpuLoop
+    from recompyler.libraries.gpu import plan_loop,GpuLoop
     plan=plan_loop(build(affine));candidate=GpuLoop(plan)
     array=np.array([0.0,-0.0,5e-324,-5e-324,0.1,-0.1,1.0000000000000002,-0.5000000000000001],dtype='float64')
     expected=np.empty_like(array);affine(array,expected)
@@ -85,7 +85,7 @@ def test_gpu_arithmetic_matches_signed_zero_subnormal_and_rounding_bits():
 
 
 def test_gpu_wrong_bits_are_rejected_before_writing_the_callers_output(monkeypatch):
-    from bench.libs.gpu_loops import plan_loop,GpuLoop
+    from recompyler.libraries.gpu import plan_loop,GpuLoop
     candidate=GpuLoop(plan_loop(build(affine)))
     array=np.arange(8,dtype='float64');output=np.full_like(array,-999.0)
     expected=np.empty_like(array);affine(array,expected)
@@ -100,7 +100,7 @@ def test_gpu_wrong_bits_are_rejected_before_writing_the_callers_output(monkeypat
 
 
 def test_changed_builtin_range_binding_is_not_admitted(monkeypatch):
-    from bench.libs.gpu_loops import plan_loop,LoopDeclined
+    from recompyler.libraries.gpu import plan_loop,LoopDeclined
     plan=plan_loop(build(affine))
     array=np.arange(8,dtype='float64');out=np.zeros_like(array)
     original=builtins.range
@@ -114,7 +114,7 @@ def test_changed_builtin_range_binding_is_not_admitted(monkeypatch):
 def test_small_gpu_loop_adds_no_numba_occupancy_warning():
     import warnings
     from numba.core.errors import NumbaPerformanceWarning
-    from bench.libs.gpu_loops import plan_loop,GpuLoop
+    from recompyler.libraries.gpu import plan_loop,GpuLoop
     array=np.arange(8,dtype='float64');output=np.empty_like(array)
     candidate=GpuLoop(plan_loop(build(affine)))
     with warnings.catch_warnings(record=True) as caught:
@@ -125,7 +125,7 @@ def test_small_gpu_loop_adds_no_numba_occupancy_warning():
 
 
 def test_gpu_guard_checks_floating_environment_after_a_shape_is_verified(monkeypatch):
-    import bench.libs.gpu_loops as loops
+    import recompyler.libraries.gpu as loops
     array=np.arange(8,dtype='float64');output=np.empty_like(array)
     candidate=loops.GpuLoop(loops.plan_loop(build(affine)))
     candidate.execute(affine,array,output)
@@ -138,7 +138,7 @@ def test_gpu_guard_checks_floating_environment_after_a_shape_is_verified(monkeyp
 def test_actual_upward_rounding_uses_python_after_nearest_shape_seed():
     import ctypes
     import os
-    from bench.libs.gpu_loops import plan_loop,GpuLoop
+    from recompyler.libraries.gpu import plan_loop,GpuLoop
     if os.name!='nt':pytest.skip('Windows CRT rounding regression')
     control=ctypes.CDLL('ucrtbase')._controlfp_s
     control.argtypes=[ctypes.POINTER(ctypes.c_uint),ctypes.c_uint,ctypes.c_uint]
@@ -158,7 +158,7 @@ def test_actual_upward_rounding_uses_python_after_nearest_shape_seed():
 
 
 def test_gpu_non_power_of_two_multiplication_and_subtraction_match_every_bit():
-    from bench.libs.gpu_loops import plan_loop,GpuLoop
+    from recompyler.libraries.gpu import plan_loop,GpuLoop
     def arithmetic(array,output):
         for index in range(len(array)):
             output[index]=(array[index]*1.0000001-0.1)*0.5

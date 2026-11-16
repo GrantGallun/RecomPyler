@@ -82,8 +82,8 @@ static void pop_frame(_PyInterpreterFrame *frame) {
     _PyEval_FrameClearAndPop(thread, frame);
     Py_LeaveRecursiveCall();
 }
-static _PyInterpreterFrame *enter(PyObject *function, PyObject *expected,
-        PyObject *const *args, Py_ssize_t nargs, Py_ssize_t pc) {
+static _PyInterpreterFrame *enter_common(PyObject *function, PyObject *expected,
+        PyObject *const *args, Py_ssize_t nargs, PyObject *names, Py_ssize_t pc) {
     PyThreadState *thread = PyThreadState_Get();
     if (!boundary || boundary->thread != thread) {
         PyErr_SetString(PyExc_RuntimeError, "source activation requires run_entry");
@@ -94,7 +94,13 @@ static _PyInterpreterFrame *enter(PyObject *function, PyObject *expected,
         return NULL;
     }
     PyCodeObject *code = (PyCodeObject *)expected;
-    if (nargs < 0 || nargs > MAX_POSITIONAL || nargs != code->co_argcount ||
+    if (names && !PyTuple_CheckExact(names)) {
+        PyErr_SetString(PyExc_TypeError, "exact keyword name tuple required");
+        return NULL;
+    }
+    Py_ssize_t keyword_count = names ? PyTuple_GET_SIZE(names) : 0;
+    if (nargs < 0 || nargs > MAX_POSITIONAL || keyword_count > MAX_POSITIONAL-nargs ||
+        (!names && nargs != code->co_argcount) ||
         (code->co_flags & (CO_OPTIMIZED|CO_NEWLOCALS)) != (CO_OPTIMIZED|CO_NEWLOCALS) ||
         code->co_flags & (CO_GENERATOR|CO_COROUTINE|CO_ASYNC_GENERATOR)) {
         PyErr_SetString(PyExc_TypeError, "source activation requires ordinary scope");
@@ -111,11 +117,11 @@ static _PyInterpreterFrame *enter(PyObject *function, PyObject *expected,
     }
     if (Py_EnterRecursiveCall(" while entering compiled source")) return NULL;
     _PyStackRef actuals[MAX_POSITIONAL];
-    for (Py_ssize_t i=0; i<nargs; i++) actuals[i] = PyStackRef_FromPyObjectNew(args[i]);
+    for (Py_ssize_t i=0; i<nargs+keyword_count; i++) actuals[i] = PyStackRef_FromPyObjectNew(args[i]);
     /* The interpreter binds defaults, keyword-only defaults, empty *args and
        **kwargs. No application body runs while constructing this real frame. */
     _PyInterpreterFrame *frame = _PyEvalFramePushAndInit(thread,
-        PyStackRef_FromPyObjectNew(function), NULL, actuals, nargs, NULL, thread->current_frame);
+        PyStackRef_FromPyObjectNew(function), NULL, actuals, nargs, names, thread->current_frame);
     if (!frame) {Py_LeaveRecursiveCall(); return NULL;}
     /* MAKE_CELL and COPY_FREE_VARS precede RESUME. Keep the frame incomplete
        during allocation, just as CPython does, then publish its first site. */
@@ -138,6 +144,16 @@ static _PyInterpreterFrame *enter(PyObject *function, PyObject *expected,
     }
     frame->instr_ptr = _PyFrame_GetBytecode(frame) + pc/2;
     return frame;
+}
+/* Keep the established positional ABI unchanged. Keyword seeds use the same
+   frame initialization and CPython's own binder, including variadic arguments. */
+static _PyInterpreterFrame *enter(PyObject *function, PyObject *expected,
+        PyObject *const *args, Py_ssize_t nargs, Py_ssize_t pc) {
+    return enter_common(function,expected,args,nargs,NULL,pc);
+}
+static _PyInterpreterFrame *enter_keywords(PyObject *function, PyObject *expected,
+        PyObject *const *args, Py_ssize_t nargs, PyObject *names, Py_ssize_t pc) {
+    return enter_common(function,expected,args,nargs,names,pc);
 }
 /* Narrow ownership handoff for a validated, ordinary unbound interpreter CALL.
  * This is an internal primitive, not general entry admission. In particular
@@ -712,6 +728,126 @@ static PyObject *call_owned(_PyInterpreterFrame *frame, _PyStackRef *base,
     retire_call(frame,base,count);
     return result;
 }
+/* Ordinary unprotected children use CPython's binder and real frame. The body
+ * returns an original PC; CPython executes that continuation, including RETURN.
+ * No generated function, cell or private argument binder is introduced. */
+typedef _Py_CODEUNIT *(*NativeChildBody)(_PyInterpreterFrame *,_PyStackRef *,PyThreadState *);
+static _Py_CODEUNIT *native_child_monitor_pc(_PyInterpreterFrame *child) {
+    PyCodeObject *code=_PyFrame_GetCode(child);
+    Py_ssize_t index=child->instr_ptr-_PyFrame_GetBytecode(child);
+    /* The shared builder materializes canonical co_code, whose reserved CACHE
+       words are zeroed. CPython error events use next_instr-1 (the final cache
+       word), while traceback f_lasti remains the original opcode address. */
+    _Py_CODEUNIT *original=(_Py_CODEUNIT *)PyBytes_AS_STRING(code->_co_cached->_co_code);
+    Py_ssize_t end=PyBytes_GET_SIZE(code->_co_cached->_co_code)/2;
+    while(index+1<end && _Py_OPCODE(original[index+1])==CACHE)index++;
+    return _PyFrame_GetBytecode(child)+index;
+}
+static void native_child_unwind(_PyInterpreterFrame *child) {
+    PyThreadState *thread=PyThreadState_Get();
+    if(!PyErr_Occurred())PyErr_SetString(PyExc_SystemError,"native child returned NULL without an exception");
+    attach_error();
+    _Py_CODEUNIT *event_pc=native_child_monitor_pc(child);
+    _PyEval_MonitorRaise(thread,child,event_pc);
+    clear_stack(child);
+    /* monitor_unwind is interpreter-static. Its public monitoring C path has
+       the same raised-exception ownership and original code/offset contract. */
+    PyCodeObject *code=_PyFrame_GetCode(child);
+    if(!thread->tracing && !(code->co_flags&CO_NO_MONITORING_EVENTS) && !_PyEval_NoToolsForUnwind(thread)) {
+        PyMonitoringState state={0};uint64_t version=UINT64_MAX;
+        const uint8_t event=PY_MONITORING_EVENT_PY_UNWIND;
+        if(PyMonitoring_EnterScope(&state,&version,&event,1)==0) {
+            PyMonitoring_FirePyUnwindEvent(&state,(PyObject *)code,
+                (int32_t)((event_pc-_PyFrame_GetBytecode(child))*2));
+            PyMonitoring_ExitScope();
+        }
+    }
+    PyObject *error=PyErr_GetRaisedException();
+    pop_frame(child);
+    if(error)PyErr_SetRaisedException(error);
+}
+static PyObject *call_native_owned(_PyInterpreterFrame *frame,_PyStackRef *base,
+        Py_ssize_t nargs,int keywords,int *check_pending,PyObject *expected,
+        void *body,Py_ssize_t entry_offset,PyObject *owner) {
+    PyThreadState *thread=PyThreadState_Get();
+    PyObject *function=PyStackRef_AsPyObjectBorrow(base[0]);
+    if(Py_TYPE(function)==&PyMethod_Type && PyStackRef_IsNull(base[1]))
+        function=((PyMethodObject *)function)->im_func;
+    if(!body || !owner || !PyCode_Check(expected) || !PyFunction_Check(function) ||
+       PyFunction_GetCode(function)!=expected || ((PyFunctionObject *)function)->vectorcall!=standard_function_vectorcall)
+        return call_owned(frame,base,nargs,keywords,check_pending);
+    PyCodeObject *code=(PyCodeObject *)expected;
+    if(!code->_co_cached || !code->_co_cached->_co_code ||
+       code->co_flags&(CO_GENERATOR|CO_COROUTINE|CO_ASYNC_GENERATOR) || code->co_ncellvars ||
+       PyBytes_GET_SIZE(code->co_exceptiontable) ||
+       (code->co_flags&(CO_OPTIMIZED|CO_NEWLOCALS))!=(CO_OPTIMIZED|CO_NEWLOCALS) ||
+       entry_offset!=code->_co_firsttraceable*2 || depth==MAX_NATIVE_DEPTH ||
+       thread->py_recursion_remaining<=1 || observed(thread,code) ||
+       (_Py_atomic_load_uintptr_relaxed(&thread->eval_breaker)&_PY_EVAL_EVENTS_MASK))
+        return call_owned(frame,base,nargs,keywords,check_pending);
+    /* Match the existing CALL provider's fail-closed machine-stack guard. */
+    _PyThreadStateImpl *state=(_PyThreadStateImpl *)thread;
+    if(!state->c_stack_hard_limit)_Py_InitializeRecursionLimits(thread);
+    uintptr_t here=_Py_get_machine_stack_pointer();
+#if _Py_STACK_GROWS_DOWN
+    if(here<=state->c_stack_soft_limit+2*_PyOS_STACK_MARGIN_BYTES)
+#else
+    if(here>=state->c_stack_soft_limit-2*_PyOS_STACK_MARGIN_BYTES)
+#endif
+        return call_owned(frame,base,nargs,keywords,check_pending);
+    Py_INCREF(owner);*check_pending=0;
+    if(Py_TYPE(PyStackRef_AsPyObjectBorrow(base[0]))==&PyMethod_Type && PyStackRef_IsNull(base[1])) {
+        PyObject *method=PyStackRef_AsPyObjectBorrow(base[0]);_PyStackRef previous=base[0];
+        base[1]=PyStackRef_FromPyObjectNew(((PyMethodObject *)method)->im_self);
+        base[0]=PyStackRef_FromPyObjectNew(((PyMethodObject *)method)->im_func);
+        PyStackRef_CLOSE(previous);
+    }
+    function=PyStackRef_AsPyObjectBorrow(base[0]);
+    if(PyFunction_GetCode(function)!=expected || observed(thread,code) ||
+       ((PyFunctionObject *)function)->vectorcall!=standard_function_vectorcall) {
+        PyObject *result=call_owned(frame,base,nargs,keywords,check_pending);Py_DECREF(owner);return result;
+    }
+    _PyStackRef *args=base+2;Py_ssize_t total=nargs;
+    if(!PyStackRef_IsNull(base[1])){args--;total++;}
+    PyObject *names=keywords ? PyStackRef_AsPyObjectBorrow(base[nargs+2]) : NULL;
+    Py_ssize_t positional=total-(names ? PyTuple_GET_SIZE(names) : 0);
+    _PyInterpreterFrame *child=_PyEvalFramePushAndInit(thread,base[0],NULL,args,positional,names,frame);
+    frame->stackpointer=base;
+    if(keywords){_PyStackRef previous=base[nargs+2];base[nargs+2]=PyStackRef_NULL;PyStackRef_CLOSE(previous);}
+    if(!child){Py_DECREF(owner);return NULL;}
+    /* Binding can allocate/collect, run finalizers and change a live function.
+       The already-bound real frame is then continued once by CPython. */
+    if(_PyFrame_GetCode(child)!=code || PyFunction_GetCode(PyStackRef_AsPyObjectBorrow(child->f_funcobj))!=expected ||
+       ((PyFunctionObject *)PyStackRef_AsPyObjectBorrow(child->f_funcobj))->vectorcall!=standard_function_vectorcall ||
+       thread->py_recursion_remaining<=1 || observed(thread,code) ||
+       (_Py_atomic_load_uintptr_relaxed(&thread->eval_breaker)&_PY_EVAL_EVENTS_MASK)) {
+        PyObject *result=_PyEval_EvalFrameDefault(thread,child,0);Py_DECREF(owner);return result;
+    }
+    if(Py_EnterRecursiveCall("")){_PyEval_FrameClearAndPop(thread,child);Py_DECREF(owner);return NULL;}
+    Boundary active={boundary,thread,depth,NULL};boundary=&active;
+    PyObject *saved_executor=thread->current_executor;
+    Py_XINCREF((PyObject *)saved_executor);thread->current_executor=NULL;
+    records[depth++]=(SourceRecord){thread,child,1};thread->current_frame=child;thread->py_recursion_remaining--;
+    /* This slice copies real free cells. MAKE_CELL remains canonical fallback. */
+    PyObject *closure=PyFunction_GetClosure(PyStackRef_AsPyObjectBorrow(child->f_funcobj));int free_index=0;
+    for(int i=0;i<code->co_nlocalsplus;i++)
+        if((unsigned char)PyBytes_AS_STRING(code->co_localspluskinds)[i]&CO_FAST_FREE)
+            child->localsplus[i]=PyStackRef_FromPyObjectNew(PyTuple_GET_ITEM(closure,free_index++));
+    child->instr_ptr=_PyFrame_GetBytecode(child)+entry_offset/2;
+    _Py_CODEUNIT *next=((NativeChildBody)body)(child,_PyFrame_Stackbase(child),thread);
+    PyObject *result=NULL;
+    if(!next)native_child_unwind(child);
+    else {
+        child->instr_ptr=next;
+        depth--;thread->current_frame=child->previous;thread->py_recursion_remaining++;Py_LeaveRecursiveCall();
+        thread->current_executor=saved_executor;
+        result=_PyEval_EvalFrameDefault(thread,child,0);
+    }
+    thread->current_executor=saved_executor;boundary=active.previous;
+    Py_XDECREF((PyObject *)saved_executor);Py_DECREF(owner);
+    return result;
+}
+
 static PyObject *localsplus_count(PyObject *self, PyObject *code) {
     if (!PyCode_Check(code)) {PyErr_SetString(PyExc_TypeError,"code object required");return NULL;}
     return PyLong_FromLong(((PyCodeObject *)code)->co_nlocalsplus);
@@ -753,6 +889,9 @@ static PyObject *addresses(PyObject *self, PyObject *unused) {
     if (!result)return NULL;
     {PyObject *address=PyLong_FromVoidPtr((void *)(uintptr_t)enter);
      if (!address || PyDict_SetItemString(result,"enter",address)<0) {Py_XDECREF(address);Py_DECREF(result);return NULL;}
+     Py_DECREF(address);}
+    {PyObject *address=PyLong_FromVoidPtr((void *)(uintptr_t)enter_keywords);
+     if (!address || PyDict_SetItemString(result,"enter_keywords",address)<0) {Py_XDECREF(address);Py_DECREF(result);return NULL;}
      Py_DECREF(address);}
     {PyObject *address=PyLong_FromVoidPtr((void *)(uintptr_t)mark);
      if (!address || PyDict_SetItemString(result,"mark",address)<0) {Py_XDECREF(address);Py_DECREF(result);return NULL;}
@@ -888,6 +1027,9 @@ static PyObject *addresses(PyObject *self, PyObject *unused) {
      Py_DECREF(address);}
     {PyObject *address=PyLong_FromVoidPtr((void *)(uintptr_t)global_load_owned);
      if (!address || PyDict_SetItemString(result,"global_load_owned",address)<0) {Py_XDECREF(address);Py_DECREF(result);return NULL;}
+     Py_DECREF(address);}
+    {PyObject *address=PyLong_FromVoidPtr((void *)(uintptr_t)call_native_owned);
+     if (!address || PyDict_SetItemString(result,"call_native_owned",address)<0) {Py_XDECREF(address);Py_DECREF(result);return NULL;}
      Py_DECREF(address);}
     {PyObject *address=PyLong_FromVoidPtr((void *)(uintptr_t)type_call_owned);
      if (!address || PyDict_SetItemString(result,"type_call_owned",address)<0) {Py_XDECREF(address);Py_DECREF(result);return NULL;}

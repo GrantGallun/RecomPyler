@@ -67,7 +67,9 @@ def install_candidate(function):
     if state is None or prepared is None: raise ValueError('prepared body invalidated')
     code, owner = state
     handle = install_frame_entry(function, owner.body_address, owner,
-        seed_arguments=(None,)*code.co_argcount, entry_offset=owner.entry_offset,
+        seed_arguments=(None,)*code.co_argcount,
+        seed_keywords={name:None for name in code.co_varnames[code.co_argcount:code.co_argcount+code.co_kwonlyargcount]} if code.co_kwonlyargcount else None,
+        entry_offset=owner.entry_offset,
         expected_code=code, expected_prepared=prepared)
     return handle is prepared and handle.active
 
@@ -167,6 +169,41 @@ def working_set_bytes():
     return details.working_set
 
 
+class CandidateRefresh:
+    """Retry cold entries and transient observer seeding without executing targets."""
+    def __init__(self, handles, install, *, installed=()):
+        self.handles = handles
+        self.install = install
+        self.ever_installed = set(installed)
+        self.failed_seeds = set()
+        self.reinstallations = 0
+        self.refusals = Counter()
+
+    def __call__(self):
+        for function, handle in self.handles.items():
+            if function in self.failed_seeds: continue
+            if handle is None or handle.function is not function: continue
+            if handle.active:
+                self.ever_installed.add(function)
+                continue
+            try:
+                if self.install(function):
+                    self.ever_installed.add(function)
+                    self.reinstallations += 1
+                else:
+                    self.failed_seeds.add(function)
+            except Exception as error:
+                reason = type(error).__name__+': '+str(error)
+                self.refusals[reason] += 1
+                # Tracing can retire an entry and leave instrumented bytecode
+                # until the application's next ordinary CPython call. Seeding
+                # must never call its body just to warm that bytecode.
+                temporary = (isinstance(error, RuntimeError) and 'unobserved interpreter' in str(error))
+                temporary |= (function in self.ever_installed and isinstance(error, ValueError)
+                              and str(error) == 'CPython declined frame entry seed')
+                if not temporary: self.failed_seeds.add(function)
+
+
 class Results:
     def __init__(self, repo, activate=lambda: None, refresh=lambda: None, progress=lambda counts: None):
         self.repo = repo
@@ -189,7 +226,16 @@ class Results:
             filename = str(entry.path)
             if 'src' + os.sep + 'recompyler' + os.sep in filename:
                 frames.append(dict(function=entry.frame.code.name, path=filename, line=entry.lineno+1))
-        self.details[(item.nodeid, call.when)] = dict(exception=call.excinfo.type.__name__, functions=frames)
+        detail = dict(exception=call.excinfo.type.__name__, functions=frames)
+        for entry in call.excinfo.traceback:
+            if Path(str(entry.path)).name not in ('test_language_matrix.py','test_s82_bool_xor.py'): continue
+            row = entry.frame.f_locals.get('row')
+            if type(row) is dict and type(row.get('id')) is str and 'verdict' in row:
+                # The matrix already records a JSON-safe result. Preserve its
+                # full reason; pytest truncates large assertion dictionaries.
+                try: detail['matrix_row'] = json.loads(json.dumps(row))
+                except (TypeError, ValueError): pass
+        self.details[(item.nodeid, call.when)] = detail
 
     def pytest_runtest_logreport(self, report):
         if report.failed:
@@ -218,6 +264,7 @@ class Results:
 def worker(args):
     import faulthandler
     faulthandler.enable()
+    faulthandler.dump_traceback_later(300, repeat=True)
     repo = args.repo.resolve(); sys.path.insert(0, str(repo/'src'))
     import pytest
     from recompyler.ir.compiler import compile_function
@@ -265,21 +312,17 @@ def worker(args):
             handles.update((fn,_compilation_handle(fn)) for fn in counters)
             if not args.prepare_only:
                 install_functions(list(counters), report, install_candidate, compilation_info, publish)
+                installed = set(report['installed'])
+                refresher.ever_installed.update(fn for fn in counters if identity(fn) in installed)
         report['status'] = 'running-tests'; publish(report)
         if args.prepare_only: pytest.exit('preparation complete', returncode=0)
-    failed_seeds = set()
+    refresher = CandidateRefresh(handles, install_candidate)
     report['reinstallations'] = 0
     def refresh():
         if args.mode == 'baseline': return
-        for function in counters:
-            if function in failed_seeds: continue
-            handle = handles[function]
-            if handle is None or handle.function is not function or handle.active: continue
-            try:
-                if install_candidate(function): report['reinstallations'] += 1
-                else: failed_seeds.add(function)
-            except Exception:
-                failed_seeds.add(function)
+        refresher()
+        report['reinstallations'] = refresher.reinstallations
+        report['refresh_refusals'] = dict(refresher.refusals)
     def progress(counts):
         report['partial_counts'] = dict(counts)
         report['native_entries'] = sum(owner.calls.value for owner in counters.values())
@@ -296,6 +339,10 @@ def worker(args):
     arguments += args.tests or ['tests']
     try:
         code = int(pytest.main(arguments, plugins=[results]))
+        # pytest cancels its faulthandler timer during unconfigure. Keep a
+        # fresh watchdog alive through native-owner cleanup and interpreter exit.
+        faulthandler.enable()
+        faulthandler.dump_traceback_later(30, repeat=True)
         report.update(status='resource-limit' if report.get('resource_limit') else 'passed' if code == 0 else 'failed', tests=dict(exit_code=code, counts=results.counts,
                       failures=results.failures, ranked_causes=results.ranked(), command=arguments))
         report['native_entries'] = sum(owner.calls.value for owner in counters.values())

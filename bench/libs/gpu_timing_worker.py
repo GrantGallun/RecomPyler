@@ -63,7 +63,7 @@ def main(argv=None):
         run=lambda:affine(array,output)
     elif args.mode=='gpu':
         from recompyler.ir import build
-        from bench.libs.gpu_loops import plan_loop,GpuLoop
+        from recompyler.libraries.gpu import plan_loop,GpuLoop
         candidate=GpuLoop(plan_loop(build(affine)))
         run=lambda:candidate.execute(affine,array,output)
         assert array_digest(run())==expected

@@ -55,3 +55,28 @@ def test_stock_comparison_does_not_call_zero_hit_run_native_success():
     candidate = dict(counts=stock['counts'], failures=[], native_entries=0)
     compared = runner.compare(stock, candidate)
     assert compared['tests_match'] and not compared['native_execution_verified']
+
+
+def test_worker_teardown_timeout_is_not_a_passing_stdlib_check():
+    runner = tool()
+    report = {'status':'passed','native_entries':5,'counts':{'passed':3}}
+    runner.finish_worker(report,124)
+    assert report['status']=='timeout' and report['process_exit']==124
+
+
+def test_worker_crash_after_tests_is_not_a_passing_stdlib_check():
+    runner = tool()
+    report = {'status':'passed','native_entries':5}
+    runner.finish_worker(report,3)
+    assert report['status']=='worker-error' and report['process_exit']==3
+
+
+def test_pure_python_public_module_aliases_are_discovered():
+    runner=tool()
+    library=ModuleType('decimal')
+    exec('def identity(value): return value',library.__dict__)
+    names=runner.library_names(('_pydecimal',),[library])
+    modules=runner.referenced_modules(names,[library])
+    from ir_self_host import live_functions
+    assert names=={'_pydecimal','decimal'} and modules==[library]
+    assert live_functions(modules,module_names=names)==[library.identity]

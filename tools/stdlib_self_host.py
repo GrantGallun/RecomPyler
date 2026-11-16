@@ -29,6 +29,13 @@ GROUPS = {
 }
 
 
+def library_names(import_names, modules):
+    # _pydecimal and _pydatetime deliberately publish decimal/datetime names
+    # for pickling. Their actual module dictionaries remain the test targets.
+    return set(import_names) | {vars(module)['__name__'] for module in modules
+                              if type(vars(module).get('__name__')) is str}
+
+
 def referenced_modules(names, modules, classes=()):
     """Find actual fresh modules held by test namespaces and inherited fixtures."""
     found = []; seen = set()
@@ -82,13 +89,25 @@ def write(path, report):
     path.write_text(json.dumps(report, indent=2), encoding='utf-8')
 
 
+def finish_worker(document, code):
+    """Require a clean process exit as well as a completed unittest report."""
+    status = document.get('status')
+    expected_failure = code == 1 and status == 'failed'
+    if (code and not expected_failure) or status not in ('passed','failed'):
+        document.update(status='timeout' if code == 124 else 'worker-error',process_exit=code)
+    else:
+        document['process_exit'] = code
+    return document
+
+
 def worker(args):
     import faulthandler
     faulthandler.enable()
-    from ir_self_host import live_functions, identity, CountedBody, prepare_and_install, install_functions, install_candidate
+    from ir_self_host import live_functions, identity, CountedBody, prepare_and_install, install_functions, install_candidate, CandidateRefresh
     from recompyler.ir import compile_function, _entry_native
     names, tests = GROUPS[args.module]
     imported = [importlib.import_module(name) for name in names]
+    names = library_names(names, imported)
     suite = unittest.defaultTestLoader.loadTestsFromNames(tests)
     test_cases = list(cases(suite))
     classes = {type(case) for case in test_cases}
@@ -97,7 +116,7 @@ def worker(args):
     functions = live_functions(modules, module_names=set(names))
     report = dict(module=args.module, mode=args.mode, live_functions=len(functions), ir_installed=0,
                   native_entries=0, ir_executed=0, suite_seconds=None, all_functions_installed=False)
-    counters = {}; failed_seeds = set()
+    counters = {}
     def publish(update):
         report.update(update); write(args.report, report)
     def prepare(function):
@@ -111,16 +130,15 @@ def worker(args):
         prepared = prepare_and_install(functions, prepare, install_candidate, _entry_native.compilation_info,
                                        publish, defer_install=True)
         install_functions(list(counters), prepared, install_candidate, _entry_native.compilation_info, publish)
+    handles = {fn:_entry_native._compilation_handle(fn) for fn in counters}
+    installed = set(report.get('installed', ()))
+    refresher = CandidateRefresh(handles, install_candidate,
+        installed=[fn for fn in counters if identity(fn) in installed])
     report['reinstallations'] = 0
     def refresh():
-        for function in counters:
-            if function in failed_seeds: continue
-            details = _entry_native.compilation_info(function)
-            if details is None or details['installed']: continue
-            try:
-                if install_candidate(function): report['reinstallations'] += 1
-                else: failed_seeds.add(function)
-            except Exception: failed_seeds.add(function)
+        refresher()
+        report['reinstallations'] = refresher.reinstallations
+        report['refresh_refusals'] = dict(refresher.refusals)
     report['status'] = 'running-tests'; publish({})
     result = Results(refresh=refresh)
     try:
@@ -168,9 +186,8 @@ def main(argv=None):
             try:code=child.wait(timeout=args.timeout)
             except subprocess.TimeoutExpired:child.kill();child.wait();code=124
         document=json.loads(target.read_text()) if target.exists() else {}
-        if document.get('status') not in ('passed','failed'):
-            document.update(status='timeout' if code==124 else 'worker-error',process_exit=code)
-            write(target,document)
+        finish_worker(document,code)
+        write(target,document)
         reports[mode]=document
     report=dict(module=args.module,runs=reports)
     if args.mode=='both' and all('counts' in d for d in reports.values()):report.update(compare(reports['stock'],reports['native']))

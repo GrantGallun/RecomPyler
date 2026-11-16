@@ -5,15 +5,27 @@ from recompyler.ir import compile_function,compilation_info
 from recompyler.ir.compiler import _install_prepared
 ctypes.windll.kernel32.SetPriorityClass(ctypes.windll.kernel32.GetCurrentProcess(),0x4000)
 
-def case_keyword_seed_decline():
+def case_keyword_seed_binding():
+    from frame_install_cases import Keepalive
+    from recompyler.ir import _entry_native
     def source(value,*,required):
         while value is not None:value=value.parent
         return required
     fn=FunctionType(source.__code__.replace(),source.__globals__)
     assert compile_function(fn,strict=True) is fn
-    assert _install_prepared(fn) is False
-    info=compilation_info(fn);assert info['compiled'] and not info['installed']
-    marker=object();assert fn(None,required=marker) is marker
+    code,owner=_entry_native._compilation_owner(fn)
+    counted=Keepalive(owner);counted.body_address=counted.address;counted.entry_offset=owner.entry_offset
+    _entry_native.forget_compilation(fn)
+    _entry_native.prepare_frame_entry(fn,counted.address,counted,code)
+    assert _install_prepared(fn) and compilation_info(fn)['installed']
+    try:
+        marker=object();assert fn(None,required=marker) is marker and counted.calls.value==1
+        try:fn(None)
+        except TypeError as error:assert "required keyword-only argument: 'required'" in str(error)
+        else:raise AssertionError('missing keyword-only argument was accepted')
+        assert counted.calls.value==1
+    finally:_entry_native.forget_compilation(fn)
+
 
 def installed_prefix(source):
     from frame_install_cases import Keepalive
@@ -127,8 +139,16 @@ def case_invalidated_candidate():
     assert not handle.active
     info=compilation_info(fn)
     assert info['compiled'] and not info['installed'],info
-    assert _install_prepared(fn) is False
-    gen=fn(marker);assert next(gen) is marker and counted.calls.value==1;gen.close()
+    # Retiring CPython's trace leaves the same valid LLVM preparation reusable.
+    assert _install_prepared(fn) and _entry_native._compilation_handle(fn) is handle
+    gen=fn(marker);assert next(gen) is marker and counted.calls.value==2;gen.close()
+    # Explicit semantic dependency invalidation must still remain fail-closed.
+    from recompyler.ir.watchers import watch_dependencies
+    values={'version':1};dependency=watch_dependencies(dicts=(values,))
+    dependency.bind(handle,_entry_native.invalidation_api());values['version']=2
+    assert not handle.active and _install_prepared(fn) is False
+    gen=fn(marker);assert next(gen) is marker and counted.calls.value==2;gen.close()
+    _entry_native.forget_compilation(fn)
 
 
 if __name__=='__main__':

@@ -98,7 +98,7 @@ symbols are not claimed portable in the native artifact cache.
 
 ## S86 data-parallel GPU experiment
 
-The new benchmark-only plan consumes canonical FunctionIR, with no source AST
+The explicit library candidate consumes canonical FunctionIR, with no source AST
 frontend. It admits independent same-index float64 pointwise +,-,* loops only.
 Reductions (including the512-element S85 NumPy workload), callbacks, neighbor
 reads, aliases, unsafe layouts, nonfinite/overflow-risk values and nondefault
@@ -206,3 +206,18 @@ No library speedup is claimed. Representative-call training and speed receipt
 production remain separate from preparation. Current package source is frozen
 for the full fast gate; the six prior binding refusals occurred while compiler
 fingerprints changed and all affected files now pass (66 tests with libraries).
+
+## Accepted peer union update
+
+The accepted wave18 union3dec6a5f contains wave16 94283cb5 and wave17 b5aa0096.
+Only the lower() keyword-signature conflict was resolved by retaining every
+accepted option. Offline native rebuild and48 affected tests pass. GPU candidate
+code moved unchanged into libraries/gpu.py with10 standard-suite numeric tests;
+15 package/resident checks pass. Timing receipts describe the earlier1103 tree,
+not this newer union. No automatic GPU admission was added.
+
+New complete fast gate: 4128 passed,289 deselected,5 xfailed,129 subtests,
+0 failures,254 files,12 fresh groups,2 below-normal workers,517.1s.
+The proposed shared hooks remain unapplied:4 files,61 added lines,clean
+apply-check and one read-only review with no concrete findings. Three explicit
+REDs show the missing factory/C-call API. S79 ownership handoff is requested.
