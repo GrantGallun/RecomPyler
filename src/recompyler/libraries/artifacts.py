@@ -52,7 +52,7 @@ def _normalise(function, owner):
     def add(value, descriptor): targets.setdefault(id(value),descriptor)
     code = function.__code__
     add(code, ['code'])
-    for name,value in [('None',None),('True',True),('False',False),('SystemError',SystemError),('empty','')]:
+    for name,value in [('None',None),('True',True),('False',False),('SystemError',SystemError),('empty',''),('float_type',float)]:
         add(value,['immortal',name])
     for index,value in enumerate(code.co_consts): add(value,['constant',index])
     for index,value in enumerate(code.co_names): add(value,['name',index])
@@ -108,7 +108,7 @@ def _runtime():
 
 def _resolve(code, descriptors, calls):
     addresses=[]
-    immortals={'None':None,'True':True,'False':False,'SystemError':SystemError,'empty':''}
+    immortals={'None':None,'True':True,'False':False,'SystemError':SystemError,'empty':'','float_type':float}
     caches={}
     for descriptor in descriptors:
         kind=descriptor[0]
