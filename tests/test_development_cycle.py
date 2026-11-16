@@ -90,3 +90,16 @@ def test_gate_can_bound_retained_memory_with_fresh_chunks(tmp_path,monkeypatch):
     assert len(commands)==3
     assert sorted(value.replace('\\','/') for command in commands for value in command if value.endswith('.py'))==sorted(files)
     assert len({next(value for value in command if value.startswith('--basetemp=')) for command in commands})==3
+
+
+def test_s94_fast_gate_rejects_more_than_two_correctness_workers(tmp_path, monkeypatch):
+    import pytest
+    from types import SimpleNamespace
+    monkeypatch.syspath_prepend(str(ROOT/'tools'))
+    import full_suite
+    root=tmp_path/'checkout';(root/'tests').mkdir(parents=True)
+    (root/'tests/test_one.py').write_text('def test_ok():pass\n')
+    monkeypatch.setattr(full_suite,'__file__',str(root/'tools/full_suite.py'))
+    monkeypatch.setattr(full_suite.subprocess,'run',lambda *args,**kwargs:SimpleNamespace(returncode=0))
+    with pytest.raises(SystemExit) as error:full_suite.main(['limit','--workers','3'])
+    assert error.value.code==2

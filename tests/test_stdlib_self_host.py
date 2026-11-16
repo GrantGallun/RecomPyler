@@ -80,3 +80,21 @@ def test_pure_python_public_module_aliases_are_discovered():
     from ir_self_host import live_functions
     assert names=={'_pydecimal','decimal'} and modules==[library]
     assert live_functions(modules,module_names=names)==[library.identity]
+
+
+def test_fresh_module_in_fixture_method_namespace_is_discovered():
+    runner=tool()
+    library=ModuleType('sample_library')
+    actual=ModuleType('actual_test_copy');actual.library=library
+    exec('class Case:\n @classmethod\n def setUpClass(cls): return library',actual.__dict__)
+    canonical=ModuleType('canonical_test_copy')
+    assert runner.referenced_modules({'sample_library'},[canonical],[actual.Case])==[library]
+
+
+def test_fresh_module_in_fixture_default_namespace_is_discovered():
+    runner=tool()
+    library=ModuleType('sample_library')
+    actual=ModuleType('actual_test_copy');actual.library=library
+    wrapper=ModuleType('wrapper_test_copy');wrapper.actual=actual
+    exec('class Case:\n @classmethod\n def setUpClass(cls, module=actual): return module',wrapper.__dict__)
+    assert runner.referenced_modules({'sample_library'},[],[wrapper.Case])==[library]

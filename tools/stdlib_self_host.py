@@ -13,7 +13,7 @@ from pathlib import Path
 import subprocess
 import sys
 import traceback
-from types import ModuleType
+from types import FunctionType, ModuleType
 import unittest
 
 GROUPS = {
@@ -38,16 +38,33 @@ def library_names(import_names, modules):
 
 def referenced_modules(names, modules, classes=()):
     """Find actual fresh modules held by test namespaces and inherited fixtures."""
-    found = []; seen = set()
+    found = []; seen = set(); functions = set(); namespaces = set()
     def add(value):
         if type(value) is ModuleType and vars(value).get('__name__') in names and id(value) not in seen:
             seen.add(id(value)); found.append(value)
-    for module in modules:
-        add(module)
+    def namespace(module):
+        if type(module) is not ModuleType or id(module) in namespaces: return
+        namespaces.add(id(module)); add(module)
         for value in tuple(vars(module).values()): add(value)
+    def fixture(value):
+        if type(value) in (classmethod,staticmethod): value=value.__func__
+        if type(value) is not FunctionType or id(value) in functions: return
+        functions.add(id(value))
+        # test_datetime's wrappers retain their actual fresh test modules in
+        # defaults; inherited methods also retain those exact global namespaces.
+        for item in tuple(value.__globals__.values()): add(item)
+        for item in (*(value.__defaults__ or ()), *(value.__kwdefaults__ or {}).values()):
+            namespace(item)
+        for cell in value.__closure__ or ():
+            try: item=cell.cell_contents
+            except ValueError: continue
+            namespace(item)
+            if type(item) is FunctionType: fixture(item)
+    for module in modules: namespace(module)
     for cls in classes:
         for base in cls.__mro__:
-            for value in tuple(vars(base).values()): add(value)
+            for value in tuple(vars(base).values()):
+                add(value); fixture(value)
     return found
 
 

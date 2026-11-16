@@ -664,6 +664,8 @@ static PyObject *compilation_owner(PyObject *module,PyObject *function) {
     return Py_BuildValue("(OO)",self->code,self->keepalive);
 }
 static PyObject *forget_compilation(PyObject *module,PyObject *function) {
+    for(VectorHandle *item=vector_handles[vector_bucket(function)];item;item=item->next)
+        if(item->function==function)vector_detach(item);
     FrameHandle *self=managed_for(function);
     if(self){Py_INCREF(self);frame_clear(self);Py_DECREF(self);}
     Py_RETURN_NONE;
@@ -690,6 +692,8 @@ static PyObject *compilation_handle(PyObject *module,PyObject *function) {
 }
 static PyMethodDef methods[]={
     {"install_vectorcall_entry",install_vectorcall,METH_VARARGS,NULL},
+    {"_install_callback_free_entry",install_callback_free,METH_VARARGS,NULL},
+    {"_callback_free_addresses",callback_free_addresses,METH_NOARGS,NULL},
     {"invalidation_api",invalidation_api,METH_NOARGS,NULL},
     {"_compilation_handle",compilation_handle,METH_O,NULL},
     {"prepare_frame_entry",prepare_frame,METH_VARARGS,NULL},
