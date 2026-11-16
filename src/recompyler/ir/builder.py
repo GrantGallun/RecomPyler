@@ -20,7 +20,7 @@ def _layout(code):
     leaders = {instructions[0].offset}
     for i in instructions:
         if i.opname=='RESUME':leaders.add(i.offset)
-        if i.opname in UNCONDITIONAL | CONDITIONAL | {'FOR_ITER'}:
+        if i.opname in UNCONDITIONAL | CONDITIONAL | {'FOR_ITER','SEND'}:
             target = i.jump_target
             if target not in by_offset:
                 raise UnsupportedBytecode(f'invalid jump target {target}')
@@ -29,7 +29,7 @@ def _layout(code):
                     raise UnsupportedBytecode('FOR_ITER target must be END_FOR')
                 target = following[target]
             leaders.add(target)
-        if i.opname in UNCONDITIONAL | CONDITIONAL | TERMINAL | {'FOR_ITER','RETURN_GENERATOR','YIELD_VALUE'}:
+        if i.opname in UNCONDITIONAL | CONDITIONAL | TERMINAL | {'FOR_ITER','SEND','RETURN_GENERATOR','YIELD_VALUE'}:
             if following[i.offset] is not None: leaders.add(following[i.offset])
         if any(e.start <= i.offset < e.end for e in regions):
             leaders.add(i.offset)
@@ -82,7 +82,10 @@ class _Interpreter:
                 if arg > len(stack): raise UnsupportedBytecode('RERAISE lasti stack index')
                 args += (stack[-arg],)
                 attrs['lasti_depth'] = arg
-            elif name in ('for_iter','get_len','import_from'):
+            elif name=='send':
+                if not stack:raise UnsupportedBytecode('SEND requires its receiver')
+                args=(stack[-1],)+args
+            elif name in ('for_iter','get_len','import_from','get_anext'):
                 if not stack: raise UnsupportedBytecode(f'{name} requires stack owner')
                 args = (stack[-1],)
             elif name in ('list_append','set_add','list_extend','set_update','dict_update','dict_merge','map_add'):
@@ -115,6 +118,10 @@ class _Interpreter:
                 # The next frame invocation supplies the result on this edge.
                 edges.append(Edge(self.following[instruction.offset],tuple(stack),'resume',instruction.offset))
                 return operations, edges
+            if name=='send':
+                edges.append(Edge(instruction.jump_target,tuple(stack),'send_return',instruction.offset))
+                edges.append(Edge(self.following[instruction.offset],tuple(stack),'send_yield',instruction.offset))
+                return operations,edges
             if name == 'for_iter':
                 target = self.following[instruction.jump_target]
                 edges.append(Edge(target,before,'exhausted',instruction.offset))
@@ -137,8 +144,6 @@ def build(function):
     if not inspect.isfunction(function):
         raise TypeError('IR builder requires a Python function')
     code = function.__code__
-    if code.co_flags & (inspect.CO_COROUTINE | inspect.CO_ASYNC_GENERATOR):
-        raise UnsupportedBytecode('suspended bytecode requires M5 resume lowering')
     entry, raw, following, regions = _layout(code)
     interpreter = _Interpreter(raw,following,regions)
     incoming = {entry: ()}

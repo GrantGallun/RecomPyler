@@ -49,9 +49,11 @@ def test_resume_values_cannot_be_reclassified_as_an_ordinary_jump():
     with pytest.raises(VerificationError,match='resume|suspension'):verify(bad)
 
 
-def test_coroutines_remain_a_separate_suspended_scope():
+def test_coroutine_graph_preserves_original_code_and_initial_resume():
     async def coroutine():return 1
-    with pytest.raises(UnsupportedBytecode,match='suspended'):build(coroutine)
+    graph=build(coroutine);verify(graph)
+    assert graph.function is coroutine and graph.code is coroutine.__code__
+    assert any(op.name=='generator.start' for block in graph.blocks.values() for op in block.operations)
 
 
 
