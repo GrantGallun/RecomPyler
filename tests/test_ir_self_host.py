@@ -170,3 +170,35 @@ def test_candidate_installer_preserves_canonical_seed_errors(monkeypatch):
     import pytest
     with pytest.raises(TypeError, match='required keyword-only'):
         runner.install_candidate(function)
+
+
+def test_counted_body_releases_codegen_tree_but_keeps_executable_code():
+    import gc
+    import weakref
+    from recompyler.ir import build
+    from recompyler.ir.lower_llvm import lower
+    runner = tool()
+    lowered = lower(build(host_counter_identity), frame_entry=True)
+    source_tree = weakref.ref(lowered.module)
+    address = lowered.body_address
+    counted = runner.CountedBody(lowered.execution_owner)
+    del lowered
+    gc.collect()
+    assert source_tree() is None
+    assert counted.original.engine.get_function_address('body') == address
+    assert counted.body_address > 0
+
+
+def host_counter_identity(value):
+    return value
+
+
+def test_memory_probe_does_not_change_shared_ctypes_signatures():
+    import ctypes
+    import os
+    if os.name != 'nt': return
+    runner = tool()
+    current = ctypes.windll.kernel32.GetCurrentProcess
+    original = current.restype
+    assert runner.working_set_bytes() > 0
+    assert current.restype is original
