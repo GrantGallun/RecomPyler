@@ -83,6 +83,21 @@ def _dominance(graph):
     return definitions,dom
 
 
+
+def _edge_transfer(graph,edge,definitions,dominators):
+    """Preserve dominating snapshots; a loop phi denotes a new iteration.
+
+    Renaming an invariant value to a changing phi loses the old snapshot. Values
+    defined in or below the target need an explicit edge argument instead.
+    """
+    rename={v.id:p for v,p in zip(edge.arguments,graph.blocks[edge.target].parameters)}
+    def transfer(value):
+        source,_=definitions[value.id]
+        if source!=edge.target and source in dominators[edge.target]:return value
+        return rename.get(value.id)
+    return transfer
+
+
 def plan_memory(graph,effects=None):
     """Compute replacement candidates; require a separate verified emitter.
 
@@ -94,6 +109,9 @@ def plan_memory(graph,effects=None):
     verify(graph)
     effects={} if effects is None else effects
     definitions,dominators=_dominance(graph)
+    values={v.id:v for block in graph.blocks.values() for v in block.parameters}
+    for block in graph.blocks.values():
+        values.update((v.id,v) for op in block.operations for v in op.results)
     incoming={graph.entry:{}}
     outgoing={}
     queue=deque([graph.entry]);queued={graph.entry}
@@ -147,17 +165,21 @@ def plan_memory(graph,effects=None):
             if edge.kind in ('exception','resume','send_return','send_yield','next','exhausted'):
                 mapped={}
             else:
-                rename={v.id:p for v,p in zip(edge.arguments,graph.blocks[edge.target].parameters)}
-                def renamed(v):return rename.get(v.id,v)
+                transfer=_edge_transfer(graph,edge,definitions,dominators)
                 mapped={}
                 for expression,value in state.items():
+                    value=transfer(value)
+                    if value is None:continue
                     if expression[0]=='heap':
                         loc=expression[1]
-                        owner=rename[loc.owner].id if loc.owner in rename else loc.owner
-                        expression=('heap',Location(loc.region,owner,loc.field))
+                        owner=transfer(values[loc.owner])
+                        if owner is None:continue
+                        expression=('heap',Location(loc.region,owner.id,loc.field))
                     else:
-                        expression=('pure',expression[1],tuple(rename[n].id if n in rename else n for n in expression[2]))
-                    mapped[expression]=renamed(value)
+                        operands=tuple(transfer(values[n]) for n in expression[2])
+                        if any(v is None for v in operands):continue
+                        expression=('pure',expression[1],tuple(v.id for v in operands))
+                    mapped[expression]=value
             edge_key=(block_id,index)
             if outgoing.get(edge_key)==mapped:continue
             outgoing[edge_key]=mapped

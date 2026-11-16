@@ -10,7 +10,7 @@ import types
 
 
 def load_corpus_module(path):
-    if path.name.endswith(('_pending.py', '-red.py', '_red.py')):
+    if path.name.endswith(('_pending.py','-red.py','_red.py')):
         tree = ast.parse(path.read_text(encoding='utf-8-sig'), str(path))
         definitions = []
         for node in tree.body:

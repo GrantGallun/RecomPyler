@@ -10,6 +10,7 @@ from llvmlite import binding, ir
 # Only exports inspected in CPython 3.14.4 Objects/{type,object}.c.
 # No generic protocol, allocation, decref, error or watcher helper is pure.
 API_ATTRIBUTES={
+    # Subtype walks indirect MRO/base objects, not just its direct arguments.
     'PyType_IsSubtype': ('readonly','nounwind'),
     'Py_NewRef': ('nounwind',),
     'Py_IncRef': ('nounwind',),
@@ -70,4 +71,3 @@ def optimize_module(module,target):
                 manager.run(module,passes)
     module.verify()
     return module
-

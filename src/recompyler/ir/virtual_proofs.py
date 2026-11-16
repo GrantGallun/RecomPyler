@@ -28,6 +28,7 @@ from types import MappingProxyType
 from .types import INT64, ValueType
 from .verifier import verify
 from .proof_checks import graph_digest
+from .memory_proofs import _dominance, _edge_transfer
 
 RAW_RECORD=ValueType('virtual-record')
 
@@ -67,6 +68,7 @@ def plan_virtuals(graph,effects=None):
     """
     verify(graph)
     effects={} if effects is None else effects
+    definitions,dominators=_dominance(graph)
     incoming={graph.entry:{}};outgoing={}
     pending=deque([graph.entry]);queued={graph.entry}
     allocations=set();rejected={};records={};iterations=0
@@ -128,8 +130,12 @@ def plan_virtuals(graph,effects=None):
                 reject(state,'exception or suspension escape')
             else:
                 rename={v.id:p for v,p in zip(edge.arguments,graph.blocks[edge.target].parameters)}
+                transfer=_edge_transfer(graph,edge,definitions,dominators)
                 for value,recipe in state.items():
-                    fields=tuple((f,rename.get(v.id,v)) for f,v in recipe.fields)
+                    fields=tuple((f,transfer(v)) for f,v in recipe.fields)
+                    if any(v is None for f,v in fields):
+                        rejected.setdefault(recipe.origin,'field snapshot unavailable at CFG edge')
+                        continue
                     mapped[rename[value].id if value in rename else value]=Recipe(recipe.origin,fields)
             edge_key=(key,n)
             if outgoing.get(edge_key)==mapped:continue
