@@ -170,3 +170,36 @@ def test_gpu_non_power_of_two_multiplication_and_subtraction_match_every_bit():
     candidate.execute(arithmetic,array,output)
     assert candidate.last_backend=='cuda'
     assert output.tobytes()==expected.tobytes()
+
+
+@pytest.mark.parametrize('name',['isfinite','max','abs','geterr','empty_like','array','asarray','asanyarray','ascontiguousarray','empty','dtype','ndarray'])
+def test_rebound_numpy_helper_does_not_add_callbacks_to_an_admitted_loop(monkeypatch,name):
+    from recompyler.libraries.gpu import plan_loop,GpuLoop
+    candidate=GpuLoop(plan_loop(build(affine)))
+    array=np.arange(8,dtype='float64');output=np.empty_like(array)
+    candidate.execute(affine,array,output)
+    assert candidate.last_backend=='cuda'
+    events=[];original=getattr(np,name)
+    def replacement(*args,**kwargs):events.append('unexpected callback');return original(*args,**kwargs)
+    monkeypatch.setattr(np,name,replacement)
+    candidate.execute(affine,array,output)
+    assert events==[]
+    assert candidate.last_backend=='python' and candidate.note=='NumPy helper binding changed'
+
+
+
+def test_rebinding_before_gpu_module_import_is_also_refused(monkeypatch):
+    import importlib
+    import recompyler.libraries.gpu as loops
+    events=[];original=np.isfinite
+    array=np.arange(8,dtype='float64');output=np.empty_like(array)
+    def replacement(*args,**kwargs):events.append('unexpected callback');return original(*args,**kwargs)
+    try:
+        with monkeypatch.context() as changed:
+            changed.setattr(np,'isfinite',replacement)
+            importlib.reload(loops)
+            candidate=loops.GpuLoop(loops.plan_loop(build(affine)))
+            candidate.execute(affine,array,output)
+            assert events==[] and candidate.last_backend=='python'
+            assert candidate.note=='NumPy helper binding changed'
+    finally:importlib.reload(loops)

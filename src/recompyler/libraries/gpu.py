@@ -37,6 +37,20 @@ def default_floating_mode():
             current.value & (0x300|0x03000000|0x8001f)==0x8001f)
 
 
+# Resolve canonical objects through NumPy's implementation modules. Public
+# aliases may already be rebound before this module is imported.
+from numpy._core import multiarray as _multiarray,umath as _umath
+from numpy._core import fromnumeric as _fromnumeric,_ufunc_config as _ufunc_config
+_NUMPY_BINDINGS={
+    'ndarray':_multiarray.ndarray,'dtype':_multiarray.dtype,
+    'isfinite':_umath.isfinite,'abs':_umath.absolute,
+    'max':_fromnumeric.max,'geterr':_ufunc_config.geterr,
+    'empty_like':_multiarray.empty_like,'empty':_multiarray.empty,
+    'array':_multiarray.array,'asarray':_multiarray.asarray,
+    'asanyarray':_multiarray.asanyarray,'ascontiguousarray':_multiarray.ascontiguousarray,
+}
+
+
 class LoopDeclined(ValueError):pass
 
 
@@ -58,6 +72,8 @@ class LoopPlan:
 
     def guard(self,function,args):
         import numpy as np
+        if any(np.__dict__.get(name) is not value for name,value in _NUMPY_BINDINGS.items()):
+            return 'NumPy helper binding changed'
         if type(function) is not FunctionType or function.__code__ is not self.code_reference():return 'code changed'
         if _LEN(args)!=2:return 'argument shape'
         if not default_floating_mode():return 'nondefault floating environment'
