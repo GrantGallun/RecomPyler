@@ -1,3 +1,5 @@
+#include "ir/passive_audit.h"
+
 /* This private runtime layout is deliberately scoped to the installed ABI.
  * Other interpreters use the unchanged Python guard path. */
 #if PY_MAJOR_VERSION == 3 && PY_MINOR_VERSION == 14 && PY_MICRO_VERSION == 4 && defined(_WIN32) && SIZEOF_VOID_P == 8 && !defined(Py_GIL_DISABLED) && !defined(WITH_DTRACE) && !defined(Py_DEBUG) && !defined(Py_TRACE_REFS) && !defined(Py_STATS) && defined(RECOMPYLER_GUARD_BUILD_SIGNATURE)
@@ -8,6 +10,7 @@
 #endif
 #include "internal/pycore_runtime.h"
 #include "internal/pycore_lock.h"
+#include "internal/pycore_audit.h"
 #ifdef GUARD_UNDEF_BUILD_CORE
 #undef Py_BUILD_CORE
 #undef GUARD_UNDEF_BUILD_CORE
@@ -16,6 +19,30 @@
 #define GUARD_AUDIT_CAPABILITY 0
 #endif
 
+#if GUARD_AUDIT_CAPABILITY
+static RcPassiveAttributeAudit guard_passive_audit={0,NULL,NULL};
+#endif
+static PyObject *register_passive_audit(PyObject *module,PyObject *capsule) {
+    RcPassiveAttributeAudit *api=PyCapsule_GetPointer(capsule,RC_PASSIVE_AUDIT_CAPSULE);
+    if(!api)return NULL;
+    if(api->version!=1 || !api->hook || api->user_data) {
+        PyErr_SetString(PyExc_ValueError,"invalid passive attribute audit capability");return NULL;
+    }
+#if GUARD_AUDIT_CAPABILITY
+    if(Py_Version!=PY_VERSION_HEX || strcmp(Py_GetVersion(),RECOMPYLER_GUARD_BUILD_SIGNATURE))Py_RETURN_FALSE;
+    if(!PyMutex_LockFast(&_PyRuntime.audit_hooks.mutex))Py_RETURN_FALSE;
+    if(guard_passive_audit.hook && guard_passive_audit.hook!=api->hook) {
+        PyMutex_Unlock(&_PyRuntime.audit_hooks.mutex);
+        PyErr_SetString(PyExc_ValueError,"passive attribute audit provider already registered");return NULL;
+    }
+    guard_passive_audit=*api;
+    PyMutex_Unlock(&_PyRuntime.audit_hooks.mutex);
+    Py_RETURN_TRUE;
+#else
+    Py_RETURN_FALSE;
+#endif
+}
+
 static int guard_begin(void) {
 #if GUARD_AUDIT_CAPABILITY
     /* Public version check precedes every private-layout dereference. */
@@ -23,9 +50,13 @@ static int guard_begin(void) {
             strcmp(Py_GetVersion(), RECOMPYLER_GUARD_BUILD_SIGNATURE) != 0) return 0;
     if (!PyMutex_LockFast(&_PyRuntime.audit_hooks.mutex)) return 0;
     PyInterpreterState *interp=PyInterpreterState_Get();
-    if (_PyRuntime.audit_hooks.head!=NULL || interp->audit_hooks!=NULL) {
-        PyMutex_Unlock(&_PyRuntime.audit_hooks.mutex);
-        return 0;
+    if(interp->audit_hooks!=NULL) {
+        PyMutex_Unlock(&_PyRuntime.audit_hooks.mutex);return 0;
+    }
+    for(_Py_AuditHookEntry *entry=_PyRuntime.audit_hooks.head;entry;entry=entry->next) {
+        if(entry->hookCFunction!=guard_passive_audit.hook || entry->userData!=guard_passive_audit.user_data) {
+            PyMutex_Unlock(&_PyRuntime.audit_hooks.mutex);return 0;
+        }
     }
     return 1;
 #else

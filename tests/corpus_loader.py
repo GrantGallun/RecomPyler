@@ -1,6 +1,6 @@
 """Load shared cases, treating frozen experiment scripts as source witnesses.
 
-The *_pending.py, *_red.py and *-red.py files are peer build/emission experiments with arbitrary
+The *_pending.py and *[-_]red.py files are peer experiments with arbitrary
 module-level setup, not executable corpus fixtures. Their original function
 bodies still receive provenance analysis with unavailable globals left unknown.
 """
@@ -10,7 +10,7 @@ import types
 
 
 def load_corpus_module(path):
-    if path.name.endswith(('_pending.py','_red.py','-red.py')):
+    if path.name.endswith(('_pending.py','-red.py','_red.py')):
         tree = ast.parse(path.read_text(encoding='utf-8-sig'), str(path))
         definitions = []
         for node in tree.body:

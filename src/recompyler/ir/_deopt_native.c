@@ -35,12 +35,13 @@ SOFTWARE.
 typedef struct {
     PyObject_HEAD
     PyCodeObject *code;
+    PyObject *weak_code;
     Py_ssize_t cause, next, nlocals, nstack, nvalues, required;
     Py_ssize_t *locals, *stack, *locations, *kinds;
 } Plan;
 static PyTypeObject PlanType;
-static int traverse(Plan *p,visitproc visit,void *arg) {Py_VISIT(p->code);return 0;}
-static int clear(Plan *p) {Py_CLEAR(p->code);return 0;}
+static int traverse(Plan *p,visitproc visit,void *arg) {Py_VISIT(p->code);Py_VISIT(p->weak_code);return 0;}
+static int clear(Plan *p) {Py_CLEAR(p->code);Py_CLEAR(p->weak_code);return 0;}
 static void dealloc(Plan *p) {
     PyObject_GC_UnTrack(p);clear(p);PyMem_Free(p->locals);Py_TYPE(p)->tp_free((PyObject*)p);
 }
@@ -52,9 +53,9 @@ static PyTypeObject PlanType={
 };
 static PyObject *plan(PyObject *module,PyObject *args) {
     PyObject *code,*locals,*stack,*locations,*kinds;
-    Py_ssize_t cause,next;
-    if (!PyArg_ParseTuple(args,"O!nnO!O!O!O!:plan",&PyCode_Type,&code,&cause,&next,
-            &PyTuple_Type,&locals,&PyTuple_Type,&stack,&PyTuple_Type,&locations,&PyTuple_Type,&kinds))return NULL;
+    Py_ssize_t cause,next;int weak_code=0;
+    if (!PyArg_ParseTuple(args,"O!nnO!O!O!O!|p:plan",&PyCode_Type,&code,&cause,&next,
+            &PyTuple_Type,&locals,&PyTuple_Type,&stack,&PyTuple_Type,&locations,&PyTuple_Type,&kinds,&weak_code))return NULL;
     PyCodeObject *co=(PyCodeObject*)code;
     Py_ssize_t nl=PyTuple_GET_SIZE(locals),ns=PyTuple_GET_SIZE(stack),nv=PyTuple_GET_SIZE(locations);
     if (nl!=co->co_nlocalsplus || ns>co->co_stacksize || nv!=PyTuple_GET_SIZE(kinds)
@@ -63,10 +64,13 @@ static PyObject *plan(PyObject *module,PyObject *args) {
     }
     Plan *p=PyObject_GC_New(Plan,&PlanType);
     if(!p)return NULL;
-    p->code=(PyCodeObject*)Py_NewRef(code);p->cause=cause;p->next=next;
+    p->code=weak_code?NULL:(PyCodeObject*)Py_NewRef(code);
+    p->weak_code=weak_code?PyWeakref_NewRef(code,NULL):NULL;
+    if(weak_code && !p->weak_code){PyObject_GC_Del(p);return NULL;}
+    p->cause=cause;p->next=next;
     p->nlocals=nl;p->nstack=ns;p->nvalues=nv;p->required=0;
     p->locals=PyMem_Calloc((size_t)(nl+ns+2*nv+1),sizeof(Py_ssize_t));
-    if(!p->locals){Py_DECREF(p->code);PyObject_GC_Del(p);return PyErr_NoMemory();}
+    if(!p->locals){clear(p);PyObject_GC_Del(p);return PyErr_NoMemory();}
     p->stack=p->locals+nl;p->locations=p->stack+ns;p->kinds=p->locations+nv;
     PyObject_GC_Track(p);
     for(int group=0;group<4;group++) {
@@ -95,7 +99,9 @@ static PyObject *plan(PyObject *module,PyObject *args) {
 static int reify(_PyInterpreterFrame *frame,PyObject *plan_object,const uint64_t *raw,Py_ssize_t count) {
     if(!Py_IS_TYPE(plan_object,&PlanType)) {PyErr_SetString(PyExc_TypeError,"deopt plan required");return -1;}
     Plan *p=(Plan*)plan_object;
-    if(!frame || PyThreadState_Get()->current_frame!=frame || _PyFrame_GetCode(frame)!=p->code
+    PyObject *expected=p->weak_code?PyWeakref_GetObject(p->weak_code):(PyObject *)p->code;
+    PyCodeObject *code=(PyCodeObject *)expected;
+    if(!expected || !PyCode_Check(expected) || !frame || PyThreadState_Get()->current_frame!=frame || _PyFrame_GetCode(frame)!=code
             || count<p->required || !frame->stackpointer || (count && !raw)) {
         PyErr_SetString(PyExc_RuntimeError,"deopt requires matching active frame and live table");return -1;
     }
@@ -122,7 +128,7 @@ static int reify(_PyInterpreterFrame *frame,PyObject *plan_object,const uint64_t
         if(j>=p->nlocals && index>=0 && !value) {
             PyErr_SetString(PyExc_RuntimeError,"NULL live object cannot populate an operand slot");goto done;
         }
-        if(j<p->nlocals && (PyBytes_AS_STRING(p->code->co_localspluskinds)[j] & (CO_FAST_CELL|CO_FAST_FREE))
+        if(j<p->nlocals && (PyBytes_AS_STRING(code->co_localspluskinds)[j] & (CO_FAST_CELL|CO_FAST_FREE))
                 && (!value || !PyCell_Check(value))) {
             PyErr_SetString(PyExc_RuntimeError,"deopt cell slot requires a real cell");goto done;
         }
@@ -130,7 +136,7 @@ static int reify(_PyInterpreterFrame *frame,PyObject *plan_object,const uint64_t
         built++;
     }
     Py_ssize_t old_count=frame->stackpointer-frame->localsplus;
-    if(old_count<p->nlocals || old_count>p->nlocals+p->code->co_stacksize) {
+    if(old_count<p->nlocals || old_count>p->nlocals+code->co_stacksize) {
         PyErr_SetString(PyExc_RuntimeError,"invalid published frame stack");goto done;
     }
     for(Py_ssize_t j=0;j<old_count;j++) {

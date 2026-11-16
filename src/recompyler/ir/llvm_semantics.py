@@ -10,7 +10,8 @@ from llvmlite import binding, ir
 # Only exports inspected in CPython 3.14.4 Objects/{type,object}.c.
 # No generic protocol, allocation, decref, error or watcher helper is pure.
 API_ATTRIBUTES={
-    'PyType_IsSubtype': ('readonly','argmemonly','nounwind'),
+    # Subtype walks indirect MRO/base objects, not just its direct arguments.
+    'PyType_IsSubtype': ('readonly','nounwind'),
     'Py_NewRef': ('nounwind',),
     'Py_IncRef': ('nounwind',),
     'Py_Is': ('readnone','nounwind'),
