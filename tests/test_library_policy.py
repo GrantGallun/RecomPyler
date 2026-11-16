@@ -48,3 +48,14 @@ def test_corrupt_decision_cache_falls_back_to_python(tmp_path):
     cache.record(target,calls=100,cpython_ns=10,native_ns=5,verified=True)
     next(tmp_path.glob('*.json')).write_text('{broken')
     assert cache.eligible(target) is False
+
+
+def test_artifact_manifest_is_bound_to_the_verified_receipt(tmp_path):
+    from recompyler.libraries.cache import DecisionCache
+    cache=DecisionCache(tmp_path,compiler_tag='manifest-fixture')
+    cache.record(target,calls=100,cpython_ns=10,native_ns=5,verified=True,
+                 artifact_digest='a'*64,artifact_manifest_digest='b'*64)
+    assert cache.receipt(target)['artifact_manifest_digest']=='b'*64
+    with pytest.raises(ValueError):
+        cache.record(target,calls=100,cpython_ns=10,native_ns=5,verified=True,
+                     artifact_digest='a'*64,artifact_manifest_digest='invalid')

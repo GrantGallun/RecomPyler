@@ -11,7 +11,7 @@ struct VectorHandle {
     PyObject_HEAD
     PyObject *function; /* borrowed, cleared by the function DESTROY watcher */
     PyObject *keepalive,*module,*weakrefs;
-    VectorBody body;
+    VectorBody body,cold_body;
     vectorcallfunc saved;
     VectorHandle *next;
     int valid,callback_free;
@@ -189,14 +189,16 @@ static PyTypeObject VectorHandleType={
     .tp_weaklistoffset=offsetof(VectorHandle,weakrefs),
 };
 static PyObject *install_vectorcall_common(PyObject *module,PyObject *args,int callback_free) {
-    PyObject *function,*address,*owner,*expected_code=Py_None;
-    if(!PyArg_ParseTuple(args,callback_free?"OOOO:_install_callback_free_entry":"OOO:install_vectorcall_entry",&function,&address,&owner,&expected_code))return NULL;
+    PyObject *function,*address,*owner,*expected_code=Py_None,*cold_address=Py_None;
+    if(!PyArg_ParseTuple(args,callback_free?"OOOO|O:_install_callback_free_entry":"OOO:install_vectorcall_entry",&function,&address,&owner,&expected_code,&cold_address))return NULL;
     if(!PyFunction_Check(function)){PyErr_SetString(PyExc_TypeError,"original Python function required");return NULL;}
     if(PyInterpreterState_GetID(PyInterpreterState_Get())!=0) {
         PyErr_SetString(PyExc_RuntimeError,"vectorcall entry requires main interpreter");return NULL;
     }
     VectorBody body=(VectorBody)PyLong_AsVoidPtr(address);
     if(!body){if(!PyErr_Occurred())PyErr_SetString(PyExc_ValueError,"nonzero body address required");return NULL;}
+    VectorBody cold_body=cold_address==Py_None?NULL:(VectorBody)PyLong_AsVoidPtr(cold_address);
+    if(PyErr_Occurred())return NULL;
     PyFunctionObject *fn=(PyFunctionObject *)function;
     if(callback_free && (!PyCode_Check(expected_code) || fn->func_code!=expected_code)) {
         PyErr_SetString(CompilationChangedError,"frameless source changed before installation");return NULL;
@@ -223,7 +225,7 @@ static PyObject *install_vectorcall_common(PyObject *module,PyObject *args,int c
     VectorHandle *self=PyObject_GC_New(VectorHandle,&VectorHandleType);
     if(!self)return NULL;
     self->function=function;self->keepalive=Py_NewRef(owner);self->module=Py_NewRef(module);
-    self->weakrefs=NULL;self->body=body;self->saved=fn->vectorcall;self->valid=1;self->callback_free=callback_free;
+    self->weakrefs=NULL;self->body=body;self->cold_body=cold_body;self->saved=fn->vectorcall;self->valid=1;self->callback_free=callback_free;
     size_t bucket=vector_bucket(function);
     for(VectorHandle *old=vector_handles[bucket];old;old=old->next)
         if(old->function==function)old->valid=0;
@@ -253,9 +255,33 @@ static int callback_free_guard(void) {
         (!eval || eval==_PyEval_EvalFrameDefault) && thread->py_recursion_remaining>0 &&
         !_Py_MakeRecCheck(thread);
 }
+/* The hot body tail-transfers here before any callback. Pin the executable
+ * separately from the handle: close() may clear handle->keepalive in a callback.
+ * The existing source runner/deopt thunk owns frame binding and resumption. */
+static PyObject *callback_free_cold(PyObject *function,PyObject *const *args,size_t nargsf,PyObject *names) {
+    VectorHandle *self=vector_handles[vector_bucket(function)];
+    while(self && (self->function!=function || !self->valid || !self->callback_free || !self->cold_body || !vector_active(self)))self=self->next;
+    if(!self){PyErr_SetString(PyExc_SystemError,"missing certified cold entry");return NULL;}
+    Py_INCREF(self);Py_INCREF(function);
+    PyObject *owner=Py_NewRef(self->keepalive);
+    PyObject *result=self->cold_body(function,args,nargsf,names,self->saved);
+    if(!result && !PyErr_Occurred())PyErr_SetString(PyExc_SystemError,"cold body returned NULL without an exception");
+    Py_DECREF(function);Py_DECREF(owner);Py_DECREF(self);
+    return result;
+}
+/* GIL-held, borrowed owner lookup. No allocation, reference-count operation,
+ * error or callback. The result expires on entry retirement; a consumer must
+ * tail-transfer to the pinned cold helper before allowing observation. */
+static PyObject *callback_free_owner(PyObject *function) {
+    VectorHandle *self=vector_handles[vector_bucket(function)];
+    while(self && (self->function!=function || !self->valid || !self->callback_free || !vector_active(self)))self=self->next;
+    return self ? self->keepalive : NULL;
+}
 static PyObject *callback_free_addresses(PyObject *module,PyObject *unused) {
-    return Py_BuildValue("{s:K,s:K,s:n,s:K}","guard",(unsigned long long)(uintptr_t)callback_free_guard,
+    return Py_BuildValue("{s:K,s:K,s:n,s:K,s:K,s:K}","guard",(unsigned long long)(uintptr_t)callback_free_guard,
         "saved",(unsigned long long)(uintptr_t)standard_vectorcall,
         "refcount",(Py_ssize_t)offsetof(PyObject,ob_refcnt),
-        "immortal",(unsigned long long)_Py_IMMORTAL_INITIAL_REFCNT);
+        "immortal",(unsigned long long)_Py_IMMORTAL_INITIAL_REFCNT,
+        "cold",(unsigned long long)(uintptr_t)callback_free_cold,
+        "owner",(unsigned long long)(uintptr_t)callback_free_owner);
 }

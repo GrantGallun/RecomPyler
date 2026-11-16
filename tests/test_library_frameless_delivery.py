@@ -1,4 +1,4 @@
-"""Measured frameless delivery owns the same handle it installs and closes."""
+"""Load-only delivery requires an artifact even for an already measured owner."""
 import types
 import pytest
 
@@ -32,6 +32,7 @@ def test_artifactless_frameless_measurement_requires_offline_artifact(tmp_path, 
         assert session.handles == []
         assert 'prepare offline' in session.report['declined'][0]['reason']
         assert function(marker) is marker
+        assert session.report['declined']
         session.process_module(module)
         assert session.report['installed'] == 0
     finally:

@@ -47,7 +47,7 @@ class TaggedIntOps:
         def field(obj, offset, kind):
             return builder.load(builder.bitcast(builder.gep(obj, [number(offset)]), kind.as_pointer()))
 
-        int_type = number(id(int)).inttoptr(pointer)
+        int_type = number(ctypes.addressof(ctypes.c_byte.in_dll(ctypes.pythonapi,'PyLong_Type'))).inttoptr(pointer)
         types_match = builder.and_(
             builder.icmp_unsigned('==', field(left, _LongHead.type.offset, pointer), int_type),
             builder.icmp_unsigned('==', field(right, _LongHead.type.offset, pointer), int_type))
@@ -156,7 +156,7 @@ class FloatOps(TaggedIntOps):
         def field(obj, offset, kind):
             return builder.load(builder.bitcast(builder.gep(obj, [number(offset)]), kind.as_pointer()))
 
-        float_type = number(id(float)).inttoptr(pointer)
+        float_type = number(ctypes.addressof(ctypes.c_byte.in_dll(ctypes.pythonapi,'PyFloat_Type'))).inttoptr(pointer)
         match = builder.and_(
             builder.icmp_unsigned('==', field(left, _FloatHead.type.offset, pointer), float_type),
             builder.icmp_unsigned('==', field(right, _FloatHead.type.offset, pointer), float_type))

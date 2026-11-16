@@ -582,12 +582,32 @@ static PyObject *prepared_builtin(PyObject *self, PyObject *value) {
 
 #include "_guards.h"
 
+/* The interpreter's original builtin snapshot survives Python rebinding. */
+static PyObject *canonical_builtin(PyObject *self, PyObject *name) {
+    if (!PyUnicode_CheckExact(name)) {
+        PyErr_SetString(PyExc_TypeError, "exact builtin name required"); return NULL;
+    }
+#if GUARD_AUDIT_CAPABILITY
+    if (Py_Version == PY_VERSION_HEX &&
+            !strcmp(Py_GetVersion(), RECOMPYLER_GUARD_BUILD_SIGNATURE)) {
+        PyObject *snapshot = PyThreadState_Get()->interp->builtins_copy;
+        if (snapshot && PyDict_CheckExact(snapshot)) {
+            PyObject *value = PyDict_GetItemWithError(snapshot, name);
+            if (value) return Py_NewRef(value);
+            if (PyErr_Occurred()) return NULL;
+        }
+    }
+#endif
+    Py_RETURN_NONE;
+}
+
 static PyMethodDef methods[] = {
     {"_register_passive_attribute_audit",register_passive_audit,METH_O,NULL},
     {"check_heap_guards", check_heap_guards, METH_O, "Check admitted live heap guards, or None for Python fallback."},
     {"check_lift_guards", (PyCFunction)(void (*)(void))check_lift_guards, METH_FASTCALL, "Check admitted flat lift guards, or None for Python fallback."},
     {"prepared_binding", prepared_binding, METH_O, "Return installed-header native code and descriptor identities."},
     {"prepared_builtin", prepared_builtin, METH_O, "Return a canonical native builtin type name."},
+    {"_canonical_builtin", canonical_builtin, METH_O, "Return an original interpreter builtin, or None."},
     {"prepared_origin", prepared_origin, METH_O, "Return native code and owner-type binary origins."},
     {"load", (PyCFunction)(void (*)(void))load, METH_FASTCALL, "Copy one argument into the heap."},
     {"write_back", (PyCFunction)(void (*)(void))write_back, METH_FASTCALL, "Store written attributes back."},

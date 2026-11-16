@@ -42,6 +42,11 @@ class ExecutionOwner:
     providers: tuple
     abi: str
     entry_offset: int
+    cold_address: int = 0
+    cold_state: object = None
+    cold_plans: tuple = ()
+    optimization_level: int = 3
+    compile_options: tuple = ()
 
     @property
     def keepalive(self):
@@ -62,6 +67,7 @@ class LoweredFunction:
     reference_plan: object = None
     refcount_stats: dict | None = None
     optimization_level: int = 3
+    compile_options: tuple = ()
 
     @property
     def keepalive(self):
@@ -71,7 +77,8 @@ class LoweredFunction:
     def execution_owner(self):
         return ExecutionOwner(self.module,self.native_module,self.engine,
                               self.body_address,self.execution_providers,
-                              self.abi,self.entry_offset)
+                              self.abi,self.entry_offset,optimization_level=self.optimization_level,
+                              compile_options=self.compile_options)
 
 
 def lower(graph,*,structure_calls=None,readonly_loops=False,frame_entry=False,entry_offset=None,owned_readonly_loops=False,inline_returns=False,inline_counter_address=0,refcounts=True,builtin_calls=False,constant_words=True,native_calls=None,allow_async_resume=False,numeric_ops=None,frameless=False,frameless_deopt=None,library_calls=None):
@@ -90,6 +97,12 @@ def lower(graph,*,structure_calls=None,readonly_loops=False,frame_entry=False,en
         raise UnsupportedBytecode('frameless body conflicts with the existing-frame ABI')
     if frameless and not builtins.callable(frameless_deopt):
         raise UnsupportedBytecode('frameless traversal requires a cold deopt emitter')
+    compile_options=tuple(sorted(dict(frame_entry=bool(frame_entry),readonly_loops=bool(readonly_loops),
+        owned_readonly_loops=bool(owned_readonly_loops),inline_returns=bool(inline_returns),
+        refcounts=bool(refcounts),builtin_calls=bool(builtin_calls),constant_words=bool(constant_words),
+        allow_async_resume=allow_async_resume,frameless=frameless,native_calls=bool(native_calls),
+        library_calls=bool(library_calls),numeric_ops=None if numeric_ops is None else
+        type(numeric_ops).__module__+'.'+type(numeric_ops).__qualname__).items()))
     verify(graph)
     frameless_plan=None
     if frameless:
@@ -293,7 +306,7 @@ def lower(graph,*,structure_calls=None,readonly_loops=False,frame_entry=False,en
                 leases=[]
                 _emit_readonly(builder,original,args,code,plan,structure_calls,symbols,feedback,
                     saved_vectorcall=saved_vectorcall,frameless_deopt=frameless_deopt,deopt_owners=leases)
-                return _finish(graph,module,structure_calls,symbols,numeric_ops=numeric_ops,
+                return _finish(graph,module,structure_calls,symbols,numeric_ops=numeric_ops,compile_options=compile_options,
                     abi='frameless' if frameless else None,execution_owners=tuple(leases))
     llvm_blocks={offset:body.append_basic_block('bytecode_'+str(offset)) for offset in blocks}
     if not frame_entry:
@@ -903,8 +916,8 @@ def lower(graph,*,structure_calls=None,readonly_loops=False,frame_entry=False,en
                             def field(value,offset,kind):
                                 return builder.load(builder.bitcast(builder.gep(value,[integer(offset)]),kind.as_pointer()))
                             exact=builder.and_(
-                                builder.icmp_unsigned('==',field(arguments[0],layout['object_type_offset'],p),pointer(float)),
-                                builder.icmp_unsigned('==',field(arguments[1],layout['object_type_offset'],p),pointer(float)))
+                                builder.icmp_unsigned('==',field(arguments[0],layout['object_type_offset'],p),integer(symbols.resolve('PyFloat_Type')).inttoptr(p)),
+                                builder.icmp_unsigned('==',field(arguments[1],layout['object_type_offset'],p),integer(symbols.resolve('PyFloat_Type')).inttoptr(p)))
                             with builder.if_then(exact):
                                 exponent=integer(0x7ff0000000000000)
                                 bits=[field(value,layout['float_value_offset'],word) for value in arguments[:2]]
@@ -1028,7 +1041,7 @@ def lower(graph,*,structure_calls=None,readonly_loops=False,frame_entry=False,en
     for edge,source in incoming:
         for argument,param in zip(edge.arguments,graph.blocks[edge.target].parameters):
             values[param.id].add_incoming(values[argument.id],source)
-    lowered=_finish(graph,module,structure_calls,symbols,frame_entry=frame_entry,entry_offset=start,reference_plan=reference_plan,refcount_stats=reference_stats,numeric_ops=numeric_ops)
+    lowered=_finish(graph,module,structure_calls,symbols,frame_entry=frame_entry,entry_offset=start,reference_plan=reference_plan,refcount_stats=reference_stats,numeric_ops=numeric_ops,compile_options=compile_options)
     if library_calls:
         candidates=tuple(library_calls.values())
         lowered.providers+=candidates;lowered.execution_providers+=candidates
@@ -1038,7 +1051,7 @@ def lower(graph,*,structure_calls=None,readonly_loops=False,frame_entry=False,en
     return lowered
 
 
-def _finish(graph,module,structure_calls,symbols,*,frame_entry=False,entry_offset=None,reference_plan=None,refcount_stats=None,numeric_ops=None,abi=None,execution_owners=()):
+def _finish(graph,module,structure_calls,symbols,*,frame_entry=False,entry_offset=None,reference_plan=None,refcount_stats=None,numeric_ops=None,abi=None,execution_owners=(),compile_options=()):
     target=binding.Target.from_default_triple().create_target_machine(opt=3)
     module.data_layout=str(target.target_data)
     parsed=binding.parse_assembly(str(module))
@@ -1054,7 +1067,7 @@ def _finish(graph,module,structure_calls,symbols,*,frame_entry=False,entry_offse
     if numeric_ops is not None:
         resources=(numeric_ops,)+numeric_ops.keepalive
         providers+=resources;execution_providers+=resources
-    return LoweredFunction(graph,module,parsed,engine,engine.get_function_address('body'),providers,abi or ('frame' if frame_entry else 'vectorcall'),graph.entry if entry_offset is None else entry_offset,execution_providers,reference_plan,refcount_stats or {'active':False,'noop_closes':0,'noop_dups':0})
+    return LoweredFunction(graph,module,parsed,engine,engine.get_function_address('body'),providers,abi or ('frame' if frame_entry else 'vectorcall'),graph.entry if entry_offset is None else entry_offset,execution_providers,reference_plan,refcount_stats or {'active':False,'noop_closes':0,'noop_dups':0},compile_options=compile_options)
 
 
 def _emit_readonly(builder,original,args,code,plan,calls,symbols,attribute_feedback=None,
