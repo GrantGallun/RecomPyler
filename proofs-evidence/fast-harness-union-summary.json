@@ -1,0 +1,14 @@
+{
+  "shards": 24,
+  "workers": 2,
+  "wall_seconds": 479.755,
+  "totals": {
+    "passed": 4292,
+    "deselected": 295,
+    "xfailed": 5,
+    "skipped": 0,
+    "failed": 0,
+    "error": 0
+  },
+  "persistent_cache": true
+}
