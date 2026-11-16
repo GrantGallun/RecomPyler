@@ -5,7 +5,7 @@ site, with all original operands untouched. Plans own only nested code already
 owned by the caller's original code object. No synthesized Python function runs.
 """
 from dataclasses import dataclass
-import dis,inspect,types
+import inspect,types
 from .inlining import code_cost
 
 @dataclass(frozen=True)
@@ -25,50 +25,66 @@ def return_paths(code):
     if (type(code) is not types.CodeType or code.co_exceptiontable or code.co_freevars or code.co_cellvars
         or code.co_kwonlyargcount or code.co_flags & (inspect.CO_VARARGS|inspect.CO_VARKEYWORDS|inspect.CO_GENERATOR|inspect.CO_COROUTINE|inspect.CO_ASYNC_GENERATOR)
         or code_cost(code)>48):return ()
-    instructions=tuple(dis.get_instructions(code));lookup={i.offset:n for n,i in enumerate(instructions)}
-    pending=[(0,(),(),frozenset())];results=[]
+    from .builder import build_code
+    graph=build_code(code)
+    pending=[(graph.entry,{},(),frozenset())];results=[]
+    def follow(edge,values,conditions,seen):
+        environment=dict(values)
+        for source,target in zip(edge.arguments,graph.blocks[edge.target].parameters):
+            if source.id not in values:return
+            environment[target.id]=values[source.id]
+        pending.append((edge.target,environment,conditions,seen))
     while pending:
-        index,stack,conditions,seen=pending.pop()
-        if index in seen or index>=len(instructions):continue
-        seen=seen|{index};instruction=instructions[index];name=instruction.opname;arg=instruction.arg or 0
-        if name in ('RESUME','NOP','NOT_TAKEN'):pass
-        elif name in ('LOAD_FAST','LOAD_FAST_BORROW'):
-            if arg>=code.co_argcount:continue
-            stack+= (('argument',arg),)
-        elif name in ('LOAD_CONST','LOAD_SMALL_INT'):
-            value=instruction.argval
-            if type(value) not in _INERT:continue
-            stack+=(('constant',value),)
-        elif name=='TO_BOOL':
-            if not stack:continue
-            value=stack[-1]
-            if value[0]=='argument':stack=stack[:-1]+(('boolean',value[1]),)
-            elif value[0]=='constant':stack=stack[:-1]+(('constant',bool(value[1])),)
-            elif value[0]!='boolean':continue
-        elif name in ('POP_JUMP_IF_TRUE','POP_JUMP_IF_FALSE'):
-            if not stack:continue
-            value=stack[-1];stack=stack[:-1]
-            for taken in (False,True):
-                want=taken==(name=='POP_JUMP_IF_TRUE');new=conditions
-                if value[0]=='constant':
-                    if value[1] is not want:continue
-                elif value[0] in ('boolean','argument'):
-                    prior=dict(conditions).get(value[1])
-                    if prior is not None and prior is not want:continue
-                    new=tuple(sorted({**dict(conditions),value[1]:want}.items()))
-                else:continue
-                destination=lookup[instruction.jump_target] if taken else index+1
-                pending.append((destination,stack,new,seen))
-            continue
-        elif name=='JUMP_FORWARD':
-            pending.append((lookup[instruction.jump_target],stack,conditions,seen));continue
-        elif name=='RETURN_VALUE':
-            if len(stack)==1 and stack[0][0] in ('argument','constant'):
-                results.append(ReturnPath(conditions,stack[0]))
-            continue
-        else:continue
-        pending.append((index+1,stack,conditions,seen))
+        offset,values,conditions,seen=pending.pop()
+        if offset in seen:continue
+        seen=seen|{offset};block=graph.blocks[offset]
+        for op in block.operations:
+            name=op.name
+            if name in ('resume','nop'):continue
+            if name in ('frame.borrow','frame.load'):
+                index=op.attributes['oparg']
+                if index>=code.co_argcount:break
+                value=('argument',index)
+            elif name in ('constant','small_int'):
+                value=op.instruction.argval
+                if type(value) not in _INERT:break
+                value=('constant',value)
+            elif name=='to_bool':
+                value=values.get(op.arguments[0].id)
+                if value is None:break
+                if value[0]=='argument':value=('boolean',value[1])
+                elif value[0]=='constant':value=('constant',bool(value[1]))
+                elif value[0]!='boolean':break
+            elif name=='branch':
+                spelling=op.instruction.opname
+                if spelling not in ('POP_JUMP_IF_TRUE','POP_JUMP_IF_FALSE'):break
+                value=values.get(op.arguments[0].id)
+                if value is None:break
+                for edge in block.edges:
+                    want=(edge.kind=='taken')==(spelling=='POP_JUMP_IF_TRUE');new=conditions
+                    if value[0]=='constant':
+                        if value[1] is not want:continue
+                    elif value[0] in ('boolean','argument'):
+                        prior=dict(conditions).get(value[1])
+                        if prior is not None and prior is not want:continue
+                        new=tuple(sorted({**dict(conditions),value[1]:want}.items()))
+                    else:continue
+                    follow(edge,values,new,seen)
+                break
+            elif name=='return':
+                value=values.get(op.arguments[0].id)
+                if value is not None and value[0] in ('argument','constant'):
+                    results.append(ReturnPath(conditions,value))
+                break
+            elif name=='jump':
+                for edge in block.edges:follow(edge,values,conditions,seen)
+                break
+            else:break
+            values[op.results[0].id]=value
+        else:
+            for edge in block.edges:follow(edge,values,conditions,seen)
     return tuple(results)
+
 
 def local_return_sites(graph):
     """Use the local's original nested-code name, then guard live code at CALL."""
