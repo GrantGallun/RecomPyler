@@ -68,7 +68,7 @@ def main():
     parser.add_argument('--timing', action='store_true')
     parser.add_argument('--pypy', type=Path)
     parser.add_argument('--only', nargs='*')
-    parser.add_argument('--output', type=Path, default=ROOT/'bench/libs/results/stock.json')
+    parser.add_argument('--output', type=Path, default=ROOT/'.cache/wave21-evidence/stock.json')
     args = parser.parse_args()
     if os.name=='nt': ctypes.windll.kernel32.SetPriorityClass(ctypes.windll.kernel32.GetCurrentProcess(),0x4000)
     sys.path.insert(0, str(ROOT))

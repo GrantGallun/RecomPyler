@@ -1,5 +1,6 @@
 """S94 fresh-process medians, paired bootstrap CIs and whole-set headlines."""
 import argparse
+from contextlib import contextmanager
 from datetime import datetime, timezone
 import hashlib
 import json
@@ -10,6 +11,7 @@ import random
 from statistics import median
 import subprocess
 import sys
+import tempfile
 from time import perf_counter
 from bench.libs.runner import ROOT, timing_lock
 
@@ -58,22 +60,55 @@ def environment(engine):
         RECOMPYLER_CACHE=str(ROOT/'.cache/rc'),NUMBA_CACHE_DIR=str(ROOT/'.cache/numba'),NUMBA_NUM_THREADS='2')
 
 
-def observe(name,engine,*,executable=None,repeats=1,split='train',timeout=1800,body_map=None,worker_module=None,run_name='wave21-libs'):
+def cache_fingerprint(directory):
+    """Bind a warm receipt to its decision files and relocatable native objects."""
+    digest=hashlib.sha256()
+    for path in sorted(Path(directory).rglob('*')):
+        if path.is_file() and path.suffix in ('.json','.o'):
+            digest.update(path.relative_to(directory).as_posix().encode())
+            digest.update(hashlib.sha256(path.read_bytes()).digest())
+    return digest.hexdigest()
+
+
+@contextmanager
+def observation_cache(state, directory):
+    if state=='cold':
+        if directory is not None: raise ValueError('cold cache must be isolated, not supplied')
+        temporary_root=ROOT/'.cache';temporary_root.mkdir(parents=True,exist_ok=True)
+        with tempfile.TemporaryDirectory(prefix='library-cold-',dir=temporary_root) as temporary:
+            yield Path(temporary)
+    elif state=='warm':
+        if directory is None or not Path(directory).is_dir():
+            raise ValueError('warm measurement requires an explicit existing library cache')
+        yield Path(directory).resolve()
+    elif state=='existing' and directory is None:
+        yield None
+    else:
+        raise ValueError('invalid cache state or unexpected library cache')
+
+
+def observe(name,engine,*,executable=None,repeats=1,split='train',timeout=1800,body_map=None,worker_module=None,run_name='wave21-libs',cache_state='existing',library_cache=None):
     worker=worker_module if engine=='recompyler' and worker_module else 'bench.libs.program_worker'
     command=[str(executable or sys.executable),'-m',worker,name,'--engine',engine,'--split',split,'--repeats',str(repeats)]
     if body_map is not None: command+=['--body-map',str(body_map)]
-    env=environment(engine);env['RECOMPYLER_TIMING_RUN']=run_name
-    start=perf_counter()
-    try:
-        result=subprocess.run(command,cwd=ROOT,env=env,capture_output=True,text=True,timeout=timeout,
-            creationflags=0x08004000 if os.name=='nt' else 0)
-    except (OSError,subprocess.TimeoutExpired) as error: return dict(status='error',reason=str(error))
-    elapsed=perf_counter()-start
-    if result.returncode: return dict(status='error',returncode=result.returncode,stderr=result.stderr[-6000:])
-    try: row=json.loads(result.stdout.splitlines()[-1])
-    except (ValueError,IndexError): return dict(status='error',stdout=result.stdout[-1000:])
-    row.update(seconds=elapsed,command=command)
-    return row
+    with observation_cache(cache_state,library_cache) as directory:
+        env=environment(engine);env['RECOMPYLER_TIMING_RUN']=run_name
+        before=cache_fingerprint(directory) if directory is not None else None
+        if directory is not None: env['RECOMPYLER_LIBRARY_CACHE']=str(directory)
+        start=perf_counter()
+        try:
+            result=subprocess.run(command,cwd=ROOT,env=env,capture_output=True,text=True,timeout=timeout,
+                creationflags=0x08004000 if os.name=='nt' else 0)
+        except (OSError,subprocess.TimeoutExpired) as error: return dict(status='error',reason=str(error))
+        elapsed=perf_counter()-start
+        after=cache_fingerprint(directory) if directory is not None else None
+        if cache_state=='warm' and before!=after: raise ValueError('warm library cache changed during observation')
+        if result.returncode: return dict(status='error',returncode=result.returncode,stderr=result.stderr[-6000:])
+        try: row=json.loads(result.stdout.splitlines()[-1])
+        except (ValueError,IndexError): return dict(status='error',stdout=result.stdout[-1000:])
+        row.update(seconds=elapsed,command=command,cache_state=cache_state,
+                   cache_sha256_before=before,cache_sha256_after=after)
+        return row
 
 
 def validate_samples(samples):
@@ -88,7 +123,7 @@ def validate_samples(samples):
     return valid
 
 
-def run_case(name,*,pairs=5,pypy=None,split='train',lock=None,ledger=None,worker_module=None,run_name='wave21-libs'):
+def run_case(name,*,pairs=5,pypy=None,split='train',lock=None,ledger=None,worker_module=None,run_name='wave21-libs',cache_state='existing',library_cache=None):
     if pairs<3: raise ValueError('at least three fresh processes required')
     engines=list(ENGINES)+(['pypy'] if pypy else [])
     # Fixed repetition count is shared across engines; no engine-specific calibration.
@@ -96,17 +131,15 @@ def run_case(name,*,pairs=5,pypy=None,split='train',lock=None,ledger=None,worker
     samples=[]
     from bench.libs.timing_runner import test_processes
     before=test_processes()
-    with timing_lock(Path(lock) if lock else ROOT.parent/'TIMING.lock',
-                     Path(ledger) if ledger else ROOT.parent/'WAVE21-LIBS-PLAN.md',
-                     purpose='S94 whole-program '+name,expected=600 if name=='selfcompile' else 30,run_name=run_name):
+    with timing_lock(Path(lock) if lock is not None else ROOT.parent/'TIMING.lock',Path(ledger) if ledger is not None else ROOT.parent/'WAVE21-LIBS-PLAN.md',purpose='S97 '+cache_state+' whole-program '+name,expected=600 if name=='selfcompile' else 30,run_name=run_name):
         for pair in range(pairs):
             sample={}
             for engine in engines[::1 if pair%2==0 else -1]:
-                sample[engine]=observe(name,engine,executable=pypy if engine=='pypy' else None,repeats=repeats,split=split,worker_module=worker_module,run_name=run_name)
+                sample[engine]=observe(name,engine,executable=pypy if engine=='pypy' else None,repeats=repeats,split=split,worker_module=worker_module if engine=='recompyler' else 'bench.libs.program_worker',cache_state=cache_state if engine=='recompyler' else 'existing',library_cache=library_cache if engine=='recompyler' else None,run_name=run_name)
             samples.append(sample)
     after=test_processes()
     ok=validate_samples(samples)
-    return dict(name=name,status='ok' if ok else 'error',repeats=repeats,samples=samples,
+    return dict(name=name,status='ok' if ok else 'error',repeats=repeats,samples=samples,cache_state=cache_state,
         summary={e:interval([s[e]['seconds'] for s in samples]) for e in engines if all(s[e]['status']=='ok' for s in samples)},
         concurrent_tests_before=before,concurrent_tests_after=after)
 
@@ -114,8 +147,7 @@ def run_case(name,*,pairs=5,pypy=None,split='train',lock=None,ledger=None,worker
 def source_fingerprint(worker_module=None):
     paths=sorted(p for p in (ROOT/'src').rglob('*') if p.suffix in ('.py','.c','.h','.pyd'))
     paths+=sorted((ROOT/'bench/libs').glob('*.py'))
-    selector=ROOT/'tools/default_installation.py'
-    if selector.exists(): paths.append(selector)
+    paths+=sorted((ROOT/'tools').rglob('*.py'))
     if worker_module:
         worker=ROOT.joinpath(*worker_module.split('.')).with_suffix('.py')
         if not worker.is_file(): raise ValueError('worker source is outside this checkout')
@@ -136,25 +168,32 @@ def resume_rows(report,split,source_sha256,config=None):
 def main():
     p=argparse.ArgumentParser(description=__doc__);p.add_argument('--split',choices=['train','heldout'],default='train')
     p.add_argument('--pairs',type=int,default=5);p.add_argument('--pypy',type=Path);p.add_argument('--only',nargs='+')
+    p.add_argument('--lock',type=Path,default=ROOT.parent/'TIMING.lock');p.add_argument('--ledger',type=Path,default=ROOT.parent/'WAVE21-LIBS-PLAN.md')
+    p.add_argument('--worker-module',default='bench.libs.program_worker',help='RecomPyler worker only; stock baselines retain the canonical worker')
+    p.add_argument('--cache-state',choices=['existing','cold','warm'],default='existing')
+    p.add_argument('--library-cache',type=Path,help='explicit prefilled library cache for warm observations')
     p.add_argument('--output',type=Path,required=True);p.add_argument('--resume',action='store_true')
     p.add_argument('--lock',type=Path);p.add_argument('--ledger',type=Path)
     p.add_argument('--worker-module');p.add_argument('--run-name',default='wave21-libs')
     args=p.parse_args()
+    if args.cache_state=='warm' and (args.library_cache is None or not args.library_cache.is_dir()): p.error('warm requires --library-cache pointing to an existing directory')
+    if args.cache_state!='warm' and args.library_cache is not None: p.error('--library-cache requires warm cache state')
     from bench.libs.programs import manifest
     names=list(manifest(args.split));selected=args.only or names
     if not set(selected)<=set(names): p.error('program outside selected split')
     source_hash=source_fingerprint(args.worker_module)
     config=dict(pairs=args.pairs,python=str(Path(sys.executable).resolve()),python_version=sys.version,pypy=str(args.pypy.resolve()) if args.pypy else None,worker_module=args.worker_module,run_name=args.run_name,
-        lock=str(args.lock.resolve()) if args.lock else None,ledger=str(args.ledger.resolve()) if args.ledger else None)
+        lock=str(args.lock.resolve()) if args.lock else None,ledger=str(args.ledger.resolve()) if args.ledger else None,cache_state=args.cache_state,library_cache=str(args.library_cache.resolve()) if args.library_cache else None,cache_sha256=cache_fingerprint(args.library_cache) if args.library_cache else None)
     rows=[]
     if args.resume and args.output.exists(): rows=resume_rows(json.loads(args.output.read_text()),args.split,source_hash,config)
     for name in selected:
         if any(r['name']==name and r['status']=='ok' for r in rows): continue
         print('MEASURE '+name,flush=True)
         if source_fingerprint(args.worker_module)!=source_hash: raise ValueError('source changed during measurement cohort')
-        row=run_case(name,pairs=args.pairs,pypy=args.pypy,split=args.split,lock=args.lock,ledger=args.ledger,
-                     worker_module=args.worker_module,run_name=args.run_name)
+        if args.library_cache and cache_fingerprint(args.library_cache)!=config['cache_sha256']: raise ValueError('warm library cache changed during cohort')
+        row=run_case(name,pairs=args.pairs,pypy=args.pypy,split=args.split,lock=args.lock,ledger=args.ledger,worker_module=args.worker_module,cache_state=args.cache_state,library_cache=args.library_cache,run_name=args.run_name)
         if source_fingerprint(args.worker_module)!=source_hash: raise ValueError('source changed during measurement cohort')
+        if args.library_cache and cache_fingerprint(args.library_cache)!=config['cache_sha256']: raise ValueError('warm library cache changed during cohort')
         row['source_sha256']=source_hash
         rows=[r for r in rows if r['name']!=name]+[row]
         provenance=subprocess.check_output(['git','rev-parse','HEAD'],cwd=ROOT,text=True).strip()

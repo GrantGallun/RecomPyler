@@ -39,7 +39,8 @@ def summarize(observations):
         instructions=median(row['ir_instructions'] for row in rows);bytecodes=rows[0]['bytecodes']
         if bytecodes<=0 or any(row['bytecodes']!=bytecodes for row in rows):raise ValueError('invalid bytecode count')
         result.append(dict(name=name,median_ms=median(times),p90_ms=times[math.ceil(.9*len(times))-1],
-            samples=len(times),ir_instructions=instructions,bytecodes=bytecodes,ir_per_bytecode=instructions/bytecodes))
+            samples=len(times),ir_instructions=instructions,bytecodes=bytecodes,ir_per_bytecode=instructions/bytecodes,ir_lines=median(row['ir_lines'] for row in rows),
+            ir_lines_per_bytecode=median(row['ir_lines'] for row in rows)/bytecodes))
     return result
 
 
@@ -67,6 +68,7 @@ def compile_observation(variant,profile,names):
         if candidate is not None:modules.append(candidate.owner.module)
         row=dict(name=name,status='ok',compile_ms=milliseconds,
             ir_instructions=sum(len(b.instructions) for m in modules for f in m.functions for b in f.blocks),
+            ir_lines=sum(len(str(m).splitlines()) for m in modules),
             bytecodes=len(list(dis.get_instructions(function))),
             code_digest=hashlib.sha256(marshal.dumps(function.__code__)).hexdigest())
         if profiler:
