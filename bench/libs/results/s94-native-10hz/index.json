@@ -1,0 +1,991 @@
+[
+  {
+    "name": "networkx_shortest_paths",
+    "command": [
+      "C:\\Users\\grant\\AppData\\Roaming\\Python\\Python314\\Scripts\\py-spy.exe",
+      "record",
+      "--native",
+      "--rate",
+      "10",
+      "--format",
+      "speedscope",
+      "--output",
+      "bench\\libs\\results\\s94-native-10hz\\networkx_shortest_paths.speedscope.json",
+      "--",
+      "C:\\Python314\\python.exe",
+      "-m",
+      "bench.libs.program_worker",
+      "networkx_shortest_paths",
+      "--engine",
+      "recompyler",
+      "--repeats",
+      "64",
+      "--body-map",
+      "bench\\libs\\results\\s94-native-10hz\\networkx_shortest_paths.bodies.json"
+    ],
+    "returncode": 0,
+    "workload": {
+      "status": "ok",
+      "digest": "44781bd6d8b951bac1274339890ad26eee6150c56afb2204e7ca23239457bc70",
+      "work_seconds": 0.011782100002164952,
+      "repeats": 64,
+      "pid": 48984,
+      "jit": true,
+      "python": "3.14.4 (tags/v3.14.4:23116f9, Apr  7 2026, 14:10:54) [MSC v.1944 64 bit (AMD64)]",
+      "installed": 0,
+      "installed_ids": []
+    },
+    "stdout": "py-spy> Sampling process 10 times a second. Press Control-C to exit.\n\n{\"status\": \"ok\", \"digest\": \"44781bd6d8b951bac1274339890ad26eee6150c56afb2204e7ca23239457bc70\", \"work_seconds\": 0.011782100002164952, \"repeats\": 64, \"pid\": 48984, \"jit\": true, \"python\": \"3.14.4 (tags/v3.14.4:23116f9, Apr  7 2026, 14:10:54) [MSC v.1944 64 bit (AMD64)]\", \"installed\": 0, \"installed_ids\": []}\n\npy-spy> Stopped sampling because process exited\npy-spy> Wrote speedscope file to 'bench\\libs\\results\\s94-native-10hz\\networkx_shortest_paths.speedscope.json'. Samples: 5 Errors: 0\npy-spy> Visit https://www.speedscope.app/ to view\n",
+    "stderr": "",
+    "status": "ok",
+    "attribution": {
+      "counts": {
+        "unknown": 0.2,
+        "c_api": 0.30000000000000004
+      },
+      "shares": {
+        "unknown": 0.4,
+        "c_api": 0.6000000000000001
+      },
+      "compiled_functions": {},
+      "total_weight": 0.5,
+      "unit": "seconds"
+    }
+  },
+  {
+    "name": "networkx_pagerank",
+    "command": [
+      "C:\\Users\\grant\\AppData\\Roaming\\Python\\Python314\\Scripts\\py-spy.exe",
+      "record",
+      "--native",
+      "--rate",
+      "10",
+      "--format",
+      "speedscope",
+      "--output",
+      "bench\\libs\\results\\s94-native-10hz\\networkx_pagerank.speedscope.json",
+      "--",
+      "C:\\Python314\\python.exe",
+      "-m",
+      "bench.libs.program_worker",
+      "networkx_pagerank",
+      "--engine",
+      "recompyler",
+      "--repeats",
+      "64",
+      "--body-map",
+      "bench\\libs\\results\\s94-native-10hz\\networkx_pagerank.bodies.json"
+    ],
+    "returncode": 0,
+    "workload": {
+      "status": "ok",
+      "digest": "742d9f5fa1c5eb7f2d3afc0f83e6c684d3ae4d44dadeebf3dfa5049abfa20772",
+      "work_seconds": 0.050048199998855125,
+      "repeats": 64,
+      "pid": 44908,
+      "jit": true,
+      "python": "3.14.4 (tags/v3.14.4:23116f9, Apr  7 2026, 14:10:54) [MSC v.1944 64 bit (AMD64)]",
+      "installed": 0,
+      "installed_ids": []
+    },
+    "stdout": "py-spy> Sampling process 10 times a second. Press Control-C to exit.\n\n{\"status\": \"ok\", \"digest\": \"742d9f5fa1c5eb7f2d3afc0f83e6c684d3ae4d44dadeebf3dfa5049abfa20772\", \"work_seconds\": 0.050048199998855125, \"repeats\": 64, \"pid\": 44908, \"jit\": true, \"python\": \"3.14.4 (tags/v3.14.4:23116f9, Apr  7 2026, 14:10:54) [MSC v.1944 64 bit (AMD64)]\", \"installed\": 0, \"installed_ids\": []}\n\npy-spy> Stopped sampling because process exited\npy-spy> Wrote speedscope file to 'bench\\libs\\results\\s94-native-10hz\\networkx_pagerank.speedscope.json'. Samples: 7 Errors: 0\npy-spy> Visit https://www.speedscope.app/ to view\n",
+    "stderr": "",
+    "status": "ok",
+    "attribution": {
+      "counts": {
+        "unknown": 0.6,
+        "c_api": 0.1
+      },
+      "shares": {
+        "unknown": 0.8571428571428572,
+        "c_api": 0.14285714285714288
+      },
+      "compiled_functions": {},
+      "total_weight": 0.7,
+      "unit": "seconds"
+    }
+  },
+  {
+    "name": "sympy_expand_simplify",
+    "command": [
+      "C:\\Users\\grant\\AppData\\Roaming\\Python\\Python314\\Scripts\\py-spy.exe",
+      "record",
+      "--native",
+      "--rate",
+      "10",
+      "--format",
+      "speedscope",
+      "--output",
+      "bench\\libs\\results\\s94-native-10hz\\sympy_expand_simplify.speedscope.json",
+      "--",
+      "C:\\Python314\\python.exe",
+      "-m",
+      "bench.libs.program_worker",
+      "sympy_expand_simplify",
+      "--engine",
+      "recompyler",
+      "--repeats",
+      "64",
+      "--body-map",
+      "bench\\libs\\results\\s94-native-10hz\\sympy_expand_simplify.bodies.json"
+    ],
+    "returncode": 0,
+    "workload": {
+      "status": "ok",
+      "digest": "3b061e6a48564e5daae8523b8aa310cf9b01599164db1a7b96eb118054ac103a",
+      "work_seconds": 0.4871726999990642,
+      "repeats": 64,
+      "pid": 2416,
+      "jit": true,
+      "python": "3.14.4 (tags/v3.14.4:23116f9, Apr  7 2026, 14:10:54) [MSC v.1944 64 bit (AMD64)]",
+      "installed": 0,
+      "installed_ids": []
+    },
+    "stdout": "py-spy> Sampling process 10 times a second. Press Control-C to exit.\n\n{\"status\": \"ok\", \"digest\": \"3b061e6a48564e5daae8523b8aa310cf9b01599164db1a7b96eb118054ac103a\", \"work_seconds\": 0.4871726999990642, \"repeats\": 64, \"pid\": 2416, \"jit\": true, \"python\": \"3.14.4 (tags/v3.14.4:23116f9, Apr  7 2026, 14:10:54) [MSC v.1944 64 bit (AMD64)]\", \"installed\": 0, \"installed_ids\": []}\n\npy-spy> Stopped sampling because process exited\npy-spy> Wrote speedscope file to 'bench\\libs\\results\\s94-native-10hz\\sympy_expand_simplify.speedscope.json'. Samples: 38 Errors: 0\npy-spy> Visit https://www.speedscope.app/ to view\n",
+    "stderr": "",
+    "status": "ok",
+    "attribution": {
+      "counts": {
+        "unknown": 2.800000000000001,
+        "interpreter": 0.4,
+        "c_api": 0.6
+      },
+      "shares": {
+        "unknown": 0.7368421052631579,
+        "interpreter": 0.1052631578947368,
+        "c_api": 0.15789473684210517
+      },
+      "compiled_functions": {},
+      "total_weight": 3.800000000000002,
+      "unit": "seconds"
+    }
+  },
+  {
+    "name": "jinja2_render",
+    "command": [
+      "C:\\Users\\grant\\AppData\\Roaming\\Python\\Python314\\Scripts\\py-spy.exe",
+      "record",
+      "--native",
+      "--rate",
+      "10",
+      "--format",
+      "speedscope",
+      "--output",
+      "bench\\libs\\results\\s94-native-10hz\\jinja2_render.speedscope.json",
+      "--",
+      "C:\\Python314\\python.exe",
+      "-m",
+      "bench.libs.program_worker",
+      "jinja2_render",
+      "--engine",
+      "recompyler",
+      "--repeats",
+      "64",
+      "--body-map",
+      "bench\\libs\\results\\s94-native-10hz\\jinja2_render.bodies.json"
+    ],
+    "returncode": 0,
+    "workload": {
+      "status": "ok",
+      "digest": "757bd8dc5dfc92e6934115c32bb5f6fbb7eabb726d0b6bcc994243ce9027d341",
+      "work_seconds": 0.0032894000032683834,
+      "repeats": 64,
+      "pid": 51456,
+      "jit": true,
+      "python": "3.14.4 (tags/v3.14.4:23116f9, Apr  7 2026, 14:10:54) [MSC v.1944 64 bit (AMD64)]",
+      "installed": 0,
+      "installed_ids": []
+    },
+    "stdout": "py-spy> Sampling process 10 times a second. Press Control-C to exit.\n\n{\"status\": \"ok\", \"digest\": \"757bd8dc5dfc92e6934115c32bb5f6fbb7eabb726d0b6bcc994243ce9027d341\", \"work_seconds\": 0.0032894000032683834, \"repeats\": 64, \"pid\": 51456, \"jit\": true, \"python\": \"3.14.4 (tags/v3.14.4:23116f9, Apr  7 2026, 14:10:54) [MSC v.1944 64 bit (AMD64)]\", \"installed\": 0, \"installed_ids\": []}\n\npy-spy> Stopped sampling because process exited\npy-spy> Wrote speedscope file to 'bench\\libs\\results\\s94-native-10hz\\jinja2_render.speedscope.json'. Samples: 3 Errors: 0\npy-spy> Visit https://www.speedscope.app/ to view\n",
+    "stderr": "",
+    "status": "ok",
+    "attribution": {
+      "counts": {
+        "unknown": 0.2,
+        "c_api": 0.1
+      },
+      "shares": {
+        "unknown": 0.6666666666666666,
+        "c_api": 0.3333333333333333
+      },
+      "compiled_functions": {},
+      "total_weight": 0.30000000000000004,
+      "unit": "seconds"
+    }
+  },
+  {
+    "name": "markdown_convert",
+    "command": [
+      "C:\\Users\\grant\\AppData\\Roaming\\Python\\Python314\\Scripts\\py-spy.exe",
+      "record",
+      "--native",
+      "--rate",
+      "10",
+      "--format",
+      "speedscope",
+      "--output",
+      "bench\\libs\\results\\s94-native-10hz\\markdown_convert.speedscope.json",
+      "--",
+      "C:\\Python314\\python.exe",
+      "-m",
+      "bench.libs.program_worker",
+      "markdown_convert",
+      "--engine",
+      "recompyler",
+      "--repeats",
+      "64",
+      "--body-map",
+      "bench\\libs\\results\\s94-native-10hz\\markdown_convert.bodies.json"
+    ],
+    "returncode": 0,
+    "workload": {
+      "status": "ok",
+      "digest": "e16c1f0934a3569862ca26aeff0f57301f675ebf3044462edd98d991f87bf58d",
+      "work_seconds": 0.07715449999523116,
+      "repeats": 64,
+      "pid": 51180,
+      "jit": true,
+      "python": "3.14.4 (tags/v3.14.4:23116f9, Apr  7 2026, 14:10:54) [MSC v.1944 64 bit (AMD64)]",
+      "installed": 0,
+      "installed_ids": []
+    },
+    "stdout": "py-spy> Sampling process 10 times a second. Press Control-C to exit.\n\n{\"status\": \"ok\", \"digest\": \"e16c1f0934a3569862ca26aeff0f57301f675ebf3044462edd98d991f87bf58d\", \"work_seconds\": 0.07715449999523116, \"repeats\": 64, \"pid\": 51180, \"jit\": true, \"python\": \"3.14.4 (tags/v3.14.4:23116f9, Apr  7 2026, 14:10:54) [MSC v.1944 64 bit (AMD64)]\", \"installed\": 0, \"installed_ids\": []}\n\npy-spy> Stopped sampling because process exited\npy-spy> Wrote speedscope file to 'bench\\libs\\results\\s94-native-10hz\\markdown_convert.speedscope.json'. Samples: 3 Errors: 0\npy-spy> Visit https://www.speedscope.app/ to view\n",
+    "stderr": "",
+    "status": "ok",
+    "attribution": {
+      "counts": {
+        "c_api": 0.1,
+        "unknown": 0.2
+      },
+      "shares": {
+        "c_api": 0.3333333333333333,
+        "unknown": 0.6666666666666666
+      },
+      "compiled_functions": {},
+      "total_weight": 0.30000000000000004,
+      "unit": "seconds"
+    }
+  },
+  {
+    "name": "pygments_highlight",
+    "command": [
+      "C:\\Users\\grant\\AppData\\Roaming\\Python\\Python314\\Scripts\\py-spy.exe",
+      "record",
+      "--native",
+      "--rate",
+      "10",
+      "--format",
+      "speedscope",
+      "--output",
+      "bench\\libs\\results\\s94-native-10hz\\pygments_highlight.speedscope.json",
+      "--",
+      "C:\\Python314\\python.exe",
+      "-m",
+      "bench.libs.program_worker",
+      "pygments_highlight",
+      "--engine",
+      "recompyler",
+      "--repeats",
+      "64",
+      "--body-map",
+      "bench\\libs\\results\\s94-native-10hz\\pygments_highlight.bodies.json"
+    ],
+    "returncode": 0,
+    "workload": {
+      "status": "ok",
+      "digest": "0887301e3ce244dad6f5b911a3f13d39e81961629b0f4ebd91777d6d87cc6f96",
+      "work_seconds": 0.09836159999395022,
+      "repeats": 64,
+      "pid": 17696,
+      "jit": true,
+      "python": "3.14.4 (tags/v3.14.4:23116f9, Apr  7 2026, 14:10:54) [MSC v.1944 64 bit (AMD64)]",
+      "installed": 0,
+      "installed_ids": []
+    },
+    "stdout": "py-spy> Sampling process 10 times a second. Press Control-C to exit.\n\n{\"status\": \"ok\", \"digest\": \"0887301e3ce244dad6f5b911a3f13d39e81961629b0f4ebd91777d6d87cc6f96\", \"work_seconds\": 0.09836159999395022, \"repeats\": 64, \"pid\": 17696, \"jit\": true, \"python\": \"3.14.4 (tags/v3.14.4:23116f9, Apr  7 2026, 14:10:54) [MSC v.1944 64 bit (AMD64)]\", \"installed\": 0, \"installed_ids\": []}\n\npy-spy> Stopped sampling because process exited\npy-spy> Wrote speedscope file to 'bench\\libs\\results\\s94-native-10hz\\pygments_highlight.speedscope.json'. Samples: 0 Errors: 0\npy-spy> Visit https://www.speedscope.app/ to view\n",
+    "stderr": "",
+    "status": "ok",
+    "attribution": {
+      "counts": {},
+      "shares": {},
+      "compiled_functions": {},
+      "total_weight": 0,
+      "unit": null
+    }
+  },
+  {
+    "name": "pyparsing_parse",
+    "command": [
+      "C:\\Users\\grant\\AppData\\Roaming\\Python\\Python314\\Scripts\\py-spy.exe",
+      "record",
+      "--native",
+      "--rate",
+      "10",
+      "--format",
+      "speedscope",
+      "--output",
+      "bench\\libs\\results\\s94-native-10hz\\pyparsing_parse.speedscope.json",
+      "--",
+      "C:\\Python314\\python.exe",
+      "-m",
+      "bench.libs.program_worker",
+      "pyparsing_parse",
+      "--engine",
+      "recompyler",
+      "--repeats",
+      "64",
+      "--body-map",
+      "bench\\libs\\results\\s94-native-10hz\\pyparsing_parse.bodies.json"
+    ],
+    "returncode": 0,
+    "workload": {
+      "status": "ok",
+      "digest": "d6f7ff6588c33457ba47fdd6bfcf510e82ab3029ba3bce0469c373d84ff90086",
+      "work_seconds": 0.036735900001076516,
+      "repeats": 64,
+      "pid": 50820,
+      "jit": true,
+      "python": "3.14.4 (tags/v3.14.4:23116f9, Apr  7 2026, 14:10:54) [MSC v.1944 64 bit (AMD64)]",
+      "installed": 0,
+      "installed_ids": []
+    },
+    "stdout": "py-spy> Sampling process 10 times a second. Press Control-C to exit.\n\n{\"status\": \"ok\", \"digest\": \"d6f7ff6588c33457ba47fdd6bfcf510e82ab3029ba3bce0469c373d84ff90086\", \"work_seconds\": 0.036735900001076516, \"repeats\": 64, \"pid\": 50820, \"jit\": true, \"python\": \"3.14.4 (tags/v3.14.4:23116f9, Apr  7 2026, 14:10:54) [MSC v.1944 64 bit (AMD64)]\", \"installed\": 0, \"installed_ids\": []}\n\npy-spy> Stopped sampling because process exited\npy-spy> Wrote speedscope file to 'bench\\libs\\results\\s94-native-10hz\\pyparsing_parse.speedscope.json'. Samples: 4 Errors: 0\npy-spy> Visit https://www.speedscope.app/ to view\n",
+    "stderr": "",
+    "status": "ok",
+    "attribution": {
+      "counts": {
+        "unknown": 0.30000000000000004,
+        "c_api": 0.1
+      },
+      "shares": {
+        "unknown": 0.7500000000000001,
+        "c_api": 0.25
+      },
+      "compiled_functions": {},
+      "total_weight": 0.4,
+      "unit": "seconds"
+    }
+  },
+  {
+    "name": "dateutil_parse",
+    "command": [
+      "C:\\Users\\grant\\AppData\\Roaming\\Python\\Python314\\Scripts\\py-spy.exe",
+      "record",
+      "--native",
+      "--rate",
+      "10",
+      "--format",
+      "speedscope",
+      "--output",
+      "bench\\libs\\results\\s94-native-10hz\\dateutil_parse.speedscope.json",
+      "--",
+      "C:\\Python314\\python.exe",
+      "-m",
+      "bench.libs.program_worker",
+      "dateutil_parse",
+      "--engine",
+      "recompyler",
+      "--repeats",
+      "64",
+      "--body-map",
+      "bench\\libs\\results\\s94-native-10hz\\dateutil_parse.bodies.json"
+    ],
+    "returncode": 0,
+    "workload": {
+      "status": "ok",
+      "digest": "e76243d7ca2e925418a2f9ca5458204f53968a2b212d3d8394b90aca339f9fca",
+      "work_seconds": 0.005133799997565802,
+      "repeats": 64,
+      "pid": 32648,
+      "jit": true,
+      "python": "3.14.4 (tags/v3.14.4:23116f9, Apr  7 2026, 14:10:54) [MSC v.1944 64 bit (AMD64)]",
+      "installed": 0,
+      "installed_ids": []
+    },
+    "stdout": "py-spy> Sampling process 10 times a second. Press Control-C to exit.\n\n{\"status\": \"ok\", \"digest\": \"e76243d7ca2e925418a2f9ca5458204f53968a2b212d3d8394b90aca339f9fca\", \"work_seconds\": 0.005133799997565802, \"repeats\": 64, \"pid\": 32648, \"jit\": true, \"python\": \"3.14.4 (tags/v3.14.4:23116f9, Apr  7 2026, 14:10:54) [MSC v.1944 64 bit (AMD64)]\", \"installed\": 0, \"installed_ids\": []}\n\npy-spy> Stopped sampling because process exited\npy-spy> Wrote speedscope file to 'bench\\libs\\results\\s94-native-10hz\\dateutil_parse.speedscope.json'. Samples: 1 Errors: 0\npy-spy> Visit https://www.speedscope.app/ to view\n",
+    "stderr": "",
+    "status": "ok",
+    "attribution": {
+      "counts": {
+        "unknown": 0.1
+      },
+      "shares": {
+        "unknown": 1.0
+      },
+      "compiled_functions": {},
+      "total_weight": 0.1,
+      "unit": "seconds"
+    }
+  },
+  {
+    "name": "yaml_load",
+    "command": [
+      "C:\\Users\\grant\\AppData\\Roaming\\Python\\Python314\\Scripts\\py-spy.exe",
+      "record",
+      "--native",
+      "--rate",
+      "10",
+      "--format",
+      "speedscope",
+      "--output",
+      "bench\\libs\\results\\s94-native-10hz\\yaml_load.speedscope.json",
+      "--",
+      "C:\\Python314\\python.exe",
+      "-m",
+      "bench.libs.program_worker",
+      "yaml_load",
+      "--engine",
+      "recompyler",
+      "--repeats",
+      "64",
+      "--body-map",
+      "bench\\libs\\results\\s94-native-10hz\\yaml_load.bodies.json"
+    ],
+    "returncode": 0,
+    "workload": {
+      "status": "ok",
+      "digest": "4df11af68ef8adf9c2a9e6ba4812d718f95ef17421597b41b02234c1a44afac7",
+      "work_seconds": 0.014049199999135453,
+      "repeats": 64,
+      "pid": 15492,
+      "jit": true,
+      "python": "3.14.4 (tags/v3.14.4:23116f9, Apr  7 2026, 14:10:54) [MSC v.1944 64 bit (AMD64)]",
+      "installed": 0,
+      "installed_ids": []
+    },
+    "stdout": "py-spy> Sampling process 10 times a second. Press Control-C to exit.\n\n{\"status\": \"ok\", \"digest\": \"4df11af68ef8adf9c2a9e6ba4812d718f95ef17421597b41b02234c1a44afac7\", \"work_seconds\": 0.014049199999135453, \"repeats\": 64, \"pid\": 15492, \"jit\": true, \"python\": \"3.14.4 (tags/v3.14.4:23116f9, Apr  7 2026, 14:10:54) [MSC v.1944 64 bit (AMD64)]\", \"installed\": 0, \"installed_ids\": []}\n\npy-spy> Stopped sampling because process exited\npy-spy> Wrote speedscope file to 'bench\\libs\\results\\s94-native-10hz\\yaml_load.speedscope.json'. Samples: 3 Errors: 0\npy-spy> Visit https://www.speedscope.app/ to view\n",
+    "stderr": "",
+    "status": "ok",
+    "attribution": {
+      "counts": {
+        "unknown": 0.2,
+        "interpreter": 0.1
+      },
+      "shares": {
+        "unknown": 0.6666666666666666,
+        "interpreter": 0.3333333333333333
+      },
+      "compiled_functions": {},
+      "total_weight": 0.30000000000000004,
+      "unit": "seconds"
+    }
+  },
+  {
+    "name": "jsonschema_validate",
+    "command": [
+      "C:\\Users\\grant\\AppData\\Roaming\\Python\\Python314\\Scripts\\py-spy.exe",
+      "record",
+      "--native",
+      "--rate",
+      "10",
+      "--format",
+      "speedscope",
+      "--output",
+      "bench\\libs\\results\\s94-native-10hz\\jsonschema_validate.speedscope.json",
+      "--",
+      "C:\\Python314\\python.exe",
+      "-m",
+      "bench.libs.program_worker",
+      "jsonschema_validate",
+      "--engine",
+      "recompyler",
+      "--repeats",
+      "64",
+      "--body-map",
+      "bench\\libs\\results\\s94-native-10hz\\jsonschema_validate.bodies.json"
+    ],
+    "returncode": 0,
+    "workload": {
+      "status": "ok",
+      "digest": "7b3101175a2320e591368f2d43a7ef67524a91a038fa3bc32a7173acbdeb5b97",
+      "work_seconds": 0.014960799999244045,
+      "repeats": 64,
+      "pid": 42436,
+      "jit": true,
+      "python": "3.14.4 (tags/v3.14.4:23116f9, Apr  7 2026, 14:10:54) [MSC v.1944 64 bit (AMD64)]",
+      "installed": 0,
+      "installed_ids": []
+    },
+    "stdout": "py-spy> Sampling process 10 times a second. Press Control-C to exit.\n\n{\"status\": \"ok\", \"digest\": \"7b3101175a2320e591368f2d43a7ef67524a91a038fa3bc32a7173acbdeb5b97\", \"work_seconds\": 0.014960799999244045, \"repeats\": 64, \"pid\": 42436, \"jit\": true, \"python\": \"3.14.4 (tags/v3.14.4:23116f9, Apr  7 2026, 14:10:54) [MSC v.1944 64 bit (AMD64)]\", \"installed\": 0, \"installed_ids\": []}\n\npy-spy> Stopped sampling because process exited\npy-spy> Wrote speedscope file to 'bench\\libs\\results\\s94-native-10hz\\jsonschema_validate.speedscope.json'. Samples: 1 Errors: 0\npy-spy> Visit https://www.speedscope.app/ to view\n",
+    "stderr": "",
+    "status": "ok",
+    "attribution": {
+      "counts": {
+        "c_api": 0.1
+      },
+      "shares": {
+        "c_api": 1.0
+      },
+      "compiled_functions": {},
+      "total_weight": 0.1,
+      "unit": "seconds"
+    }
+  },
+  {
+    "name": "json_encode",
+    "command": [
+      "C:\\Users\\grant\\AppData\\Roaming\\Python\\Python314\\Scripts\\py-spy.exe",
+      "record",
+      "--native",
+      "--rate",
+      "10",
+      "--format",
+      "speedscope",
+      "--output",
+      "bench\\libs\\results\\s94-native-10hz\\json_encode.speedscope.json",
+      "--",
+      "C:\\Python314\\python.exe",
+      "-m",
+      "bench.libs.program_worker",
+      "json_encode",
+      "--engine",
+      "recompyler",
+      "--repeats",
+      "64",
+      "--body-map",
+      "bench\\libs\\results\\s94-native-10hz\\json_encode.bodies.json"
+    ],
+    "returncode": 0,
+    "workload": {
+      "status": "ok",
+      "digest": "4cba3d98eb9a8a73f5db837882b54b961cd214f593ce419a31ca1abbb45cffdc",
+      "work_seconds": 0.00042799999937415123,
+      "repeats": 64,
+      "pid": 22360,
+      "jit": true,
+      "python": "3.14.4 (tags/v3.14.4:23116f9, Apr  7 2026, 14:10:54) [MSC v.1944 64 bit (AMD64)]",
+      "installed": 0,
+      "installed_ids": []
+    },
+    "stdout": "py-spy> Sampling process 10 times a second. Press Control-C to exit.\n\n{\"status\": \"ok\", \"digest\": \"4cba3d98eb9a8a73f5db837882b54b961cd214f593ce419a31ca1abbb45cffdc\", \"work_seconds\": 0.00042799999937415123, \"repeats\": 64, \"pid\": 22360, \"jit\": true, \"python\": \"3.14.4 (tags/v3.14.4:23116f9, Apr  7 2026, 14:10:54) [MSC v.1944 64 bit (AMD64)]\", \"installed\": 0, \"installed_ids\": []}\n\npy-spy> Stopped sampling because process exited\npy-spy> Wrote speedscope file to 'bench\\libs\\results\\s94-native-10hz\\json_encode.speedscope.json'. Samples: 1 Errors: 0\npy-spy> Visit https://www.speedscope.app/ to view\n",
+    "stderr": "",
+    "status": "ok",
+    "attribution": {
+      "counts": {
+        "unknown": 0.1
+      },
+      "shares": {
+        "unknown": 1.0
+      },
+      "compiled_functions": {},
+      "total_weight": 0.1,
+      "unit": "seconds"
+    }
+  },
+  {
+    "name": "difflib_diff",
+    "command": [
+      "C:\\Users\\grant\\AppData\\Roaming\\Python\\Python314\\Scripts\\py-spy.exe",
+      "record",
+      "--native",
+      "--rate",
+      "10",
+      "--format",
+      "speedscope",
+      "--output",
+      "bench\\libs\\results\\s94-native-10hz\\difflib_diff.speedscope.json",
+      "--",
+      "C:\\Python314\\python.exe",
+      "-m",
+      "bench.libs.program_worker",
+      "difflib_diff",
+      "--engine",
+      "recompyler",
+      "--repeats",
+      "64",
+      "--body-map",
+      "bench\\libs\\results\\s94-native-10hz\\difflib_diff.bodies.json"
+    ],
+    "returncode": 0,
+    "workload": {
+      "status": "ok",
+      "digest": "ca9659132376d5a5c9d8ebedede9db079d099744e050f356ac8bd78139da1f30",
+      "work_seconds": 0.004803700001502875,
+      "repeats": 64,
+      "pid": 10524,
+      "jit": true,
+      "python": "3.14.4 (tags/v3.14.4:23116f9, Apr  7 2026, 14:10:54) [MSC v.1944 64 bit (AMD64)]",
+      "installed": 0,
+      "installed_ids": []
+    },
+    "stdout": "py-spy> Sampling process 10 times a second. Press Control-C to exit.\n\n{\"status\": \"ok\", \"digest\": \"ca9659132376d5a5c9d8ebedede9db079d099744e050f356ac8bd78139da1f30\", \"work_seconds\": 0.004803700001502875, \"repeats\": 64, \"pid\": 10524, \"jit\": true, \"python\": \"3.14.4 (tags/v3.14.4:23116f9, Apr  7 2026, 14:10:54) [MSC v.1944 64 bit (AMD64)]\", \"installed\": 0, \"installed_ids\": []}\n\npy-spy> Stopped sampling because process exited\npy-spy> Wrote speedscope file to 'bench\\libs\\results\\s94-native-10hz\\difflib_diff.speedscope.json'. Samples: 2 Errors: 0\npy-spy> Visit https://www.speedscope.app/ to view\n",
+    "stderr": "",
+    "status": "ok",
+    "attribution": {
+      "counts": {
+        "unknown": 0.2
+      },
+      "shares": {
+        "unknown": 1.0
+      },
+      "compiled_functions": {},
+      "total_weight": 0.2,
+      "unit": "seconds"
+    }
+  },
+  {
+    "name": "email_parse",
+    "command": [
+      "C:\\Users\\grant\\AppData\\Roaming\\Python\\Python314\\Scripts\\py-spy.exe",
+      "record",
+      "--native",
+      "--rate",
+      "10",
+      "--format",
+      "speedscope",
+      "--output",
+      "bench\\libs\\results\\s94-native-10hz\\email_parse.speedscope.json",
+      "--",
+      "C:\\Python314\\python.exe",
+      "-m",
+      "bench.libs.program_worker",
+      "email_parse",
+      "--engine",
+      "recompyler",
+      "--repeats",
+      "64",
+      "--body-map",
+      "bench\\libs\\results\\s94-native-10hz\\email_parse.bodies.json"
+    ],
+    "returncode": 0,
+    "workload": {
+      "status": "ok",
+      "digest": "a64b034d2fdbd9e473062080416a556f75f0f97d449e9d919e9ad3d33e1d2579",
+      "work_seconds": 0.02575079999951413,
+      "repeats": 64,
+      "pid": 49360,
+      "jit": true,
+      "python": "3.14.4 (tags/v3.14.4:23116f9, Apr  7 2026, 14:10:54) [MSC v.1944 64 bit (AMD64)]",
+      "installed": 0,
+      "installed_ids": []
+    },
+    "stdout": "py-spy> Sampling process 10 times a second. Press Control-C to exit.\n\n{\"status\": \"ok\", \"digest\": \"a64b034d2fdbd9e473062080416a556f75f0f97d449e9d919e9ad3d33e1d2579\", \"work_seconds\": 0.02575079999951413, \"repeats\": 64, \"pid\": 49360, \"jit\": true, \"python\": \"3.14.4 (tags/v3.14.4:23116f9, Apr  7 2026, 14:10:54) [MSC v.1944 64 bit (AMD64)]\", \"installed\": 0, \"installed_ids\": []}\n\npy-spy> Stopped sampling because process exited\npy-spy> Wrote speedscope file to 'bench\\libs\\results\\s94-native-10hz\\email_parse.speedscope.json'. Samples: 2 Errors: 0\npy-spy> Visit https://www.speedscope.app/ to view\n",
+    "stderr": "",
+    "status": "ok",
+    "attribution": {
+      "counts": {
+        "c_api": 0.1,
+        "interpreter": 0.1
+      },
+      "shares": {
+        "c_api": 0.5,
+        "interpreter": 0.5
+      },
+      "compiled_functions": {},
+      "total_weight": 0.2,
+      "unit": "seconds"
+    }
+  },
+  {
+    "name": "tomllib_load",
+    "command": [
+      "C:\\Users\\grant\\AppData\\Roaming\\Python\\Python314\\Scripts\\py-spy.exe",
+      "record",
+      "--native",
+      "--rate",
+      "10",
+      "--format",
+      "speedscope",
+      "--output",
+      "bench\\libs\\results\\s94-native-10hz\\tomllib_load.speedscope.json",
+      "--",
+      "C:\\Python314\\python.exe",
+      "-m",
+      "bench.libs.program_worker",
+      "tomllib_load",
+      "--engine",
+      "recompyler",
+      "--repeats",
+      "64",
+      "--body-map",
+      "bench\\libs\\results\\s94-native-10hz\\tomllib_load.bodies.json"
+    ],
+    "returncode": 0,
+    "workload": {
+      "status": "ok",
+      "digest": "ed620f979dd7e35c73ebacba225652c77b5fa20861ce78a346a0a0ab4ab04829",
+      "work_seconds": 0.0012438999983714893,
+      "repeats": 64,
+      "pid": 50620,
+      "jit": true,
+      "python": "3.14.4 (tags/v3.14.4:23116f9, Apr  7 2026, 14:10:54) [MSC v.1944 64 bit (AMD64)]",
+      "installed": 0,
+      "installed_ids": []
+    },
+    "stdout": "py-spy> Sampling process 10 times a second. Press Control-C to exit.\n\n{\"status\": \"ok\", \"digest\": \"ed620f979dd7e35c73ebacba225652c77b5fa20861ce78a346a0a0ab4ab04829\", \"work_seconds\": 0.0012438999983714893, \"repeats\": 64, \"pid\": 50620, \"jit\": true, \"python\": \"3.14.4 (tags/v3.14.4:23116f9, Apr  7 2026, 14:10:54) [MSC v.1944 64 bit (AMD64)]\", \"installed\": 0, \"installed_ids\": []}\n\npy-spy> Stopped sampling because process exited\npy-spy> Wrote speedscope file to 'bench\\libs\\results\\s94-native-10hz\\tomllib_load.speedscope.json'. Samples: 0 Errors: 0\npy-spy> Visit https://www.speedscope.app/ to view\n",
+    "stderr": "",
+    "status": "ok",
+    "attribution": {
+      "counts": {},
+      "shares": {},
+      "compiled_functions": {},
+      "total_weight": 0,
+      "unit": null
+    }
+  },
+  {
+    "name": "numpy_loop",
+    "command": [
+      "C:\\Users\\grant\\AppData\\Roaming\\Python\\Python314\\Scripts\\py-spy.exe",
+      "record",
+      "--native",
+      "--rate",
+      "10",
+      "--format",
+      "speedscope",
+      "--output",
+      "bench\\libs\\results\\s94-native-10hz\\numpy_loop.speedscope.json",
+      "--",
+      "C:\\Python314\\python.exe",
+      "-m",
+      "bench.libs.program_worker",
+      "numpy_loop",
+      "--engine",
+      "recompyler",
+      "--repeats",
+      "64",
+      "--body-map",
+      "bench\\libs\\results\\s94-native-10hz\\numpy_loop.bodies.json"
+    ],
+    "returncode": 0,
+    "workload": {
+      "status": "ok",
+      "digest": "8b4b44dadd1f921957cf483a6f9c1c08e17f0ca7fa8f63a77e1ca9b99e05c609",
+      "work_seconds": 0.001773999996657949,
+      "repeats": 64,
+      "pid": 49236,
+      "jit": true,
+      "python": "3.14.4 (tags/v3.14.4:23116f9, Apr  7 2026, 14:10:54) [MSC v.1944 64 bit (AMD64)]",
+      "installed": 0,
+      "installed_ids": []
+    },
+    "stdout": "py-spy> Sampling process 10 times a second. Press Control-C to exit.\n\n{\"status\": \"ok\", \"digest\": \"8b4b44dadd1f921957cf483a6f9c1c08e17f0ca7fa8f63a77e1ca9b99e05c609\", \"work_seconds\": 0.001773999996657949, \"repeats\": 64, \"pid\": 49236, \"jit\": true, \"python\": \"3.14.4 (tags/v3.14.4:23116f9, Apr  7 2026, 14:10:54) [MSC v.1944 64 bit (AMD64)]\", \"installed\": 0, \"installed_ids\": []}\n\npy-spy> Stopped sampling because process exited\npy-spy> Wrote speedscope file to 'bench\\libs\\results\\s94-native-10hz\\numpy_loop.speedscope.json'. Samples: 2 Errors: 0\npy-spy> Visit https://www.speedscope.app/ to view\n",
+    "stderr": "",
+    "status": "ok",
+    "attribution": {
+      "counts": {
+        "unknown": 0.2
+      },
+      "shares": {
+        "unknown": 1.0
+      },
+      "compiled_functions": {},
+      "total_weight": 0.2,
+      "unit": "seconds"
+    }
+  },
+  {
+    "name": "selfcompile",
+    "command": [
+      "C:\\Users\\grant\\AppData\\Roaming\\Python\\Python314\\Scripts\\py-spy.exe",
+      "record",
+      "--native",
+      "--rate",
+      "10",
+      "--format",
+      "speedscope",
+      "--output",
+      "bench\\libs\\results\\s94-native-10hz\\selfcompile.speedscope.json",
+      "--",
+      "C:\\Python314\\python.exe",
+      "-m",
+      "bench.libs.program_worker",
+      "selfcompile",
+      "--engine",
+      "recompyler",
+      "--repeats",
+      "1",
+      "--body-map",
+      "bench\\libs\\results\\s94-native-10hz\\selfcompile.bodies.json"
+    ],
+    "returncode": 0,
+    "workload": {
+      "status": "ok",
+      "digest": "8ac1b579ee8aaf3a456bf4e4a210468a7b19cf8353c45e4d412cef6508bee822",
+      "work_seconds": 79.40578400000231,
+      "repeats": 1,
+      "pid": 32504,
+      "jit": true,
+      "python": "3.14.4 (tags/v3.14.4:23116f9, Apr  7 2026, 14:10:54) [MSC v.1944 64 bit (AMD64)]",
+      "installed": 0,
+      "installed_ids": []
+    },
+    "stdout": "py-spy> Sampling process 10 times a second. Press Control-C to exit.\n\n{\"status\": \"ok\", \"digest\": \"8ac1b579ee8aaf3a456bf4e4a210468a7b19cf8353c45e4d412cef6508bee822\", \"work_seconds\": 79.40578400000231, \"repeats\": 1, \"pid\": 32504, \"jit\": true, \"python\": \"3.14.4 (tags/v3.14.4:23116f9, Apr  7 2026, 14:10:54) [MSC v.1944 64 bit (AMD64)]\", \"installed\": 0, \"installed_ids\": []}\n\npy-spy> Stopped sampling because process exited\npy-spy> Wrote speedscope file to 'bench\\libs\\results\\s94-native-10hz\\selfcompile.speedscope.json'. Samples: 785 Errors: 0\npy-spy> Visit https://www.speedscope.app/ to view\n",
+    "stderr": "",
+    "status": "ok",
+    "attribution": {
+      "counts": {
+        "unknown": 72.40000000000016,
+        "interpreter": 0.7999999999999999,
+        "c_api": 4.4,
+        "allocation_gc": 0.8999999999999999
+      },
+      "shares": {
+        "unknown": 0.9222929936305775,
+        "interpreter": 0.010191082802547794,
+        "c_api": 0.05605095541401287,
+        "allocation_gc": 0.011464968152866267
+      },
+      "compiled_functions": {},
+      "total_weight": 78.49999999999982,
+      "unit": "seconds"
+    }
+  },
+  {
+    "name": "nbody",
+    "command": [
+      "C:\\Users\\grant\\AppData\\Roaming\\Python\\Python314\\Scripts\\py-spy.exe",
+      "record",
+      "--native",
+      "--rate",
+      "10",
+      "--format",
+      "speedscope",
+      "--output",
+      "bench\\libs\\results\\s94-native-10hz\\nbody.speedscope.json",
+      "--",
+      "C:\\Python314\\python.exe",
+      "-m",
+      "bench.libs.program_worker",
+      "nbody",
+      "--engine",
+      "recompyler",
+      "--repeats",
+      "64",
+      "--body-map",
+      "bench\\libs\\results\\s94-native-10hz\\nbody.bodies.json"
+    ],
+    "returncode": 0,
+    "workload": {
+      "status": "ok",
+      "digest": "f35619320581747104f181cda69b4afe377709f238dbb92eb119247203e51867",
+      "work_seconds": 0.054714900004910305,
+      "repeats": 64,
+      "pid": 10320,
+      "jit": true,
+      "python": "3.14.4 (tags/v3.14.4:23116f9, Apr  7 2026, 14:10:54) [MSC v.1944 64 bit (AMD64)]",
+      "installed": 0,
+      "installed_ids": []
+    },
+    "stdout": "py-spy> Sampling process 10 times a second. Press Control-C to exit.\n\n{\"status\": \"ok\", \"digest\": \"f35619320581747104f181cda69b4afe377709f238dbb92eb119247203e51867\", \"work_seconds\": 0.054714900004910305, \"repeats\": 64, \"pid\": 10320, \"jit\": true, \"python\": \"3.14.4 (tags/v3.14.4:23116f9, Apr  7 2026, 14:10:54) [MSC v.1944 64 bit (AMD64)]\", \"installed\": 0, \"installed_ids\": []}\n\npy-spy> Stopped sampling because process exited\npy-spy> Wrote speedscope file to 'bench\\libs\\results\\s94-native-10hz\\nbody.speedscope.json'. Samples: 2 Errors: 0\npy-spy> Visit https://www.speedscope.app/ to view\n",
+    "stderr": "",
+    "status": "ok",
+    "attribution": {
+      "counts": {
+        "c_api": 0.1,
+        "unknown": 0.1
+      },
+      "shares": {
+        "c_api": 0.5,
+        "unknown": 0.5
+      },
+      "compiled_functions": {},
+      "total_weight": 0.2,
+      "unit": "seconds"
+    }
+  },
+  {
+    "name": "spectral_norm",
+    "command": [
+      "C:\\Users\\grant\\AppData\\Roaming\\Python\\Python314\\Scripts\\py-spy.exe",
+      "record",
+      "--native",
+      "--rate",
+      "10",
+      "--format",
+      "speedscope",
+      "--output",
+      "bench\\libs\\results\\s94-native-10hz\\spectral_norm.speedscope.json",
+      "--",
+      "C:\\Python314\\python.exe",
+      "-m",
+      "bench.libs.program_worker",
+      "spectral_norm",
+      "--engine",
+      "recompyler",
+      "--repeats",
+      "64",
+      "--body-map",
+      "bench\\libs\\results\\s94-native-10hz\\spectral_norm.bodies.json"
+    ],
+    "returncode": 0,
+    "workload": {
+      "status": "ok",
+      "digest": "9e64069e54ae6ed16bf21e8e0f40511151374d7862953df2c397df2fbbbf5a86",
+      "work_seconds": 0.13225640000018757,
+      "repeats": 64,
+      "pid": 50652,
+      "jit": true,
+      "python": "3.14.4 (tags/v3.14.4:23116f9, Apr  7 2026, 14:10:54) [MSC v.1944 64 bit (AMD64)]",
+      "installed": 0,
+      "installed_ids": []
+    },
+    "stdout": "py-spy> Sampling process 10 times a second. Press Control-C to exit.\n\n{\"status\": \"ok\", \"digest\": \"9e64069e54ae6ed16bf21e8e0f40511151374d7862953df2c397df2fbbbf5a86\", \"work_seconds\": 0.13225640000018757, \"repeats\": 64, \"pid\": 50652, \"jit\": true, \"python\": \"3.14.4 (tags/v3.14.4:23116f9, Apr  7 2026, 14:10:54) [MSC v.1944 64 bit (AMD64)]\", \"installed\": 0, \"installed_ids\": []}\n\npy-spy> Stopped sampling because process exited\npy-spy> Wrote speedscope file to 'bench\\libs\\results\\s94-native-10hz\\spectral_norm.speedscope.json'. Samples: 3 Errors: 0\npy-spy> Visit https://www.speedscope.app/ to view\n",
+    "stderr": "",
+    "status": "ok",
+    "attribution": {
+      "counts": {
+        "unknown": 0.1,
+        "c_api": 0.2
+      },
+      "shares": {
+        "unknown": 0.3333333333333333,
+        "c_api": 0.6666666666666666
+      },
+      "compiled_functions": {},
+      "total_weight": 0.30000000000000004,
+      "unit": "seconds"
+    }
+  },
+  {
+    "name": "binary_trees",
+    "command": [
+      "C:\\Users\\grant\\AppData\\Roaming\\Python\\Python314\\Scripts\\py-spy.exe",
+      "record",
+      "--native",
+      "--rate",
+      "10",
+      "--format",
+      "speedscope",
+      "--output",
+      "bench\\libs\\results\\s94-native-10hz\\binary_trees.speedscope.json",
+      "--",
+      "C:\\Python314\\python.exe",
+      "-m",
+      "bench.libs.program_worker",
+      "binary_trees",
+      "--engine",
+      "recompyler",
+      "--repeats",
+      "64",
+      "--body-map",
+      "bench\\libs\\results\\s94-native-10hz\\binary_trees.bodies.json"
+    ],
+    "returncode": 0,
+    "workload": {
+      "status": "ok",
+      "digest": "d69c8665733aeb87570bc59edce064e1a243664d6482ed8c67f674efec12447f",
+      "work_seconds": 0.03093559999979334,
+      "repeats": 64,
+      "pid": 50684,
+      "jit": true,
+      "python": "3.14.4 (tags/v3.14.4:23116f9, Apr  7 2026, 14:10:54) [MSC v.1944 64 bit (AMD64)]",
+      "installed": 0,
+      "installed_ids": []
+    },
+    "stdout": "py-spy> Sampling process 10 times a second. Press Control-C to exit.\n\n{\"status\": \"ok\", \"digest\": \"d69c8665733aeb87570bc59edce064e1a243664d6482ed8c67f674efec12447f\", \"work_seconds\": 0.03093559999979334, \"repeats\": 64, \"pid\": 50684, \"jit\": true, \"python\": \"3.14.4 (tags/v3.14.4:23116f9, Apr  7 2026, 14:10:54) [MSC v.1944 64 bit (AMD64)]\", \"installed\": 0, \"installed_ids\": []}\n\npy-spy> Stopped sampling because process exited\npy-spy> Wrote speedscope file to 'bench\\libs\\results\\s94-native-10hz\\binary_trees.speedscope.json'. Samples: 1 Errors: 0\npy-spy> Visit https://www.speedscope.app/ to view\n",
+    "stderr": "",
+    "status": "ok",
+    "attribution": {
+      "counts": {
+        "interpreter": 0.1
+      },
+      "shares": {
+        "interpreter": 1.0
+      },
+      "compiled_functions": {},
+      "total_weight": 0.1,
+      "unit": "seconds"
+    }
+  }
+]

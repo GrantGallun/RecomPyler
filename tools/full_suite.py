@@ -22,7 +22,7 @@ def main(argv=None):
     if Path(args.label).name!=args.label:parser.error('label must be a filename component')
     if os.name=='nt':ctypes.windll.kernel32.SetPriorityClass(ctypes.windll.kernel32.GetCurrentProcess(),0x4000)
     root=Path(__file__).resolve().parents[1]
-    evidence=root/'lift-evidence';evidence.mkdir(exist_ok=True)
+    evidence=root/'.cache/evidence';evidence.mkdir(parents=True,exist_ok=True)
     files=sorted((root/'tests').glob('test_*.py'))
     chunks=min(len(files),args.chunks or args.workers)
     shards=[[] for _ in range(chunks)];loads=[0]*chunks

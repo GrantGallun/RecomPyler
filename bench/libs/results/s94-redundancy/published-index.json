@@ -1,0 +1,211 @@
+[
+  {
+    "name": "networkx_shortest_paths",
+    "returncode": 0,
+    "status": "verified",
+    "native_entries": 224,
+    "sites": 1716,
+    "executed": 1748730,
+    "never_failed": 70,
+    "never_mattered": 24,
+    "artifact": "networkx_shortest_paths.counts.json.gz"
+  },
+  {
+    "name": "networkx_pagerank",
+    "returncode": 0,
+    "status": "verified",
+    "native_entries": 16640,
+    "sites": 9144,
+    "executed": 2703239,
+    "never_failed": 296,
+    "never_mattered": 87,
+    "artifact": "networkx_pagerank.counts.json.gz"
+  },
+  {
+    "name": "sympy_expand_simplify",
+    "returncode": 0,
+    "status": "verified",
+    "native_entries": 89760,
+    "sites": 49123,
+    "executed": 17330072,
+    "never_failed": 684,
+    "never_mattered": 238,
+    "artifact": "sympy_expand_simplify.counts.json.gz"
+  },
+  {
+    "name": "jinja2_render",
+    "returncode": 0,
+    "status": "verified",
+    "native_entries": 160,
+    "sites": 1197,
+    "executed": 17376,
+    "never_failed": 39,
+    "never_mattered": 14,
+    "artifact": "jinja2_render.counts.json.gz"
+  },
+  {
+    "name": "markdown_convert",
+    "returncode": 0,
+    "status": "verified",
+    "native_entries": 11008,
+    "sites": 24961,
+    "executed": 3077621,
+    "never_failed": 964,
+    "never_mattered": 321,
+    "artifact": "markdown_convert.counts.json.gz"
+  },
+  {
+    "name": "pygments_highlight",
+    "returncode": 0,
+    "status": "verified",
+    "native_entries": 1120,
+    "sites": 5310,
+    "executed": 331233,
+    "never_failed": 139,
+    "never_mattered": 83,
+    "artifact": "pygments_highlight.counts.json.gz"
+  },
+  {
+    "name": "pyparsing_parse",
+    "returncode": 0,
+    "status": "verified",
+    "native_entries": 48384,
+    "sites": 8567,
+    "executed": 6951652,
+    "never_failed": 256,
+    "never_mattered": 82,
+    "artifact": "pyparsing_parse.counts.json.gz"
+  },
+  {
+    "name": "dateutil_parse",
+    "returncode": 0,
+    "status": "verified",
+    "native_entries": 3808,
+    "sites": 14203,
+    "executed": 1449508,
+    "never_failed": 516,
+    "never_mattered": 283,
+    "artifact": "dateutil_parse.counts.json.gz"
+  },
+  {
+    "name": "yaml_load",
+    "returncode": 0,
+    "status": "verified",
+    "native_entries": 31840,
+    "sites": 20258,
+    "executed": 4603664,
+    "never_failed": 774,
+    "never_mattered": 253,
+    "artifact": "yaml_load.counts.json.gz"
+  },
+  {
+    "name": "jsonschema_validate",
+    "returncode": 0,
+    "status": "verified",
+    "native_entries": 16000,
+    "sites": 4438,
+    "executed": 3689328,
+    "never_failed": 207,
+    "never_mattered": 117,
+    "artifact": "jsonschema_validate.counts.json.gz"
+  },
+  {
+    "name": "json_encode",
+    "returncode": 0,
+    "status": "verified",
+    "native_entries": 32,
+    "sites": 1747,
+    "executed": 10992,
+    "never_failed": 25,
+    "never_mattered": 9,
+    "artifact": "json_encode.counts.json.gz"
+  },
+  {
+    "name": "difflib_diff",
+    "returncode": 0,
+    "status": "verified",
+    "native_entries": 608,
+    "sites": 5171,
+    "executed": 1939824,
+    "never_failed": 327,
+    "never_mattered": 218,
+    "artifact": "difflib_diff.counts.json.gz"
+  },
+  {
+    "name": "email_parse",
+    "returncode": 0,
+    "status": "verified",
+    "native_entries": 13184,
+    "sites": 34684,
+    "executed": 2199936,
+    "never_failed": 1063,
+    "never_mattered": 359,
+    "artifact": "email_parse.counts.json.gz"
+  },
+  {
+    "name": "tomllib_load",
+    "returncode": 0,
+    "status": "verified",
+    "native_entries": 3104,
+    "sites": 5569,
+    "executed": 514464,
+    "never_failed": 273,
+    "never_mattered": 138,
+    "artifact": "tomllib_load.counts.json.gz"
+  },
+  {
+    "name": "numpy_loop",
+    "returncode": 0,
+    "status": "verified",
+    "native_entries": 32,
+    "sites": 138,
+    "executed": 1452576,
+    "never_failed": 13,
+    "never_mattered": 1,
+    "artifact": "numpy_loop.counts.json.gz"
+  },
+  {
+    "name": "selfcompile",
+    "returncode": 0,
+    "status": "not-installed",
+    "native_entries": 0,
+    "sites": 0,
+    "executed": 0,
+    "never_failed": 0,
+    "never_mattered": 0,
+    "artifact": "selfcompile.counts.json.gz"
+  },
+  {
+    "name": "nbody",
+    "returncode": 0,
+    "status": "verified",
+    "native_entries": 32,
+    "sites": 572,
+    "executed": 69423888,
+    "never_failed": 48,
+    "never_mattered": 9,
+    "artifact": "nbody.counts.json.gz"
+  },
+  {
+    "name": "spectral_norm",
+    "returncode": 0,
+    "status": "verified",
+    "native_entries": 32,
+    "sites": 220,
+    "executed": 1369392,
+    "never_failed": 21,
+    "never_mattered": 3,
+    "artifact": "spectral_norm.counts.json.gz"
+  },
+  {
+    "name": "binary_trees",
+    "returncode": 0,
+    "status": "verified",
+    "native_entries": 257888,
+    "sites": 250,
+    "executed": 10837692,
+    "never_failed": 19,
+    "never_mattered": 2,
+    "artifact": "binary_trees.counts.json.gz"
+  }
+]
