@@ -92,7 +92,7 @@ def observe(name,engine,*,executable=None,repeats=1,split='train',timeout=1800,b
     if body_map is not None: command+=['--body-map',str(body_map)]
     with observation_cache(cache_state,library_cache) as directory:
         env=environment(engine)
-        env.update(RECOMPYLER_BENCH_RUN_NAME=run_name,RECOMPYLER_BENCH_LOCK=str(ROOT.parent/'TIMING.lock'))
+        env.update(RECOMPYLER_BENCH_RUN_NAME=run_name,RECOMPYLER_BENCH_LOCK=str(ROOT.parent/'TIMING.lock'),RECOMPYLER_TIMING_RUN=run_name)
         before=cache_fingerprint(directory) if directory is not None else None
         if directory is not None: env['RECOMPYLER_LIBRARY_CACHE']=str(directory)
         start=perf_counter()

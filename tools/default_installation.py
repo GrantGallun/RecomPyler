@@ -221,3 +221,8 @@ def publish_canonical_measurement(function,candidate,row):
     if info is None or info['deployment_body_address']!=candidate.body_address:
         raise ValueError('measured body is no longer the canonical deployment candidate')
     _record_measurement(function,median(row['python_seconds'])*1e9,median(row['native_seconds'])*1e9)
+    # Exercise public default deployment using this same measured owner.
+    candidate.close()
+    from recompyler.ir import compile_function
+    compile_function(function,strict=True)
+    if not candidate.active: raise RuntimeError('verified default candidate did not install')
