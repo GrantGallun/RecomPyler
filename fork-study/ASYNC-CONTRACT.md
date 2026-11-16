@@ -1,6 +1,7 @@
-# Proposed fork-only async resume opt-in
+# Fork-only async resume opt-in
 
-Pending ownership approval; shared lowerer remains untouched.
+Approved by steering S91; the narrow opt-in is applied in this clone.
+Owner17 reviews this flag on merge; no further shared lowerer changes are authorized.
 
 Add allow_async_resume=False to canonical lower(). Require an exact bool.
 True requires the fork native-frame API and frame_entry=True. Keep the current

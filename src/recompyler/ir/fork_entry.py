@@ -61,7 +61,8 @@ def prepare_function(function, *, count=False, include_osr=False, start=True):
             if instruction.arg == 0 and not start:
                 continue
             owner = lower(graph, frame_entry=True,
-                          entry_offset=instruction.offset).execution_owner
+                          entry_offset=instruction.offset,
+                          allow_async_resume=bool(code.co_flags & (inspect.CO_COROUTINE | inspect.CO_ASYNC_GENERATOR))).execution_owner
             event = 1 if instruction.arg == 0 else 2
             entries.append((instruction.offset, owner.body_address, owner, event))
         elif include_osr and not suspended and instruction.opname == 'JUMP_BACKWARD':

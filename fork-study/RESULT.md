@@ -105,3 +105,24 @@ commit is the verified ordinary/generator portion of step4, not complete
 async integration or step5. Later async RESUME needs the S79 ownership
 handover or explicit user override; four prepared protocol regressions
 remain outside the accepted test set until that concrete opt-in is applied.
+
+
+S91 supersedes the pending async handover above. The exact proposed flag was
+applied after12 literal failures/1 default-refusal pass. The accepted test file
+is tests/test_ir_fork_async.py: exact bool/no truthiness, existing-frame/fork
+requirements, stock defaults, coroutine await/send/throw/finally, repeated awaits,
+asyncgen wrapped yields/asend/aclose and mixed await/yield. One counter assertion
+was corrected: canonical SEND returns to CPython, so the coroutine result may be
+interpreted even though its later RESUME was counted native. No opcode or SEND
+lowering changed. Independent stock checks retain first-prefix admission and
+reject later resumes both by default and with the fork-only flag.
+Postintegrationb80ab9b3 and local provider rebuild:63 affected fast tests pass;
+all19 async entry/lowering tests pass including JIT-on subprocess cases. A new
+60-second differential compares178000async cases/1246477protocol steps with
+229856counted native calls and0mismatches, including send/throw/close/asend/
+athrow/aclose, original frame locals/line, exception/finally order and exact
+numeric types/values. The unchanged PGO fork passes27CPython modules/5176tests
+(181skips). The complete warm fast gate is pending. Wave17's S91 owner review
+is due on merge; the previous backend review is not repeated.
+
+S91 final complete warm fast gate: {'passed': 4095, 'failed': 0, 'errors': 0, 'skipped': 0, 'xfailed': 5, 'deselected': 269, 'subtests passed': 129},244files/21serial batches,794.688s,0failures/errors. No source changed during the gate. S81step4 coroutine/asyncgen resume integration is complete; SEND remains CPython delegation at each native boundary. The next experiments consume canonical reviewed specializations only.

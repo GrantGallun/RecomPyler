@@ -72,8 +72,14 @@ class LoweredFunction:
                               self.abi,self.entry_offset)
 
 
-def lower(graph,*,structure_calls=None,readonly_loops=False,frame_entry=False,entry_offset=None,owned_readonly_loops=False,inline_returns=False,inline_counter_address=0,refcounts=True,builtin_calls=False,constant_words=True,native_calls=None):
+def lower(graph,*,structure_calls=None,readonly_loops=False,frame_entry=False,entry_offset=None,owned_readonly_loops=False,inline_returns=False,inline_counter_address=0,refcounts=True,builtin_calls=False,constant_words=True,native_calls=None,allow_async_resume=False):
     """Generate code; callers separately establish semantic entry admission."""
+    if type(allow_async_resume) is not bool:
+        raise TypeError('allow_async_resume must be bool')
+    if allow_async_resume:
+        import ctypes
+        if not frame_entry or not getattr(ctypes.pythonapi, 'PyUnstable_RPCode_SetNative', None):
+            raise UnsupportedBytecode('async native resume requires the fork existing-frame ABI')
     verify(graph)
     code=graph.code
     native_calls=dict(native_calls or {})
@@ -90,7 +96,7 @@ def lower(graph,*,structure_calls=None,readonly_loops=False,frame_entry=False,en
         raise UnsupportedBytecode('generator lowering requires an explicit existing-frame resume slice')
     resume=next(i.offset for i in dis.get_instructions(code) if i.opname=='RESUME')
     start=resume if entry_offset is None else entry_offset
-    if async_scope and start!=resume:
+    if async_scope and start!=resume and not allow_async_resume:
         raise UnsupportedBytecode('async native-prefix entry requires the first RESUME')
     if entry_offset is not None and not frame_entry:
         raise UnsupportedBytecode('explicit block entry requires the existing-frame ABI')
