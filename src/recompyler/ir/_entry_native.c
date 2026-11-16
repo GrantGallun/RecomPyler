@@ -36,12 +36,15 @@ static vectorcallfunc standard_vectorcall=NULL;
 static PyObject *CompilationChangedError=NULL;
 static void frame_function_changed(PyFunction_WatchEvent,PyFunctionObject*);
 
+static void vector_function_changed(PyFunction_WatchEvent,PyFunctionObject*);
+
 static int changed(PyFunction_WatchEvent event,PyFunctionObject *function,PyObject *new_value) {
     if (event==PyFunction_EVENT_MODIFY_CODE || event==PyFunction_EVENT_MODIFY_DEFAULTS
             || event==PyFunction_EVENT_MODIFY_KWDEFAULTS) {
         for (Entry *entry=entries;entry;entry=entry->next)
             if (entry->original==(PyObject*)function) entry->valid=0;
     }
+    vector_function_changed(event,function);
     frame_function_changed(event,function);
     return 0;
 }
@@ -60,6 +63,8 @@ static int observed(PyThreadState *thread,PyCodeObject *code) {
     }
     return 0;
 }
+
+#include "vectorcall_entry.h"
 
 static PyObject *entry_call(PyObject *object,PyObject *const *args,size_t nargsf,PyObject *names) {
     Entry *self=(Entry*)object;
@@ -645,11 +650,12 @@ static PyObject *forget_compilation(PyObject *module,PyObject *function) {
 /* Mutation callbacks only change dispatch flags. They must not retire code,
  * decref dependencies, allocate, or call Python while a watched object mutates. */
 static int invalidator_accepts(PyObject *entry) {
-    return Py_TYPE(entry)==&EntryType || Py_TYPE(entry)==&FrameHandleType;
+    return Py_TYPE(entry)==&EntryType || Py_TYPE(entry)==&FrameHandleType || Py_TYPE(entry)==&VectorHandleType;
 }
 static void invalidator_invalidate(PyObject *entry) {
     if(Py_TYPE(entry)==&EntryType)((Entry *)entry)->valid=0;
     else if(Py_TYPE(entry)==&FrameHandleType)((FrameHandle *)entry)->valid=0;
+    else if(Py_TYPE(entry)==&VectorHandleType)vector_detach((VectorHandle *)entry);
 }
 static RcEntryInvalidator entry_invalidator={1,invalidator_accepts,invalidator_invalidate};
 static PyObject *invalidation_api(PyObject *module,PyObject *unused) {
@@ -661,6 +667,7 @@ static PyObject *compilation_handle(PyObject *module,PyObject *function) {
     return Py_NewRef((PyObject *)self);
 }
 static PyMethodDef methods[]={
+    {"install_vectorcall_entry",install_vectorcall,METH_VARARGS,NULL},
     {"invalidation_api",invalidation_api,METH_NOARGS,NULL},
     {"_compilation_handle",compilation_handle,METH_O,NULL},
     {"prepare_frame_entry",prepare_frame,METH_VARARGS,NULL},
@@ -685,7 +692,7 @@ PyMODINIT_FUNC PyInit__entry_native(void) {
         standard_vectorcall=((PyFunctionObject*)function)->vectorcall;
         Py_DECREF(function);
     }
-    if (PyType_Ready(&EntryType)<0 || PyType_Ready(&FrameHandleType)<0) return NULL;
+    if (PyType_Ready(&EntryType)<0 || PyType_Ready(&FrameHandleType)<0 || PyType_Ready(&VectorHandleType)<0) return NULL;
     PyObject *module=PyModule_Create(&definition);
     if (!module) return NULL;
     if(!CompilationChangedError) {
