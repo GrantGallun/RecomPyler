@@ -452,3 +452,11 @@ Prepared-to-installed promotion preserves the same handle object that a watcher
 subscription bound. Native installation revalidates its function, code, body,
 owner and live flag before seeding and immediately before publication. A stale
 or invalidated snapshot cannot create a fresh enabled entry from old assumptions.
+
+Initial coroutine and async-generator RESUME seeding uses the corresponding
+exact real PyCoroObject or PyAsyncGenObject with the same frame/body ABI. Created
+coroutine seeds close through CPython's existing METH_NOARGS implementation
+before release, including optimizer-refusal paths, so compilation emits no
+unawaited-coroutine warning. No await, send or async-generator first-iteration
+hook runs during seeding. Runtime throw/close and exception links remain CPython's.
+This plumbing does not admit a partial async producer or supply a private binder.

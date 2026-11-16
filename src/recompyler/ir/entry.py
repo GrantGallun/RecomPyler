@@ -47,7 +47,7 @@ def install_frame_entry(original_function,body_address,keepalive,*,seed_argument
     seed_depth=0
     import inspect
     code=original_function.__code__
-    if code.co_flags & inspect.CO_GENERATOR:
+    if code.co_flags & (inspect.CO_GENERATOR|inspect.CO_COROUTINE|inspect.CO_ASYNC_GENERATOR):
         resumes=[op.offset for op in dis.get_instructions(original_function) if op.opname=='RESUME']
         selected=resumes[0] if entry_offset is None else entry_offset
         if selected not in resumes:raise ValueError('generator entry must identify RESUME')
