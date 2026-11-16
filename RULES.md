@@ -191,3 +191,11 @@ Unicode evidence: matrix/ceilings/UNICODE-BOUND.md,unicode-seal.json and indepen
 
 | W18-CLOCK | Exact original C clock entry/flags plus module/alias identity guards; CPython clock API available; no callbacks | Native raw clock plus CPython double conversion, guarded failure/replay | Focused9, full2747/131subtests/2xfails;27native/173declined fuzz cases,0wrong | Actual SparseCompRow_matmult native1/fallback0; scimark whole20-loop8.20x vs PyPy11.91x | accepted coverage; no additional clock speed gain attributed |
 | W18-GENELSE | Exhaustion stays in loop else; early-exit stop propagates through both loop arms; generated flags do not shadow source names | Inlined generator body and else plus stop propagation | Focused12; full2759/131subtests/2xfails;55native/220declined fuzz0wrong | Nqueens now reaches tuple(range),whole20-loop0.97x vs PyPy1.67x | accepted coverage; no whole-program gain |
+
+### Wave16 S83 immortal stack words (open speed rules)
+
+| Rule | Fact and emitted form | Reach | Measured complete-call evidence | Status |
+|---|---|---|---|---|
+| Immortal constants | Installed-header immortality predicate; emit the same tagged stack word as CPython; mortal NEWREF stays canonical | Original contract constant sites; no new installed functions | Counted C-boundary CP/plain/constants 752/2257/2234 ns, portable warm PyPy145 ns; unresolved | open; correctness locally validated6f10a590 |
+| Literal tagged CLOSE | Literal i64 with installed-header refcount tag makes XCLOSE a no-op; omit only that call | 42 original contract helper sites | Counted C-boundary constants/close2234/2214 ns; unresolved, NRT0/totalallocunknown | open; focused71/fuzz2439000, warmfast4037pass129sub5xf259slow0fail |
+| Local tagged-word construction | OR preserves a proved tag bit; SELECT requires both choices tagged; other words/PHIs keep canonical helpers. Omit only no-op CLOSE/DUP | Contract168vs42 close sites; no new installed functions | Source CP/plain/candidate902/2588/2366ns, portablewarmPyPy204ns; development8.6percent, still2.62xCP | open;91affected+16runtime/2439750fuzz,warmfast4049pass129sub5xf261slow0fail |

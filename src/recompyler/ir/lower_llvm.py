@@ -309,8 +309,19 @@ def lower(graph,*,structure_calls=None,readonly_loops=False,frame_entry=False,en
             status=call('_Py_HandlePending',i32,[thread])
             fail_if(builder.icmp_signed('<',status,ir.Constant(i32,0)),stack,pc)
             observer_resume(stack,continuation)
+    def tagged_word(value):
+        # Construction proves the tag without owner/lifetime assumptions.
+        # PHIs and other expressions conservatively retain canonical helpers.
+        if not refcounts or value.type!=word:return False
+        if isinstance(value,ir.Constant):
+            return type(value.constant) is int and bool(value.constant & layout['tag_refcnt'])
+        if getattr(value,'opname',None)=='or':
+            return any(tagged_word(operand) for operand in value.operands)
+        if getattr(value,'opname',None)=='select':
+            return all(tagged_word(operand) for operand in value.operands[1:])
+        return False
     def close(value):
-        if value in skip_close_words:reference_stats['noop_closes']+=1
+        if tagged_word(value) or value in skip_close_words:reference_stats['noop_closes']+=1
         else:helper('word_close',void,[value])
     entry_predecessor=builder.block
     entry_words=[builder.load(builder.gep(stack_base,[integer(n)]))
@@ -861,7 +872,7 @@ def lower(graph,*,structure_calls=None,readonly_loops=False,frame_entry=False,en
                 results=[builder.select(builder.icmp_signed('!=',status,ir.Constant(i32,0)),integer(id(True)|layout['tag_refcnt']),integer(id(False)|layout['tag_refcnt']))]
             elif name=='common_constant':results=[helper('common_constant',word,[integer(arg)])]
             elif name=='copy':
-                if reference_plan is not None and pc in reference_plan.skip_copy:
+                if tagged_word(operands[0]) or reference_plan is not None and pc in reference_plan.skip_copy:
                     results=[operands[0]];reference_stats['noop_dups']+=1
                 else:results=[helper('word_dup',word,[operands[0]])]
             elif name=='swap':prefix[-1],prefix[-arg]=prefix[-arg],prefix[-1]
