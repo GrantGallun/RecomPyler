@@ -72,10 +72,16 @@ class LoweredFunction:
                               self.abi,self.entry_offset)
 
 
-def lower(graph,*,structure_calls=None,readonly_loops=False,frame_entry=False,entry_offset=None,owned_readonly_loops=False,inline_returns=False,inline_counter_address=0,refcounts=True,builtin_calls=False,constant_words=True):
+def lower(graph,*,structure_calls=None,readonly_loops=False,frame_entry=False,entry_offset=None,owned_readonly_loops=False,inline_returns=False,inline_counter_address=0,refcounts=True,builtin_calls=False,constant_words=True,native_calls=None):
     """Generate code; callers separately establish semantic entry admission."""
     verify(graph)
     code=graph.code
+    native_calls=dict(native_calls or {})
+    if native_calls:
+        from .native_calls import NativeCandidate
+        valid_sites={op.offset for block in graph.blocks.values() for op in block.operations if op.name in ('call','call_kw')}
+        if any(type(candidate) is not NativeCandidate or offset not in valid_sites for offset,candidate in native_calls.items()):
+            raise UnsupportedBytecode('native children require original call sites and prepared candidates')
     instructions=list(dis.get_instructions(code))
     next_instruction={left.offset:right.offset for left,right in zip(instructions,instructions[1:])}
     async_scope=bool(code.co_flags & (inspect.CO_COROUTINE|inspect.CO_ASYNC_GENERATOR))
@@ -303,8 +309,19 @@ def lower(graph,*,structure_calls=None,readonly_loops=False,frame_entry=False,en
             status=call('_Py_HandlePending',i32,[thread])
             fail_if(builder.icmp_signed('<',status,ir.Constant(i32,0)),stack,pc)
             observer_resume(stack,continuation)
+    def tagged_word(value):
+        # Construction proves the tag without owner/lifetime assumptions.
+        # PHIs and other expressions conservatively retain canonical helpers.
+        if not refcounts or value.type!=word:return False
+        if isinstance(value,ir.Constant):
+            return type(value.constant) is int and bool(value.constant & layout['tag_refcnt'])
+        if getattr(value,'opname',None)=='or':
+            return any(tagged_word(operand) for operand in value.operands)
+        if getattr(value,'opname',None)=='select':
+            return all(tagged_word(operand) for operand in value.operands[1:])
+        return False
     def close(value):
-        if value in skip_close_words:reference_stats['noop_closes']+=1
+        if tagged_word(value) or value in skip_close_words:reference_stats['noop_closes']+=1
         else:helper('word_close',void,[value])
     entry_predecessor=builder.block
     entry_words=[builder.load(builder.gep(stack_base,[integer(n)]))
@@ -531,7 +548,11 @@ def lower(graph,*,structure_calls=None,readonly_loops=False,frame_entry=False,en
                 results=[helper('word_from_owned',word,[result])]
             elif name in ('call','call_kw'):
                 call_base=builder.gep(stack_base,[integer(len(prefix))])
-                def generic_call():return helper('call_owned',p,[frame,call_base,integer(arg),ir.Constant(i32,int(name=='call_kw')),call_pending])
+                def generic_call():
+                    candidate=native_calls.get(pc)
+                    arguments=[frame,call_base,integer(arg),ir.Constant(i32,int(name=='call_kw')),call_pending]
+                    if candidate is None:return helper('call_owned',p,arguments)
+                    return helper('call_native_owned',p,arguments+[pointer(candidate.code),integer(candidate.body_address).inttoptr(p),integer(candidate.entry_offset),pointer(candidate)])
                 def canonical_call():
                     if pc not in builtin_type_sites:return generic_call()
                     from .builtin_calls import emit_type
@@ -851,7 +872,7 @@ def lower(graph,*,structure_calls=None,readonly_loops=False,frame_entry=False,en
                 results=[builder.select(builder.icmp_signed('!=',status,ir.Constant(i32,0)),integer(id(True)|layout['tag_refcnt']),integer(id(False)|layout['tag_refcnt']))]
             elif name=='common_constant':results=[helper('common_constant',word,[integer(arg)])]
             elif name=='copy':
-                if reference_plan is not None and pc in reference_plan.skip_copy:
+                if tagged_word(operands[0]) or reference_plan is not None and pc in reference_plan.skip_copy:
                     results=[operands[0]];reference_stats['noop_dups']+=1
                 else:results=[helper('word_dup',word,[operands[0]])]
             elif name=='swap':prefix[-1],prefix[-arg]=prefix[-arg],prefix[-1]
@@ -938,7 +959,11 @@ def lower(graph,*,structure_calls=None,readonly_loops=False,frame_entry=False,en
     for edge,source in incoming:
         for argument,param in zip(edge.arguments,graph.blocks[edge.target].parameters):
             values[param.id].add_incoming(values[argument.id],source)
-    return _finish(graph,module,structure_calls,symbols,frame_entry=frame_entry,entry_offset=start,reference_plan=reference_plan,refcount_stats=reference_stats)
+    lowered=_finish(graph,module,structure_calls,symbols,frame_entry=frame_entry,entry_offset=start,reference_plan=reference_plan,refcount_stats=reference_stats)
+    if native_calls:
+        candidates=tuple(native_calls.values())
+        lowered.providers+=candidates;lowered.execution_providers+=candidates
+    return lowered
 
 
 def _finish(graph,module,structure_calls,symbols,*,frame_entry=False,entry_offset=None,reference_plan=None,refcount_stats=None):
