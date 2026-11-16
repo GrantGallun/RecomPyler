@@ -42,7 +42,9 @@ def _install_prepared(function,*,expected_address=None):
     if prepared is None:return False
     try:
         handle=install_frame_entry(function,owner.body_address,owner,
-            seed_arguments=(None,)*code.co_argcount,entry_offset=owner.entry_offset,
+            seed_arguments=(None,)*code.co_argcount,
+            seed_keywords={name:None for name in code.co_varnames[code.co_argcount:code.co_argcount+code.co_kwonlyargcount]} if code.co_kwonlyargcount else None,
+            entry_offset=owner.entry_offset,
             expected_code=code,expected_prepared=prepared)
     except (TypeError,ValueError,RuntimeError):return False
     return handle is prepared and handle.active

@@ -365,3 +365,46 @@ assert _heap.check_heap_guards({}) is True
                             capture_output=True, text=True, timeout=30,
                             creationflags=0x4000 | 0x08000000)
     assert result.returncode == 0, result.stdout + result.stderr
+
+
+def test_borrowed_c_api_caller_keeps_original_function_alive_until_body_returns():
+    from recompyler.ir.entry import install_vectorcall_entry
+    from recompyler.ir.symbols import CPythonSymbols
+    events = []; holder = {}; reference = None
+    def clear(): holder.clear()
+    def witness(): events.append(reference() is not None)
+    namespace = {'clear': clear, 'witness': witness}
+    exec('def source():\n clear()\n witness()\n', namespace)
+    fn = namespace.pop('source'); holder['source'] = fn
+    reference = weakref.ref(fn); address = id(fn)
+    symbols = CPythonSymbols(); p = ir.IntType(8).as_pointer(); n = ir.IntType(64)
+    module = ir.Module(name='borrowed_function_owner')
+    body = ir.Function(module, ir.FunctionType(p, [p, p.as_pointer(), n, p, p]), 'body')
+    builder = ir.IRBuilder(body.append_basic_block('entry'))
+    invoke = symbols.declare(module, 'PyObject_CallNoArgs', p, [p])
+    close = symbols.declare(module, 'Py_DecRef', ir.VoidType(), [p])
+    for callback in (clear, witness):
+        result = builder.call(invoke, [ir.Constant(n, id(callback)).inttoptr(p)])
+        builder.call(close, [result])
+    inc = symbols.declare(module, 'Py_IncRef', ir.VoidType(), [p])
+    none = ir.Constant(n, id(None)).inttoptr(p)
+    builder.call(inc, [none]); builder.ret(none)
+    binding.initialize_native_target(); binding.initialize_native_asmprinter()
+    parsed = binding.parse_assembly(str(module)); parsed.verify()
+    engine = binding.create_mcjit_compiler(parsed, binding.Target.from_default_triple().create_target_machine())
+    engine.finalize_object()
+    # A valid C API caller may borrow from a container. The callee's real
+    # Python frame ordinarily supplies its own function reference during calls.
+    call = ctypes.pythonapi.PyObject_CallNoArgs
+    previous = call.argtypes, call.restype
+    call.argtypes = [ctypes.c_void_p]; call.restype = ctypes.py_object
+    try:
+        assert call(address) is None and events == [True]
+        holder['source'] = fn; events.clear()
+        with install_vectorcall_entry(fn, engine.get_function_address('body'), (engine, symbols, clear, witness)):
+            del fn
+            assert call(address) is None
+            assert events == [True]
+        assert reference() is None
+    finally:
+        call.argtypes, call.restype = previous

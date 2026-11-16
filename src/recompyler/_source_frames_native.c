@@ -82,8 +82,8 @@ static void pop_frame(_PyInterpreterFrame *frame) {
     _PyEval_FrameClearAndPop(thread, frame);
     Py_LeaveRecursiveCall();
 }
-static _PyInterpreterFrame *enter(PyObject *function, PyObject *expected,
-        PyObject *const *args, Py_ssize_t nargs, Py_ssize_t pc) {
+static _PyInterpreterFrame *enter_common(PyObject *function, PyObject *expected,
+        PyObject *const *args, Py_ssize_t nargs, PyObject *names, Py_ssize_t pc) {
     PyThreadState *thread = PyThreadState_Get();
     if (!boundary || boundary->thread != thread) {
         PyErr_SetString(PyExc_RuntimeError, "source activation requires run_entry");
@@ -94,7 +94,13 @@ static _PyInterpreterFrame *enter(PyObject *function, PyObject *expected,
         return NULL;
     }
     PyCodeObject *code = (PyCodeObject *)expected;
-    if (nargs < 0 || nargs > MAX_POSITIONAL || nargs != code->co_argcount ||
+    if (names && !PyTuple_CheckExact(names)) {
+        PyErr_SetString(PyExc_TypeError, "exact keyword name tuple required");
+        return NULL;
+    }
+    Py_ssize_t keyword_count = names ? PyTuple_GET_SIZE(names) : 0;
+    if (nargs < 0 || nargs > MAX_POSITIONAL || keyword_count > MAX_POSITIONAL-nargs ||
+        (!names && nargs != code->co_argcount) ||
         (code->co_flags & (CO_OPTIMIZED|CO_NEWLOCALS)) != (CO_OPTIMIZED|CO_NEWLOCALS) ||
         code->co_flags & (CO_GENERATOR|CO_COROUTINE|CO_ASYNC_GENERATOR)) {
         PyErr_SetString(PyExc_TypeError, "source activation requires ordinary scope");
@@ -111,11 +117,11 @@ static _PyInterpreterFrame *enter(PyObject *function, PyObject *expected,
     }
     if (Py_EnterRecursiveCall(" while entering compiled source")) return NULL;
     _PyStackRef actuals[MAX_POSITIONAL];
-    for (Py_ssize_t i=0; i<nargs; i++) actuals[i] = PyStackRef_FromPyObjectNew(args[i]);
+    for (Py_ssize_t i=0; i<nargs+keyword_count; i++) actuals[i] = PyStackRef_FromPyObjectNew(args[i]);
     /* The interpreter binds defaults, keyword-only defaults, empty *args and
        **kwargs. No application body runs while constructing this real frame. */
     _PyInterpreterFrame *frame = _PyEvalFramePushAndInit(thread,
-        PyStackRef_FromPyObjectNew(function), NULL, actuals, nargs, NULL, thread->current_frame);
+        PyStackRef_FromPyObjectNew(function), NULL, actuals, nargs, names, thread->current_frame);
     if (!frame) {Py_LeaveRecursiveCall(); return NULL;}
     /* MAKE_CELL and COPY_FREE_VARS precede RESUME. Keep the frame incomplete
        during allocation, just as CPython does, then publish its first site. */
@@ -138,6 +144,16 @@ static _PyInterpreterFrame *enter(PyObject *function, PyObject *expected,
     }
     frame->instr_ptr = _PyFrame_GetBytecode(frame) + pc/2;
     return frame;
+}
+/* Keep the established positional ABI unchanged. Keyword seeds use the same
+   frame initialization and CPython's own binder, including variadic arguments. */
+static _PyInterpreterFrame *enter(PyObject *function, PyObject *expected,
+        PyObject *const *args, Py_ssize_t nargs, Py_ssize_t pc) {
+    return enter_common(function,expected,args,nargs,NULL,pc);
+}
+static _PyInterpreterFrame *enter_keywords(PyObject *function, PyObject *expected,
+        PyObject *const *args, Py_ssize_t nargs, PyObject *names, Py_ssize_t pc) {
+    return enter_common(function,expected,args,nargs,names,pc);
 }
 /* Narrow ownership handoff for a validated, ordinary unbound interpreter CALL.
  * This is an internal primitive, not general entry admission. In particular
@@ -873,6 +889,9 @@ static PyObject *addresses(PyObject *self, PyObject *unused) {
     if (!result)return NULL;
     {PyObject *address=PyLong_FromVoidPtr((void *)(uintptr_t)enter);
      if (!address || PyDict_SetItemString(result,"enter",address)<0) {Py_XDECREF(address);Py_DECREF(result);return NULL;}
+     Py_DECREF(address);}
+    {PyObject *address=PyLong_FromVoidPtr((void *)(uintptr_t)enter_keywords);
+     if (!address || PyDict_SetItemString(result,"enter_keywords",address)<0) {Py_XDECREF(address);Py_DECREF(result);return NULL;}
      Py_DECREF(address);}
     {PyObject *address=PyLong_FromVoidPtr((void *)(uintptr_t)mark);
      if (!address || PyDict_SetItemString(result,"mark",address)<0) {Py_XDECREF(address);Py_DECREF(result);return NULL;}

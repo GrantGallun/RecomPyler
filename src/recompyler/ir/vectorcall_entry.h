@@ -106,11 +106,14 @@ static PyObject *vector_dispatch(PyObject *function,PyObject *const *args,size_t
     /* A callback can close the handle or change the source while body machine
      * code is on the C stack. Pin BOTH objects before allowing that callback. */
     Py_INCREF(self);
+    /* C API callers may borrow the function from a container that a callback
+     * clears. Match the real Python frame's active function ownership. */
+    Py_INCREF(function);
     PyObject *owner=Py_NewRef(self->keepalive);
     PyObject *result=self->body(function,args,nargsf,names,saved);
     _Py_LeaveRecursiveCallTstate(thread);
     if(!result && !PyErr_Occurred())PyErr_SetString(PyExc_SystemError,"IR body returned NULL without an exception");
-    Py_DECREF(owner);Py_DECREF(self);
+    Py_DECREF(function);Py_DECREF(owner);Py_DECREF(self);
     return result;
 }
 static int vector_traverse(VectorHandle *self,visitproc visit,void *arg) {

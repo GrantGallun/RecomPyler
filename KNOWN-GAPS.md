@@ -52,3 +52,6 @@ Managed library calls: functions carrying future compiler flags decline before e
 - Native visitors: owned captures rebound through loop targets conservatively decline until alias-safe capture mutation is supported.
 
 - Function creation WIP: actual nested CodeType/default tuple/keyword keys and real cells are preserved; inline comprehensions with cells decline until shared frame scopes are supplied. Nested callable bodies remain managed CPython, not native child control flow.
+S87 constant-word lowering: no isolated runtime regression combines an optimized immortal non-singleton with code replacement or error handoff; emitted word is identical to pinned CPython, and mortal replacement/error cases pass. Single review found no executable defect.
+
+S87 local tagged words: no direct COPY-of-OR/SELECT or mixed-tag SELECT/PHI regression in this slice; those forms stay conservative unless both SELECT choices prove tagged. Single review found no executable defect.

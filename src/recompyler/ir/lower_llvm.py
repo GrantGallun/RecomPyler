@@ -72,7 +72,7 @@ class LoweredFunction:
                               self.abi,self.entry_offset)
 
 
-def lower(graph,*,structure_calls=None,readonly_loops=False,frame_entry=False,entry_offset=None,owned_readonly_loops=False,inline_returns=False,inline_counter_address=0,refcounts=True,builtin_calls=False,native_calls=None):
+def lower(graph,*,structure_calls=None,readonly_loops=False,frame_entry=False,entry_offset=None,owned_readonly_loops=False,inline_returns=False,inline_counter_address=0,refcounts=True,builtin_calls=False,constant_words=True,native_calls=None):
     """Generate code; callers separately establish semantic entry admission."""
     verify(graph)
     code=graph.code
@@ -200,6 +200,16 @@ def lower(graph,*,structure_calls=None,readonly_loops=False,frame_entry=False,en
     from .builtin_calls import type_sites
     builtin_type_sites=type_sites(graph) if builtin_calls else frozenset()
     layout=provider.layout()
+    immortal_constants={}
+    if constant_words:
+        try:from .. import _structure_ops_native as constant_provider
+        except ImportError:pass
+        else:
+            predicate=getattr(constant_provider,'is_immortal',None)
+            if predicate is not None:
+                immortal_constants={index:id(value)|layout['tag_refcnt']
+                                    for index,value in enumerate(code.co_consts)
+                                    if predicate(value)}
     module=ir.Module(name='generic_floor')
     module.triple=binding.get_process_triple()
     p=ir.IntType(8).as_pointer();word=ir.IntType(64);i32=ir.IntType(32);void=ir.VoidType()
@@ -299,8 +309,19 @@ def lower(graph,*,structure_calls=None,readonly_loops=False,frame_entry=False,en
             status=call('_Py_HandlePending',i32,[thread])
             fail_if(builder.icmp_signed('<',status,ir.Constant(i32,0)),stack,pc)
             observer_resume(stack,continuation)
+    def tagged_word(value):
+        # Construction proves the tag without owner/lifetime assumptions.
+        # PHIs and other expressions conservatively retain canonical helpers.
+        if not refcounts or value.type!=word:return False
+        if isinstance(value,ir.Constant):
+            return type(value.constant) is int and bool(value.constant & layout['tag_refcnt'])
+        if getattr(value,'opname',None)=='or':
+            return any(tagged_word(operand) for operand in value.operands)
+        if getattr(value,'opname',None)=='select':
+            return all(tagged_word(operand) for operand in value.operands[1:])
+        return False
     def close(value):
-        if value in skip_close_words:reference_stats['noop_closes']+=1
+        if tagged_word(value) or value in skip_close_words:reference_stats['noop_closes']+=1
         else:helper('word_close',void,[value])
     entry_predecessor=builder.block
     entry_words=[builder.load(builder.gep(stack_base,[integer(n)]))
@@ -851,7 +872,7 @@ def lower(graph,*,structure_calls=None,readonly_loops=False,frame_entry=False,en
                 results=[builder.select(builder.icmp_signed('!=',status,ir.Constant(i32,0)),integer(id(True)|layout['tag_refcnt']),integer(id(False)|layout['tag_refcnt']))]
             elif name=='common_constant':results=[helper('common_constant',word,[integer(arg)])]
             elif name=='copy':
-                if reference_plan is not None and pc in reference_plan.skip_copy:
+                if tagged_word(operands[0]) or reference_plan is not None and pc in reference_plan.skip_copy:
                     results=[operands[0]];reference_stats['noop_dups']+=1
                 else:results=[helper('word_dup',word,[operands[0]])]
             elif name=='swap':prefix[-1],prefix[-arg]=prefix[-arg],prefix[-1]
@@ -871,7 +892,12 @@ def lower(graph,*,structure_calls=None,readonly_loops=False,frame_entry=False,en
                     fail_if(builder.icmp_signed('<',status,ir.Constant(i32,0)),prefix,pc)
                     results=[builder.select(builder.icmp_signed('!=',status,ir.Constant(i32,0)),integer(id(True)|layout['tag_refcnt']),integer(id(False)|layout['tag_refcnt']))]
                 else:results=[helper('word_from_owned',word,[result])]
-            elif name=='constant':results=[helper('word_newref',word,[pointer(code.co_consts[arg])])]
+            elif name=='constant':
+                # Same word as pinned PyStackRef_FromPyObjectNew's immortal
+                # branch. Mortal constants retain the original owning helper.
+                bits=immortal_constants.get(arg)
+                results=[integer(bits) if bits is not None else
+                         helper('word_newref',word,[pointer(code.co_consts[arg])])]
             elif name=='small_int':results=[integer(id(arg)|layout['tag_refcnt'])]
             elif name=='null':results=[null_word]
             elif name in ('pop','pop_iter'):sync(prefix);close(operands[0])
