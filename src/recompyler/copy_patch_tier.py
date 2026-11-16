@@ -5,6 +5,7 @@ Unsupported functions stay in CPython. This module never imports an LLVM API.
 It does not participate in default admission until whole-program gates pass.
 """
 from dataclasses import dataclass
+from functools import lru_cache
 import hashlib
 import json
 from pathlib import Path
@@ -115,20 +116,27 @@ def load_pack(path=None):
             tuple(Hole(**hole) for hole in record['holes']))
     return Pack(path, digest, MappingProxyType(stencils))
 
+@lru_cache(maxsize=1)
+def _kernel32():
+    import ctypes
+    kernel = ctypes.WinDLL('kernel32', use_last_error=True)
+    kernel.VirtualAlloc.argtypes = [ctypes.c_void_p, ctypes.c_size_t, ctypes.c_ulong, ctypes.c_ulong]
+    kernel.VirtualAlloc.restype = ctypes.c_void_p
+    kernel.VirtualFree.argtypes = [ctypes.c_void_p, ctypes.c_size_t, ctypes.c_ulong]
+    kernel.VirtualFree.restype = ctypes.c_int
+    kernel.VirtualProtect.argtypes = [ctypes.c_void_p, ctypes.c_size_t, ctypes.c_ulong, ctypes.POINTER(ctypes.c_ulong)]
+    kernel.VirtualProtect.restype = ctypes.c_int
+    kernel.GetCurrentProcess.restype = ctypes.c_void_p
+    kernel.FlushInstructionCache.argtypes = [ctypes.c_void_p, ctypes.c_void_p, ctypes.c_size_t]
+    kernel.FlushInstructionCache.restype = ctypes.c_int
+    return kernel
+
+
 class _Executable:
     """Private W^X allocation; the existing entry handle owns its lifetime."""
     def __init__(self, layout, symbols):
         import ctypes
-        kernel = ctypes.WinDLL('kernel32', use_last_error=True)
-        kernel.VirtualAlloc.argtypes = [ctypes.c_void_p, ctypes.c_size_t, ctypes.c_ulong, ctypes.c_ulong]
-        kernel.VirtualAlloc.restype = ctypes.c_void_p
-        kernel.VirtualFree.argtypes = [ctypes.c_void_p, ctypes.c_size_t, ctypes.c_ulong]
-        kernel.VirtualFree.restype = ctypes.c_int
-        kernel.VirtualProtect.argtypes = [ctypes.c_void_p, ctypes.c_size_t, ctypes.c_ulong, ctypes.POINTER(ctypes.c_ulong)]
-        kernel.VirtualProtect.restype = ctypes.c_int
-        kernel.GetCurrentProcess.restype = ctypes.c_void_p
-        kernel.FlushInstructionCache.argtypes = [ctypes.c_void_p, ctypes.c_void_p, ctypes.c_size_t]
-        kernel.FlushInstructionCache.restype = ctypes.c_int
+        kernel = _kernel32()
         self._kernel = kernel
         self.address = 0
         address = kernel.VirtualAlloc(None, layout.size, 0x3000, 0x04)
@@ -206,6 +214,5 @@ def compile_function(function, *, pack=None):
     return Compilation(plan, executable, pack.digest)
 
 
-from functools import lru_cache
 _default_pack = lru_cache(maxsize=1)(load_pack)
 compile_function.recompyler_tier = 'T1'
