@@ -24,7 +24,7 @@ typedef struct {
     ForkEntry *entries;
     Py_ssize_t size;
     Observers observed;
-    int count;
+    int count, borrow_guards;
     unsigned long long calls, start, resume, backedge, yields, returns, declines;
 } ForkOwner;
 static PyTypeObject ForkOwner_Type;
@@ -57,14 +57,24 @@ static int dispatch(PyThreadState *thread, _PyInterpreterFrame *frame, int event
     ForkOwner *self=(ForkOwner *)object;
     PyObject *function=NULL, *code_object=NULL;
     if (!self->function_ref || !self->code_ref) return decline(self);
-    if (PyWeakref_GetRef(self->function_ref, &function)<0) return Py_RP_ERROR;
-    if (PyWeakref_GetRef(self->code_ref, &code_object)<0) { Py_XDECREF(function); return Py_RP_ERROR; }
+    if (self->borrow_guards) {
+        /* GIL-held, callback-free guards only. The executing real frame owns
+           its function/code. No borrowed source survives the body call. */
+        function=PyWeakref_GET_OBJECT(self->function_ref);
+        code_object=PyWeakref_GET_OBJECT(self->code_ref);
+        if (function==Py_None) function=NULL;
+        if (code_object==Py_None) code_object=NULL;
+    }
+    else {
+        if (PyWeakref_GetRef(self->function_ref, &function)<0) return Py_RP_ERROR;
+        if (PyWeakref_GetRef(self->code_ref, &code_object)<0) { Py_XDECREF(function); return Py_RP_ERROR; }
+    }
     PyCodeObject *code=_PyFrame_GetCode(frame);
     int valid=function && code_object && code_object==(PyObject *)code &&
         PyFunction_GET_CODE(function)==(PyObject *)code &&
         PyStackRef_AsPyObjectBorrow(frame->f_funcobj)==function &&
         thread->current_frame==frame;
-    Py_XDECREF(function); Py_XDECREF(code_object);
+    if (!self->borrow_guards) { Py_XDECREF(function); Py_XDECREF(code_object); }
     if (!valid) return decline(self);
     Py_ssize_t pc=(frame->instr_ptr-_PyCode_CODE(code))*2;
     FrameBody body=NULL;
@@ -116,9 +126,9 @@ static int dispatch(PyThreadState *thread, _PyInterpreterFrame *frame, int event
 
 static PyObject *install(PyObject *module, PyObject *args) {
     PyObject *function, *code_object, *entries, *observer_address, *provider;
-    int count;
-    if (!PyArg_ParseTuple(args,"OOOOOp",&function,&code_object,&entries,
-                          &observer_address,&provider,&count)) return NULL;
+    int count, borrow_guards=0;
+    if (!PyArg_ParseTuple(args,"OOOOOp|p",&function,&code_object,&entries,
+                          &observer_address,&provider,&count,&borrow_guards)) return NULL;
     if (!PyFunction_Check(function) || !PyCode_Check(code_object) || !PyTuple_CheckExact(entries) ||
         PyTuple_GET_SIZE(entries)==0 || PyFunction_GET_CODE(function)!=code_object) {
         PyErr_SetString(PyExc_ValueError,"unchanged function/code and native entries required"); return NULL;
@@ -128,7 +138,7 @@ static PyObject *install(PyObject *module, PyObject *args) {
     if (!self) return NULL;
     self->function_ref=self->code_ref=self->owners=self->bytecode=self->provider=NULL;
     self->entries=NULL; self->size=PyTuple_GET_SIZE(entries); self->observed=NULL;
-    self->count=count; self->calls=self->start=self->resume=self->backedge=0;
+    self->count=count; self->borrow_guards=borrow_guards; self->calls=self->start=self->resume=self->backedge=0;
     self->yields=self->returns=self->declines=0;
     self->function_ref=PyWeakref_NewRef(function,NULL);
     self->code_ref=PyWeakref_NewRef(code_object,NULL);

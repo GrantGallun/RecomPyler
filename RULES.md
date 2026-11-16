@@ -199,3 +199,12 @@ Unicode evidence: matrix/ceilings/UNICODE-BOUND.md,unicode-seal.json and indepen
 | Immortal constants | Installed-header immortality predicate; emit the same tagged stack word as CPython; mortal NEWREF stays canonical | Original contract constant sites; no new installed functions | Counted C-boundary CP/plain/constants 752/2257/2234 ns, portable warm PyPy145 ns; unresolved | open; correctness locally validated6f10a590 |
 | Literal tagged CLOSE | Literal i64 with installed-header refcount tag makes XCLOSE a no-op; omit only that call | 42 original contract helper sites | Counted C-boundary constants/close2234/2214 ns; unresolved, NRT0/totalallocunknown | open; focused71/fuzz2439000, warmfast4037pass129sub5xf259slow0fail |
 | Local tagged-word construction | OR preserves a proved tag bit; SELECT requires both choices tagged; other words/PHIs keep canonical helpers. Omit only no-op CLOSE/DUP | Contract168vs42 close sites; no new installed functions | Source CP/plain/candidate902/2588/2366ns, portablewarmPyPy204ns; development8.6percent, still2.62xCP | open;91affected+16runtime/2439750fuzz,warmfast4049pass129sub5xf261slow0fail |
+
+
+### Wave20 S81 fork-only runtime options
+
+| Rule | Fact / emitted form | Measured reach | Evidence / status |
+|---|---|---|---|
+| Fork canonical specialization | Existing adaptive type guards and canonical generic misses; owned-frame readonly-loop proof |2 compiler helpers at3depths, identity negative control;0default installed | Repeat find4 stockoff/on/specialized/PyPy53.24/47.52/41.98/14.17ns;canon4 124.74/118.54/91.52/49.32ns. Experimental opt-in, finalgate PASS; independent peer review pending; no49-program claim |
+| Frame-supported guard borrowing | GIL-held callback-free source checks borrow function/code supported by the real current frame; executable owners still pinned | Same2helpers; clear gain only paired with specialization on canon | Canon4 specialized91.52/combined73.99ns; paired combined/specialized0.821initial/0.812repeat. Generic borrowing unresolved; experimental opt-in, finalgate PASS; independent peer review pending |
+| Tagged numeric SSA | Exact int guards; signed62 overflow goes to original operation; box every observable snapshot |0native sites | Candidate, no speed bound; TAGGED-PLAN.md requires further shared-lowerer handover underS91 |

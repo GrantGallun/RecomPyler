@@ -28,6 +28,7 @@ class ForkCompilation:
     code_ref: object
     entries: tuple
     count: bool
+    borrow_guards: bool = False
 
     @property
     def entry_count(self):
@@ -41,17 +42,29 @@ class ForkCompilation:
         from . import _fork_entry_native
         from .. import _source_frames_native as frames
         return _fork_entry_native.install(function, code, self.entries,
-            frames.addresses()['observers_active'], frames, self.count)
+            frames.addresses()['observers_active'], frames, self.count, self.borrow_guards)
 
 
-def prepare_function(function, *, count=False, include_osr=False, start=True):
+def prepare_function(function, *, count=False, include_osr=False, start=True, specialize=False, borrow_guards=False):
     """Compile original RESUME slices, optionally ordinary empty-stack OSR."""
     _require_fork()
     if type(function) is not FunctionType:
         raise TypeError('a Python function is required')
     if any(type(value) is not bool for value in (count, include_osr, start)):
         raise TypeError('count, include_osr and start must be bool')
+    if type(specialize) is not bool:
+        raise TypeError('specialize must be bool')
+    if type(borrow_guards) is not bool:
+        raise TypeError('borrow_guards must be bool')
     graph = build(function)
+    calls = None
+    if specialize:
+        from .. import _structure_ops_native
+        from .symbols import CPythonSymbols
+        from .structure_lowerings import StructureCalls, select_structure_calls, specialize_structure_calls
+        graph = specialize_structure_calls(graph, immediate_offsets=True)
+        graph = select_structure_calls(graph, {'load_attr', 'store_attr', 'getitem', 'setitem', 'contains'})
+        calls = StructureCalls(CPythonSymbols(), _structure_ops_native)
     code = graph.code
     instructions = tuple(dis.get_instructions(code))
     suspended = bool(code.co_flags & (inspect.CO_GENERATOR | inspect.CO_COROUTINE | inspect.CO_ASYNC_GENERATOR))
@@ -61,6 +74,7 @@ def prepare_function(function, *, count=False, include_osr=False, start=True):
             if instruction.arg == 0 and not start:
                 continue
             owner = lower(graph, frame_entry=True,
+                          structure_calls=calls, owned_readonly_loops=specialize,
                           entry_offset=instruction.offset,
                           allow_async_resume=bool(code.co_flags & (inspect.CO_COROUTINE | inspect.CO_ASYNC_GENERATOR))).execution_owner
             event = 1 if instruction.arg == 0 else 2
@@ -69,13 +83,14 @@ def prepare_function(function, *, count=False, include_osr=False, start=True):
             target = instruction.argval
             if target not in graph.blocks or graph.blocks[target].parameters:
                 continue
-            owner = lower(graph, frame_entry=True, entry_offset=target).execution_owner
+            owner = lower(graph, frame_entry=True, entry_offset=target,
+                          structure_calls=calls, owned_readonly_loops=specialize).execution_owner
             entries.append((instruction.offset, owner.body_address, owner, 4))
     if not entries:
         raise UnsupportedBytecode('no supported original native entry point')
     if function.__code__ is not code:
         raise RuntimeError('source code changed during fork compilation')
-    return ForkCompilation(weakref.ref(function), weakref.ref(code), tuple(entries), count)
+    return ForkCompilation(weakref.ref(function), weakref.ref(code), tuple(entries), count, borrow_guards)
 
 
 def install_function(function, **options):

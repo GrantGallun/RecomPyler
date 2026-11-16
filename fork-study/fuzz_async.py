@@ -58,7 +58,9 @@ def worker(seed,native):
     handles=[]
     if native:
         from recompyler.ir.fork_entry import install_function,stats
-        handles=[install_function(fn,count=True) for fn in (coroutine,generator)]
+        handles=[install_function(fn,count=True,
+            specialize=os.environ.get('RP_FORK_SPECIALIZE')=='1',
+            borrow_guards=os.environ.get('RP_FORK_BORROW_GUARDS')=='1') for fn in (coroutine,generator)]
     rng=random.Random(seed);digest=hashlib.sha256();steps=0
     for case in range(2000):
         EVENTS.clear();is_coroutine=bool(case%2);n=rng.randrange(5)

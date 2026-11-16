@@ -1,0 +1,24 @@
+{
+  "verdict": "PASS",
+  "totals": {
+    "passed": 4119,
+    "failed": 0,
+    "errors": 0,
+    "skipped": 0,
+    "xfailed": 5,
+    "deselected": 272,
+    "subtests passed": 129
+  },
+  "workers": 2,
+  "chunks": 24,
+  "files": 245,
+  "elapsed_seconds": 585.588,
+  "integration": "3dec6a5f",
+  "protocol": "all test_*.py minus slow; persistent per-clone caches; two below-normal workers; fresh bounded chunks",
+  "cpython_slice": {
+    "modules": 27,
+    "tests_run": 5176,
+    "skipped": 181,
+    "verdict": "PASS"
+  }
+}

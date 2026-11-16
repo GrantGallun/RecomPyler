@@ -25,7 +25,9 @@ def worker(seed, native):
                 calls.append(stats(self.handle)['calls'])
                 self.handle.close()
         def install(fn, mode, owner):
-            return CountedHandle(install_function(fn,count=True))
+            return CountedHandle(install_function(fn,count=True,
+                specialize=os.environ.get('RP_FORK_SPECIALIZE')=='1',
+                borrow_guards=os.environ.get('RP_FORK_BORROW_GUARDS')=='1'))
         capi.rp_native_install=install
     result=cases.run(seed,'on' if native else 'off')
     if native:
