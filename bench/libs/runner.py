@@ -46,15 +46,15 @@ def exit_status(rows):
 
 
 @contextmanager
-def timing_lock(lock, ledger):
+def timing_lock(lock, ledger, *, purpose='S85 library baseline', expected=90):
     """Acquire atomically and release even if receipt initialization fails."""
     try: lock.mkdir()
     except FileExistsError: raise SystemExit('timing deferred: root TIMING.lock is held')
     def record(action):
         with ledger.open('a', encoding='utf-8') as f:
-            f.write('\nTIMING '+action+': S85 library baseline '+datetime.now(timezone.utc).isoformat()+'\n')
+            f.write('\nTIMING '+action+': '+purpose+' '+datetime.now(timezone.utc).isoformat()+'\n')
     try:
-        (lock/'owner.txt').write_text('wave21-libs\nclass: development\npurpose: S85 library baseline\nstart: '+datetime.now(timezone.utc).isoformat()+'\nexpected: 90 seconds\n')
+        (lock/'owner.txt').write_text('wave21-libs\nclass: development\npurpose: '+purpose+'\nstart: '+datetime.now(timezone.utc).isoformat()+'\nexpected: '+str(expected)+' seconds\n')
         record('acquire')
         yield
     finally:

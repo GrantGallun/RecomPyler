@@ -1,4 +1,4 @@
-# S89 current hot library execution result
+# S90/S91 current library execution and speed result
 
 All15 workloads now execute native bodies and match independent fresh stock
 process digests. The hot sample compiled675/675 attempted functions (100%).
@@ -56,15 +56,85 @@ unchanged. The one diagnostic review found a repeated-run cleanup defect; its
 literal RED was fixed. An additional JSON journal regression failed33 vs32,
 then passed after moving the reset. Eight affected tests now pass.
 
-## Delivery and remaining work
+## Delivery, throughput and speed
 
-The opt-in delivery prototype has real relocatable native artifacts, conservative
-source/compiler invalidation and exact artifact-bound hot/verified/fast receipts.
-Fresh unmeasured bodies stay Python. Real JSON AOT:22prepared,21portable,0installed;
-immutable iterencode feedback declines. Training automation and shared C-call,
-ndarray and GPU loop speed work remain. No speedup or production deployment is
-claimed. Compile functions/s and per-workload CPython/RecomPyler/PyPy timings
-await locked probes. Self-host results remain owner18 responsibility.
+ACK S89/S90 and new S91. S91 authorizes wave20's narrow fork-only async flag;
+wave21 keeps stock defaults and makes no shared entry/lowerer ownership change.
+The opt-in import hook, CLI and persistent relocatable object cache accept only
+exact artifact-bound hot/verified/fast receipts. Unmeasured bodies remain Python;
+representative-call training is still external. Real JSON AOT:22 prepared,
+21 portable,0 installed; immutable iterencode feedback declines explicitly.
+
+[All15 workload timings](TIMINGS.md) now include CPython JIT-off and JIT-on,
+ordinary native bodies and6 available warm PyPy environments. Every digest
+matches. Three alternating development rounds were repeated once under recorded
+correctness load. No clear native win over JIT-on; default installation pool0.
+Initial email/difflib preparation failures under machine memory pressure are
+preserved in paired-s90-all.json; retry and consolidated receipts are separate.
+No corresponding library spike exists.
+
+Two locked, instrumented24-function NetworkX chunks compiled24/24 each at
+12.00 and10.15 functions/s (334 unattempted each). Repeat exclusive costs per
+function: LLVM codegen/link54.3ms, IR lowering19.1ms, MCJIT setup10.3ms,
+LLVM parse5.6ms, serialization5.2ms, SSA construction1.3ms, symbols0.8ms.
+Instrumentation and concurrent correctness load are recorded; these are
+throughput diagnostics, not an optimization win.
+
+## Guarded native library providers
+
+New optional package providers implement weak identity-guarded METH_O/FASTCALL
+borrowed C dispatch and exact aligned/contiguous1D float64/int64 ndarray
+load/store/length. Misses leave canonical protocols untouched. The shared
+StructureCalls adapter executes overlapping array views correctly: one native
+body entry and10 raw primitive hits, with byte-identical output. Ten standard
+provider tests and38 affected benchmark tests pass. Each capability had one
+review; concrete findings were fixed. No new provider is enabled by default.
+
+Canonical CALL needs owner17's borrowed-dispatch hook, preserving method binding,
+argument retirement, pending checks and original PC. Public compile_function
+needs the agreed StructureCalls factory. Both precise requests are in REQUESTS.
+Until those hooks land, providers are explicit shared-lowerer clients. New NumPy
+symbols are not claimed portable in the native artifact cache.
+
+## S86 data-parallel GPU experiment
+
+The new benchmark-only plan consumes canonical FunctionIR, with no source AST
+frontend. It admits independent same-index float64 pointwise +,-,* loops only.
+Reductions (including the512-element S85 NumPy workload), callbacks, neighbor
+reads, aliases, unsafe layouts, nonfinite/overflow-risk values and nondefault
+floating environments remain CPU. Allocation, guards, both transfers and
+synchronization are inside GPU timings. First-shape CPU/GPU copies must match
+bits before caller output changes. lto=False and fastmath=False are retained.
+
+The single numeric review exposed a real one-bit FE_UPWARD mismatch after shape
+reuse and an added tiny-grid warning. Literal REDs now pass: every call reads
+CRT rounding/denormal/exception controls; idle grid padding avoids warning
+handlers without changing global filters. Ten numeric checks pass, including
+signed zero, subnormals, non-power-of-two coefficients and injected wrong bits.
+
+Three alternating development rounds (disturbed cohorts repeated once):
+
+| Elements | CP JIT-off ms | CP JIT-on ms | CPU model ms | GPU incl transfers ms |
+|---:|---:|---:|---:|---:|
+|512|0.05884|0.05640|0.07251|0.25623|
+|65536|7.50334|7.68701|8.99633|0.52936|
+|1048576|129.26335|125.72590|152.44190|3.66802|
+
+All four modes have identical digests. Small arrays fail the speed criterion;
+large arrays are promising candidates. These measurements do not install code
+or satisfy final acceptance. Installed PyPy has no NumPy; no matching spike
+exists. Raw cohort/entry/load receipts: results/gpu-s90-development.json.
+
+## Current verification
+
+The giant-process peer-union gate failed under MemoryError after3502 passes;
+the two identified library nodes pass5 cases alone. That gate is not accepted.
+The fresh-group complete fast gate covers all250 canonical test files:
+4093 passed,276 deselected,5 xfailed,129 subtests passed,0 failures,12 groups,
+one below-normal worker,743.1s. Persistent rc/Numba caches stay in this clone.
+Inherited pytest filters are cleared; legitimate all-slow groups are recorded.
+The gate client's one review found both edge cases and their literal REDs pass.
+Self-host execution remains owner18's responsibility and is not claimed here.
 
 ---
 # Historical bounded S85 census

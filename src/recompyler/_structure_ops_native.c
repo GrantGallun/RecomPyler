@@ -256,7 +256,11 @@ static PyObject *inline_layout(PyObject *self,PyObject *unused) {
         "values_capacity",(Py_ssize_t)offsetof(PyDictValues,capacity),
         "values_items",(Py_ssize_t)offsetof(PyDictValues,values));
 }
+static PyObject *is_immortal(PyObject *self,PyObject *value) {
+    return PyBool_FromLong(_Py_IsImmortal(value));
+}
 static PyMethodDef methods[]={
+    {"is_immortal",is_immortal,METH_O,NULL},
     {"inline_layout",inline_layout,METH_NOARGS,NULL},
     {"new_cache",new_cache,METH_NOARGS,NULL},{"load",load,METH_VARARGS,NULL},
     {"store",store,METH_VARARGS,NULL},{"address",address,METH_O,NULL},{"hits",hits,METH_O,NULL},

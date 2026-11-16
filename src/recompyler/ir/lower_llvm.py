@@ -72,7 +72,7 @@ class LoweredFunction:
                               self.abi,self.entry_offset)
 
 
-def lower(graph,*,structure_calls=None,readonly_loops=False,frame_entry=False,entry_offset=None,owned_readonly_loops=False,refcounts=True,inline_returns=False,inline_counter_address=0):
+def lower(graph,*,structure_calls=None,readonly_loops=False,frame_entry=False,entry_offset=None,owned_readonly_loops=False,refcounts=True,inline_returns=False,inline_counter_address=0,constant_words=True,builtin_calls=False):
     """Generate code; callers separately establish semantic entry admission."""
     verify(graph)
     code=graph.code
@@ -191,7 +191,19 @@ def lower(graph,*,structure_calls=None,readonly_loops=False,frame_entry=False,en
     binding.initialize_native_target();binding.initialize_native_asmprinter()
     symbols=CPythonSymbols()
     for name,address in provider.addresses().items():symbols.register_external('rc_ir_frame_'+name,address,provider)
+    from .builtin_calls import type_sites
+    builtin_type_sites=type_sites(graph) if builtin_calls else frozenset()
     layout=provider.layout()
+    immortal_constants={}
+    if constant_words:
+        try:from .. import _structure_ops_native as constant_provider
+        except ImportError:pass
+        else:
+            predicate=getattr(constant_provider,'is_immortal',None)
+            if predicate is not None:
+                immortal_constants={index:id(value)|layout['tag_refcnt']
+                                    for index,value in enumerate(code.co_consts)
+                                    if predicate(value)}
     module=ir.Module(name='generic_floor')
     module.triple=binding.get_process_triple()
     p=ir.IntType(8).as_pointer();word=ir.IntType(64);i32=ir.IntType(32);void=ir.VoidType()
@@ -292,7 +304,12 @@ def lower(graph,*,structure_calls=None,readonly_loops=False,frame_entry=False,en
             fail_if(builder.icmp_signed('<',status,ir.Constant(i32,0)),stack,pc)
             observer_resume(stack,continuation)
     def close(value):
-        if value in skip_close_words:reference_stats['noop_closes']+=1
+        # XCLOSE has no work for a literal immortal/NULL tagged stack word.
+        # This local fact does not require whole-graph ownership support.
+        static_tagged=(refcounts and isinstance(value,ir.Constant) and
+                       value.type==word and type(value.constant) is int and
+                       value.constant & layout['tag_refcnt'])
+        if static_tagged or value in skip_close_words:reference_stats['noop_closes']+=1
         else:helper('word_close',void,[value])
     entry_predecessor=builder.block
     entry_words=[builder.load(builder.gep(stack_base,[integer(n)]))
@@ -519,7 +536,12 @@ def lower(graph,*,structure_calls=None,readonly_loops=False,frame_entry=False,en
                 results=[helper('word_from_owned',word,[result])]
             elif name in ('call','call_kw'):
                 call_base=builder.gep(stack_base,[integer(len(prefix))])
-                def canonical_call():return helper('call_owned',p,[frame,call_base,integer(arg),ir.Constant(i32,int(name=='call_kw')),call_pending])
+                def generic_call():return helper('call_owned',p,[frame,call_base,integer(arg),ir.Constant(i32,int(name=='call_kw')),call_pending])
+                def canonical_call():
+                    if pc not in builtin_type_sites:return generic_call()
+                    from .builtin_calls import emit_type
+                    return emit_type(builder,operands,frame=frame,base=call_base,pending=call_pending,canonical=generic_call,
+                                     helper=helper,integer=integer,pointer=pointer,raw=raw,p=p,i32=i32,null_word=null_word)
                 if name=='call' and pc in inline_sites:
                     from .inline_returns import emit
                     result=emit(builder,inline_sites[pc],operands,frame=frame,base=call_base,nargs=arg,pending=call_pending,
@@ -854,7 +876,12 @@ def lower(graph,*,structure_calls=None,readonly_loops=False,frame_entry=False,en
                     fail_if(builder.icmp_signed('<',status,ir.Constant(i32,0)),prefix,pc)
                     results=[builder.select(builder.icmp_signed('!=',status,ir.Constant(i32,0)),integer(id(True)|layout['tag_refcnt']),integer(id(False)|layout['tag_refcnt']))]
                 else:results=[helper('word_from_owned',word,[result])]
-            elif name=='constant':results=[helper('word_newref',word,[pointer(code.co_consts[arg])])]
+            elif name=='constant':
+                # Same word as pinned PyStackRef_FromPyObjectNew's immortal
+                # branch. Mortal constants retain the original owning helper.
+                bits=immortal_constants.get(arg)
+                results=[integer(bits) if bits is not None else
+                         helper('word_newref',word,[pointer(code.co_consts[arg])])]
             elif name=='small_int':results=[integer(id(arg)|layout['tag_refcnt'])]
             elif name=='null':results=[null_word]
             elif name in ('pop','pop_iter'):sync(prefix);close(operands[0])

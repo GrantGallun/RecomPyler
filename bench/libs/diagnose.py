@@ -76,7 +76,7 @@ def entry_state(function):
                 native_prefix=bool(info.get('native_prefix')))
 
 
-def diagnose(name, *, limit=128, journal=None):
+def diagnose(name, *, limit=128, journal=None, after_correctness=None):
     from bench.libs.workloads import workloads, output_digest
     from bench.libs.census import journal_event
     from recompyler.ir import compile_function
@@ -148,12 +148,15 @@ def diagnose(name, *, limit=128, journal=None):
                       not_attempted=len(excluded) + sum(row['status'] == 'unavailable' for row in records), observed_function_identities=len(observed),
                       native_entries=entries, mismatches=mismatches, rows=records, excluded=excluded)
         journal_event(journal, 'hot-workload', 'end', name=name, status=report['status'], native_entries=entries)
+        if after_correctness is not None:
+            after_correctness(report, run, targets, counters)
         return report
     finally:
         # Remove only the wrapper this diagnostic owns, including error exits.
         for target, row in targets:
             state = _compilation_owner(target)
-            if state is not None and state[1] is counters.get(id(target)):
+            counter = counters.get(id(target))
+            if state is not None and counter is not None and (state[1] is counter or state[1] is counter.original):
                 forget_compilation(target)
 
 
