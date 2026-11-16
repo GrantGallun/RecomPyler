@@ -491,6 +491,14 @@ static uintptr_t global_load(_PyInterpreterFrame *frame, Py_ssize_t index) {
         PyTuple_GET_ITEM(_PyFrame_GetCode(frame)->co_names,index),&result);
     return result.bits;
 }
+/* LOAD_FROM_DICT_OR_GLOBALS requires an owned result after its mapping retires. */
+static PyObject *global_load_owned(_PyInterpreterFrame *frame, Py_ssize_t index) {
+    _PyStackRef result={.bits=global_load(frame,index)};
+    if (PyStackRef_IsNull(result)) return NULL;
+    PyObject *value=Py_NewRef(PyStackRef_AsPyObjectBorrow(result));
+    PyStackRef_CLOSE(result);
+    return value;
+}
 static int global_store(_PyInterpreterFrame *frame, Py_ssize_t index, uintptr_t value) {
     PyObject *name=PyTuple_GET_ITEM(_PyFrame_GetCode(frame)->co_names,index);
     return PyDict_SetItem(frame->f_globals,name,PyStackRef_AsPyObjectBorrow((_PyStackRef){value}));
@@ -835,6 +843,9 @@ static PyObject *addresses(PyObject *self, PyObject *unused) {
      Py_DECREF(address);}
     {PyObject *address=PyLong_FromVoidPtr((void *)(uintptr_t)generator_get_iter);
      if (!address || PyDict_SetItemString(result,"generator_get_iter",address)<0) {Py_XDECREF(address);Py_DECREF(result);return NULL;}
+     Py_DECREF(address);}
+    {PyObject *address=PyLong_FromVoidPtr((void *)(uintptr_t)global_load_owned);
+     if (!address || PyDict_SetItemString(result,"global_load_owned",address)<0) {Py_XDECREF(address);Py_DECREF(result);return NULL;}
      Py_DECREF(address);}
     return result;
 }
