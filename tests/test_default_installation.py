@@ -177,3 +177,27 @@ def test_hotness_for_old_code_cannot_select_replacement_code():
                      prepare=prepare,measure=measure,digest=lambda x:x)
     assert not prepared and selection.report['installed_default']==0
     assert selection.report['rows'][0]['status']=='changed'
+
+
+def test_measurements_publish_only_after_combined_output_passes():
+    prepared,prepare,run,measure=harness()
+    published=[]
+    selection=select(run=run,functions=[(target,100)],prepare=prepare,measure=measure,digest=lambda x:x,
+                     publish=lambda fn,candidate,row:published.append((fn,candidate,row['ratio'])))
+    assert len(published)==1 and published[0][0] is target
+    assert published[0][1] is prepared[-1] and published[0][2]==0.5
+    selection.close()
+
+
+def test_wrong_combined_output_never_publishes_measurements():
+    from types import FunctionType
+    second=FunctionType(target.__code__,globals())
+    prepared,prepare,run,measure=harness()
+    def combined():
+        run()
+        return 'wrong' if sum(c.active for c in prepared)>1 else 'same'
+    published=[]
+    with pytest.raises(AssertionError,match='output'):
+        select(run=combined,functions=[(target,100),(second,100)],prepare=prepare,measure=measure,digest=lambda x:x,
+               publish=lambda *args:published.append(args))
+    assert not published
