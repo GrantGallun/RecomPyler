@@ -63,6 +63,7 @@ def observe(name,engine,*,executable=None,repeats=1,split='train',timeout=1800,b
     command=[str(executable or sys.executable),'-m',worker,name,'--engine',engine,'--split',split,'--repeats',str(repeats)]
     if body_map is not None: command+=['--body-map',str(body_map)]
     env=environment(engine);env['RECOMPYLER_TIMING_RUN']=run_name
+    env.update(RECOMPYLER_BENCH_RUN_NAME=run_name,RECOMPYLER_BENCH_LOCK=str(ROOT.parent/'TIMING.lock'))
     start=perf_counter()
     try:
         result=subprocess.run(command,cwd=ROOT,env=env,capture_output=True,text=True,timeout=timeout,
@@ -102,7 +103,7 @@ def run_case(name,*,pairs=5,pypy=None,split='train',lock=None,ledger=None,worker
         for pair in range(pairs):
             sample={}
             for engine in engines[::1 if pair%2==0 else -1]:
-                sample[engine]=observe(name,engine,executable=pypy if engine=='pypy' else None,repeats=repeats,split=split,worker_module=worker_module,run_name=run_name)
+                sample[engine]=observe(name,engine,executable=pypy if engine=='pypy' else None,repeats=repeats,split=split,worker_module=worker_module if engine=='recompyler' else 'bench.libs.program_worker',run_name=run_name)
             samples.append(sample)
     after=test_processes()
     ok=validate_samples(samples)
@@ -114,12 +115,13 @@ def run_case(name,*,pairs=5,pypy=None,split='train',lock=None,ledger=None,worker
 def source_fingerprint(worker_module=None):
     paths=sorted(p for p in (ROOT/'src').rglob('*') if p.suffix in ('.py','.c','.h','.pyd'))
     paths+=sorted((ROOT/'bench/libs').glob('*.py'))
-    selector=ROOT/'tools/default_installation.py'
-    if selector.exists(): paths.append(selector)
-    if worker_module:
+    paths+=sorted((ROOT/'tools').glob('*.py'))
+    if worker_module is not None:
+        if not all(part.isidentifier() for part in worker_module.split('.')):
+            raise ValueError('local worker module required')
         worker=ROOT.joinpath(*worker_module.split('.')).with_suffix('.py')
-        if not worker.is_file(): raise ValueError('worker source is outside this checkout')
-        if worker not in paths: paths.append(worker)
+        if not worker.is_file():raise ValueError('worker source must exist in this checkout')
+        if worker not in paths:paths.append(worker)
     digest=hashlib.sha256()
     for path in paths:
         digest.update(path.relative_to(ROOT).as_posix().encode());digest.update(path.read_bytes())

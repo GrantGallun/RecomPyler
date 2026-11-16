@@ -74,13 +74,8 @@ class LoweredFunction:
                               self.abi,self.entry_offset)
 
 
-def lower(graph,*,structure_calls=None,readonly_loops=False,frame_entry=False,entry_offset=None,owned_readonly_loops=False,inline_returns=False,inline_counter_address=0,refcounts=True,builtin_calls=False,constant_words=True,native_calls=None,frameless=False,frameless_deopt=None,allow_async_resume=False,numeric_ops=None):
+def lower(graph,*,structure_calls=None,readonly_loops=False,frame_entry=False,entry_offset=None,owned_readonly_loops=False,inline_returns=False,inline_counter_address=0,refcounts=True,builtin_calls=False,constant_words=True,native_calls=None,allow_async_resume=False,numeric_ops=None,frameless=False,frameless_deopt=None):
     """Generate code; callers separately establish semantic entry admission."""
-    if type(frameless) is not bool:raise TypeError('frameless must be a bool')
-    if frameless and (frame_entry or owned_readonly_loops):
-        raise UnsupportedBytecode('frameless body conflicts with the existing-frame ABI')
-    if frameless and not callable(frameless_deopt):
-        raise UnsupportedBytecode('frameless traversal requires a cold deopt emitter')
     if type(allow_async_resume) is not bool:
         raise TypeError('allow_async_resume must be bool')
     if allow_async_resume:
@@ -90,6 +85,11 @@ def lower(graph,*,structure_calls=None,readonly_loops=False,frame_entry=False,en
     if numeric_ops is not None and (not builtins.callable(getattr(numeric_ops, 'emit_binary', None))
                                     or not isinstance(getattr(numeric_ops, 'keepalive', None), tuple)):
         raise TypeError('numeric_ops requires emit_binary and a keepalive tuple')
+    if type(frameless) is not bool:raise TypeError('frameless must be a bool')
+    if frameless and (frame_entry or owned_readonly_loops):
+        raise UnsupportedBytecode('frameless body conflicts with the existing-frame ABI')
+    if frameless and not builtins.callable(frameless_deopt):
+        raise UnsupportedBytecode('frameless traversal requires a cold deopt emitter')
     verify(graph)
     frameless_plan=None
     if frameless:
@@ -284,8 +284,8 @@ def lower(graph,*,structure_calls=None,readonly_loops=False,frame_entry=False,en
                 leases=[]
                 _emit_readonly(builder,original,args,code,plan,structure_calls,symbols,feedback,
                     saved_vectorcall=saved_vectorcall,frameless_deopt=frameless_deopt,deopt_owners=leases)
-                return _finish(graph,module,structure_calls,symbols,
-                    abi='frameless' if frameless else None,execution_owners=tuple(leases),numeric_ops=numeric_ops)
+                return _finish(graph,module,structure_calls,symbols,numeric_ops=numeric_ops,
+                    abi='frameless' if frameless else None,execution_owners=tuple(leases))
     llvm_blocks={offset:body.append_basic_block('bytecode_'+str(offset)) for offset in blocks}
     if not frame_entry:
         resume=next(i.offset for i in dis.get_instructions(code) if i.opname=='RESUME')
@@ -1021,7 +1021,7 @@ def lower(graph,*,structure_calls=None,readonly_loops=False,frame_entry=False,en
     return lowered
 
 
-def _finish(graph,module,structure_calls,symbols,*,frame_entry=False,entry_offset=None,reference_plan=None,refcount_stats=None,abi=None,execution_owners=(),numeric_ops=None):
+def _finish(graph,module,structure_calls,symbols,*,frame_entry=False,entry_offset=None,reference_plan=None,refcount_stats=None,numeric_ops=None,abi=None,execution_owners=()):
     target=binding.Target.from_default_triple().create_target_machine(opt=3)
     module.data_layout=str(target.target_data)
     parsed=binding.parse_assembly(str(module))

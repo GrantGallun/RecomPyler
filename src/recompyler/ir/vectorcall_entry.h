@@ -247,7 +247,8 @@ static PyObject *install_callback_free(PyObject *module,PyObject *args) {
 static int callback_free_guard(void) {
     PyThreadState *thread=PyThreadState_Get();
     _PyFrameEvalFunction eval=thread->interp->eval_frame;
-    return !thread->c_tracefunc && !thread->c_profilefunc &&
+    return !(_Py_atomic_load_uintptr_relaxed(&thread->eval_breaker)&_PY_EVAL_EVENTS_MASK) &&
+        !thread->c_tracefunc && !thread->c_profilefunc &&
         !(thread->exc_info && thread->exc_info->exc_value && thread->exc_info->exc_value!=Py_None) &&
         (!eval || eval==_PyEval_EvalFrameDefault) && thread->py_recursion_remaining>0 &&
         !_Py_MakeRecCheck(thread);

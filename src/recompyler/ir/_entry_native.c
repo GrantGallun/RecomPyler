@@ -50,7 +50,8 @@ static int changed(PyFunction_WatchEvent event,PyFunctionObject *function,PyObje
 }
 
 static int observed(PyThreadState *thread,PyCodeObject *code) {
-    if (thread->c_tracefunc || thread->c_profilefunc
+    if ((_Py_atomic_load_uintptr_relaxed(&thread->eval_breaker)&_PY_EVAL_EVENTS_MASK)
+            || thread->c_tracefunc || thread->c_profilefunc
             || (thread->exc_info && thread->exc_info->exc_value
                 && thread->exc_info->exc_value!=Py_None)) return 1;
     _PyFrameEvalFunction eval=thread->interp->eval_frame;
