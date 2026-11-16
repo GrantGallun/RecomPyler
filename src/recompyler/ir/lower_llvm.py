@@ -58,6 +58,8 @@ class LoweredFunction:
     abi: str = "vectorcall"
     entry_offset: int = 0
     execution_providers: tuple = ()
+    reference_plan: object = None
+    refcount_stats: dict | None = None
 
     @property
     def keepalive(self):
@@ -70,7 +72,7 @@ class LoweredFunction:
                               self.abi,self.entry_offset)
 
 
-def lower(graph,*,structure_calls=None,readonly_loops=False,frame_entry=False,entry_offset=None,owned_readonly_loops=False):
+def lower(graph,*,structure_calls=None,readonly_loops=False,frame_entry=False,entry_offset=None,owned_readonly_loops=False,refcounts=True):
     """Generate code; callers separately establish semantic entry admission."""
     verify(graph)
     code=graph.code
@@ -178,6 +180,10 @@ def lower(graph,*,structure_calls=None,readonly_loops=False,frame_entry=False,en
             if structure_calls is None:
                 raise UnsupportedBytecode('owned readonly loop requires guarded structure primitives')
             frame_plan=candidate
+    from .refcount_lowering import prepare_reference_plan
+    reference_plan=prepare_reference_plan(graph) if refcounts and frame_plan is None and not readonly_loops else None
+    reference_stats={'active':reference_plan is not None,'noop_closes':0,'noop_dups':0}
+    skip_close_words=frozenset()
     binding.initialize_native_target();binding.initialize_native_asmprinter()
     symbols=CPythonSymbols()
     for name,address in provider.addresses().items():symbols.register_external('rc_ir_frame_'+name,address,provider)
@@ -280,7 +286,9 @@ def lower(graph,*,structure_calls=None,readonly_loops=False,frame_entry=False,en
             status=call('_Py_HandlePending',i32,[thread])
             fail_if(builder.icmp_signed('<',status,ir.Constant(i32,0)),stack,pc)
             observer_resume(stack,continuation)
-    def close(value):helper('word_close',void,[value])
+    def close(value):
+        if value in skip_close_words:reference_stats['noop_closes']+=1
+        else:helper('word_close',void,[value])
     entry_predecessor=builder.block
     entry_words=[builder.load(builder.gep(stack_base,[integer(n)]))
                  for n in range(len(graph.blocks[start].parameters))]
@@ -351,6 +359,9 @@ def lower(graph,*,structure_calls=None,readonly_loops=False,frame_entry=False,en
             consumed,_,_,_=contract(op.instruction)
             prefix=before[:-consumed] if consumed else before
             operands=[values[v.id] for v in op.arguments]
+            skipped=reference_plan.skip_retire.get(pc,()) if reference_plan is not None else ()
+            # Preserve a close if an aliased LLVM word also has an owned use.
+            skip_close_words=frozenset(operands[i] for i in skipped)-frozenset(value for i,value in enumerate(operands) if i not in skipped)
             results=[]
             name=op.name;arg=op.attributes['oparg'] or 0
             if name=='cell.copy_free' or name=='cell.new' and pc<resume:pass
@@ -781,14 +792,19 @@ def lower(graph,*,structure_calls=None,readonly_loops=False,frame_entry=False,en
                         status=call('PySequence_Contains',i32,[raw(operands[1]),raw(operands[0])])
                 else:
                     status=builder.zext(builder.icmp_unsigned('==',raw(operands[0]),raw(operands[1])),i32)
-                sync(prefix+[null_word,operands[1]]);close(operands[0])
-                sync(prefix+[null_word,null_word]);close(operands[1])
+                # IS_OP and CONTAINS_OP retire right, then left, including
+                # user finalizers and their original source stack/PC.
+                sync(prefix+[operands[0],null_word]);close(operands[1])
+                sync(prefix+[null_word,null_word]);close(operands[0])
                 sync(prefix)
                 if name=='contains':fail_if(builder.icmp_signed('<',status,ir.Constant(i32,0)),prefix,pc)
                 status=builder.xor(status,ir.Constant(i32,arg))
                 results=[builder.select(builder.icmp_signed('!=',status,ir.Constant(i32,0)),integer(id(True)|layout['tag_refcnt']),integer(id(False)|layout['tag_refcnt']))]
             elif name=='common_constant':results=[helper('common_constant',word,[integer(arg)])]
-            elif name=='copy':results=[helper('word_dup',word,[operands[0]])]
+            elif name=='copy':
+                if reference_plan is not None and pc in reference_plan.skip_copy:
+                    results=[operands[0]];reference_stats['noop_dups']+=1
+                else:results=[helper('word_dup',word,[operands[0]])]
             elif name=='swap':prefix[-1],prefix[-arg]=prefix[-arg],prefix[-1]
             elif name=='to_bool':
                 status=call('PyObject_IsTrue',i32,[raw(operands[0])])
@@ -868,10 +884,10 @@ def lower(graph,*,structure_calls=None,readonly_loops=False,frame_entry=False,en
     for edge,source in incoming:
         for argument,param in zip(edge.arguments,graph.blocks[edge.target].parameters):
             values[param.id].add_incoming(values[argument.id],source)
-    return _finish(graph,module,structure_calls,symbols,frame_entry=frame_entry,entry_offset=start)
+    return _finish(graph,module,structure_calls,symbols,frame_entry=frame_entry,entry_offset=start,reference_plan=reference_plan,refcount_stats=reference_stats)
 
 
-def _finish(graph,module,structure_calls,symbols,*,frame_entry=False,entry_offset=None):
+def _finish(graph,module,structure_calls,symbols,*,frame_entry=False,entry_offset=None,reference_plan=None,refcount_stats=None):
     target=binding.Target.from_default_triple().create_target_machine(opt=2)
     module.data_layout=str(target.target_data)
     parsed=binding.parse_assembly(str(module));parsed.verify()
@@ -882,7 +898,7 @@ def _finish(graph,module,structure_calls,symbols,*,frame_entry=False,entry_offse
     if structure_calls is not None:
         providers+=(structure_calls,structure_calls.keepalive)
         execution_providers+=structure_calls.keepalive
-    return LoweredFunction(graph,module,parsed,engine,engine.get_function_address('body'),providers,'frame' if frame_entry else 'vectorcall',graph.entry if entry_offset is None else entry_offset,execution_providers)
+    return LoweredFunction(graph,module,parsed,engine,engine.get_function_address('body'),providers,'frame' if frame_entry else 'vectorcall',graph.entry if entry_offset is None else entry_offset,execution_providers,reference_plan,refcount_stats or {'active':False,'noop_closes':0,'noop_dups':0})
 
 
 def _emit_readonly(builder,original,args,code,plan,calls,symbols,attribute_feedback=None):
