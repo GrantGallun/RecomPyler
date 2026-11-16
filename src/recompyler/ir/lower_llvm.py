@@ -74,8 +74,9 @@ class LoweredFunction:
                               self.abi,self.entry_offset)
 
 
-def lower(graph,*,structure_calls=None,readonly_loops=False,frame_entry=False,entry_offset=None,owned_readonly_loops=False,inline_returns=False,inline_counter_address=0,refcounts=True,builtin_calls=False,constant_words=True,native_calls=None,frameless=False,frameless_deopt=None,allow_async_resume=False,numeric_ops=None):
+def lower(graph,*,structure_calls=None,readonly_loops=False,frame_entry=False,entry_offset=None,owned_readonly_loops=False,inline_returns=False,inline_counter_address=0,refcounts=True,builtin_calls=False,constant_words=True,native_calls=None,frameless=False,frameless_deopt=None,allow_async_resume=False,numeric_ops=None,outline_frame_paths=True):
     """Generate code; callers separately establish semantic entry admission."""
+    if type(outline_frame_paths) is not bool:raise TypeError('outline_frame_paths must be a bool')
     if type(frameless) is not bool:raise TypeError('frameless must be a bool')
     if frameless and (frame_entry or owned_readonly_loops):
         raise UnsupportedBytecode('frameless body conflicts with the existing-frame ABI')
@@ -298,6 +299,8 @@ def lower(graph,*,structure_calls=None,readonly_loops=False,frame_entry=False,en
     stack_base=builder.gep(locals_pointer,[integer(provider.localsplus_count(code))])
     stack_pointer=builder.bitcast(builder.gep(frame,[integer(layout['stackpointer_offset'])]),word.as_pointer().as_pointer())
     instruction_pointer=builder.bitcast(builder.gep(frame,[integer(layout['instrptr_offset'])]),p.as_pointer())
+    from .cold_paths import FramePaths
+    frame_paths=FramePaths(module,symbols,layout,provider.localsplus_count(code),frame_entry=frame_entry) if outline_frame_paths else None
     def clear_executor():
         executor_pointer=builder.bitcast(builder.gep(thread,[integer(layout['thread_executor_offset'])]),p.as_pointer())
         builder.store(null_pointer,executor_pointer)
@@ -318,21 +321,30 @@ def lower(graph,*,structure_calls=None,readonly_loops=False,frame_entry=False,en
             call('PyErr_SetString',void,[pointer(SystemError),builder.bitcast(storage,p)])
             clear_executor();builder.ret(null_pointer)
     def sync(stack):
-        for n,value in enumerate(stack):builder.store(value,builder.gep(stack_base,[integer(n)]))
-        builder.store(builder.gep(stack_base,[integer(len(stack))]),stack_pointer)
+        if frame_paths is not None:
+            frame_paths.publish(builder,frame,stack)
+        else:
+            for n,value in enumerate(stack):builder.store(value,builder.gep(stack_base,[integer(n)]))
+            builder.store(builder.gep(stack_base,[integer(len(stack))]),stack_pointer)
     def fail_if(condition,stack,pc):
         with builder.if_then(condition):
-            sync(stack)
-            if frame_entry:clear_executor()
-            else:helper('leave_raw',i32,[frame,ir.Constant(i32,0),integer(pc)])
-            builder.ret(null_pointer)
+            if frame_paths is not None:
+                frame_paths.leave(builder,frame,thread,stack,null_pointer,pc)
+            else:
+                sync(stack)
+                if frame_entry:clear_executor()
+                else:helper('leave_raw',i32,[frame,ir.Constant(i32,0),integer(pc)])
+                builder.ret(null_pointer)
     def observer_resume(stack,continuation):
         if not frame_entry:return
         active=helper('observers_active',i32,[frame])
         with builder.if_then(builder.icmp_signed('!=',active,ir.Constant(i32,0))):
-            sync(stack);clear_executor()
             offset=integer(continuation) if isinstance(continuation,int) else continuation
-            builder.ret(builder.gep(pointer(code),[builder.add(integer(layout['code_data_offset']),offset)]))
+            destination=builder.gep(pointer(code),[builder.add(integer(layout['code_data_offset']),offset)])
+            if frame_paths is not None:
+                frame_paths.leave(builder,frame,thread,stack,destination,0)
+            else:
+                sync(stack);clear_executor();builder.ret(destination)
     def periodic(stack,pc,continuation):
         # Match CPython's relaxed event-bit read at RESUME/JUMP_BACKWARD.
         # The source stack/PC are already published before pending Python work.

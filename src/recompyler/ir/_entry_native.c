@@ -694,6 +694,7 @@ static PyMethodDef methods[]={
     {"install_vectorcall_entry",install_vectorcall,METH_VARARGS,NULL},
     {"_install_callback_free_entry",install_callback_free,METH_VARARGS,NULL},
     {"_callback_free_addresses",callback_free_addresses,METH_NOARGS,NULL},
+    {"_register_passive_guard_provider",register_guard_provider,METH_O,NULL},
     {"invalidation_api",invalidation_api,METH_NOARGS,NULL},
     {"_compilation_handle",compilation_handle,METH_O,NULL},
     {"prepare_frame_entry",prepare_frame,METH_VARARGS,NULL},
