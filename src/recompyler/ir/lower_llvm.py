@@ -81,8 +81,14 @@ class LoweredFunction:
                               compile_options=self.compile_options)
 
 
-def lower(graph,*,structure_calls=None,readonly_loops=False,frame_entry=False,entry_offset=None,owned_readonly_loops=False,inline_returns=False,inline_counter_address=0,refcounts=True,builtin_calls=False,constant_words=True,native_calls=None,allow_async_resume=False,numeric_ops=None,frameless=False,frameless_deopt=None,library_calls=None):
+def lower(graph,*,structure_calls=None,readonly_loops=False,frame_entry=False,entry_offset=None,owned_readonly_loops=False,inline_returns=False,inline_counter_address=0,refcounts=True,builtin_calls=False,constant_words=True,native_calls=None,allow_async_resume=False,numeric_ops=None,frameless=False,frameless_deopt=None,outline_frame_paths=True,library_calls=None):
     """Generate code; callers separately establish semantic entry admission."""
+    if type(outline_frame_paths) is not bool:raise TypeError('outline_frame_paths must be a bool')
+    if type(frameless) is not bool:raise TypeError('frameless must be a bool')
+    if frameless and (frame_entry or owned_readonly_loops):
+        raise UnsupportedBytecode('frameless body conflicts with the existing-frame ABI')
+    if frameless and not builtins.callable(frameless_deopt):
+        raise UnsupportedBytecode('frameless traversal requires a cold deopt emitter')
     if type(allow_async_resume) is not bool:
         raise TypeError('allow_async_resume must be bool')
     if allow_async_resume:
@@ -92,16 +98,11 @@ def lower(graph,*,structure_calls=None,readonly_loops=False,frame_entry=False,en
     if numeric_ops is not None and (not builtins.callable(getattr(numeric_ops, 'emit_binary', None))
                                     or not isinstance(getattr(numeric_ops, 'keepalive', None), tuple)):
         raise TypeError('numeric_ops requires emit_binary and a keepalive tuple')
-    if type(frameless) is not bool:raise TypeError('frameless must be a bool')
-    if frameless and (frame_entry or owned_readonly_loops):
-        raise UnsupportedBytecode('frameless body conflicts with the existing-frame ABI')
-    if frameless and not builtins.callable(frameless_deopt):
-        raise UnsupportedBytecode('frameless traversal requires a cold deopt emitter')
     compile_options=tuple(sorted(dict(frame_entry=bool(frame_entry),readonly_loops=bool(readonly_loops),
         owned_readonly_loops=bool(owned_readonly_loops),inline_returns=bool(inline_returns),
         refcounts=bool(refcounts),builtin_calls=bool(builtin_calls),constant_words=bool(constant_words),
         allow_async_resume=allow_async_resume,frameless=frameless,native_calls=bool(native_calls),
-        library_calls=bool(library_calls),numeric_ops=None if numeric_ops is None else
+        outline_frame_paths=outline_frame_paths,library_calls=bool(library_calls),numeric_ops=None if numeric_ops is None else
         type(numeric_ops).__module__+'.'+type(numeric_ops).__qualname__).items()))
     verify(graph)
     frameless_plan=None
@@ -320,6 +321,9 @@ def lower(graph,*,structure_calls=None,readonly_loops=False,frame_entry=False,en
     stack_base=builder.gep(locals_pointer,[integer(provider.localsplus_count(code))])
     stack_pointer=builder.bitcast(builder.gep(frame,[integer(layout['stackpointer_offset'])]),word.as_pointer().as_pointer())
     instruction_pointer=builder.bitcast(builder.gep(frame,[integer(layout['instrptr_offset'])]),p.as_pointer())
+    from .cold_paths import FramePaths
+    frame_paths=FramePaths(module,symbols,layout,provider.localsplus_count(code),frame_entry=frame_entry) if outline_frame_paths else None
+    if frame_paths is not None:frame_paths.bind(builder,frame,thread)
     def clear_executor():
         executor_pointer=builder.bitcast(builder.gep(thread,[integer(layout['thread_executor_offset'])]),p.as_pointer())
         builder.store(null_pointer,executor_pointer)
@@ -340,21 +344,54 @@ def lower(graph,*,structure_calls=None,readonly_loops=False,frame_entry=False,en
             call('PyErr_SetString',void,[pointer(SystemError),builder.bitcast(storage,p)])
             clear_executor();builder.ret(null_pointer)
     def sync(stack):
-        for n,value in enumerate(stack):builder.store(value,builder.gep(stack_base,[integer(n)]))
-        builder.store(builder.gep(stack_base,[integer(len(stack))]),stack_pointer)
+        if frame_paths is not None:
+            frame_paths.publish(builder,frame,stack)
+        else:
+            for n,value in enumerate(stack):builder.store(value,builder.gep(stack_base,[integer(n)]))
+            builder.store(builder.gep(stack_base,[integer(len(stack))]),stack_pointer)
     def fail_if(condition,stack,pc):
-        with builder.if_then(condition):
-            sync(stack)
-            if frame_entry:clear_executor()
-            else:helper('leave_raw',i32,[frame,ir.Constant(i32,0),integer(pc)])
-            builder.ret(null_pointer)
+        if frame_paths is not None:
+            frame_paths.conditional(builder,condition,stack,null_pointer,pc)
+        else:
+            with builder.if_then(condition):
+                sync(stack)
+                if frame_entry:clear_executor()
+                else:helper('leave_raw',i32,[frame,ir.Constant(i32,0),integer(pc)])
+                builder.ret(null_pointer)
+    def unbound_if(condition,index,pc):
+        if frame_paths is not None:
+            # Op entry already published its full stack, before this pure load.
+            frame_paths.conditional(builder,condition,None,null_pointer,pc,action=1,argument=index)
+        else:
+            with builder.if_then(condition):
+                helper('unbound',void,[frame,integer(index)])
+                if frame_entry:clear_executor()
+                else:helper('leave_raw',i32,[frame,ir.Constant(i32,0),integer(pc)])
+                builder.ret(null_pointer)
+    def resume_at(pc,stack=None,condition=None):
+        destination=builder.gep(pointer(code),[integer(layout['code_data_offset']+pc)])
+        if frame_paths is not None:
+            if condition is None:frame_paths.leave(builder,frame,thread,stack,destination,pc)
+            else:frame_paths.conditional(builder,condition,stack,destination,pc)
+        else:
+            def leave():
+                if stack is not None:sync(stack)
+                if frame_entry:clear_executor();builder.ret(destination)
+                else:builder.ret(helper('resume_python',p,[frame]))
+            if condition is None:leave()
+            else:
+                with builder.if_then(condition):leave()
     def observer_resume(stack,continuation):
         if not frame_entry:return
         active=helper('observers_active',i32,[frame])
-        with builder.if_then(builder.icmp_signed('!=',active,ir.Constant(i32,0))):
-            sync(stack);clear_executor()
-            offset=integer(continuation) if isinstance(continuation,int) else continuation
-            builder.ret(builder.gep(pointer(code),[builder.add(integer(layout['code_data_offset']),offset)]))
+        condition=builder.icmp_signed('!=',active,ir.Constant(i32,0))
+        offset=integer(continuation) if isinstance(continuation,int) else continuation
+        destination=builder.gep(pointer(code),[builder.add(integer(layout['code_data_offset']),offset)])
+        if frame_paths is not None:
+            frame_paths.conditional(builder,condition,stack,destination,0)
+        else:
+            with builder.if_then(condition):
+                sync(stack);clear_executor();builder.ret(destination)
     def periodic(stack,pc,continuation):
         # Match CPython's relaxed event-bit read at RESUME/JUMP_BACKWARD.
         # The source stack/PC are already published before pending Python work.
@@ -470,11 +507,7 @@ def lower(graph,*,structure_calls=None,readonly_loops=False,frame_entry=False,en
                 slots=op.attributes.get('slots',(arg,))
                 for index in slots:
                     value=builder.load(builder.gep(locals_pointer,[integer(index)]))
-                    with builder.if_then(builder.icmp_unsigned('==',value,null_word)):
-                        helper('unbound',void,[frame,integer(index)])
-                        if frame_entry:clear_executor()
-                        else:helper('leave_raw',i32,[frame,ir.Constant(i32,0),integer(pc)])
-                        builder.ret(null_pointer)
+                    unbound_if(builder.icmp_unsigned('==',value,null_word),index,pc)
                     value=builder.or_(value,tag) if name in ('frame.borrow','frame.borrow_borrow') else helper('word_dup',word,[value])
                     results.append(value)
             elif name=='frame.take':
@@ -482,19 +515,12 @@ def lower(graph,*,structure_calls=None,readonly_loops=False,frame_entry=False,en
                 results=[builder.load(slot)];builder.store(null_word,slot)
             elif name=='frame.delete':
                 slot=builder.gep(locals_pointer,[integer(arg)]);prior=builder.load(slot)
-                with builder.if_then(builder.icmp_unsigned('==',prior,null_word)):
-                    helper('unbound',void,[frame,integer(arg)])
-                    if frame_entry:clear_executor()
-                    else:helper('leave_raw',i32,[frame,ir.Constant(i32,0),integer(pc)])
-                    builder.ret(null_pointer)
+                unbound_if(builder.icmp_unsigned('==',prior,null_word),arg,pc)
                 builder.store(null_word,slot);sync(before);close(prior)
             elif name in ('raise','reraise'):
                 # do_raise is interpreter-private. Transfer the unchanged actual
                 # operands/current PC, preserving context, causes and monitoring.
-                if frame_entry:
-                    clear_executor()
-                    builder.ret(builder.gep(pointer(code),[integer(layout['code_data_offset']+pc)]))
-                else:builder.ret(helper('resume_python',p,[frame]))
+                resume_at(pc)
             elif name=='load_build_class':
                 result=helper('build_class_load',p,[frame])
                 fail_if(builder.icmp_unsigned('==',result,null_pointer),before,pc)
@@ -582,8 +608,7 @@ def lower(graph,*,structure_calls=None,readonly_loops=False,frame_entry=False,en
                 # CPython's tuple-consuming expanded binder is private. Execute
                 # this original instruction in Tier 1 with its original stack;
                 # completed native prefix effects are never replayed.
-                sync(before);clear_executor()
-                builder.ret(builder.gep(pointer(code),[integer(layout['code_data_offset']+pc)]))
+                resume_at(pc,before)
                 break
             elif name=='import_name':
                 result=call('_PyEval_ImportName',p,[thread,frame,pointer(code.co_names[arg]),raw(operands[1]),raw(operands[0])])
@@ -624,11 +649,7 @@ def lower(graph,*,structure_calls=None,readonly_loops=False,frame_entry=False,en
                                 canonical=canonical_call,helper=helper,integer=integer,pointer=pointer,raw=raw,p=p,word=word,i32=i32,
                                 counter_address=inline_counter_address)
                 else:result=canonical_call()
-                with builder.if_then(builder.icmp_signed('<',builder.load(call_pending),ir.Constant(i32,0))):
-                    if frame_entry:
-                        clear_executor()
-                        builder.ret(builder.gep(pointer(code),[integer(layout['code_data_offset']+pc)]))
-                    else:builder.ret(helper('resume_python',p,[frame]))
+                resume_at(pc,condition=builder.icmp_signed('<',builder.load(call_pending),ir.Constant(i32,0)))
                 sync(prefix)
                 fail_if(builder.icmp_unsigned('==',result,null_pointer),prefix,pc)
                 results=[helper('word_from_owned',word,[result])]
@@ -679,13 +700,14 @@ def lower(graph,*,structure_calls=None,readonly_loops=False,frame_entry=False,en
             elif name=='get_yield_from_iter':
                 source=builder.gep(stack_base,[integer(len(prefix))])
                 status=helper('generator_get_iter',i32,[frame,source])
-                fail_if(builder.icmp_signed('<',status,ir.Constant(i32,0)),before,pc)
+                # Success replaces/closes the original word in place; failure
+                # retains it. Publish that canonical word on either guard edge.
                 results=[builder.load(source)]
+                fail_if(builder.icmp_signed('<',status,ir.Constant(i32,0)),prefix+results,pc)
             elif name=='send':
                 # Keep CPython's inline delegation and exception-state linkage.
                 # This is the first suspension boundary, with no prefix replay.
-                sync(before);clear_executor()
-                builder.ret(builder.gep(pointer(code),[integer(layout['code_data_offset']+pc)]))
+                resume_at(pc,before)
                 break
             elif name=='get_aiter':
                 # GET_AITER closes its input before checking the returned type.
@@ -922,12 +944,7 @@ def lower(graph,*,structure_calls=None,readonly_loops=False,frame_entry=False,en
                                 exponent=integer(0x7ff0000000000000)
                                 bits=[field(value,layout['float_value_offset'],word) for value in arguments[:2]]
                                 nonfinite=builder.or_(*(builder.icmp_unsigned('==',builder.and_(value,exponent),exponent) for value in bits))
-                                with builder.if_then(nonfinite):
-                                    sync(before)
-                                    if frame_entry:
-                                        clear_executor()
-                                        builder.ret(builder.gep(pointer(code),[integer(layout['code_data_offset']+pc)]))
-                                    else:builder.ret(helper('resume_python',p,[frame]))
+                                resume_at(pc,before,nonfinite)
                         return call(BINARY[arg],p,arguments)
                     result=(numeric_ops.emit_binary(builder,arg,arguments[0],arguments[1],generic_binary)
                             if numeric_ops is not None and arg in (0,10,5) else generic_binary())
@@ -992,14 +1009,12 @@ def lower(graph,*,structure_calls=None,readonly_loops=False,frame_entry=False,en
             elif name=='yield':
                 # CPython executes the original suspension instruction on its
                 # real PyGenObject frame, retaining stack ownership unchanged.
-                sync(before);clear_executor()
-                builder.ret(builder.gep(pointer(code),[integer(layout['code_data_offset']+pc)]))
+                resume_at(pc,before)
             elif name=='return':
                 if frame_entry:
                     # Tier 1 RETURN_VALUE promotes borrowed refs and pops the
                     # existing frame. Publish its original operand and PC.
-                    sync(before);clear_executor()
-                    builder.ret(builder.gep(pointer(code),[integer(layout['code_data_offset']+pc)]))
+                    resume_at(pc,before)
                 else:
                     sync(prefix)
                     builder.ret(helper('word_return',p,[frame,operands[0],integer(pc)]))

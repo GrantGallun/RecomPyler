@@ -40,6 +40,18 @@ def case_delegation_protocol():
     finally:handle.close()
 
 
+def case_list_iterator():
+    source=[11,22]
+    owner,handle=install(delegated,((),))
+    try:
+        generator=delegated(source)
+        assert next(generator)==11
+        assert type(generator.gi_yieldfrom) is type(iter(source))
+        assert list(generator)==[22]
+        assert source==[11,22] and owner.calls.value==1
+    finally:handle.close()
+
+
 def delegated_temporary(factory):
     return (yield from factory())
 

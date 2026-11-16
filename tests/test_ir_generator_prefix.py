@@ -21,7 +21,7 @@ def test_original_delegating_producer_prepares_first_prefix(function):
 
 
 @pytest.mark.slow
-@pytest.mark.parametrize('case',['delegation_protocol','iterator_lifetime','iterator_error','coroutine_rejection','original_bind','original_zero_parts'])
+@pytest.mark.parametrize('case',['delegation_protocol','list_iterator','iterator_lifetime','iterator_error','coroutine_rejection','original_bind','original_zero_parts'])
 def test_actual_first_suspension_prefix(case):
     import os,subprocess,sys
     from pathlib import Path
