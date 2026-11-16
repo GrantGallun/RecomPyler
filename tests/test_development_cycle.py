@@ -92,14 +92,34 @@ def test_gate_can_bound_retained_memory_with_fresh_chunks(tmp_path,monkeypatch):
     assert len({next(value for value in command if value.startswith('--basetemp=')) for command in commands})==3
 
 
-def test_s94_fast_gate_rejects_more_than_two_correctness_workers(tmp_path, monkeypatch):
+def test_s94_gate_rejects_more_than_two_correctness_workers(tmp_path, monkeypatch):
     import pytest
     from types import SimpleNamespace
     monkeypatch.syspath_prepend(str(ROOT/'tools'))
     import full_suite
     root=tmp_path/'checkout';(root/'tests').mkdir(parents=True)
-    (root/'tests/test_one.py').write_text('def test_ok():pass\n')
+    (root/'tests/test_one.py').write_text('def test_one():pass\n')
     monkeypatch.setattr(full_suite,'__file__',str(root/'tools/full_suite.py'))
-    monkeypatch.setattr(full_suite.subprocess,'run',lambda *args,**kwargs:SimpleNamespace(returncode=0))
-    with pytest.raises(SystemExit) as error:full_suite.main(['limit','--workers','3'])
-    assert error.value.code==2
+    monkeypatch.setattr(full_suite.subprocess,'run',lambda *a,**kw:SimpleNamespace(returncode=0))
+    with pytest.raises(SystemExit) as error:
+        full_suite.main(['too-many', '--workers', '3'])
+    assert error.value.code == 2
+
+
+def test_s94_gate_defaults_to_two_workers(tmp_path, monkeypatch):
+    from types import SimpleNamespace
+    monkeypatch.syspath_prepend(str(ROOT/'tools'))
+    import full_suite
+    root=tmp_path/'checkout';(root/'tests').mkdir(parents=True)
+    (root/'tests/test_one.py').write_text('def test_one():pass\n')
+    monkeypatch.setattr(full_suite,'__file__',str(root/'tools/full_suite.py'))
+    monkeypatch.delenv('WAVE18_CORRECTNESS_WORKERS',raising=False)
+    monkeypatch.setattr(full_suite.subprocess,'run',lambda *a,**kw:SimpleNamespace(returncode=0))
+    pools=[]
+    original=full_suite.ThreadPoolExecutor
+    def pool(*,max_workers):
+        pools.append(max_workers)
+        return original(max_workers=max_workers)
+    monkeypatch.setattr(full_suite,'ThreadPoolExecutor',pool)
+    assert full_suite.main(['default-workers'])==0
+    assert pools==[2]
