@@ -63,7 +63,7 @@ def test_code_change_while_lowering_prefix_never_publishes_stale_body(monkeypatc
 
 
 @pytest.mark.slow
-@pytest.mark.parametrize('case',['keyword_seed_decline','generator','coroutine','async_generator','real_helper','invalidated_candidate'])
+@pytest.mark.parametrize('case',['keyword_seed_binding','generator','coroutine','async_generator','real_helper','invalidated_candidate'])
 def test_fresh_public_prefix_and_candidate(case):
     import os,subprocess,sys
     from pathlib import Path

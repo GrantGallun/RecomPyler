@@ -271,6 +271,13 @@ static _Py_CODEUNIT *frame_dispatch(_PyInterpreterFrame *frame,_PyStackRef *stac
         ((_PyExecutorObject*)self->executor)->vm_data.warm=true;
         if(--thread->interp->trace_run_counter==0)
             _Py_set_eval_breaker_bit(thread,_PY_EVAL_JIT_INVALIDATE_COLD_BIT);
+        /* LLVM owns separate executable memory, pinned above. We are no
+         * longer executing CPython's saved trace. C/Python calls can invalidate
+         * that trace and drain its deferred deletion list; retaining it as the
+         * current executor can mark an invalid, still-pinned executor linked
+         * again and corrupt CPython's active list. Saved-trace fallback keeps
+         * the original marker and follows CPython's own handoff protocol. */
+        thread->current_executor=NULL;
     }
     _Py_CODEUNIT *next=(valid?body:saved)(frame,stack,thread);
     if(!next && !PyErr_Occurred())PyErr_SetString(PyExc_SystemError,"frame body returned NULL without an exception");

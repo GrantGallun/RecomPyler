@@ -14,15 +14,18 @@ def main(argv=None):
     parser=argparse.ArgumentParser(description=__doc__)
     parser.add_argument('label')
     parser.add_argument('--include-slow',action='store_true')
+    parser.add_argument('--chunks',type=int,default=0,help='fresh process chunks; bounds retained compiler memory')
     parser.add_argument('--workers',type=int,default=int(os.environ.get('WAVE18_CORRECTNESS_WORKERS','3')))
     args=parser.parse_args(argv)
     if not 1<=args.workers<=3:parser.error('workers must be between 1 and 3')
+    if not 0<=args.chunks<=64:parser.error('chunks must be between 0 and 64')
     if Path(args.label).name!=args.label:parser.error('label must be a filename component')
     if os.name=='nt':ctypes.windll.kernel32.SetPriorityClass(ctypes.windll.kernel32.GetCurrentProcess(),0x4000)
     root=Path(__file__).resolve().parents[1]
     evidence=root/'lift-evidence';evidence.mkdir(exist_ok=True)
     files=sorted((root/'tests').glob('test_*.py'))
-    shards=[[] for _ in range(args.workers)];loads=[0]*args.workers
+    chunks=min(len(files),args.chunks or args.workers)
+    shards=[[] for _ in range(chunks)];loads=[0]*chunks
     for path in sorted(files,key=lambda p:p.stat().st_size,reverse=True):
         index=loads.index(min(loads));shards[index].append(str(path.relative_to(root)))
         loads[index]+=path.stat().st_size
@@ -47,6 +50,6 @@ def main(argv=None):
         codes=list(pool.map(run,enumerate(shards)))
     print('tier='+('full' if args.include_slow else 'fast'),'wall_seconds='+str(round(time.monotonic()-start,3)),
           'workers='+str(args.workers),flush=True)
-    return max(codes)
+    return max(codes,default=0)
 
 if __name__=='__main__':raise SystemExit(main())

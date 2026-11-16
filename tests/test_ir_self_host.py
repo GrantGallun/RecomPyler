@@ -202,3 +202,105 @@ def test_memory_probe_does_not_change_shared_ctypes_signatures():
     original = current.restype
     assert runner.working_set_bytes() > 0
     assert current.restype is original
+
+
+def test_refresh_retries_previously_installed_body_after_observer_seed_refusal():
+    from types import SimpleNamespace
+    runner = tool()
+    function = lambda value: value
+    handle = SimpleNamespace(function=function, active=False)
+    outcomes = [RuntimeError('source activation requires unobserved interpreter'),
+                ValueError('CPython declined frame entry seed'), True]
+    calls = []
+    def install(fn):
+        calls.append(fn)
+        outcome = outcomes.pop(0)
+        if isinstance(outcome, Exception): raise outcome
+        handle.active = True
+        return outcome
+    refresh = runner.CandidateRefresh({function:handle}, install, installed=[function])
+    for _ in range(4): refresh()
+    assert len(calls) == 3 and refresh.reinstallations == 1
+
+
+def test_refresh_retains_permanent_first_seed_decline_without_resurrecting_invalid_body():
+    from types import SimpleNamespace
+    runner = tool()
+    declined = lambda: None
+    invalid = lambda: None
+    attempts = []
+    def install(fn):
+        attempts.append(fn)
+        raise ValueError('CPython declined frame entry seed')
+    refresh = runner.CandidateRefresh({declined:SimpleNamespace(function=declined,active=False),
+                                      invalid:SimpleNamespace(function=None,active=False)}, install)
+    refresh(); refresh()
+    assert attempts == [declined]
+
+
+def test_refresh_does_not_cache_temporary_observation_for_uninstalled_candidate():
+    from types import SimpleNamespace
+    runner = tool()
+    function = lambda: None
+    attempts = []
+    def install(fn):
+        attempts.append(fn)
+        if len(attempts) == 1: raise RuntimeError('source activation requires unobserved interpreter')
+        return True
+    refresh = runner.CandidateRefresh({function:SimpleNamespace(function=function,active=False)}, install)
+    refresh(); refresh()
+    assert attempts == [function,function] and refresh.reinstallations == 1
+
+
+def test_matrix_failure_details_preserve_complete_literal_row():
+    from types import SimpleNamespace
+    runner = tool()
+    row = {'id':'operator.bool.augmented11','verdict':'crash',
+           'internal_errors':[{'exception':'RuntimeError','message':'literal seed cause'}]}
+    frame = SimpleNamespace(f_locals={'row':row})
+    trace = SimpleNamespace(path='tests/test_language_matrix.py',frame=frame,lineno=15)
+    plugin = runner.Results(Path('.'))
+    plugin.pytest_runtest_makereport(SimpleNamespace(nodeid='matrix'),
+        SimpleNamespace(excinfo=SimpleNamespace(traceback=[trace],type=AssertionError),when='call'))
+    assert plugin.details[('matrix','call')]['matrix_row'] == row
+
+
+def test_fresh_observer_transitions_restore_native_coverage():
+    import os
+    import subprocess
+    root = Path(__file__).parents[1]
+    result = subprocess.run([sys.executable, str(root/'tests/ir_self_host_cases.py'), 'observer'],
+        cwd=root, env=dict(os.environ,PYTHON_JIT='1',PYTHONPATH=str(root/'src')),
+        capture_output=True,text=True,timeout=120,
+        creationflags=0x08004000 if os.name=='nt' else 0)
+    assert result.returncode == 0, (result.stdout,result.stderr)
+    assert 'PASS native entry recovered after trace and monitoring' in result.stdout
+
+
+def test_fresh_native_monitor_activation_exits_cleanly():
+    import os
+    import subprocess
+    root = Path(__file__).parents[1]
+    result = subprocess.run([sys.executable,str(root/'tests/ir_monitor_shutdown_cases.py')],
+        cwd=root,env=dict(os.environ,PYTHON_JIT='1',PYTHONPATH=str(root/'src')),
+        capture_output=True,text=True,timeout=45,
+        creationflags=0x08004000 if os.name=='nt' else 0)
+    assert result.returncode==0,(result.stdout,result.stderr)
+    assert 'PASS actual monitoring activation native=4' in result.stdout
+
+
+def test_fresh_selfhost_monitor_population_preserves_shutdown(tmp_path):
+    import os
+    import subprocess
+    import json
+    root=Path(__file__).parents[1]
+    report=tmp_path/'monitor-shutdown.json'
+    result=subprocess.run([sys.executable,str(root/'tools/ir_self_host.py'),
+        '--label','monitor-shutdown-regression','--report',str(report),
+        '--match','recompyler.monitor:','--timeout','60',
+        'tests/test_language_matrix.py::test_construct_verdict[operator.bool.augmented11]'],
+        cwd=root,env=dict(os.environ,PYTHONPATH=str(root/'src')),capture_output=True,
+        text=True,timeout=120,creationflags=0x08004000 if os.name=='nt' else 0)
+    details=json.loads(report.read_text()) if report.exists() else {}
+    assert result.returncode==0,(result.stdout,result.stderr,details.get('status'))
+    assert details['status']=='passed' and details['native_entries']>=4
