@@ -16,6 +16,34 @@ typedef struct {
     unsigned long long hits;
 } AttrCache;
 
+typedef struct {
+    int64_t interp_id;
+    uint32_t version;
+} IdentityKeyCache;
+
+static void drop_identity_cache(PyObject *capsule) {
+    void *cache=PyCapsule_GetPointer(capsule,"recompyler.identity-key-cache");
+    if (cache) PyMem_Free(cache);
+}
+static PyObject *new_identity_cache(PyObject *self,PyObject *unused) {
+    IdentityKeyCache *cache=PyMem_Calloc(1,sizeof(IdentityKeyCache));
+    if (!cache) return PyErr_NoMemory();
+    cache->interp_id=-1;
+    PyObject *capsule=PyCapsule_New(cache,"recompyler.identity-key-cache",drop_identity_cache);
+    if (!capsule) PyMem_Free(cache);
+    return capsule;
+}
+static PyObject *identity_cache_address(PyObject *self,PyObject *capsule) {
+    void *cache=PyCapsule_GetPointer(capsule,"recompyler.identity-key-cache");
+    return cache ? PyLong_FromVoidPtr(cache) : NULL;
+}
+static PyObject *identity_cache_state(PyObject *self,PyObject *capsule) {
+    IdentityKeyCache *cache=PyCapsule_GetPointer(capsule,"recompyler.identity-key-cache");
+    return cache ? Py_BuildValue("(LK)",(long long)cache->interp_id,
+                                (unsigned long long)cache->version) : NULL;
+}
+
+
 /* Same interpreter-initialized identity used by CPython specialization.
  * Module/name metadata and mutable builtins dictionaries cannot authenticate it. */
 __declspec(dllexport) int rc_structure_isinstance_builtin(PyObject *callee) {
@@ -150,6 +178,27 @@ __declspec(dllexport) int rc_structure_identity_dict_guard(PyObject *owner) {
     }
     return 1;
 }
+/* A positive domain proof owns no dictionary, keys, values or key table.
+ * CPython resets dk_version on every key change; versions are unique within
+ * the interpreter. Zero after the uint32 counter wraps is never cached.
+ * The counter assignment is the installed 3.14.4 GIL implementation of
+ * get_next_dict_keys_version/_PyDictKeys_GetVersionForCurrentState. */
+__declspec(dllexport) int rc_structure_identity_dict_guard_cached(PyObject *owner,IdentityKeyCache *cache) {
+    if (!PyDict_CheckExact(owner)) return 0;
+    PyInterpreterState *interp=PyInterpreterState_Get();
+    /* Shared split keys do not describe each dictionary's live values. */
+    if (((PyDictObject *)owner)->ma_values) return rc_structure_identity_dict_guard(owner);
+    PyDictKeysObject *keys=((PyDictObject *)owner)->ma_keys;
+    uint32_t version=keys->dk_version;
+    if (version && cache->interp_id==interp->id && cache->version==version) return 1;
+    if (!rc_structure_identity_dict_guard(owner)) return 0;
+    if (!version && interp->dict_state.next_keys_version) {
+        version=interp->dict_state.next_keys_version++;
+        keys->dk_version=version;
+    }
+    cache->interp_id=interp->id;cache->version=version;
+    return 1;
+}
 static __forceinline PyObject *structure_load_attr(PyObject *owner,PyObject *name,AttrCache *cache,int counted) {
     PyDictValues *values=values_for(owner,name,cache);
     if (values) {
@@ -241,9 +290,16 @@ static PyObject *hits(PyObject *self,PyObject *capsule) {
     AttrCache *cache=as_cache(capsule);if (!cache) return NULL;
     return PyLong_FromUnsignedLongLong(cache->hits);
 }
+#if defined(_WIN64) && !defined(Py_STATS) && !defined(Py_REF_DEBUG)
+#define RC_INLINE_NEWREF 1
+#define RC_NEWREF_IMMORTAL _Py_IMMORTAL_INITIAL_REFCNT
+#else
+#define RC_INLINE_NEWREF 0
+#define RC_NEWREF_IMMORTAL 0
+#endif
 /* Header-derived layout for the shared LLVM fast path. No copied offsets. */
 static PyObject *inline_layout(PyObject *self,PyObject *unused) {
-    return Py_BuildValue("{s:n,s:n,s:n,s:n,s:n,s:n,s:n,s:n,s:n,s:n,s:n}",
+    return Py_BuildValue("{s:n,s:n,s:n,s:n,s:n,s:n,s:n,s:n,s:n,s:n,s:n,s:n,s:n,s:n,s:n}",
         "pointer_size",(Py_ssize_t)sizeof(void *),
         "managed_dict",(Py_ssize_t)MANAGED_DICT_OFFSET,
         "object_type",(Py_ssize_t)offsetof(PyObject,ob_type),
@@ -254,12 +310,19 @@ static PyObject *inline_layout(PyObject *self,PyObject *unused) {
         "cache_index",(Py_ssize_t)offsetof(AttrCache,index),
         "values_valid",(Py_ssize_t)offsetof(PyDictValues,valid),
         "values_capacity",(Py_ssize_t)offsetof(PyDictValues,capacity),
-        "values_items",(Py_ssize_t)offsetof(PyDictValues,values));
+        "values_items",(Py_ssize_t)offsetof(PyDictValues,values),
+        "inline_newref",(Py_ssize_t)RC_INLINE_NEWREF,
+        "newref_offset",(Py_ssize_t)offsetof(PyObject,ob_refcnt),
+        "newref_size",(Py_ssize_t)sizeof(((PyObject*)0)->ob_refcnt),
+        "newref_immortal",(Py_ssize_t)RC_NEWREF_IMMORTAL);
 }
 static PyObject *is_immortal(PyObject *self,PyObject *value) {
     return PyBool_FromLong(_Py_IsImmortal(value));
 }
 static PyMethodDef methods[]={
+    {"new_identity_cache",new_identity_cache,METH_NOARGS,NULL},
+    {"identity_cache_address",identity_cache_address,METH_O,NULL},
+    {"identity_cache_state",identity_cache_state,METH_O,NULL},
     {"is_immortal",is_immortal,METH_O,NULL},
     {"inline_layout",inline_layout,METH_NOARGS,NULL},
     {"new_cache",new_cache,METH_NOARGS,NULL},{"load",load,METH_VARARGS,NULL},

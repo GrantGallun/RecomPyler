@@ -1,0 +1,16 @@
+Command: ['C:\\Python314\\python.exe', '-m', 'pytest', '-q', '--basetemp=D:\\Code\\Datathon\\recompyler-codex-20261111\\wave22-proofs\\lift-evidence\\temp\\wave22-proofs-safe-14', '-m', 'not slow', 'tests\\test_function_defaults_order.py', 'tests\\test_heap_inline_context.py', 'tests\\test_ir_comprehensions.py', 'tests\\test_ir_imports.py', 'tests\\test_ir_intbounds.py', 'tests\\test_ir_llvm_semantics.py', 'tests\\test_ir_tagged_words.py', 'tests\\test_library_artifact_policy.py', 'tests\\test_managed_entry_borrow.py', 'tests\\test_managed_finally.py', 'tests\\test_source_frame_runtime.py']
+........................................................................ [ 96%]
+...                                                                      [100%]
+============================== warnings summary ===============================
+tests\test_managed_finally.py:21: 1 warning
+tests/test_managed_finally.py: 13 warnings
+  D:\Code\Datathon\recompyler-codex-20261111\wave22-proofs\tests\test_managed_finally.py:21: SyntaxWarning: 'return' in a 'finally' block
+    return cleanup()
+
+tests\test_managed_finally.py:228: 1 warning
+tests/test_managed_finally.py: 13 warnings
+  D:\Code\Datathon\recompyler-codex-20261111\wave22-proofs\tests\test_managed_finally.py:228: SyntaxWarning: 'return' in a 'finally' block
+    return sys.exception()
+
+-- Docs: https://docs.pytest.org/en/stable/how-to/capture-warnings.html
+75 passed, 10 deselected, 28 warnings in 33.74s

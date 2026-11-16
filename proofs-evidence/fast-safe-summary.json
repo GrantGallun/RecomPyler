@@ -1,0 +1,15 @@
+{
+  "shards": 24,
+  "workers": 2,
+  "cache": "persistent per-clone .cache/rc and .cache/numba",
+  "wall_seconds": 553.588,
+  "totals": {
+    "passed": 4236,
+    "deselected": 295,
+    "xfailed": 5,
+    "skipped": 0,
+    "failed": 0,
+    "errors": 0
+  },
+  "source_note": "PyType_IsSubtype argmemonly removed before this gate"
+}

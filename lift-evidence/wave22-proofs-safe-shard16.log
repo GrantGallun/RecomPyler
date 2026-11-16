@@ -1,0 +1,10 @@
+Command: ['C:\\Python314\\python.exe', '-m', 'pytest', '-q', '--basetemp=D:\\Code\\Datathon\\recompyler-codex-20261111\\wave22-proofs\\lift-evidence\\temp\\wave22-proofs-safe-16', '-m', 'not slow', 'tests\\test_dev_inspect.py', 'tests\\test_function_default_order.py', 'tests\\test_ir_deopt_runtime.py', 'tests\\test_ir_frameless_loop_body.py', 'tests\\test_ir_identity_known_hash.py', 'tests\\test_ir_native_prefix.py', 'tests\\test_ir_scope_boundaries.py', 'tests\\test_ir_source_boundary.py', 'tests\\test_library_policy.py', 'tests\\test_prepared_cache_more.py', 'tests\\test_prepared_order.py', 'tests\\test_test_workflow.py']
+........................................................................ [ 86%]
+...........                                                              [100%]
+============================== warnings summary ===============================
+tests/test_ir_native_prefix.py::test_code_change_while_lowering_prefix_never_publishes_stale_body
+  D:\Code\Datathon\recompyler-codex-20261111\wave22-proofs\tests\test_ir_native_prefix.py:58: DeprecationWarning: Assigning a code object of non-matching type is deprecated (e.g., from a generator to a plain function)
+    result=lower(*args,**kwargs);fn.__code__=ordinary.__code__;return result
+
+-- Docs: https://docs.pytest.org/en/stable/how-to/capture-warnings.html
+83 passed, 31 deselected, 1 warning in 20.53s
