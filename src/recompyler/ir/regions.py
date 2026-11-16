@@ -107,24 +107,33 @@ class _RegionContext:
         object.__setattr__(self,'targets',indices)
 
 
-def lower_partition(function,*,max_bytecodes=128):
+def lower_partition(function,*,max_bytecodes=128,workers=0):
     """Compile bounded regions with one final pointer-table relocation pass.
 
     Normal source edges use verified musttail transfers. Observer, deopt, error
     and RETURN_VALUE paths return to CPython through the existing shared exit.
+    workers=0 keeps the serial reference; 1 or 2 emits objects in spawned
+    below-normal workers and links only the completed set in this process.
     This explicit API does not establish admission or install any native body.
     """
+    if type(workers) is not int or not 0<=workers<=2:
+        raise ValueError('workers must be 0, 1 or 2')
     import ctypes
     from llvmlite import binding,ir
-    from .lower_llvm import lower,_finish
+    from .lower_llvm import lower,_finish,_link_emitted
     from .symbols import CPythonSymbols
     from .. import _source_frames_native as provider
     plan=partition(function,max_bytecodes=max_bytecodes);graph=plan.graph;code=graph.code
     resume=next(op.offset for op in dis.get_instructions(code) if op.opname=='RESUME')
     context=_RegionContext(plan);selected=context.regions;indices=context.targets
     owners=[lower(graph,frame_entry=True,entry_offset=region.entry,_region=region,
-                  _region_targets=indices,_region_context=context,refcounts=False)
+                  _region_targets=indices,_region_context=context,refcounts=False,_emit_only=bool(workers))
             for region in selected]
+    if workers:
+        from .region_workers import request,compile_objects
+        objects=compile_objects(tuple(request(owner.module) for owner in owners),workers=workers)
+        if len(objects)!=len(owners):raise ValueError('incomplete region object set')
+        owners=[_link_emitted(owner,obj) for owner,obj in zip(owners,objects)]
     # Bodies only load this table at execution. Populate all holes before the
     # parent can become callable, and retain the table with every child engine.
     table=(ctypes.c_uint64*len(owners))(*(owner.body_address for owner in owners))

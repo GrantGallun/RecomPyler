@@ -187,3 +187,21 @@ def test_library_cache_environment_is_shared_with_aot_and_explicit_path_wins(tmp
             assert session.cache.directory == expected
         finally:
             disable()
+
+
+def test_artifact_without_manifest_provenance_is_not_loaded(tmp_path,monkeypatch):
+    import types
+    from recompyler.libraries.cache import DecisionCache
+    from recompyler.libraries.hook import LibrarySession
+    module=types.ModuleType('fixture_manifest_missing')
+    exec('def f(x):return x+1',module.__dict__)
+    cache=DecisionCache(tmp_path,compiler_tag='manifest-fixture')
+    cache.record(module.f,calls=100,cpython_ns=10,native_ns=5,verified=True,artifact_digest='a'*64)
+    calls=[]
+    session=LibrarySession((module.__name__,),cache,False)
+    monkeypatch.setattr(session,'_install_artifact',lambda *args:calls.append(args))
+    try:
+        session.process_module(module)
+        assert calls==[], 'object SHA alone authorized artifact loading'
+        assert session.report['installed']==0 and session.report['declined']
+    finally:session.close()

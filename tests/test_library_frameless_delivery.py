@@ -32,6 +32,7 @@ def test_current_frameless_measurement_without_artifact_stays_python(tmp_path, m
         assert any('verified native artifact required' in row['reason']
                    for row in session.report['declined'])
         assert function(marker) is marker
+        assert session.report['declined']
         session.process_module(module)
         assert session.report['installed'] == 0
     finally:
