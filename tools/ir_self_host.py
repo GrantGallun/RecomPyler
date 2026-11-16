@@ -6,6 +6,7 @@ from this first bootstrap check. A successful compile or install does not prove
 that the suite exercised every body, and unavailable seeds remain visible.
 """
 import argparse
+import gc
 from collections import Counter
 import importlib
 import json
@@ -26,14 +27,18 @@ def identity(function):
     return function.__module__ + ':' + function.__qualname__ + ':' + str(function.__code__.co_firstlineno)
 
 
-def live_functions(modules):
+def live_functions(modules, module_names=None):
     """Read actual module/class dictionaries and live closures, never descriptors."""
     found = []; seen = set()
+    def admitted(name):
+        if type(name) is not str: return False
+        if module_names is not None: return name in module_names
+        return name == 'recompyler' or name.startswith('recompyler.')
     def visit(value):
         if id(value) in seen: return
         seen.add(id(value))
         if type(value) is FunctionType:
-            if value.__module__ != 'recompyler' and not (value.__module__ or '').startswith('recompyler.'): return
+            if not admitted(value.__module__): return
             found.append(value)
             visit(vars(value).get('__wrapped__'))
             for cell in value.__closure__ or ():
@@ -43,7 +48,7 @@ def live_functions(modules):
         elif type(value) in (staticmethod, classmethod): visit(value.__func__)
         elif type(value) is property:
             for accessor in (value.fget, value.fset, value.fdel): visit(accessor)
-        elif isinstance(value, type) and type(vars(value).get('__module__')) is str and vars(value)['__module__'].startswith('recompyler.'):
+        elif isinstance(value, type) and admitted(vars(value).get('__module__')):
             for member in tuple(vars(value).values()): visit(member)
     for module in modules:
         for value in tuple(vars(module).values()): visit(value)
@@ -67,8 +72,9 @@ def install_candidate(function):
     return handle is prepared and handle.active
 
 
-def prepare_and_install(functions, compile_function, install, info, publish=lambda report: None, *, defer_install=False):
-    report = dict(status='preparing', ir_prepared=0, ir_installed=0,
+def prepare_and_install(functions, compile_function, install, info, publish=lambda report: None, *, defer_install=False, report=None):
+    if report is None: report = {}
+    report.update(status='preparing', ir_prepared=0, ir_installed=0,
                   execution_verified=False, prepared=[], installed=[], unavailable=[], excluded=[])
     prepared = []
     for function in functions:
@@ -114,7 +120,10 @@ class CountedBody:
     def __init__(self, original):
         import ctypes
         from llvmlite import ir, binding
-        self.original = original
+        from dataclasses import replace
+        # The LLVM engine owns executable memory. The Python code-generation
+        # tree is only diagnostic data and is very large across the full census.
+        self.original = replace(original, module=None)
         self.calls = ctypes.c_uint64()
         self.entry_offset = original.entry_offset
         pointer = ir.IntType(8).as_pointer(); word = ir.IntType(64)
@@ -136,11 +145,34 @@ def write_report(path, report):
     path.write_text(json.dumps(report, indent=2), encoding='utf-8')
 
 
+
+def working_set_bytes():
+    if os.name != 'nt': return None
+    import ctypes
+    cached=getattr(working_set_bytes,'_query',None)
+    if cached is None:
+        class Memory(ctypes.Structure):
+            _fields_ = [('cb',ctypes.c_uint32),('faults',ctypes.c_uint32)] + [(name,ctypes.c_size_t) for name in
+                ('peak_working_set','working_set','peak_paged','paged','peak_nonpaged','nonpaged','pagefile','peak_pagefile','private')]
+        # Private DLL wrappers leave ctypes.windll's shared function prototypes intact.
+        current=ctypes.WinDLL('kernel32',use_last_error=True).GetCurrentProcess
+        current.restype=ctypes.c_void_p
+        query=ctypes.WinDLL('psapi',use_last_error=True).GetProcessMemoryInfo
+        query.argtypes=(ctypes.c_void_p,ctypes.POINTER(Memory),ctypes.c_uint32)
+        query.restype=ctypes.c_int
+        cached=working_set_bytes._query=(Memory,current,query)
+    Memory,current,query=cached
+    details=Memory(); details.cb=ctypes.sizeof(details)
+    if not query(current(),ctypes.byref(details),details.cb): return None
+    return details.working_set
+
+
 class Results:
-    def __init__(self, repo, activate=lambda: None, refresh=lambda: None):
+    def __init__(self, repo, activate=lambda: None, refresh=lambda: None, progress=lambda counts: None):
         self.repo = repo
         self.activate = activate
         self.refresh = refresh
+        self.progress = progress
         self.counts = dict(passed=0, failed=0, skipped=0, errors=0, xfailed=0)
         self.failures = []; self.details = {}
 
@@ -166,6 +198,8 @@ class Results:
                 error=str(report.longrepr), **self.details.get((report.nodeid, report.when), {})))
         elif report.when == 'call':
             self.counts['xfailed' if hasattr(report, 'wasxfail') else 'passed' if report.passed else 'skipped'] += 1
+        if report.when == 'call' and (report.failed or sum(self.counts.values()) % 25 == 0):
+            self.progress(self.counts)
 
     def pytest_collectreport(self, report):
         if report.failed:
@@ -201,10 +235,18 @@ def worker(args):
     if args.match: functions = [fn for fn in functions if any(part in identity(fn) for part in args.match)]
     if args.limit: functions = functions[:args.limit]
     def publish(report):
+        if report.get('status') == 'preparing' and report.get('ir_prepared',0) % 16 == 0:
+            gc.collect()
+        memory = working_set_bytes()
+        report['working_set_mb'] = None if memory is None else round(memory/2**20,1)
+        if memory is not None and args.memory_mb and memory > args.memory_mb*2**20:
+            report.update(status='resource-limit',resource_limit='self-host working set exceeded '+str(args.memory_mb)+' MiB')
+            write_report(args.report, report)
+            raise KeyboardInterrupt(report['resource_limit'])
         report.update(import_errors=errors, live_functions=len(functions), mode=args.mode,
                       bootstrap_exclusions=sorted(BOOTSTRAP), suite_seconds=None)
         write_report(args.report, report)
-    counters = {}
+    counters = {}; handles = {}
     def prepare(function):
         compile_function(function, strict=True)
         code, owner = _compilation_owner(function)
@@ -212,39 +254,49 @@ def worker(args):
         forget_compilation(function)
         prepare_frame_entry(function, counted.body_address, counted, code)
         counters[function] = counted
-    if args.mode == 'baseline':
-        report = dict(status='baseline', ir_installed=0, execution_verified=False)
-    else:
-        report = prepare_and_install(functions, prepare,
-                                     install_candidate, compilation_info, publish, defer_install=True)
+    report = dict(status='collecting', ir_prepared=0, ir_installed=0, execution_verified=False)
     publish(report)
-    if args.prepare_only: return 0
-    report['status'] = 'running-tests'; publish(report)
     def activate():
         if args.mode != 'baseline':
-            install_functions(list(counters), report, install_candidate, compilation_info, publish)
-            report['status'] = 'running-tests'; publish(report)
+            prepare_and_install(functions, prepare, install_candidate, compilation_info, publish,
+                                defer_install=True, report=report)
+            gc.collect()
+            from recompyler.ir._entry_native import _compilation_handle
+            handles.update((fn,_compilation_handle(fn)) for fn in counters)
+            if not args.prepare_only:
+                install_functions(list(counters), report, install_candidate, compilation_info, publish)
+        report['status'] = 'running-tests'; publish(report)
+        if args.prepare_only: pytest.exit('preparation complete', returncode=0)
     failed_seeds = set()
     report['reinstallations'] = 0
     def refresh():
         if args.mode == 'baseline': return
         for function in counters:
             if function in failed_seeds: continue
-            details = compilation_info(function)
-            if details is None or details['installed']: continue
+            handle = handles[function]
+            if handle is None or handle.function is not function or handle.active: continue
             try:
                 if install_candidate(function): report['reinstallations'] += 1
                 else: failed_seeds.add(function)
             except Exception:
                 failed_seeds.add(function)
-    results = Results(repo, activate=activate, refresh=refresh)
+    def progress(counts):
+        report['partial_counts'] = dict(counts)
+        report['native_entries'] = sum(owner.calls.value for owner in counters.values())
+        report['ir_executed'] = sum(owner.calls.value > 0 for owner in counters.values())
+        report['ir_active_now'] = sum(handle is not None and handle.active for handle in handles.values())
+        publish(report)
+        print('SELFHOST',report['partial_counts'],'native_entries',report['native_entries'],
+              'ir_executed',report['ir_executed'],'active',report['ir_active_now'],
+              'memory_mb',report['working_set_mb'],flush=True)
+    results = Results(repo, activate=activate, refresh=refresh, progress=progress)
     arguments = ['-q', '--tb=short', '--basetemp='+str(repo/'lift-evidence/temp'/args.label)]
     if not args.include_slow: arguments += ['-m', 'not slow']
     if args.maxfail: arguments += ['--maxfail='+str(args.maxfail)]
     arguments += args.tests or ['tests']
     try:
         code = int(pytest.main(arguments, plugins=[results]))
-        report.update(status='passed' if code == 0 else 'failed', tests=dict(exit_code=code, counts=results.counts,
+        report.update(status='resource-limit' if report.get('resource_limit') else 'passed' if code == 0 else 'failed', tests=dict(exit_code=code, counts=results.counts,
                       failures=results.failures, ranked_causes=results.ranked(), command=arguments))
         report['native_entries'] = sum(owner.calls.value for owner in counters.values())
         report['ir_executed'] = sum(owner.calls.value > 0 for owner in counters.values())
@@ -269,6 +321,7 @@ def main(argv=None):
     parser.add_argument('--limit', type=int, default=0)
     parser.add_argument('--maxfail', type=int, default=0)
     parser.add_argument('--timeout', type=float, default=3600)
+    parser.add_argument('--memory-mb', type=int, default=8192)
     parser.add_argument('--include-slow', action='store_true')
     parser.add_argument('--prepare-only', action='store_true')
     parser.add_argument('--worker', action='store_true')
@@ -285,7 +338,7 @@ def main(argv=None):
     env.update(PYTHONPATH=str(args.repo/'src'), PYTHON_JIT='1')
     command = [sys.executable, str(Path(__file__).resolve()), '--worker', '--repo', str(args.repo),
                '--report', str(args.report), '--label', args.label, '--mode', args.mode,
-               '--limit', str(args.limit), '--maxfail', str(args.maxfail)]
+               '--limit', str(args.limit), '--maxfail', str(args.maxfail), '--memory-mb', str(args.memory_mb)]
     for value in args.match or (): command += ['--match', value]
     if args.prepare_only: command += ['--prepare-only']
     if args.include_slow: command += ['--include-slow']
@@ -297,7 +350,7 @@ def main(argv=None):
         except subprocess.TimeoutExpired:
             child.kill(); child.wait(); code = 124
     report = json.loads(args.report.read_text(encoding='utf-8')) if args.report.exists() else {}
-    if code and report.get('status') not in ('failed', 'worker-error'):
+    if code and report.get('status') not in ('failed', 'worker-error', 'resource-limit'):
         report.update(status='timeout' if code == 124 else 'worker-error', process_exit=code)
         write_report(args.report, report)
     print('IR self-host exit', code, 'status', report.get('status'), 'ir_installed', report.get('ir_installed', 0),
