@@ -20,6 +20,7 @@
 #include "internal/pycore_object.h"
 #include "internal/pycore_intrinsics.h"
 #include "opcode_ids.h"
+#include "ir/generator_ops.h"
 
 #define MAX_NATIVE_DEPTH 1024
 #define MAX_POSITIONAL 64
@@ -510,6 +511,32 @@ static int dict_expand(PyObject *target, PyObject *update, PyObject *callable) {
     }
     return status;
 }
+/* CPython 3.14.4 GET_AITER: preserve the slot call, input retirement,
+ * then result validation order from Python/bytecodes.c. The emitter closes
+ * the original stack word between these two adapter calls. */
+static PyObject *async_iter_get(PyObject *object) {
+    PyTypeObject *type=Py_TYPE(object);
+    unaryfunc getter=type->tp_as_async ? type->tp_as_async->am_aiter : NULL;
+    if (!getter) {
+        PyErr_Format(PyExc_TypeError,
+            "'async for' requires an object with __aiter__ method, got %.100s",
+            type->tp_name);
+        return NULL;
+    }
+    return getter(object);
+}
+static PyObject *async_iter_check(PyObject *iterator) {
+    if (!iterator) return NULL;
+    PyTypeObject *type=Py_TYPE(iterator);
+    if (!type->tp_as_async || !type->tp_as_async->am_anext) {
+        PyErr_Format(PyExc_TypeError,
+            "'async for' received an object from __aiter__ that does not implement __anext__: %.100s",
+            type->tp_name);
+        Py_DECREF(iterator);
+        return NULL;
+    }
+    return iterator;
+}
 static int iter_next(_PyInterpreterFrame *frame, PyObject *iterator, PyObject **output) {
     iternextfunc advance=Py_TYPE(iterator)->tp_iternext;
     *output=NULL;
@@ -790,6 +817,12 @@ static PyObject *addresses(PyObject *self, PyObject *unused) {
     {PyObject *address=PyLong_FromVoidPtr((void *)(uintptr_t)dict_expand);
      if (!address || PyDict_SetItemString(result,"dict_expand",address)<0) {Py_XDECREF(address);Py_DECREF(result);return NULL;}
      Py_DECREF(address);}
+    {PyObject *address=PyLong_FromVoidPtr((void *)(uintptr_t)async_iter_get);
+     if (!address || PyDict_SetItemString(result,"async_iter_get",address)<0) {Py_XDECREF(address);Py_DECREF(result);return NULL;}
+     Py_DECREF(address);}
+    {PyObject *address=PyLong_FromVoidPtr((void *)(uintptr_t)async_iter_check);
+     if (!address || PyDict_SetItemString(result,"async_iter_check",address)<0) {Py_XDECREF(address);Py_DECREF(result);return NULL;}
+     Py_DECREF(address);}
     {PyObject *address=PyLong_FromVoidPtr((void *)(uintptr_t)iter_next);
      if (!address || PyDict_SetItemString(result,"iter_next",address)<0) {Py_XDECREF(address);Py_DECREF(result);return NULL;}
      Py_DECREF(address);}
@@ -798,6 +831,9 @@ static PyObject *addresses(PyObject *self, PyObject *unused) {
      Py_DECREF(address);}
     {PyObject *address=PyLong_FromVoidPtr((void *)(uintptr_t)slice_set);
      if (!address || PyDict_SetItemString(result,"slice_set",address)<0) {Py_XDECREF(address);Py_DECREF(result);return NULL;}
+     Py_DECREF(address);}
+    {PyObject *address=PyLong_FromVoidPtr((void *)(uintptr_t)generator_get_iter);
+     if (!address || PyDict_SetItemString(result,"generator_get_iter",address)<0) {Py_XDECREF(address);Py_DECREF(result);return NULL;}
      Py_DECREF(address);}
     return result;
 }

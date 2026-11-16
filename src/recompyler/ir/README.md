@@ -199,17 +199,6 @@ scope remains the admission bound; this adds no entry installation or public
 admission by itself.
 
 
-## Container construction
-
-`build_map`, `build_set` and `build_list` use the pinned CPython runtime's
-`_PyDict_FromItems`, `_PySet_AddTakeRef` and
-`_PyList_FromStackRefStealOnSuccess` paths in the common emitter. Dictionary
-construction retains CPython table sizing and collision callbacks. Set inputs
-are consumed in forward order, including cleanup after an insertion fails;
-this preserves finalizers that affect later hashes. List construction steals
-stack references only on success. Original source PC, stack publication and
-error cleanup stay with the shared frame machinery. No Numba/NRT owner or
-separate container representation is introduced.
 `LoweredFunction.execution_owner` returns a frozen executable-only owner for
 function-watch lifetime management: LLVM module/engine, native provider/library
 handles, primitive cache capsules and immutable attribute plans. It retains no
@@ -241,21 +230,17 @@ ordinary Python call path supplies argument/default/keyword binding. No code or
 cell is cloned, and there is no second binder. Native CALL lowering is a following
 slice; this capability compiles the factories and cell operations themselves.
 
+## Container construction
 
-## Generator graphs and ordinary iterator consumption
-
-The shared graph models `RETURN_GENERATOR` and `YIELD_VALUE` as suspension
-barriers with explicit resume edges. Their SSA results arrive on resumption;
-the verifier rejects using them as ordinary pre-suspension values. Graph
-construction keeps the original code and closure cells and never creates or
-starts a generator. Native producer/resume lowering remains explicitly declined.
-
-The common emitter handles ordinary `GET_ITER`, `FOR_ITER` and `POP_ITER`
-through `PyObject_GetIter` and the canonical `iter_next` adapter. These consume the original
-CPython iterator or generator object, preserve the exhausted edge and original
-stack/PC, and retain canonical backedge pending checks. Fused local store/load
-captures the loaded reference before releasing the overwritten local, as CPython
-does; a finalizer can change that local after the captured value is already safe.
+`build_map`, `build_set` and `build_list` use the pinned CPython runtime's
+`_PyDict_FromItems`, `_PySet_AddTakeRef` and
+`_PyList_FromStackRefStealOnSuccess` paths in the common emitter. Dictionary
+construction retains CPython table sizing and collision callbacks. Set inputs
+are consumed in forward order, including cleanup after an insertion fails;
+this preserves finalizers that affect later hashes. List construction steals
+stack references only on success. Original source PC, stack publication and
+error cleanup stay with the shared frame machinery. No Numba/NRT owner or
+separate container representation is introduced.
 
 ## Globals and calls
 
@@ -288,6 +273,58 @@ error PCs remain with the same shared emitter. S78 generic coverage requires no
 timing gate; preparation is distinct from verified native deployment.
 
 
+## Generator graphs and ordinary iterator consumption
+
+The shared graph models `RETURN_GENERATOR` and `YIELD_VALUE` as suspension
+barriers with explicit resume edges. Their SSA results arrive on resumption;
+the verifier rejects using them as ordinary pre-suspension values. Graph
+construction keeps the original code and closure cells and never creates or
+starts a generator. Native producer/resume lowering remains explicitly declined.
+
+The common emitter handles ordinary `GET_ITER`, `FOR_ITER` and `POP_ITER`
+through `PyObject_GetIter` and `PyIter_NextItem`. These consume the original
+CPython iterator or generator object, preserve the exhausted edge and original
+stack/PC, and retain canonical backedge pending checks. Fused local store/load
+captures the loaded reference before releasing the overwritten local, as CPython
+does; a finalizer can change that local after the captured value is already safe.
+
+
+## Protected normal paths
+
+The existing-frame emitter lowers the normal CFG of protected functions and
+retains the complete original graph and exception table. An error returns NULL
+with the original failing PC and live operand stack; CPython Tier 1 enters the
+original exception handler on that same frame. Handler-only blocks remain
+interpreted, including exception context, cleanup and reraising. This is native
+normal-path preparation with interpreted handler continuations, not a native
+handler or whole-function speed claim. The synthetic vectorcall diagnostic lane
+continues to decline protected scopes. Branch classification ignores exception
+metadata, preserving protected iterator exhaustion and next edges.
+
+
+## Generic method attributes and unpacking
+
+Method-form `LOAD_ATTR` uses CPython `_Py_LoadAttr_StackRefSteal` on the original
+owner word and actual stack slot for self-or-NULL. Ordinary instance, custom
+lookup, descriptor, class/static method and failure paths retain CPython's
+ownership and CALL protocol; no bound-method adapter or binder is introduced.
+`UNPACK_SEQUENCE` and `UNPACK_EX` call `_PyEval_UnpackIterableStackRef` into the
+original frame's stack, preserving its reverse output order, partial-result
+cleanup and temporary source lifetime. Borrowed inputs become owned before
+callbacks can replace a source local. Fused two-local stores publish and retire
+each old local separately, so first-local finalizers can affect the second.
+These generic operations add coverage without a specialization/timing gate;
+installation still follows canonical admission and observation handling.
+
+Generic `common_constant` reads the running interpreter's actual `common_consts`
+table, independently of `dis`'s mutable display list. COPY duplicates the existing
+stack reference and SWAP only permutes live words. TO_BOOL calls `PyObject_IsTrue`
+and retires its operand before propagating an error. Rich comparisons use
+`PyObject_RichCompare(oparg >> 5)`, retire right then left, and honor the boolean
+flag by truth-testing and retiring the result once. Original source stacks and
+error PCs remain with the same shared emitter. S78 generic coverage requires no
+timing gate; preparation is distinct from verified native deployment.
+
 
 Generic `LOAD_SUPER_ATTR` follows the interpreter's vectorcall of the current
 `super` binding with the original zero/two-argument bit, retires self/class/super
@@ -319,19 +356,6 @@ explicit native-prefix boundaries, not native exception-handler or whole-body
 speed claims. No-active-exception reraise has a counted native-prefix check. Active-exception
 entries are explicitly guarded to Python by the shared entry observer predicate;
 their exact behavior is tested as fallback, without claiming native admission.
-
-
-Inlined list/set/dict comprehensions now use the shared normal-path CFG and
-accepted CPython local take/restore and exception-table continuation. `MAP_ADD`
-consumes key and value via `_PyDict_SetItem_Take2`, promoting borrowed inputs
-before hash/equality callbacks and retaining the untouched owner stack prefix.
-Original protected cleanup restores shadowed locals; errors resume CPython's
-original handler. Actual compiler `constant_strings` and `written_set` run on
-their original functions and frames; recursive/helper calls still use CPython's
-canonical child path. Observer hooks include merged local deletion, unary and
-intrinsic/special-method/class-boundary operations. Coverage is distinct from
-speed or public measured installation.
-
 Generic global writes use the original frame's live globals dictionary, and
 DELETE_GLOBAL preserves the interpreter's NameError name and original offset.
 DICT_UPDATE/MERGE use CPython's mapping routines and keyword-error formatter,
@@ -345,42 +369,6 @@ or monitoring before the next opcode. Iterator exhaustion also performs the
 interpreter's StopIteration notification before clearing the exception; observer
 continuations publish the actual exhausted/next successor stack separately.
 
-## Protected normal paths
-
-The existing-frame emitter lowers the normal CFG of protected functions and
-retains the complete original graph and exception table. An error returns NULL
-with the original failing PC and live operand stack; CPython Tier 1 enters the
-original exception handler on that same frame. Handler-only blocks remain
-interpreted, including exception context, cleanup and reraising. This is native
-normal-path preparation with interpreted handler continuations, not a native
-handler or whole-function speed claim. The synthetic vectorcall diagnostic lane
-continues to decline protected scopes. Branch classification ignores exception
-metadata, preserving protected iterator exhaustion and next edges.
-
-Generic BUILD_SLICE keeps the original start/stop/step objects and closes its
-input words top to bottom after PySlice_New. BINARY_SLICE/STORE_SLICE use small
-canonical provider adapters over the original source stack: bounds are consumed,
-SP shrinks during the item protocol, then the slice and container/value retire
-at their interpreter sites. python314.dll does not export the internal consuming
-slice constructor; PySlice_New uses that same allocator, and the adapter retires
-its original bounds in the constructor's start/stop order. No user index
-conversion, private slice representation, or whole-function replay is added.
-
-`_entry_native.invalidation_api()` exposes the C capsule ABI declared in
-entry_invalidator.h. Dependency watchers validate an exact NativeEntry or
-FrameEntryHandle once, then invalidate only its dispatch flag during mutation.
-Invalidation neither releases code/dependencies nor calls Python. Frame handles
-keep installation ownership separately, so close still restores the original
-executor; a running dispatch retains its executable pin. Invalidated prepared
-handles cannot supply executable owners for later installation. The private
-_compilation_handle(original) snapshot lets subscriptions retain a managed
-handle without introducing an owning reference back to the source function.
-
-Prepared-to-installed promotion preserves the same handle object that a watcher
-subscription bound. Native installation revalidates its function, code, body,
-owner and live flag before seeding and immediately before publication. A stale
-or invalidated snapshot cannot create a fresh enabled entry from old assumptions.
-
 
 List append steals through a thin export of CPython's own inline helper; list
 expansion retains the interpreter's non-iterable TypeError formatting. Set add
@@ -392,7 +380,7 @@ exhausted iterator edge publishes no next value and resumes its actual successor
 FOR_ITER observes a raised StopIteration before clearing it, including tracing
 enabled inside __next__. The diagnostic frame fixture hands observed returns to
 Tier 1, matching the actual executor's ownership of original RETURN_VALUE.
-Native generator producers remain explicitly declined.
+Native producers and unsupported comprehension local scopes remain declined.
 
 The direct `EvalFrameDefault` diagnostic restart has a narrower observer scope:
 its previous and next PCs collapse at the first new line. Deletion transitions
@@ -413,6 +401,31 @@ Generic power and in-place power use the original numeric protocols with None
 as the modulus, preserving arbitrary object results and canonical errors.
 
 
+Generic BUILD_SLICE keeps the original start/stop/step objects and closes its
+input words top to bottom after PySlice_New. BINARY_SLICE/STORE_SLICE use small
+canonical provider adapters over the original source stack: bounds are consumed,
+SP shrinks during the item protocol, then the slice and container/value retire
+at their interpreter sites. python314.dll does not export the internal consuming
+slice constructor; PySlice_New uses that same allocator, and the adapter retires
+its original bounds in the constructor's start/stop order. No user index
+conversion, private slice representation, or whole-function replay is added.
+
+
+`_entry_native.invalidation_api()` exposes the C capsule ABI declared in
+entry_invalidator.h. Dependency watchers validate an exact NativeEntry or
+FrameEntryHandle once, then invalidate only its dispatch flag during mutation.
+Invalidation neither releases code/dependencies nor calls Python. Frame handles
+keep installation ownership separately, so close still restores the original
+executor; a running dispatch retains its executable pin. Invalidated prepared
+handles cannot supply executable owners for later installation. The private
+_compilation_handle(original) snapshot lets subscriptions retain a managed
+handle without introducing an owning reference back to the source function.
+
+Prepared-to-installed promotion preserves the same handle object that a watcher
+subscription bound. Native installation revalidates its function, code, body,
+owner and live flag before seeding and immediately before publication. A stale
+or invalidated snapshot cannot create a fresh enabled entry from old assumptions.
+
 ## Real generator entry seeding
 
 The low-level installer accepts original ordinary-generator RESUME offsets.
@@ -423,16 +436,79 @@ from the verified original CFG; temporary None words and all frame/thread/error
 links are restored before discarding the still-created private seed object.
 CPython may decline a no-progress trace; the installer preserves that refusal.
 Different RESUME offsets have independent handles. Actual next/send/throw/close,
-exception state, finalization and suspension remain owned by CPython. This entry
-plumbing alone does not admit partial producer lowering to the public census.
+exception state, finalization and suspension remain owned by CPython. Public compilation selects the first original RESUME only and reports these
+suspended bodies as native-prefix. YIELD_VALUE/SEND transfers the real source
+frame to canonical Tier 1; later native resumes are not publicly installed.
 NativeEntry supports weak references so dependency subscriptions need not retain
 an entry that already owns its subscription; weak targets clear before the
 entry retires its source function and executable owner.
+Generic BUILD_SLICE keeps the original start/stop/step objects and closes its
+input words top to bottom after PySlice_New. BINARY_SLICE/STORE_SLICE use small
+canonical provider adapters over the original source stack: bounds are consumed,
+SP shrinks during the item protocol, then the slice and container/value retire
+at their interpreter sites. python314.dll does not export the internal consuming
+slice constructor; PySlice_New uses that same allocator, and the adapter retires
+its original bounds in the constructor's start/stop order. No user index
+conversion, private slice representation, or whole-function replay is added.
 
-Initial coroutine and async-generator RESUME seeding uses the corresponding
-exact real PyCoroObject or PyAsyncGenObject with the same frame/body ABI. Created
-coroutine seeds close through CPython's existing METH_NOARGS implementation
-before release, including optimizer-refusal paths, so compilation emits no
-unawaited-coroutine warning. No await, send or async-generator first-iteration
-hook runs during seeding. Runtime throw/close and exception links remain CPython's.
-This plumbing does not admit a partial async producer or supply a private binder.
+
+`_entry_native.invalidation_api()` exposes the C capsule ABI declared in
+entry_invalidator.h. Dependency watchers validate an exact NativeEntry or
+FrameEntryHandle once, then invalidate only its dispatch flag during mutation.
+Invalidation neither releases code/dependencies nor calls Python. Frame handles
+keep installation ownership separately, so close still restores the original
+executor; a running dispatch retains its executable pin. Invalidated prepared
+handles cannot supply executable owners for later installation. The private
+_compilation_handle(original) snapshot lets subscriptions retain a managed
+handle without introducing an owning reference back to the source function.
+
+Prepared-to-installed promotion preserves the same handle object that a watcher
+subscription bound. Native installation revalidates its function, code, body,
+owner and live flag before seeding and immediately before publication. A stale
+or invalidated snapshot cannot create a fresh enabled entry from old assumptions.
+
+## Async graph and iterator protocol preparation
+
+Coroutine and async-generator graphs retain the original code and explicit
+suspension edges. Async stack contracts distinguish a retained GET_ANEXT
+iterator from the consumed GET_AITER/GET_AWAITABLE inputs. GET_AITER's canonical
+slot call and returned-type validation are separate adapters so the emitter can
+retire the source between them. Missing slots, invalid results and callback
+exceptions retain interpreter diagnostics and ownership order. This preparation
+does not itself admit a suspended producer. S80 targets a native prefix ending
+at the first suspension boundary; subsequent execution belongs to CPython.
+Native-body preparation and measured deployment remain separate from this graph
+and slot-adapter slice.
+
+## Original-frame suspended prefixes
+
+The shared lowerer accepts the first original RESUME offset of a generator,
+coroutine or async generator with the existing-frame ABI. It emits the normal
+CFG reachable before YIELD_VALUE or SEND; exception handlers and later resume
+edges remain in the original graph. Initial parameters come from the real
+CPython frame as stackrefs, without a private binder or duplicate owners.
+
+YIELD_VALUE and SEND publish the unchanged pre-operation stack and original
+current PC, then return to Tier 1. CPython performs delegation, suspension,
+heap-safe result transfer, exception-state linking, throw/close and final
+return. GET_YIELD_FROM_ITER, GET_AITER, GET_ANEXT and GET_AWAITABLE use canonical
+CPython protocols, preserving operand retirement, callback frames and errors.
+Lowering and compile-only seeding never run the application body.
+
+These bodies are native-prefix capabilities and can be counted with that
+label without claiming native execution after the first suspension. Explicit
+later ordinary-generator slices remain experimental; later async RESUME entry
+is declined. No interpreter-wide eval-frame hook or private executor setter is
+installed. Measured deployment remains separate from machine-code preparation.
+
+Initial coroutine and async-generator seeding uses exact real PyCoroObject and
+PyAsyncGenObject frames. Created coroutine seeds close through CPython's existing
+METH_NOARGS implementation before release, including optimizer-refusal paths,
+so compilation emits no unawaited-coroutine warning. No await, send or
+async-generator first-iteration hook runs during seeding. Runtime object and
+frame identities, lifetimes, exception links and continuation remain CPython's.
+
+Compilation_info reports native_prefix and compilation_kind (native-prefix or
+native-body). Either kind may include explicit canonical interpreter boundaries;
+these labels describe compilation, not speed. Deployment remains separately
+measured. Invalidated CPython executors report installed false.

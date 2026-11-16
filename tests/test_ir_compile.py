@@ -23,10 +23,17 @@ def test_compile_returns_original_function_and_real_native_code():
 
 
 def test_unsupported_function_stays_python_without_executing_it():
-    async def target(action):return action()
+    # Suspended functions now admit a labelled first-suspension prefix (S80).
+    # Mapping-pattern bytecodes still exercise a genuine unsupported function.
+    def target(action):
+        match action():
+            case {'value': result}:return result
+    events=[];marker=object()
+    def action():events.append('called');return {'value':marker}
     code=target.__code__
     assert ir.compile_function(target) is target
     assert ir.compilation_info(target) is None and target.__code__ is code
+    assert not events and target(action) is marker and events==['called']
 
 
 def test_machine_code_owner_does_not_keep_function_or_code_cycles_alive():

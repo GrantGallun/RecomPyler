@@ -151,7 +151,7 @@ def attempt(fn):
 
 def attempt_ir(fn):
     """Only a successfully lowered native entry counts, never a builder graph."""
-    base=dict(native_compiled=False,execution_verified=False)
+    base=dict(native_compiled=False,execution_verified=False,native_prefix=False)
     try:
         from recompyler import ir
         compiler=getattr(ir,'compile_function',None)
@@ -175,7 +175,7 @@ def attempt_ir(fn):
             if info is None:
                 return dict(base,status='declined',reason='public compiler left unsupported function in Python')
             if info['compiled'] and info['body_address']>0:
-                return dict(base,status='compiled',native_compiled=True,installed=info['installed'],reason=None)
+                return dict(base,status='compiled',native_compiled=True,installed=info['installed'],native_prefix=bool(info.get('native_prefix',False)),compilation_kind=info.get('compilation_kind','native-body'),reason=None)
         return dict(base,status='error',reason='IR compiler did not return a native entry; graphs are not native compilation')
     except Exception as error:
         return dict(base,status='error',reason=type(error).__name__+': '+str(error)[:1500])
@@ -187,7 +187,7 @@ def summarize(rows):
     ir_counts=Counter(r.get('ir_path',{}).get('status','not-attempted') for r in rows)
     return dict(total=len(rows), compiled=counts['compiled'], declined=counts['declined'],
         errors=counts['error'], not_attempted=counts['not-attempted'],
-        ir_path=dict(total=len(rows),compiled=ir_counts['compiled'],declined=ir_counts['declined'],
+        ir_path=dict(total=len(rows),compiled=ir_counts['compiled'],native_prefix=sum(r.get('ir_path',{}).get('native_prefix',False) for r in rows if r.get('ir_path',{}).get('status')=='compiled'),declined=ir_counts['declined'],
             errors=ir_counts['error'],unavailable=ir_counts['unavailable'],not_attempted=ir_counts['not-attempted']),
         nested=dict(total=len(nested), compiled=sum(r['status'] == 'compiled' for r in nested)),
         ranked_families=[dict(family=label, functions=count,

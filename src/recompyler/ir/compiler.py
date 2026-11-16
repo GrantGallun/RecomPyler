@@ -10,6 +10,8 @@ from .builder import build, UnsupportedBytecode
 from .lower_llvm import lower
 from weakref import WeakKeyDictionary
 import math
+import dis
+import inspect
 
 # Numeric measurements only: no value can hold its weak function key alive.
 _measurements=WeakKeyDictionary()
@@ -42,7 +44,7 @@ def _install_prepared(function,*,expected_address=None):
         handle=install_frame_entry(function,owner.body_address,owner,
             seed_arguments=(None,)*code.co_argcount,entry_offset=owner.entry_offset,
             expected_code=code,expected_prepared=prepared)
-    except (ValueError,RuntimeError):return False
+    except (TypeError,ValueError,RuntimeError):return False
     return handle is prepared and handle.active
 
 
@@ -79,7 +81,16 @@ def compile_function(function, *, strict=False):
         graph=specialize_structure_calls(build(function),immediate_offsets=True)
         graph=select_structure_calls(graph,{'load_attr','store_attr','getitem','setitem','contains'})
         calls=StructureCalls(CPythonSymbols(),_structure_ops_native)
-        lowered=lower(graph,frame_entry=True,structure_calls=calls,owned_readonly_loops=True)
+        # S80: suspended functions compile their first real RESUME prefix;
+        # YIELD/SEND hand the untouched real frame to canonical Tier 1.
+        entry_offset=None
+        if graph.code.co_flags & (inspect.CO_GENERATOR|inspect.CO_COROUTINE|inspect.CO_ASYNC_GENERATOR):
+            for instruction in dis.get_instructions(graph.code):
+                if instruction.opname=='RESUME':
+                    entry_offset=instruction.offset;break
+            if entry_offset is None:raise UnsupportedBytecode('suspended function has no original RESUME')
+        lowered=lower(graph,frame_entry=True,entry_offset=entry_offset,
+                      structure_calls=calls,owned_readonly_loops=True)
     except (UnsupportedBytecode,NotImplementedError):
         if strict:raise
         return function
