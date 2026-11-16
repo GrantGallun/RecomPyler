@@ -436,8 +436,9 @@ from the verified original CFG; temporary None words and all frame/thread/error
 links are restored before discarding the still-created private seed object.
 CPython may decline a no-progress trace; the installer preserves that refusal.
 Different RESUME offsets have independent handles. Actual next/send/throw/close,
-exception state, finalization and suspension remain owned by CPython. This entry
-plumbing alone does not admit partial producer lowering to the public census.
+exception state, finalization and suspension remain owned by CPython. Public compilation selects the first original RESUME only and reports these
+suspended bodies as native-prefix. YIELD_VALUE/SEND transfers the real source
+frame to canonical Tier 1; later native resumes are not publicly installed.
 NativeEntry supports weak references so dependency subscriptions need not retain
 an entry that already owns its subscription; weak targets clear before the
 entry retires its source function and executable owner.
@@ -506,3 +507,8 @@ METH_NOARGS implementation before release, including optimizer-refusal paths,
 so compilation emits no unawaited-coroutine warning. No await, send or
 async-generator first-iteration hook runs during seeding. Runtime object and
 frame identities, lifetimes, exception links and continuation remain CPython's.
+
+Compilation_info reports native_prefix and compilation_kind (native-prefix or
+native-body). Either kind may include explicit canonical interpreter boundaries;
+these labels describe compilation, not speed. Deployment remains separately
+measured. Invalidated CPython executors report installed false.

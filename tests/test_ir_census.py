@@ -67,3 +67,16 @@ def test_baseline_matching_uses_qualname_not_shifted_source_indices():
     current=[dict(index=0,qualname='new'),dict(index=1,qualname='outer'),
              dict(index=2,qualname='outer.<locals>.<lambda>'),dict(index=3,qualname='outer.<locals>.<lambda>')]
     assert module.match_baseline(original,current)==[(0,1),(1,2),(2,3),(3,None)]
+
+
+def test_actual_suspended_prefix_is_labelled_without_deployment_or_execution():
+    from test_ir_native_prefix import suspended,ordinary,fresh
+    census=load_census();prefix=census.attempt_ir(fresh(suspended));body=census.attempt_ir(fresh(ordinary))
+    assert prefix['status']=='compiled' and prefix['native_compiled']
+    assert prefix['native_prefix'] is True and prefix['compilation_kind']=='native-prefix'
+    assert prefix['installed'] is False and prefix['execution_verified'] is False
+    assert body['status']=='compiled' and body['native_prefix'] is False
+    rows=[dict(status='compiled',nested=False,ir_path=prefix),dict(status='compiled',nested=False,ir_path=body),
+          dict(status='declined',nested=False,family='test',ir_path=dict(status='declined',native_prefix=True))]
+    summary=census.summarize(rows)['ir_path']
+    assert summary['compiled']==2 and summary['native_prefix']==1 and summary['declined']==1

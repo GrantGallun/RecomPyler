@@ -277,11 +277,13 @@ static void frame_dealloc(FrameHandle *self) {
 }
 static PyObject *frame_close(FrameHandle *self,PyObject *ignored) {frame_clear(self);Py_RETURN_NONE;}
 static PyObject *frame_function(FrameHandle *self,void *ignored) {return Py_NewRef(self->original?self->original:Py_None);}
-static PyObject *frame_active(FrameHandle *self,void *ignored) {
-    int active=self->installed && self->valid && self->executor && ((_PyExecutorObject*)self->executor)->vm_data.valid
+static int frame_is_active(FrameHandle *self) {
+    return self->installed && self->valid && self->executor && ((_PyExecutorObject*)self->executor)->vm_data.valid
         && ((_PyExecutorObject*)self->executor)->vm_data.code==(PyCodeObject*)self->code
         && PyFunction_GetCode(self->original)==self->code;
-    return PyBool_FromLong(active);
+}
+static PyObject *frame_active(FrameHandle *self,void *ignored) {
+    return PyBool_FromLong(frame_is_active(self));
 }
 static PyMethodDef frame_methods[]={{"close",(PyCFunction)frame_close,METH_NOARGS,NULL},{NULL}};
 static PyGetSetDef frame_getsets[]={
@@ -607,8 +609,10 @@ static PyObject *retain_frame(PyObject *module,PyObject *args) {
 static PyObject *compilation_info(PyObject *module,PyObject *function) {
     FrameHandle *self=managed_for(function);
     if(!self)Py_RETURN_NONE;
-    return Py_BuildValue("{s:O,s:O,s:K,s:s}","compiled",Py_True,"installed",(self->installed && self->valid)?Py_True:Py_False,
-        "body_address",(unsigned long long)(uintptr_t)self->body,"abi","frame");
+    int prefix=(((PyCodeObject *)self->code)->co_flags & (CO_GENERATOR|CO_COROUTINE|CO_ASYNC_GENERATOR))!=0;
+    return Py_BuildValue("{s:O,s:O,s:K,s:s,s:O,s:s}","compiled",Py_True,"installed",frame_is_active(self)?Py_True:Py_False,
+        "body_address",(unsigned long long)(uintptr_t)self->body,"abi","frame",
+        "native_prefix",prefix?Py_True:Py_False,"compilation_kind",prefix?"native-prefix":"native-body");
 }
 static PyObject *compilation_owner(PyObject *module,PyObject *function) {
     FrameHandle *self=managed_for(function);

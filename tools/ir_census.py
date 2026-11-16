@@ -38,7 +38,7 @@ def worker(repo,relative,baseline):
     except Exception as error:import_error=type(error).__name__+': '+str(error)
     current=inventory(path);functions=source_functions(path,namespace)
     for old_index,new_index in match_baseline(baseline,current):
-        row=dict(index=old_index,path=relative,execution_verified=False,installed=False,native_compiled=False)
+        row=dict(index=old_index,path=relative,execution_verified=False,installed=False,native_compiled=False,native_prefix=False)
         if new_index is None:
             row.update(status='missing',reason='baseline definition no longer present')
         else:
@@ -47,7 +47,7 @@ def worker(repo,relative,baseline):
                 result=compile_function(function,strict=True)
                 info=compilation_info(function)
                 if result is function and info and info['compiled'] and info['body_address']>0:
-                    row.update(status='compiled',native_compiled=True,installed=info['installed'],reason=None)
+                    row.update(status='compiled',native_compiled=True,installed=info['installed'],native_prefix=bool(info.get('native_prefix',False)),compilation_kind=info.get('compilation_kind','native-body'),reason=None)
                 else:row.update(status='error',reason='no actual native body')
             except (UnsupportedBytecode,NotImplementedError) as error:
                 row.update(status='declined',reason=str(error))
@@ -78,13 +78,13 @@ def main(argv=None):
     output=(args.output or repo.parent/'selfcompile-progress'/'wave18-lift-ir-census.json').resolve()
     scratch=repo/'lift-evidence'/'s77-ir-census';scratch.mkdir(parents=True,exist_ok=True)
     rows={(r['path'],r['index']):dict(r,legacy_status=r['status'],status='not-attempted',
-        native_compiled=False,installed=False,execution_verified=False) for r in baseline['functions']}
+        native_compiled=False,installed=False,execution_verified=False,native_prefix=False) for r in baseline['functions']}
     deadline=time.monotonic()+args.budget_seconds
     commit=subprocess.check_output(['git','-c','safe.directory=*','rev-parse','HEAD'],cwd=repo,text=True).strip()
     def publish():
         counts=Counter(r['status'] for r in rows.values())
         refusals=Counter(r.get('reason','') for r in rows.values() if r['status']=='declined')
-        summary=dict(total=len(rows),ir_compiled=counts['compiled'],installed=sum(r['installed'] for r in rows.values()),
+        summary=dict(total=len(rows),ir_compiled=counts['compiled'],native_prefix=sum(r.get('native_prefix',False) for r in rows.values() if r['status']=='compiled'),installed=sum(r['installed'] for r in rows.values()),
             declined=counts['declined'],errors=counts['error'],missing=counts['missing'],unfinished=counts['not-attempted'],
             ranked_refusals=[dict(reason=k,functions=v) for k,v in refusals.most_common()])
         document=dict(schema=1,run='wave18-lift',updated_at=datetime.now(timezone.utc).isoformat(),
@@ -118,7 +118,7 @@ def main(argv=None):
             publish()
     summary=publish()
     history=dict(updated_at=datetime.now(timezone.utc).isoformat(),commit=commit,
-        ir_compiled=summary['ir_compiled'],ir_total=summary['total'],ir_installed=summary['installed'],
+        ir_compiled=summary['ir_compiled'],ir_total=summary['total'],ir_installed=summary['installed'],ir_native_prefix=summary['native_prefix'],
         native_compilation_only=True,summary={**baseline['summary'],'ir_path':summary})
     with (output.parent/'history.jsonl').open('a',encoding='utf-8') as stream:
         stream.write(json.dumps(history)+'\n')
