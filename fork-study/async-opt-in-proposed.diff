@@ -1,0 +1,21 @@
+--- a/src/recompyler/ir/lower_llvm.py
++++ b/src/recompyler/ir/lower_llvm.py
+@@ -75 +75 @@
+-def lower(graph,*,structure_calls=None,readonly_loops=False,frame_entry=False,entry_offset=None,owned_readonly_loops=False,inline_returns=False,inline_counter_address=0,refcounts=True,builtin_calls=False,constant_words=True):
++def lower(graph,*,structure_calls=None,readonly_loops=False,frame_entry=False,entry_offset=None,owned_readonly_loops=False,inline_returns=False,inline_counter_address=0,refcounts=True,builtin_calls=False,constant_words=True,allow_async_resume=False):
+@@ -76,0 +77,6 @@
++    if type(allow_async_resume) is not bool:
++        raise TypeError('allow_async_resume must be bool')
++    if allow_async_resume:
++        import ctypes
++        if not frame_entry or not getattr(ctypes.pythonapi, 'PyUnstable_RPCode_SetNative', None):
++            raise UnsupportedBytecode('async native resume requires the fork existing-frame ABI')
+@@ -87 +93 @@
+-    if async_scope and start!=resume:
++    if async_scope and start!=resume and not allow_async_resume:
+--- a/src/recompyler/ir/fork_entry.py
++++ b/src/recompyler/ir/fork_entry.py
+@@ -64 +64,2 @@
+-                          entry_offset=instruction.offset).execution_owner
++                          entry_offset=instruction.offset,
++                          allow_async_resume=bool(code.co_flags & (inspect.CO_COROUTINE | inspect.CO_ASYNC_GENERATOR))).execution_owner
