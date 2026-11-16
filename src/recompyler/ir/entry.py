@@ -67,3 +67,21 @@ def install_frame_entry(original_function,body_address,keepalive,*,seed_argument
             entry_offset,expected_code,expected_prepared,seed_depth,names,addresses['enter_keywords'])
     return _entry_native.install_frame_entry(original_function,body_address,keepalive,
         values,addresses['enter'],addresses['leave_raw'],addresses['run_vectorcall'],branches,entry_offset,expected_code,expected_prepared,seed_depth)
+
+
+def install_vectorcall_entry(original_function, body_address, keepalive):
+    """Install a low-level frameless body on the original Python function.
+
+    Body ABI: (original, args, nargsf, kwnames, saved_vectorcall) -> new ref.
+    The borrowed fifth argument is the original CPython vectorcall function
+    pointer; cold fallback must call it directly. PyObject_Vectorcall(original)
+    would re-enter this body. Body admission, ownership and lazy source-frame
+    materialization belong to the shared lowering, not this constructor.
+    Keep the returned handle alive; close()/GC restores the saved slot only if
+    our slot is still installed. Registered observers leave the handle inactive;
+    later observer registration and function mutation restore the original slot.
+    This path does not require the CPython JIT.
+    """
+    require_runtime()
+    from . import _entry_native
+    return _entry_native.install_vectorcall_entry(original_function, body_address, keepalive)

@@ -1,0 +1,5 @@
+Command: ['D:\\Code\\Datathon\\recompyler-codex-20261111\\cpython-rp\\RP\\env\\Scripts\\python.exe', '-m', 'pytest', '-q', '--basetemp=D:\\Code\\Datathon\\recompyler-codex-20261111\\wave20-cinder\\lift-evidence\\temp\\s94-numeric-union-fast-17', '-m', 'not slow', 'tests\\test_containers.py', 'tests\\test_direct_proofs.py', 'tests\\test_heap_list_indices.py', 'tests\\test_ir_simplify.py', 'tests\\test_ir_stores.py', 'tests\\test_keyword_entries.py', 'tests\\test_managed_callee_owners.py', 'tests\\test_prepared_cache_more.py', 'tests\\test_runner_modes.py', 'tests\\test_visitor_effect_guards.py']
+........................................................ [ 31%]
+........................................................................ [ 71%]
+...................................................                      [100%]
+179 passed, 2 deselected, 16 subtests passed in 19.11s

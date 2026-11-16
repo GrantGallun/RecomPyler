@@ -4,6 +4,7 @@ This module produces native code and keepalives, not semantic admission of
 arbitrary arguments. Entry ownership, observer/resume and milestone gates must
 pass before a public compile_function may expose a body for general use.
 """
+import builtins
 import dis
 import inspect
 import types
@@ -72,7 +73,7 @@ class LoweredFunction:
                               self.abi,self.entry_offset)
 
 
-def lower(graph,*,structure_calls=None,readonly_loops=False,frame_entry=False,entry_offset=None,owned_readonly_loops=False,inline_returns=False,inline_counter_address=0,refcounts=True,builtin_calls=False,constant_words=True,native_calls=None,allow_async_resume=False):
+def lower(graph,*,structure_calls=None,readonly_loops=False,frame_entry=False,entry_offset=None,owned_readonly_loops=False,inline_returns=False,inline_counter_address=0,refcounts=True,builtin_calls=False,constant_words=True,native_calls=None,allow_async_resume=False,numeric_ops=None):
     """Generate code; callers separately establish semantic entry admission."""
     if type(allow_async_resume) is not bool:
         raise TypeError('allow_async_resume must be bool')
@@ -80,6 +81,9 @@ def lower(graph,*,structure_calls=None,readonly_loops=False,frame_entry=False,en
         import ctypes
         if not frame_entry or not getattr(ctypes.pythonapi, 'PyUnstable_RPCode_SetNative', None):
             raise UnsupportedBytecode('async native resume requires the fork existing-frame ABI')
+    if numeric_ops is not None and (not builtins.callable(getattr(numeric_ops, 'emit_binary', None))
+                                    or not isinstance(getattr(numeric_ops, 'keepalive', None), tuple)):
+        raise TypeError('numeric_ops requires emit_binary and a keepalive tuple')
     verify(graph)
     code=graph.code
     native_calls=dict(native_calls or {})
@@ -258,7 +262,7 @@ def lower(graph,*,structure_calls=None,readonly_loops=False,frame_entry=False,en
                                for op in graph.blocks[plan.loop_offset].operations
                                if op.name=='load_attr' and op.attributes.get('argval')==plan.attribute),None)
                 _emit_readonly(builder,original,args,code,plan,structure_calls,symbols,feedback)
-                return _finish(graph,module,structure_calls,symbols)
+                return _finish(graph,module,structure_calls,symbols,numeric_ops=numeric_ops)
     llvm_blocks={offset:body.append_basic_block('bytecode_'+str(offset)) for offset in blocks}
     if not frame_entry:
         resume=next(i.offset for i in dis.get_instructions(code) if i.opname=='RESUME')
@@ -854,7 +858,9 @@ def lower(graph,*,structure_calls=None,readonly_loops=False,frame_entry=False,en
                     result=structure_calls.getitem(builder,raw(operands[0]),raw(operands[1]))
                 else:
                     arguments=[raw(operands[0]),raw(operands[1])]+([pointer(None)] if arg in (8,21) else [])
-                    result=call(BINARY[arg],p,arguments)
+                    def generic_binary():return call(BINARY[arg],p,arguments)
+                    result=(numeric_ops.emit_binary(builder,arg,arguments[0],arguments[1],generic_binary)
+                            if numeric_ops is not None and arg in (0,10,5) else generic_binary())
                 fail_if(builder.icmp_unsigned('==',result,null_pointer),before,pc)
                 value=helper('word_from_owned',word,[result])
                 sync(prefix+[value,operands[1]]);close(operands[0])
@@ -965,14 +971,14 @@ def lower(graph,*,structure_calls=None,readonly_loops=False,frame_entry=False,en
     for edge,source in incoming:
         for argument,param in zip(edge.arguments,graph.blocks[edge.target].parameters):
             values[param.id].add_incoming(values[argument.id],source)
-    lowered=_finish(graph,module,structure_calls,symbols,frame_entry=frame_entry,entry_offset=start,reference_plan=reference_plan,refcount_stats=reference_stats)
+    lowered=_finish(graph,module,structure_calls,symbols,frame_entry=frame_entry,entry_offset=start,reference_plan=reference_plan,refcount_stats=reference_stats,numeric_ops=numeric_ops)
     if native_calls:
         candidates=tuple(native_calls.values())
         lowered.providers+=candidates;lowered.execution_providers+=candidates
     return lowered
 
 
-def _finish(graph,module,structure_calls,symbols,*,frame_entry=False,entry_offset=None,reference_plan=None,refcount_stats=None):
+def _finish(graph,module,structure_calls,symbols,*,frame_entry=False,entry_offset=None,reference_plan=None,refcount_stats=None,numeric_ops=None):
     target=binding.Target.from_default_triple().create_target_machine(opt=2)
     module.data_layout=str(target.target_data)
     parsed=binding.parse_assembly(str(module));parsed.verify()
@@ -983,6 +989,9 @@ def _finish(graph,module,structure_calls,symbols,*,frame_entry=False,entry_offse
     if structure_calls is not None:
         providers+=(structure_calls,structure_calls.keepalive)
         execution_providers+=structure_calls.keepalive
+    if numeric_ops is not None:
+        resources=(numeric_ops,)+numeric_ops.keepalive
+        providers+=resources;execution_providers+=resources
     return LoweredFunction(graph,module,parsed,engine,engine.get_function_address('body'),providers,'frame' if frame_entry else 'vectorcall',graph.entry if entry_offset is None else entry_offset,execution_providers,reference_plan,refcount_stats or {'active':False,'noop_closes':0,'noop_dups':0})
 
 

@@ -1,0 +1,1160 @@
+{
+  "pairs": [
+    {
+      "stock_off": {
+        "mode": "plain",
+        "samples": {
+          "arithmetic": {
+            "ns": 2254500,
+            "samples_ns": [
+              2255200,
+              2254500,
+              2319700,
+              2315300,
+              2310900
+            ],
+            "result": 4999950000
+          },
+          "recurrence": {
+            "ns": 973200,
+            "samples_ns": [
+              1408900,
+              1171400,
+              973200,
+              1187900,
+              980800
+            ],
+            "result": 524883893
+          },
+          "squares": {
+            "ns": 3895000,
+            "samples_ns": [
+              3895000,
+              3901300,
+              3958500,
+              4059800,
+              4327800
+            ],
+            "result": 333328333350000
+          }
+        },
+        "counted_proof": {},
+        "jit": false,
+        "executable": "C:\\Python314\\python.exe"
+      },
+      "stock_on": {
+        "mode": "plain",
+        "samples": {
+          "arithmetic": {
+            "ns": 1794300,
+            "samples_ns": [
+              2312500,
+              1797600,
+              1794300,
+              1797500,
+              1810200
+            ],
+            "result": 4999950000
+          },
+          "recurrence": {
+            "ns": 811300,
+            "samples_ns": [
+              818200,
+              811300,
+              818300,
+              815600,
+              825700
+            ],
+            "result": 524883893
+          },
+          "squares": {
+            "ns": 4355400,
+            "samples_ns": [
+              4547600,
+              4355400,
+              4679800,
+              4615400,
+              7735400
+            ],
+            "result": 333328333350000
+          }
+        },
+        "counted_proof": {},
+        "jit": true,
+        "executable": "C:\\Python314\\python.exe"
+      },
+      "fork_off": {
+        "mode": "plain",
+        "samples": {
+          "arithmetic": {
+            "ns": 2436900,
+            "samples_ns": [
+              2436900,
+              4079500,
+              4071300,
+              4084600,
+              3872400
+            ],
+            "result": 4999950000
+          },
+          "recurrence": {
+            "ns": 942700,
+            "samples_ns": [
+              949400,
+              944800,
+              942700,
+              1001300,
+              958100
+            ],
+            "result": 524883893
+          },
+          "squares": {
+            "ns": 3744000,
+            "samples_ns": [
+              4604500,
+              4258600,
+              3744000,
+              3992300,
+              3753900
+            ],
+            "result": 333328333350000
+          }
+        },
+        "counted_proof": {},
+        "jit": false,
+        "executable": "D:\\Code\\Datathon\\recompyler-codex-20261111\\cpython-rp\\RP\\env\\Scripts\\python.exe"
+      },
+      "fork_on": {
+        "mode": "plain",
+        "samples": {
+          "arithmetic": {
+            "ns": 1828500,
+            "samples_ns": [
+              1995700,
+              2667400,
+              1835600,
+              1872200,
+              1828500
+            ],
+            "result": 4999950000
+          },
+          "recurrence": {
+            "ns": 822700,
+            "samples_ns": [
+              835900,
+              833100,
+              831600,
+              822700,
+              828200
+            ],
+            "result": 524883893
+          },
+          "squares": {
+            "ns": 3740400,
+            "samples_ns": [
+              3788800,
+              3859600,
+              4184900,
+              3740400,
+              3791400
+            ],
+            "result": 333328333350000
+          }
+        },
+        "counted_proof": {},
+        "jit": true,
+        "executable": "D:\\Code\\Datathon\\recompyler-codex-20261111\\cpython-rp\\RP\\env\\Scripts\\python.exe"
+      },
+      "generic": {
+        "mode": "generic",
+        "samples": {
+          "arithmetic": {
+            "ns": 4967300,
+            "samples_ns": [
+              5948600,
+              5863900,
+              4967300,
+              5933000,
+              5955800
+            ],
+            "result": 4999950000
+          },
+          "recurrence": {
+            "ns": 1800400,
+            "samples_ns": [
+              1800400,
+              1832000,
+              1830800,
+              1839000,
+              1840200
+            ],
+            "result": 524883893
+          },
+          "squares": {
+            "ns": 8515800,
+            "samples_ns": [
+              9267900,
+              9357800,
+              9316800,
+              8515800,
+              9076900
+            ],
+            "result": 333328333350000
+          }
+        },
+        "counted_proof": {
+          "arithmetic": {
+            "calls": 1,
+            "start": 1,
+            "resume": 0,
+            "backedge": 0,
+            "yield": 0,
+            "return": 1,
+            "decline": 0
+          },
+          "recurrence": {
+            "calls": 1,
+            "start": 1,
+            "resume": 0,
+            "backedge": 0,
+            "yield": 0,
+            "return": 1,
+            "decline": 0
+          },
+          "squares": {
+            "calls": 21,
+            "start": 1,
+            "resume": 20,
+            "backedge": 0,
+            "yield": 20,
+            "return": 1,
+            "decline": 0
+          }
+        },
+        "jit": false,
+        "executable": "D:\\Code\\Datathon\\recompyler-codex-20261111\\cpython-rp\\RP\\env\\Scripts\\python.exe"
+      },
+      "tagged": {
+        "mode": "tagged",
+        "samples": {
+          "arithmetic": {
+            "ns": 4476800,
+            "samples_ns": [
+              4996700,
+              4476800,
+              5273600,
+              8966100,
+              4481100
+            ],
+            "result": 4999950000
+          },
+          "recurrence": {
+            "ns": 1507400,
+            "samples_ns": [
+              1510900,
+              1523000,
+              1519300,
+              1518200,
+              1507400
+            ],
+            "result": 524883893
+          },
+          "squares": {
+            "ns": 8696500,
+            "samples_ns": [
+              9103900,
+              9853500,
+              9189700,
+              8941800,
+              8696500
+            ],
+            "result": 333328333350000
+          }
+        },
+        "counted_proof": {
+          "arithmetic": {
+            "calls": 1,
+            "start": 1,
+            "resume": 0,
+            "backedge": 0,
+            "yield": 0,
+            "return": 1,
+            "decline": 0
+          },
+          "recurrence": {
+            "calls": 1,
+            "start": 1,
+            "resume": 0,
+            "backedge": 0,
+            "yield": 0,
+            "return": 1,
+            "decline": 0
+          },
+          "squares": {
+            "calls": 21,
+            "start": 1,
+            "resume": 20,
+            "backedge": 0,
+            "yield": 20,
+            "return": 1,
+            "decline": 0
+          }
+        },
+        "jit": false,
+        "executable": "D:\\Code\\Datathon\\recompyler-codex-20261111\\cpython-rp\\RP\\env\\Scripts\\python.exe"
+      },
+      "typed": {
+        "mode": "typed",
+        "samples": {
+          "squares": {
+            "ns": 3436900,
+            "samples_ns": [
+              5069100,
+              5274500,
+              4135700,
+              3436900,
+              4409900
+            ],
+            "result": 333328333350000
+          }
+        },
+        "counted_proof": {},
+        "jit": false,
+        "executable": "D:\\Code\\Datathon\\recompyler-codex-20261111\\cpython-rp\\RP\\env\\Scripts\\python.exe"
+      },
+      "pypy": {
+        "mode": "plain",
+        "samples": {
+          "arithmetic": {
+            "ns": 39500,
+            "samples_ns": [
+              40500,
+              39600,
+              40300,
+              39500,
+              39600
+            ],
+            "result": 4999950000
+          },
+          "recurrence": {
+            "ns": 62500,
+            "samples_ns": [
+              67400,
+              62600,
+              62500,
+              62500,
+              62600
+            ],
+            "result": 524883893
+          },
+          "squares": {
+            "ns": 276700,
+            "samples_ns": [
+              278100,
+              281700,
+              278500,
+              276700,
+              282800
+            ],
+            "result": 333328333350000
+          }
+        },
+        "counted_proof": {},
+        "jit": false,
+        "executable": "D:\\Code\\Datathon\\recompyler-codex-20261111\\pypy-compare\\pypy-dist\\pypy3.11-v8.0.1-win64\\pypy3.exe"
+      }
+    },
+    {
+      "stock_on": {
+        "mode": "plain",
+        "samples": {
+          "arithmetic": {
+            "ns": 2004500,
+            "samples_ns": [
+              2197700,
+              2037300,
+              2769000,
+              2063000,
+              2004500
+            ],
+            "result": 4999950000
+          },
+          "recurrence": {
+            "ns": 836100,
+            "samples_ns": [
+              836100,
+              836300,
+              839200,
+              960000,
+              985100
+            ],
+            "result": 524883893
+          },
+          "squares": {
+            "ns": 4190200,
+            "samples_ns": [
+              4502000,
+              4395200,
+              4336000,
+              4588600,
+              4190200
+            ],
+            "result": 333328333350000
+          }
+        },
+        "counted_proof": {},
+        "jit": true,
+        "executable": "C:\\Python314\\python.exe"
+      },
+      "fork_off": {
+        "mode": "plain",
+        "samples": {
+          "arithmetic": {
+            "ns": 2305400,
+            "samples_ns": [
+              2305400,
+              2310500,
+              2348100,
+              2374600,
+              2330800
+            ],
+            "result": 4999950000
+          },
+          "recurrence": {
+            "ns": 945600,
+            "samples_ns": [
+              971500,
+              1653600,
+              952900,
+              978100,
+              945600
+            ],
+            "result": 524883893
+          },
+          "squares": {
+            "ns": 4164400,
+            "samples_ns": [
+              4166200,
+              4164400,
+              4520100,
+              4223400,
+              4732500
+            ],
+            "result": 333328333350000
+          }
+        },
+        "counted_proof": {},
+        "jit": false,
+        "executable": "D:\\Code\\Datathon\\recompyler-codex-20261111\\cpython-rp\\RP\\env\\Scripts\\python.exe"
+      },
+      "fork_on": {
+        "mode": "plain",
+        "samples": {
+          "arithmetic": {
+            "ns": 1848600,
+            "samples_ns": [
+              1848600,
+              1865700,
+              1918300,
+              2044000,
+              2006100
+            ],
+            "result": 4999950000
+          },
+          "recurrence": {
+            "ns": 829800,
+            "samples_ns": [
+              876300,
+              833200,
+              829800,
+              981200,
+              1573700
+            ],
+            "result": 524883893
+          },
+          "squares": {
+            "ns": 3904700,
+            "samples_ns": [
+              4358100,
+              4619600,
+              4451000,
+              4151000,
+              3904700
+            ],
+            "result": 333328333350000
+          }
+        },
+        "counted_proof": {},
+        "jit": true,
+        "executable": "D:\\Code\\Datathon\\recompyler-codex-20261111\\cpython-rp\\RP\\env\\Scripts\\python.exe"
+      },
+      "generic": {
+        "mode": "generic",
+        "samples": {
+          "arithmetic": {
+            "ns": 5468900,
+            "samples_ns": [
+              5941200,
+              5475200,
+              5468900,
+              5931100,
+              6106700
+            ],
+            "result": 4999950000
+          },
+          "recurrence": {
+            "ns": 1861400,
+            "samples_ns": [
+              1962800,
+              1918700,
+              1861400,
+              2551400,
+              2357100
+            ],
+            "result": 524883893
+          },
+          "squares": {
+            "ns": 8400200,
+            "samples_ns": [
+              8423000,
+              8680500,
+              9259900,
+              9152900,
+              8400200
+            ],
+            "result": 333328333350000
+          }
+        },
+        "counted_proof": {
+          "arithmetic": {
+            "calls": 1,
+            "start": 1,
+            "resume": 0,
+            "backedge": 0,
+            "yield": 0,
+            "return": 1,
+            "decline": 0
+          },
+          "recurrence": {
+            "calls": 1,
+            "start": 1,
+            "resume": 0,
+            "backedge": 0,
+            "yield": 0,
+            "return": 1,
+            "decline": 0
+          },
+          "squares": {
+            "calls": 21,
+            "start": 1,
+            "resume": 20,
+            "backedge": 0,
+            "yield": 20,
+            "return": 1,
+            "decline": 0
+          }
+        },
+        "jit": false,
+        "executable": "D:\\Code\\Datathon\\recompyler-codex-20261111\\cpython-rp\\RP\\env\\Scripts\\python.exe"
+      },
+      "tagged": {
+        "mode": "tagged",
+        "samples": {
+          "arithmetic": {
+            "ns": 4514900,
+            "samples_ns": [
+              5111600,
+              5126900,
+              4514900,
+              4533600,
+              5999600
+            ],
+            "result": 4999950000
+          },
+          "recurrence": {
+            "ns": 1751600,
+            "samples_ns": [
+              2170500,
+              1823700,
+              1751600,
+              2177300,
+              1918700
+            ],
+            "result": 524883893
+          },
+          "squares": {
+            "ns": 8597700,
+            "samples_ns": [
+              13394800,
+              11677100,
+              8597700,
+              10302100,
+              10766000
+            ],
+            "result": 333328333350000
+          }
+        },
+        "counted_proof": {
+          "arithmetic": {
+            "calls": 1,
+            "start": 1,
+            "resume": 0,
+            "backedge": 0,
+            "yield": 0,
+            "return": 1,
+            "decline": 0
+          },
+          "recurrence": {
+            "calls": 1,
+            "start": 1,
+            "resume": 0,
+            "backedge": 0,
+            "yield": 0,
+            "return": 1,
+            "decline": 0
+          },
+          "squares": {
+            "calls": 21,
+            "start": 1,
+            "resume": 20,
+            "backedge": 0,
+            "yield": 20,
+            "return": 1,
+            "decline": 0
+          }
+        },
+        "jit": false,
+        "executable": "D:\\Code\\Datathon\\recompyler-codex-20261111\\cpython-rp\\RP\\env\\Scripts\\python.exe"
+      },
+      "typed": {
+        "mode": "typed",
+        "samples": {
+          "squares": {
+            "ns": 3395400,
+            "samples_ns": [
+              3812200,
+              4504000,
+              3395400,
+              3416500,
+              3585800
+            ],
+            "result": 333328333350000
+          }
+        },
+        "counted_proof": {},
+        "jit": false,
+        "executable": "D:\\Code\\Datathon\\recompyler-codex-20261111\\cpython-rp\\RP\\env\\Scripts\\python.exe"
+      },
+      "pypy": {
+        "mode": "plain",
+        "samples": {
+          "arithmetic": {
+            "ns": 39600,
+            "samples_ns": [
+              40600,
+              39700,
+              40300,
+              39600,
+              39600
+            ],
+            "result": 4999950000
+          },
+          "recurrence": {
+            "ns": 62600,
+            "samples_ns": [
+              63800,
+              62700,
+              62600,
+              62600,
+              62600
+            ],
+            "result": 524883893
+          },
+          "squares": {
+            "ns": 274700,
+            "samples_ns": [
+              370000,
+              324900,
+              291700,
+              283300,
+              274700
+            ],
+            "result": 333328333350000
+          }
+        },
+        "counted_proof": {},
+        "jit": false,
+        "executable": "D:\\Code\\Datathon\\recompyler-codex-20261111\\pypy-compare\\pypy-dist\\pypy3.11-v8.0.1-win64\\pypy3.exe"
+      },
+      "stock_off": {
+        "mode": "plain",
+        "samples": {
+          "arithmetic": {
+            "ns": 2326900,
+            "samples_ns": [
+              2326900,
+              2329300,
+              2365500,
+              2371300,
+              2503700
+            ],
+            "result": 4999950000
+          },
+          "recurrence": {
+            "ns": 968700,
+            "samples_ns": [
+              985000,
+              1200400,
+              1158500,
+              1077700,
+              968700
+            ],
+            "result": 524883893
+          },
+          "squares": {
+            "ns": 3808400,
+            "samples_ns": [
+              4546000,
+              6895500,
+              3924700,
+              3808400,
+              5992400
+            ],
+            "result": 333328333350000
+          }
+        },
+        "counted_proof": {},
+        "jit": false,
+        "executable": "C:\\Python314\\python.exe"
+      }
+    },
+    {
+      "fork_off": {
+        "mode": "plain",
+        "samples": {
+          "arithmetic": {
+            "ns": 2336900,
+            "samples_ns": [
+              2336900,
+              2653600,
+              4270400,
+              4245500,
+              3525100
+            ],
+            "result": 4999950000
+          },
+          "recurrence": {
+            "ns": 939100,
+            "samples_ns": [
+              958400,
+              945300,
+              939400,
+              939100,
+              954700
+            ],
+            "result": 524883893
+          },
+          "squares": {
+            "ns": 3703800,
+            "samples_ns": [
+              3703800,
+              3764400,
+              3814600,
+              4070200,
+              3965400
+            ],
+            "result": 333328333350000
+          }
+        },
+        "counted_proof": {},
+        "jit": false,
+        "executable": "D:\\Code\\Datathon\\recompyler-codex-20261111\\cpython-rp\\RP\\env\\Scripts\\python.exe"
+      },
+      "fork_on": {
+        "mode": "plain",
+        "samples": {
+          "arithmetic": {
+            "ns": 1821200,
+            "samples_ns": [
+              2113200,
+              1843900,
+              1826400,
+              1916500,
+              1821200
+            ],
+            "result": 4999950000
+          },
+          "recurrence": {
+            "ns": 829200,
+            "samples_ns": [
+              1420700,
+              859500,
+              857800,
+              829200,
+              844000
+            ],
+            "result": 524883893
+          },
+          "squares": {
+            "ns": 5381600,
+            "samples_ns": [
+              6890000,
+              5703400,
+              5381600,
+              5852300,
+              6153300
+            ],
+            "result": 333328333350000
+          }
+        },
+        "counted_proof": {},
+        "jit": true,
+        "executable": "D:\\Code\\Datathon\\recompyler-codex-20261111\\cpython-rp\\RP\\env\\Scripts\\python.exe"
+      },
+      "generic": {
+        "mode": "generic",
+        "samples": {
+          "arithmetic": {
+            "ns": 5501900,
+            "samples_ns": [
+              5732000,
+              5539100,
+              7261600,
+              5501900,
+              6643100
+            ],
+            "result": 4999950000
+          },
+          "recurrence": {
+            "ns": 1822600,
+            "samples_ns": [
+              2079800,
+              2949600,
+              1822600,
+              1837000,
+              1949500
+            ],
+            "result": 524883893
+          },
+          "squares": {
+            "ns": 8143600,
+            "samples_ns": [
+              8840600,
+              8143600,
+              9190400,
+              8583300,
+              8429300
+            ],
+            "result": 333328333350000
+          }
+        },
+        "counted_proof": {
+          "arithmetic": {
+            "calls": 1,
+            "start": 1,
+            "resume": 0,
+            "backedge": 0,
+            "yield": 0,
+            "return": 1,
+            "decline": 0
+          },
+          "recurrence": {
+            "calls": 1,
+            "start": 1,
+            "resume": 0,
+            "backedge": 0,
+            "yield": 0,
+            "return": 1,
+            "decline": 0
+          },
+          "squares": {
+            "calls": 21,
+            "start": 1,
+            "resume": 20,
+            "backedge": 0,
+            "yield": 20,
+            "return": 1,
+            "decline": 0
+          }
+        },
+        "jit": false,
+        "executable": "D:\\Code\\Datathon\\recompyler-codex-20261111\\cpython-rp\\RP\\env\\Scripts\\python.exe"
+      },
+      "tagged": {
+        "mode": "tagged",
+        "samples": {
+          "arithmetic": {
+            "ns": 4777200,
+            "samples_ns": [
+              4777200,
+              5070100,
+              4905700,
+              5442400,
+              4778400
+            ],
+            "result": 4999950000
+          },
+          "recurrence": {
+            "ns": 1475400,
+            "samples_ns": [
+              1477700,
+              1475400,
+              1566400,
+              1551500,
+              1500000
+            ],
+            "result": 524883893
+          },
+          "squares": {
+            "ns": 8619700,
+            "samples_ns": [
+              10133000,
+              8619700,
+              9245100,
+              9089900,
+              10643700
+            ],
+            "result": 333328333350000
+          }
+        },
+        "counted_proof": {
+          "arithmetic": {
+            "calls": 1,
+            "start": 1,
+            "resume": 0,
+            "backedge": 0,
+            "yield": 0,
+            "return": 1,
+            "decline": 0
+          },
+          "recurrence": {
+            "calls": 1,
+            "start": 1,
+            "resume": 0,
+            "backedge": 0,
+            "yield": 0,
+            "return": 1,
+            "decline": 0
+          },
+          "squares": {
+            "calls": 21,
+            "start": 1,
+            "resume": 20,
+            "backedge": 0,
+            "yield": 20,
+            "return": 1,
+            "decline": 0
+          }
+        },
+        "jit": false,
+        "executable": "D:\\Code\\Datathon\\recompyler-codex-20261111\\cpython-rp\\RP\\env\\Scripts\\python.exe"
+      },
+      "typed": {
+        "mode": "typed",
+        "samples": {
+          "squares": {
+            "ns": 3214900,
+            "samples_ns": [
+              3407800,
+              3214900,
+              3540100,
+              3482700,
+              3252700
+            ],
+            "result": 333328333350000
+          }
+        },
+        "counted_proof": {},
+        "jit": false,
+        "executable": "D:\\Code\\Datathon\\recompyler-codex-20261111\\cpython-rp\\RP\\env\\Scripts\\python.exe"
+      },
+      "pypy": {
+        "mode": "plain",
+        "samples": {
+          "arithmetic": {
+            "ns": 39600,
+            "samples_ns": [
+              41900,
+              39700,
+              40400,
+              39600,
+              39600
+            ],
+            "result": 4999950000
+          },
+          "recurrence": {
+            "ns": 62500,
+            "samples_ns": [
+              63900,
+              62500,
+              62500,
+              62500,
+              62500
+            ],
+            "result": 524883893
+          },
+          "squares": {
+            "ns": 276200,
+            "samples_ns": [
+              282900,
+              277000,
+              279400,
+              276200,
+              278100
+            ],
+            "result": 333328333350000
+          }
+        },
+        "counted_proof": {},
+        "jit": false,
+        "executable": "D:\\Code\\Datathon\\recompyler-codex-20261111\\pypy-compare\\pypy-dist\\pypy3.11-v8.0.1-win64\\pypy3.exe"
+      },
+      "stock_off": {
+        "mode": "plain",
+        "samples": {
+          "arithmetic": {
+            "ns": 2302900,
+            "samples_ns": [
+              2330400,
+              2409600,
+              2302900,
+              2341300,
+              2461900
+            ],
+            "result": 4999950000
+          },
+          "recurrence": {
+            "ns": 956500,
+            "samples_ns": [
+              961100,
+              1054400,
+              956500,
+              963700,
+              1177000
+            ],
+            "result": 524883893
+          },
+          "squares": {
+            "ns": 3886000,
+            "samples_ns": [
+              4116500,
+              3886000,
+              3916200,
+              3900300,
+              3908400
+            ],
+            "result": 333328333350000
+          }
+        },
+        "counted_proof": {},
+        "jit": false,
+        "executable": "C:\\Python314\\python.exe"
+      },
+      "stock_on": {
+        "mode": "plain",
+        "samples": {
+          "arithmetic": {
+            "ns": 2075900,
+            "samples_ns": [
+              2399200,
+              3403200,
+              2364000,
+              2920600,
+              2075900
+            ],
+            "result": 4999950000
+          },
+          "recurrence": {
+            "ns": 829300,
+            "samples_ns": [
+              829300,
+              1056900,
+              847700,
+              843400,
+              873300
+            ],
+            "result": 524883893
+          },
+          "squares": {
+            "ns": 3919800,
+            "samples_ns": [
+              3919800,
+              3989500,
+              4038000,
+              3990400,
+              3984100
+            ],
+            "result": 333328333350000
+          }
+        },
+        "counted_proof": {},
+        "jit": true,
+        "executable": "C:\\Python314\\python.exe"
+      }
+    }
+  ],
+  "median_ns": {
+    "stock_off": {
+      "arithmetic": 2302900,
+      "recurrence": 968700,
+      "squares": 3886000
+    },
+    "stock_on": {
+      "arithmetic": 2004500,
+      "recurrence": 829300,
+      "squares": 4190200
+    },
+    "fork_off": {
+      "arithmetic": 2336900,
+      "recurrence": 942700,
+      "squares": 3744000
+    },
+    "fork_on": {
+      "arithmetic": 1828500,
+      "recurrence": 829200,
+      "squares": 3904700
+    },
+    "generic": {
+      "arithmetic": 5468900,
+      "recurrence": 1822600,
+      "squares": 8400200
+    },
+    "tagged": {
+      "arithmetic": 4514900,
+      "recurrence": 1507400,
+      "squares": 8619700
+    },
+    "typed": {
+      "squares": 3395400
+    },
+    "pypy": {
+      "arithmetic": 39600,
+      "recurrence": 62500,
+      "squares": 276200
+    }
+  },
+  "tagged_ratios": {
+    "stock_off": {
+      "arithmetic": 1.985717453980927,
+      "recurrence": 1.5489108096999589,
+      "squares": 2.2327342747111683
+    },
+    "stock_on": {
+      "arithmetic": 2.3012669203718867,
+      "recurrence": 1.858005669912486,
+      "squares": 2.051859099804305
+    },
+    "generic": {
+      "arithmetic": 0.8682818662643814,
+      "recurrence": 0.8372583870251056,
+      "squares": 1.023511344967977
+    },
+    "pypy": {
+      "arithmetic": 114.01262626262626,
+      "recurrence": 24.1184,
+      "squares": 31.29850746268657
+    }
+  },
+  "source_sha256": "b998dc5b227642302a341fdb6ad5a19755f77e8bfad6e4249d9d148d87ad3b7f",
+  "protocol": "3 rotated fresh-process rounds; 12 full-workload warmups; minimum of 5; counted probe separate; counters off; exact int outputs"
+}

@@ -1,0 +1,49 @@
+shard 0 exit 0 log s94-numeric-fast-shard0.log
+
+shard 1 exit 0 log s94-numeric-fast-shard1.log
+
+shard 2 exit 0 log s94-numeric-fast-shard2.log
+
+shard 3 exit 0 log s94-numeric-fast-shard3.log
+
+shard 4 exit 0 log s94-numeric-fast-shard4.log
+
+shard 5 exit 0 log s94-numeric-fast-shard5.log
+
+shard 6 exit 0 log s94-numeric-fast-shard6.log
+
+shard 7 exit 0 log s94-numeric-fast-shard7.log
+
+shard 8 exit 0 log s94-numeric-fast-shard8.log
+
+shard 9 exit 0 log s94-numeric-fast-shard9.log
+
+shard 10 exit 0 log s94-numeric-fast-shard10.log
+
+shard 11 exit 0 log s94-numeric-fast-shard11.log
+
+shard 12 exit 0 log s94-numeric-fast-shard12.log
+
+shard 13 exit 0 log s94-numeric-fast-shard13.log
+
+shard 14 exit 0 log s94-numeric-fast-shard14.log
+
+shard 15 exit 0 log s94-numeric-fast-shard15.log
+
+shard 16 exit 0 log s94-numeric-fast-shard16.log
+
+shard 17 exit 0 log s94-numeric-fast-shard17.log
+
+shard 18 exit 0 log s94-numeric-fast-shard18.log
+
+shard 19 exit 0 log s94-numeric-fast-shard19.log
+
+shard 20 exit 0 log s94-numeric-fast-shard20.log
+
+shard 21 exit 1 log s94-numeric-fast-shard21.log
+
+shard 22 exit 0 log s94-numeric-fast-shard22.log
+
+shard 23 exit 1 log s94-numeric-fast-shard23.log
+
+tier=fast wall_seconds=909.11 workers=1

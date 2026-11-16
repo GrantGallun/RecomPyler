@@ -1,0 +1,203 @@
+FFFFFFFFFFFFFFFFFFFFFFFF.FF                                              [100%]
+================================== FAILURES ===================================
+________ test_exact_int_boundaries_and_arbitrary_precision[add-0-0-0] _________
+wave20-cinder\tests\test_ir_numeric_ops.py:44: in test_exact_int_boundaries_and_arbitrary_precision
+    result = numeric_entry(function)(left, right)
+             ^^^^^^^^^^^^^^^^^^^^^^^
+wave20-cinder\tests\test_ir_numeric_ops.py:25: in numeric_entry
+    from recompyler.ir.numeric_ops import TaggedIntOps
+E   ModuleNotFoundError: No module named 'recompyler.ir.numeric_ops'
+_ test_exact_int_boundaries_and_arbitrary_precision[add-2305843009213693951-0-2305843009213693951] _
+wave20-cinder\tests\test_ir_numeric_ops.py:44: in test_exact_int_boundaries_and_arbitrary_precision
+    result = numeric_entry(function)(left, right)
+             ^^^^^^^^^^^^^^^^^^^^^^^
+wave20-cinder\tests\test_ir_numeric_ops.py:25: in numeric_entry
+    from recompyler.ir.numeric_ops import TaggedIntOps
+E   ModuleNotFoundError: No module named 'recompyler.ir.numeric_ops'
+_ test_exact_int_boundaries_and_arbitrary_precision[add-2305843009213693951-1-2305843009213693952] _
+wave20-cinder\tests\test_ir_numeric_ops.py:44: in test_exact_int_boundaries_and_arbitrary_precision
+    result = numeric_entry(function)(left, right)
+             ^^^^^^^^^^^^^^^^^^^^^^^
+wave20-cinder\tests\test_ir_numeric_ops.py:25: in numeric_entry
+    from recompyler.ir.numeric_ops import TaggedIntOps
+E   ModuleNotFoundError: No module named 'recompyler.ir.numeric_ops'
+_ test_exact_int_boundaries_and_arbitrary_precision[add--2305843009213693952--1--2305843009213693953] _
+wave20-cinder\tests\test_ir_numeric_ops.py:44: in test_exact_int_boundaries_and_arbitrary_precision
+    result = numeric_entry(function)(left, right)
+             ^^^^^^^^^^^^^^^^^^^^^^^
+wave20-cinder\tests\test_ir_numeric_ops.py:25: in numeric_entry
+    from recompyler.ir.numeric_ops import TaggedIntOps
+E   ModuleNotFoundError: No module named 'recompyler.ir.numeric_ops'
+_ test_exact_int_boundaries_and_arbitrary_precision[add-1606938044258990275541962092341162602522202993782792835301376--1606938044258990275541962092341162602522202993782792835301376-0] _
+wave20-cinder\tests\test_ir_numeric_ops.py:44: in test_exact_int_boundaries_and_arbitrary_precision
+    result = numeric_entry(function)(left, right)
+             ^^^^^^^^^^^^^^^^^^^^^^^
+wave20-cinder\tests\test_ir_numeric_ops.py:25: in numeric_entry
+    from recompyler.ir.numeric_ops import TaggedIntOps
+E   ModuleNotFoundError: No module named 'recompyler.ir.numeric_ops'
+_ test_exact_int_boundaries_and_arbitrary_precision[subtract--2305843009213693952-0--2305843009213693952] _
+wave20-cinder\tests\test_ir_numeric_ops.py:44: in test_exact_int_boundaries_and_arbitrary_precision
+    result = numeric_entry(function)(left, right)
+             ^^^^^^^^^^^^^^^^^^^^^^^
+wave20-cinder\tests\test_ir_numeric_ops.py:25: in numeric_entry
+    from recompyler.ir.numeric_ops import TaggedIntOps
+E   ModuleNotFoundError: No module named 'recompyler.ir.numeric_ops'
+_ test_exact_int_boundaries_and_arbitrary_precision[subtract--2305843009213693952-1--2305843009213693953] _
+wave20-cinder\tests\test_ir_numeric_ops.py:44: in test_exact_int_boundaries_and_arbitrary_precision
+    result = numeric_entry(function)(left, right)
+             ^^^^^^^^^^^^^^^^^^^^^^^
+wave20-cinder\tests\test_ir_numeric_ops.py:25: in numeric_entry
+    from recompyler.ir.numeric_ops import TaggedIntOps
+E   ModuleNotFoundError: No module named 'recompyler.ir.numeric_ops'
+_ test_exact_int_boundaries_and_arbitrary_precision[subtract-2305843009213693951--1-2305843009213693952] _
+wave20-cinder\tests\test_ir_numeric_ops.py:44: in test_exact_int_boundaries_and_arbitrary_precision
+    result = numeric_entry(function)(left, right)
+             ^^^^^^^^^^^^^^^^^^^^^^^
+wave20-cinder\tests\test_ir_numeric_ops.py:25: in numeric_entry
+    from recompyler.ir.numeric_ops import TaggedIntOps
+E   ModuleNotFoundError: No module named 'recompyler.ir.numeric_ops'
+_ test_exact_int_boundaries_and_arbitrary_precision[multiply-0--2305843009213693952-0] _
+wave20-cinder\tests\test_ir_numeric_ops.py:44: in test_exact_int_boundaries_and_arbitrary_precision
+    result = numeric_entry(function)(left, right)
+             ^^^^^^^^^^^^^^^^^^^^^^^
+wave20-cinder\tests\test_ir_numeric_ops.py:25: in numeric_entry
+    from recompyler.ir.numeric_ops import TaggedIntOps
+E   ModuleNotFoundError: No module named 'recompyler.ir.numeric_ops'
+_ test_exact_int_boundaries_and_arbitrary_precision[multiply--2305843009213693952--1-2305843009213693952] _
+wave20-cinder\tests\test_ir_numeric_ops.py:44: in test_exact_int_boundaries_and_arbitrary_precision
+    result = numeric_entry(function)(left, right)
+             ^^^^^^^^^^^^^^^^^^^^^^^
+wave20-cinder\tests\test_ir_numeric_ops.py:25: in numeric_entry
+    from recompyler.ir.numeric_ops import TaggedIntOps
+E   ModuleNotFoundError: No module named 'recompyler.ir.numeric_ops'
+_ test_exact_int_boundaries_and_arbitrary_precision[multiply-2147483647-2147483649-4611686018427387903] _
+wave20-cinder\tests\test_ir_numeric_ops.py:44: in test_exact_int_boundaries_and_arbitrary_precision
+    result = numeric_entry(function)(left, right)
+             ^^^^^^^^^^^^^^^^^^^^^^^
+wave20-cinder\tests\test_ir_numeric_ops.py:25: in numeric_entry
+    from recompyler.ir.numeric_ops import TaggedIntOps
+E   ModuleNotFoundError: No module named 'recompyler.ir.numeric_ops'
+_ test_exact_int_boundaries_and_arbitrary_precision[multiply-1267650600228229401496703205376--1267650600228229401496703205376--1606938044258990275541962092341162602522202993782792835301376] _
+wave20-cinder\tests\test_ir_numeric_ops.py:44: in test_exact_int_boundaries_and_arbitrary_precision
+    result = numeric_entry(function)(left, right)
+             ^^^^^^^^^^^^^^^^^^^^^^^
+wave20-cinder\tests\test_ir_numeric_ops.py:25: in numeric_entry
+    from recompyler.ir.numeric_ops import TaggedIntOps
+E   ModuleNotFoundError: No module named 'recompyler.ir.numeric_ops'
+_________ test_nonexact_int_uses_original_operation[add-True-True-2] __________
+wave20-cinder\tests\test_ir_numeric_ops.py:54: in test_nonexact_int_uses_original_operation
+    result = numeric_entry(function)(left, right)
+             ^^^^^^^^^^^^^^^^^^^^^^^
+wave20-cinder\tests\test_ir_numeric_ops.py:25: in numeric_entry
+    from recompyler.ir.numeric_ops import TaggedIntOps
+E   ModuleNotFoundError: No module named 'recompyler.ir.numeric_ops'
+______ test_nonexact_int_uses_original_operation[subtract-True-False-1] _______
+wave20-cinder\tests\test_ir_numeric_ops.py:54: in test_nonexact_int_uses_original_operation
+    result = numeric_entry(function)(left, right)
+             ^^^^^^^^^^^^^^^^^^^^^^^
+wave20-cinder\tests\test_ir_numeric_ops.py:25: in numeric_entry
+    from recompyler.ir.numeric_ops import TaggedIntOps
+E   ModuleNotFoundError: No module named 'recompyler.ir.numeric_ops'
+______ test_nonexact_int_uses_original_operation[multiply-True-False-0] _______
+wave20-cinder\tests\test_ir_numeric_ops.py:54: in test_nonexact_int_uses_original_operation
+    result = numeric_entry(function)(left, right)
+             ^^^^^^^^^^^^^^^^^^^^^^^
+wave20-cinder\tests\test_ir_numeric_ops.py:25: in numeric_entry
+    from recompyler.ir.numeric_ops import TaggedIntOps
+E   ModuleNotFoundError: No module named 'recompyler.ir.numeric_ops'
+__________ test_nonexact_int_uses_original_operation[add-1.5-2-3.5] ___________
+wave20-cinder\tests\test_ir_numeric_ops.py:54: in test_nonexact_int_uses_original_operation
+    result = numeric_entry(function)(left, right)
+             ^^^^^^^^^^^^^^^^^^^^^^^
+wave20-cinder\tests\test_ir_numeric_ops.py:25: in numeric_entry
+    from recompyler.ir.numeric_ops import TaggedIntOps
+E   ModuleNotFoundError: No module named 'recompyler.ir.numeric_ops'
+_________ test_nonexact_int_uses_original_operation[multiply-2j-3-6j] _________
+wave20-cinder\tests\test_ir_numeric_ops.py:54: in test_nonexact_int_uses_original_operation
+    result = numeric_entry(function)(left, right)
+             ^^^^^^^^^^^^^^^^^^^^^^^
+wave20-cinder\tests\test_ir_numeric_ops.py:25: in numeric_entry
+    from recompyler.ir.numeric_ops import TaggedIntOps
+E   ModuleNotFoundError: No module named 'recompyler.ir.numeric_ops'
+____________ test_nonexact_int_uses_original_operation[add-a-b-ab] ____________
+wave20-cinder\tests\test_ir_numeric_ops.py:54: in test_nonexact_int_uses_original_operation
+    result = numeric_entry(function)(left, right)
+             ^^^^^^^^^^^^^^^^^^^^^^^
+wave20-cinder\tests\test_ir_numeric_ops.py:25: in numeric_entry
+    from recompyler.ir.numeric_ops import TaggedIntOps
+E   ModuleNotFoundError: No module named 'recompyler.ir.numeric_ops'
+______ test_int_subclass_reflected_dispatch_and_effects_are_not_replayed ______
+wave20-cinder\tests\test_ir_numeric_ops.py:67: in test_int_subclass_reflected_dispatch_and_effects_are_not_replayed
+    entry = numeric_entry(target)
+            ^^^^^^^^^^^^^^^^^^^^^
+wave20-cinder\tests\test_ir_numeric_ops.py:25: in numeric_entry
+    from recompyler.ir.numeric_ops import TaggedIntOps
+E   ModuleNotFoundError: No module named 'recompyler.ir.numeric_ops'
+___________ test_custom_error_has_original_code_pc_and_live_locals ____________
+wave20-cinder\tests\test_ir_numeric_ops.py:85: in test_custom_error_has_original_code_pc_and_live_locals
+    entry = numeric_entry(target)
+            ^^^^^^^^^^^^^^^^^^^^^
+wave20-cinder\tests\test_ir_numeric_ops.py:25: in numeric_entry
+    from recompyler.ir.numeric_ops import TaggedIntOps
+E   ModuleNotFoundError: No module named 'recompyler.ir.numeric_ops'
+___________ test_boxed_values_are_visible_before_observer_callback ____________
+wave20-cinder\tests\test_ir_numeric_ops.py:107: in test_boxed_values_are_visible_before_observer_callback
+    entry = numeric_entry(target)
+            ^^^^^^^^^^^^^^^^^^^^^
+wave20-cinder\tests\test_ir_numeric_ops.py:25: in numeric_entry
+    from recompyler.ir.numeric_ops import TaggedIntOps
+E   ModuleNotFoundError: No module named 'recompyler.ir.numeric_ops'
+______ test_canonical_store_retirement_keeps_finalizer_and_weakref_order ______
+wave20-cinder\tests\test_ir_numeric_ops.py:131: in test_canonical_store_retirement_keeps_finalizer_and_weakref_order
+    entry = numeric_entry(target)
+            ^^^^^^^^^^^^^^^^^^^^^
+wave20-cinder\tests\test_ir_numeric_ops.py:25: in numeric_entry
+    from recompyler.ir.numeric_ops import TaggedIntOps
+E   ModuleNotFoundError: No module named 'recompyler.ir.numeric_ops'
+_____ test_execution_owner_pins_numeric_provider_until_machine_code_dies ______
+wave20-cinder\tests\test_ir_numeric_ops.py:141: in test_execution_owner_pins_numeric_provider_until_machine_code_dies
+    from recompyler.ir.numeric_ops import TaggedIntOps
+E   ModuleNotFoundError: No module named 'recompyler.ir.numeric_ops'
+_______ test_execution_owner_does_not_retain_source_function_or_globals _______
+wave20-cinder\tests\test_ir_numeric_ops.py:158: in test_execution_owner_does_not_retain_source_function_or_globals
+    from recompyler.ir.numeric_ops import TaggedIntOps
+E   ModuleNotFoundError: No module named 'recompyler.ir.numeric_ops'
+____________ test_pending_callback_runs_without_tagged_frame_slots ____________
+wave20-cinder\tests\test_ir_numeric_ops.py:184: in test_pending_callback_runs_without_tagged_frame_slots
+    entry = numeric_entry(add, pending_callback=pending)
+            ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+wave20-cinder\tests\test_ir_numeric_ops.py:25: in numeric_entry
+    from recompyler.ir.numeric_ops import TaggedIntOps
+E   ModuleNotFoundError: No module named 'recompyler.ir.numeric_ops'
+____________ test_yield_send_throw_close_materialize_exact_values _____________
+wave20-cinder\tests\test_ir_numeric_ops.py:192: in test_yield_send_throw_close_materialize_exact_values
+    from recompyler.ir.numeric_ops import TaggedIntOps
+E   ModuleNotFoundError: No module named 'recompyler.ir.numeric_ops'
+=========================== short test summary info ===========================
+FAILED wave20-cinder\tests\test_ir_numeric_ops.py::test_exact_int_boundaries_and_arbitrary_precision[add-0-0-0]
+FAILED wave20-cinder\tests\test_ir_numeric_ops.py::test_exact_int_boundaries_and_arbitrary_precision[add-2305843009213693951-0-2305843009213693951]
+FAILED wave20-cinder\tests\test_ir_numeric_ops.py::test_exact_int_boundaries_and_arbitrary_precision[add-2305843009213693951-1-2305843009213693952]
+FAILED wave20-cinder\tests\test_ir_numeric_ops.py::test_exact_int_boundaries_and_arbitrary_precision[add--2305843009213693952--1--2305843009213693953]
+FAILED wave20-cinder\tests\test_ir_numeric_ops.py::test_exact_int_boundaries_and_arbitrary_precision[add-1606938044258990275541962092341162602522202993782792835301376--1606938044258990275541962092341162602522202993782792835301376-0]
+FAILED wave20-cinder\tests\test_ir_numeric_ops.py::test_exact_int_boundaries_and_arbitrary_precision[subtract--2305843009213693952-0--2305843009213693952]
+FAILED wave20-cinder\tests\test_ir_numeric_ops.py::test_exact_int_boundaries_and_arbitrary_precision[subtract--2305843009213693952-1--2305843009213693953]
+FAILED wave20-cinder\tests\test_ir_numeric_ops.py::test_exact_int_boundaries_and_arbitrary_precision[subtract-2305843009213693951--1-2305843009213693952]
+FAILED wave20-cinder\tests\test_ir_numeric_ops.py::test_exact_int_boundaries_and_arbitrary_precision[multiply-0--2305843009213693952-0]
+FAILED wave20-cinder\tests\test_ir_numeric_ops.py::test_exact_int_boundaries_and_arbitrary_precision[multiply--2305843009213693952--1-2305843009213693952]
+FAILED wave20-cinder\tests\test_ir_numeric_ops.py::test_exact_int_boundaries_and_arbitrary_precision[multiply-2147483647-2147483649-4611686018427387903]
+FAILED wave20-cinder\tests\test_ir_numeric_ops.py::test_exact_int_boundaries_and_arbitrary_precision[multiply-1267650600228229401496703205376--1267650600228229401496703205376--1606938044258990275541962092341162602522202993782792835301376]
+FAILED wave20-cinder\tests\test_ir_numeric_ops.py::test_nonexact_int_uses_original_operation[add-True-True-2]
+FAILED wave20-cinder\tests\test_ir_numeric_ops.py::test_nonexact_int_uses_original_operation[subtract-True-False-1]
+FAILED wave20-cinder\tests\test_ir_numeric_ops.py::test_nonexact_int_uses_original_operation[multiply-True-False-0]
+FAILED wave20-cinder\tests\test_ir_numeric_ops.py::test_nonexact_int_uses_original_operation[add-1.5-2-3.5]
+FAILED wave20-cinder\tests\test_ir_numeric_ops.py::test_nonexact_int_uses_original_operation[multiply-2j-3-6j]
+FAILED wave20-cinder\tests\test_ir_numeric_ops.py::test_nonexact_int_uses_original_operation[add-a-b-ab]
+FAILED wave20-cinder\tests\test_ir_numeric_ops.py::test_int_subclass_reflected_dispatch_and_effects_are_not_replayed
+FAILED wave20-cinder\tests\test_ir_numeric_ops.py::test_custom_error_has_original_code_pc_and_live_locals
+FAILED wave20-cinder\tests\test_ir_numeric_ops.py::test_boxed_values_are_visible_before_observer_callback
+FAILED wave20-cinder\tests\test_ir_numeric_ops.py::test_canonical_store_retirement_keeps_finalizer_and_weakref_order
+FAILED wave20-cinder\tests\test_ir_numeric_ops.py::test_execution_owner_pins_numeric_provider_until_machine_code_dies
+FAILED wave20-cinder\tests\test_ir_numeric_ops.py::test_execution_owner_does_not_retain_source_function_or_globals
+FAILED wave20-cinder\tests\test_ir_numeric_ops.py::test_pending_callback_runs_without_tagged_frame_slots
+FAILED wave20-cinder\tests\test_ir_numeric_ops.py::test_yield_send_throw_close_materialize_exact_values
+26 failed, 1 passed in 1.13s

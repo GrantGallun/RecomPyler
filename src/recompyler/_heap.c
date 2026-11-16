@@ -583,6 +583,7 @@ static PyObject *prepared_builtin(PyObject *self, PyObject *value) {
 #include "_guards.h"
 
 static PyMethodDef methods[] = {
+    {"_register_passive_attribute_audit",register_passive_audit,METH_O,NULL},
     {"check_heap_guards", check_heap_guards, METH_O, "Check admitted live heap guards, or None for Python fallback."},
     {"check_lift_guards", (PyCFunction)(void (*)(void))check_lift_guards, METH_FASTCALL, "Check admitted flat lift guards, or None for Python fallback."},
     {"prepared_binding", prepared_binding, METH_O, "Return installed-header native code and descriptor identities."},

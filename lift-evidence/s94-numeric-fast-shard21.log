@@ -1,0 +1,82 @@
+Command: ['D:\\Code\\Datathon\\recompyler-codex-20261111\\cpython-rp\\RP\\env\\Scripts\\python.exe', '-m', 'pytest', '-q', '--basetemp=D:\\Code\\Datathon\\recompyler-codex-20261111\\wave20-cinder\\lift-evidence\\temp\\s94-numeric-fast-21', '-m', 'not slow', 'tests\\test_backends.py', 'tests\\test_flow.py', 'tests\\test_ir_async_graph.py', 'tests\\test_ir_methods_unpack.py', 'tests\\test_ir_native_prefix.py', 'tests\\test_managed_from_imports.py', 'tests\\test_numeric_observers.py', 'tests\\test_prepared_cache_adversarial.py', 'tests\\test_provenance.py', 'tests\\test_provenance_slices.py', 'tests\\test_text_owners_compat.py']
+.................................................... [ 33%]
+........................................................................ [ 81%]
+.......F.....................                                            [100%]
+================================== FAILURES ===================================
+______________________ test_corpus_all_facts_or_decline _______________________
+
+    def test_corpus_all_facts_or_decline():
+        total=0
+        root=Path(os.environ.get('PROVENANCE_CORPUS',os.environ.get('RECOMPYLER_PROVENANCE_CORPUS',Path(__file__).resolve().parents[2]/'provenance-cases')))
+        if not root.exists() and 'PROVENANCE_CORPUS' not in os.environ and 'RECOMPYLER_PROVENANCE_CORPUS' not in os.environ:root=Path(__file__).parent/'provenance_cases'
+        assert root.is_dir(), 'explicit provenance snapshot missing'
+        for path in sorted(root.glob('*.py')):
+            from corpus_loader import load_corpus_module
+>           module=load_corpus_module(path)
+                   ^^^^^^^^^^^^^^^^^^^^^^^^
+
+tests\test_provenance.py:133:
+_ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _
+tests\corpus_loader.py:28: in load_corpus_module
+    spec.loader.exec_module(module)
+<frozen importlib._bootstrap_external>:759: in exec_module
+    ???
+<frozen importlib._bootstrap>:491: in _call_with_frames_removed
+    ???
+_ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _
+
+    import ctypes,json,runpy,sys,weakref
+    from types import FunctionType
+    ctypes.windll.kernel32.SetPriorityClass(ctypes.windll.kernel32.GetCurrentProcess(),0x4000)
+    from recompyler import heap
+    from llvmlite import binding,ir
+>   from recompyler.ir.entry import install_vectorcall_entry
+E   ImportError: cannot import name 'install_vectorcall_entry' from 'recompyler.ir.entry' (D:\Code\Datathon\recompyler-codex-20261111\wave20-cinder\src\recompyler\ir\entry.py)
+
+..\provenance-cases\wave17-matrix-s90-argument-lifetime-red.py:6: ImportError
+============================== warnings summary ===============================
+tests\test_numeric_observers.py:121
+  D:\Code\Datathon\recompyler-codex-20261111\wave20-cinder\tests\test_numeric_observers.py:121: SyntaxWarning: "is" with 'int' literal. Did you mean "=="?
+    return 0 is container is mark_container(events,container)
+
+tests\test_numeric_observers.py:124
+  D:\Code\Datathon\recompyler-codex-20261111\wave20-cinder\tests\test_numeric_observers.py:124: SyntaxWarning: "is not" with 'int' literal. Did you mean "!="?
+    return 0 is not container is mark_container(events,container)
+
+tests/test_backends.py::BackendTests::test_arrays_in_arrays_out
+  C:\Users\grant\AppData\Roaming\Python\Python314\site-packages\numba_cuda\numba\cuda\dispatcher.py:748: NumbaPerformanceWarning: [1mGrid size 4 will likely result in GPU under-utilization due to low occupancy.[0m
+    warn(errors.NumbaPerformanceWarning(msg))
+
+tests/test_backends.py::BackendTests::test_auto_measures_once_per_size_and_matches
+  C:\Users\grant\AppData\Roaming\Python\Python314\site-packages\numba_cuda\numba\cuda\dispatcher.py:748: NumbaPerformanceWarning: [1mGrid size 5 will likely result in GPU under-utilization due to low occupancy.[0m
+    warn(errors.NumbaPerformanceWarning(msg))
+
+tests/test_backends.py::BackendTests::test_backends_raise_like_a_python_loop
+tests/test_backends.py::BackendTests::test_backends_raise_like_a_python_loop
+tests/test_backends.py::BackendTests::test_every_backend_matches_a_python_loop
+tests/test_backends.py::BackendTests::test_every_backend_matches_a_python_loop
+tests/test_backends.py::BackendTests::test_every_backend_matches_a_python_loop
+tests/test_backends.py::test_gpu_keeps_separate_rounding_for_adversarial_multiply_add
+  C:\Users\grant\AppData\Roaming\Python\Python314\site-packages\numba_cuda\numba\cuda\dispatcher.py:748: NumbaPerformanceWarning: [1mGrid size 1 will likely result in GPU under-utilization due to low occupancy.[0m
+    warn(errors.NumbaPerformanceWarning(msg))
+
+tests/test_backends.py::BackendTests::test_every_backend_matches_a_python_loop
+  C:\Users\grant\AppData\Roaming\Python\Python314\site-packages\numba_cuda\numba\cuda\dispatcher.py:748: NumbaPerformanceWarning: [1mGrid size 6 will likely result in GPU under-utilization due to low occupancy.[0m
+    warn(errors.NumbaPerformanceWarning(msg))
+
+tests/test_backends.py::BackendTests::test_gpu_runs_exactly_or_explains_why_not
+  C:\Users\grant\AppData\Roaming\Python\Python314\site-packages\numba_cuda\numba\cuda\dispatcher.py:748: NumbaPerformanceWarning: [1mGrid size 3 will likely result in GPU under-utilization due to low occupancy.[0m
+    warn(errors.NumbaPerformanceWarning(msg))
+
+tests/test_ir_native_prefix.py::test_code_change_while_lowering_prefix_never_publishes_stale_body
+  D:\Code\Datathon\recompyler-codex-20261111\wave20-cinder\tests\test_ir_native_prefix.py:58: DeprecationWarning: Assigning a code object of non-matching type is deprecated (e.g., from a generator to a plain function)
+    result=lower(*args,**kwargs);fn.__code__=ordinary.__code__;return result
+
+tests/test_provenance.py: 44 warnings
+  D:\Code\Datathon\recompyler-codex-20261111\provenance-cases\wave17-matrix-review.py:131: SyntaxWarning: 'return' in a 'finally' block
+    return y
+
+-- Docs: https://docs.pytest.org/en/stable/how-to/capture-warnings.html
+=========================== short test summary info ===========================
+FAILED tests/test_provenance.py::test_corpus_all_facts_or_decline - ImportErr...
+1 failed, 152 passed, 7 deselected, 57 warnings, 20 subtests passed in 31.76s

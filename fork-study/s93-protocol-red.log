@@ -1,0 +1,11 @@
+..........................sF.....                                        [100%]
+================================== FAILURES ===================================
+____________ test_readonly_early_finish_pins_numeric_provider_too _____________
+wave20-cinder\tests\test_ir_numeric_ops.py:228: in test_readonly_early_finish_pins_numeric_provider_too
+    assert ops in lowered.execution_owner.providers
+E   assert <recompyler.ir.numeric_ops.TaggedIntOps object at 0x000001CC179C94E0> in (<module 'recompyler._source_frames_native' from 'D:\\Code\\Datathon\\recompyler-codex-20261111\\wave20-cinder\\src\\r...yd', handle 7ffc71850000 at 0x1cc16151d10>, (<capsule object "recompyler.attribute-cache" at 0x000001CC17653830>,), ())
+E    +  where (<module 'recompyler._source_frames_native' from 'D:\\Code\\Datathon\\recompyler-codex-20261111\\wave20-cinder\\src\\r...yd', handle 7ffc71850000 at 0x1cc16151d10>, (<capsule object "recompyler.attribute-cache" at 0x000001CC17653830>,), ()) = ExecutionOwner(module=; ModuleID = "generic_floor"\ntarget triple = "x86_64-pc-windows-msvc"\ntarget datalayout = "e-m:e...151d10>, (<capsule object "recompyler.attribute-cache" at 0x000001CC17653830>,), ()), abi='vectorcall', entry_offset=0).providers
+E    +    where ExecutionOwner(module=; ModuleID = "generic_floor"\ntarget triple = "x86_64-pc-windows-msvc"\ntarget datalayout = "e-m:e...151d10>, (<capsule object "recompyler.attribute-cache" at 0x000001CC17653830>,), ()), abi='vectorcall', entry_offset=0) = LoweredFunction(graph=FunctionIR(function=<function _find at 0x000001CC16050670>, code=<code object _find at 0x000001C...at 0x000001CC17653830>,), ()), reference_plan=None, refcount_stats={'active': False, 'noop_closes': 0, 'noop_dups': 0}).execution_owner
+=========================== short test summary info ===========================
+FAILED wave20-cinder\tests\test_ir_numeric_ops.py::test_readonly_early_finish_pins_numeric_provider_too
+1 failed, 31 passed, 1 skipped in 1.67s

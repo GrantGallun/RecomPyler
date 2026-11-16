@@ -1,0 +1,9 @@
+Command: ['D:\\Code\\Datathon\\recompyler-codex-20261111\\cpython-rp\\RP\\env\\Scripts\\python.exe', '-m', 'pytest', '-q', '--basetemp=D:\\Code\\Datathon\\recompyler-codex-20261111\\wave20-cinder\\lift-evidence\\temp\\s94-numeric-union-fast-3', '-m', 'not slow', 'tests\\test_ir_attribute_plans.py', 'tests\\test_ir_cells_functions.py', 'tests\\test_ir_constant_words.py', 'tests\\test_ir_generator_entry.py', 'tests\\test_ir_static_closes.py', 'tests\\test_managed_vector_discard.py', 'tests\\test_native_guard_shapes.py', 'tests\\test_region_reuse.py', 'tests\\test_structure_unpack_lifetime.py', 'tests\\test_unicode_source_callbacks.py']
+.....................................................                    [100%]
+============================== warnings summary ===============================
+tests\test_ir_static_closes.py:36
+  D:\Code\Datathon\recompyler-codex-20261111\wave20-cinder\tests\test_ir_static_closes.py:36: SyntaxWarning: "is" with 'str' literal. Did you mean "=="?
+    def subject(value):return 'mortal_close_marker' is value
+
+-- Docs: https://docs.pytest.org/en/stable/how-to/capture-warnings.html
+53 passed, 70 deselected, 1 warning in 9.28s

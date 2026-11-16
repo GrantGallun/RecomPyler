@@ -45,7 +45,7 @@ class ForkCompilation:
             frames.addresses()['observers_active'], frames, self.count, self.borrow_guards)
 
 
-def prepare_function(function, *, count=False, include_osr=False, start=True, specialize=False, borrow_guards=False):
+def prepare_function(function, *, count=False, include_osr=False, start=True, specialize=False, borrow_guards=False, numeric_ops=None):
     """Compile original RESUME slices, optionally ordinary empty-stack OSR."""
     _require_fork()
     if type(function) is not FunctionType:
@@ -74,7 +74,7 @@ def prepare_function(function, *, count=False, include_osr=False, start=True, sp
             if instruction.arg == 0 and not start:
                 continue
             owner = lower(graph, frame_entry=True,
-                          structure_calls=calls, owned_readonly_loops=specialize,
+                          structure_calls=calls, owned_readonly_loops=specialize, numeric_ops=numeric_ops,
                           entry_offset=instruction.offset,
                           allow_async_resume=bool(code.co_flags & (inspect.CO_COROUTINE | inspect.CO_ASYNC_GENERATOR))).execution_owner
             event = 1 if instruction.arg == 0 else 2
@@ -84,7 +84,7 @@ def prepare_function(function, *, count=False, include_osr=False, start=True, sp
             if target not in graph.blocks or graph.blocks[target].parameters:
                 continue
             owner = lower(graph, frame_entry=True, entry_offset=target,
-                          structure_calls=calls, owned_readonly_loops=specialize).execution_owner
+                          structure_calls=calls, owned_readonly_loops=specialize, numeric_ops=numeric_ops).execution_owner
             entries.append((instruction.offset, owner.body_address, owner, 4))
     if not entries:
         raise UnsupportedBytecode('no supported original native entry point')

@@ -1,0 +1,17 @@
+Command: ['D:\\Code\\Datathon\\recompyler-codex-20261111\\cpython-rp\\RP\\env\\Scripts\\python.exe', '-m', 'pytest', '-q', '--basetemp=D:\\Code\\Datathon\\recompyler-codex-20261111\\wave20-cinder\\lift-evidence\\temp\\s94-numeric-union-fast-19', '-m', 'not slow', 'tests\\test_direct_module.py', 'tests\\test_fixed_variants.py', 'tests\\test_heap_zero_facts.py', 'tests\\test_ir_borrowed_structures.py', 'tests\\test_ir_fork_async.py', 'tests\\test_ir_generator_prefix.py', 'tests\\test_managed_child_frames.py', 'tests\\test_managed_finally.py', 'tests\\test_managed_pool_borrow.py', 'tests\\test_range_values.py', 'tests\\test_scalar_clock_calls.py']
+.......................................................... [ 32%]
+........................................................................ [ 71%]
+...................................................                      [100%]
+============================== warnings summary ===============================
+tests\test_managed_finally.py:21: 1 warning
+tests/test_managed_finally.py: 13 warnings
+  D:\Code\Datathon\recompyler-codex-20261111\wave20-cinder\tests\test_managed_finally.py:21: SyntaxWarning: 'return' in a 'finally' block
+    return cleanup()
+
+tests\test_managed_finally.py:228: 1 warning
+tests/test_managed_finally.py: 13 warnings
+  D:\Code\Datathon\recompyler-codex-20261111\wave20-cinder\tests\test_managed_finally.py:228: SyntaxWarning: 'return' in a 'finally' block
+    return sys.exception()
+
+-- Docs: https://docs.pytest.org/en/stable/how-to/capture-warnings.html
+181 passed, 9 deselected, 28 warnings, 14 subtests passed in 35.76s

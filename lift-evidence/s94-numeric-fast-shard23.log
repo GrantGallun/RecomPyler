@@ -1,0 +1,148 @@
+Command: ['D:\\Code\\Datathon\\recompyler-codex-20261111\\cpython-rp\\RP\\env\\Scripts\\python.exe', '-m', 'pytest', '-q', '--basetemp=D:\\Code\\Datathon\\recompyler-codex-20261111\\wave20-cinder\\lift-evidence\\temp\\s94-numeric-fast-23', '-m', 'not slow', 'tests\\test_batch.py', 'tests\\test_direct_adapter.py', 'tests\\test_heap_iteration_unsigned.py', 'tests\\test_ir_deopt.py', 'tests\\test_ir_generator_resume.py', 'tests\\test_ir_self_host.py', 'tests\\test_ir_slices.py', 'tests\\test_provenance_corpus.py', 'tests\\test_region_counts.py', 'tests\\test_test_cycle.py']
+........................................................................ [ 65%]
+......F......................FFF......                                   [100%]
+================================== FAILURES ===================================
+_______________________ test_complete_corpus_contracts ________________________
+
+tmp_path = WindowsPath('D:/Code/Datathon/recompyler-codex-20261111/wave20-cinder/lift-evidence/temp/s94-numeric-fast-23/test_complete_corpus_contracts0')
+
+    def test_complete_corpus_contracts(tmp_path):
+        results=[]
+>       for path,name,fn in functions():
+                            ^^^^^^^^^^^
+
+tests\test_provenance_corpus.py:69:
+_ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _
+tests\test_provenance_corpus.py:18: in functions
+    for path,module in modules():
+                       ^^^^^^^^^
+tests\test_provenance_corpus.py:14: in modules
+    module=load_corpus_module(path)
+           ^^^^^^^^^^^^^^^^^^^^^^^^
+tests\corpus_loader.py:28: in load_corpus_module
+    spec.loader.exec_module(module)
+<frozen importlib._bootstrap_external>:759: in exec_module
+    ???
+<frozen importlib._bootstrap>:491: in _call_with_frames_removed
+    ???
+_ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _
+
+    import ctypes,json,runpy,sys,weakref
+    from types import FunctionType
+    ctypes.windll.kernel32.SetPriorityClass(ctypes.windll.kernel32.GetCurrentProcess(),0x4000)
+    from recompyler import heap
+    from llvmlite import binding,ir
+>   from recompyler.ir.entry import install_vectorcall_entry
+E   ImportError: cannot import name 'install_vectorcall_entry' from 'recompyler.ir.entry' (D:\Code\Datathon\recompyler-codex-20261111\wave20-cinder\src\recompyler\ir\entry.py)
+
+..\provenance-cases\wave17-matrix-s90-argument-lifetime-red.py:6: ImportError
+_________________ test_s49_sidecar_expected_types_and_values __________________
+
+    def test_s49_sidecar_expected_types_and_values():
+        metadata=json.loads((ROOT/'wave17-matrix-s49.json').read_text(encoding='utf-8-sig'))
+>       available={(path.name,name):fn for path,name,fn in functions()}
+                                                           ^^^^^^^^^^^
+
+tests\test_provenance_corpus.py:135:
+_ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _
+tests\test_provenance_corpus.py:18: in functions
+    for path,module in modules():
+                       ^^^^^^^^^
+tests\test_provenance_corpus.py:14: in modules
+    module=load_corpus_module(path)
+           ^^^^^^^^^^^^^^^^^^^^^^^^
+tests\corpus_loader.py:28: in load_corpus_module
+    spec.loader.exec_module(module)
+<frozen importlib._bootstrap_external>:759: in exec_module
+    ???
+<frozen importlib._bootstrap>:491: in _call_with_frames_removed
+    ???
+_ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _
+
+    import ctypes,json,runpy,sys,weakref
+    from types import FunctionType
+    ctypes.windll.kernel32.SetPriorityClass(ctypes.windll.kernel32.GetCurrentProcess(),0x4000)
+    from recompyler import heap
+    from llvmlite import binding,ir
+>   from recompyler.ir.entry import install_vectorcall_entry
+E   ImportError: cannot import name 'install_vectorcall_entry' from 'recompyler.ir.entry' (D:\Code\Datathon\recompyler-codex-20261111\wave20-cinder\src\recompyler\ir\entry.py)
+
+..\provenance-cases\wave17-matrix-s90-argument-lifetime-red.py:6: ImportError
+_____________________ test_original_numeric_forward_bits ______________________
+
+    def test_original_numeric_forward_bits():
+>       available={(path.name,name):fn for path,name,fn in functions()}
+                                                           ^^^^^^^^^^^
+
+tests\test_provenance_corpus.py:145:
+_ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _
+tests\test_provenance_corpus.py:18: in functions
+    for path,module in modules():
+                       ^^^^^^^^^
+tests\test_provenance_corpus.py:14: in modules
+    module=load_corpus_module(path)
+           ^^^^^^^^^^^^^^^^^^^^^^^^
+tests\corpus_loader.py:28: in load_corpus_module
+    spec.loader.exec_module(module)
+<frozen importlib._bootstrap_external>:759: in exec_module
+    ???
+<frozen importlib._bootstrap>:491: in _call_with_frames_removed
+    ???
+_ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _
+
+    import ctypes,json,runpy,sys,weakref
+    from types import FunctionType
+    ctypes.windll.kernel32.SetPriorityClass(ctypes.windll.kernel32.GetCurrentProcess(),0x4000)
+    from recompyler import heap
+    from llvmlite import binding,ir
+>   from recompyler.ir.entry import install_vectorcall_entry
+E   ImportError: cannot import name 'install_vectorcall_entry' from 'recompyler.ir.entry' (D:\Code\Datathon\recompyler-codex-20261111\wave20-cinder\src\recompyler\ir\entry.py)
+
+..\provenance-cases\wave17-matrix-s90-argument-lifetime-red.py:6: ImportError
+_______________ test_explicit_class_method_queries_are_executed _______________
+
+    def test_explicit_class_method_queries_are_executed():
+>       cases={(path.name,name) for path,name,fn in functions()}
+                                                    ^^^^^^^^^^^
+
+tests\test_provenance_corpus.py:153:
+_ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _
+tests\test_provenance_corpus.py:18: in functions
+    for path,module in modules():
+                       ^^^^^^^^^
+tests\test_provenance_corpus.py:14: in modules
+    module=load_corpus_module(path)
+           ^^^^^^^^^^^^^^^^^^^^^^^^
+tests\corpus_loader.py:28: in load_corpus_module
+    spec.loader.exec_module(module)
+<frozen importlib._bootstrap_external>:759: in exec_module
+    ???
+<frozen importlib._bootstrap>:491: in _call_with_frames_removed
+    ???
+_ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _
+
+    import ctypes,json,runpy,sys,weakref
+    from types import FunctionType
+    ctypes.windll.kernel32.SetPriorityClass(ctypes.windll.kernel32.GetCurrentProcess(),0x4000)
+    from recompyler import heap
+    from llvmlite import binding,ir
+>   from recompyler.ir.entry import install_vectorcall_entry
+E   ImportError: cannot import name 'install_vectorcall_entry' from 'recompyler.ir.entry' (D:\Code\Datathon\recompyler-codex-20261111\wave20-cinder\src\recompyler\ir\entry.py)
+
+..\provenance-cases\wave17-matrix-s90-argument-lifetime-red.py:6: ImportError
+============================== warnings summary ===============================
+tests/test_batch.py::GpuTrustTests::test_gpu_stays_in_use_after_first_batch
+  C:\Users\grant\AppData\Roaming\Python\Python314\site-packages\numba_cuda\numba\cuda\dispatcher.py:748: NumbaPerformanceWarning: [1mGrid size 16 will likely result in GPU under-utilization due to low occupancy.[0m
+    warn(errors.NumbaPerformanceWarning(msg))
+
+tests/test_provenance_corpus.py: 83 warnings
+  D:\Code\Datathon\recompyler-codex-20261111\provenance-cases\wave17-matrix-review.py:131: SyntaxWarning: 'return' in a 'finally' block
+    return y
+
+-- Docs: https://docs.pytest.org/en/stable/how-to/capture-warnings.html
+=========================== short test summary info ===========================
+FAILED tests/test_provenance_corpus.py::test_complete_corpus_contracts - Impo...
+FAILED tests/test_provenance_corpus.py::test_s49_sidecar_expected_types_and_values
+FAILED tests/test_provenance_corpus.py::test_original_numeric_forward_bits - ...
+FAILED tests/test_provenance_corpus.py::test_explicit_class_method_queries_are_executed
+4 failed, 106 passed, 12 deselected, 84 warnings in 6.42s

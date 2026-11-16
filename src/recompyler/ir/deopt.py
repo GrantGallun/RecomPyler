@@ -184,13 +184,15 @@ def verify_guards(instructions, metadata):
             effect=True
 
 
-def prepare(metadata, frame_index=0):
+def prepare(metadata, frame_index=0, *, weak_code=False):
     """Compile one frame map for the cold deopt edge; no happy-path calls.
 
     Existing canonical resume_python() transfers its registered activation to
     _PyEval_EvalFrameDefault. Real executor entries return the reified PC to Tier1.
     Inlined chains and generator exc_info must be resumed by their owning runtime;
     this function only prepares one map and does not create or bind frames.
+    weak_code=True keeps source-independent execution owners from retaining code
+    constants; reify refuses an expired code owner.
     """
     from .symbols import require_runtime
     require_runtime()
@@ -198,10 +200,10 @@ def prepare(metadata, frame_index=0):
     from . import _deopt_native
     frame=metadata.frames[frame_index]
     kinds={kind:index for index,kind in enumerate(ValueKind)}
-    return _deopt_native.plan(frame.code,frame.cause_offset,frame.next_offset,
-                              frame.localsplus,frame.stack,
-                              tuple(value.location for value in metadata.live_values),
-                              tuple(kinds[value.value_kind] for value in metadata.live_values))
+    arguments=(frame.code,frame.cause_offset,frame.next_offset,frame.localsplus,frame.stack,
+               tuple(value.location for value in metadata.live_values),
+               tuple(kinds[value.value_kind] for value in metadata.live_values))
+    return _deopt_native.plan(*arguments,True) if weak_code else _deopt_native.plan(*arguments)
 
 def emit_guard(builder, condition, *, frame, plan, raw, count, reify, resume, error):
     """Emit only a conditional cold edge into a vectorcall body.
@@ -238,3 +240,81 @@ def emit_lazy_guard(builder, condition, *, materialize, reify, resume, error):
             error(frame)
             builder.ret(ir.Constant(result_type,None))
         builder.ret(resume(frame))
+
+
+def emit_vectorcall_deopt(builder, *, original, args, code, plan, raw, symbols, cause_offset):
+    """End a cold vectorcall block by reifying its original interpreter frame.
+
+    This emits a cold native thunk through the EXISTING run_vectorcall boundary;
+    the hot path runs neither a boundary helper nor a frame allocation. Payload
+    words contain the original fixed positional arguments followed by the live
+    table. The caller retains plan and the generated module, proves ordinary
+    entry/argument lifetimes, and branches here before executing arbitrary code.
+    Pending native exceptions acquire the original source traceback and unwind;
+    protected handlers must use the existing-frame path. No argument ownership
+    or stale-local retirement is inferred by this helper.
+    """
+    from llvmlite import ir
+    from .. import _source_frames_native as frames
+    from . import _deopt_native
+    p = ir.IntType(8).as_pointer()
+    word = ir.IntType(64)
+    status = ir.IntType(32)
+    raw = tuple(raw)
+    if any(value.type != word for value in raw):
+        raise TypeError('deopt live table requires machine words')
+    if type(code) is not CodeType:
+        raise TypeError('original code required')
+    import inspect
+    if code.co_exceptiontable or code.co_flags & (inspect.CO_GENERATOR | inspect.CO_COROUTINE | inspect.CO_ASYNC_GENERATOR):
+        raise ValueError('cold vectorcall deopt requires ordinary unprotected scope')
+    # Match the fixed argument table in the canonical source provider's enter.
+    if code.co_argcount > 64 or code.co_kwonlyargcount or code.co_flags & (inspect.CO_VARARGS | inspect.CO_VARKEYWORDS):
+        raise ValueError('cold deopt requires fixed positional binding with at most 64 arguments')
+    instructions = tuple(dis.get_instructions(code))
+    if cause_offset not in {op.offset for op in instructions}:
+        raise ValueError('deopt cause must identify an original instruction')
+    resume_pc = next(op.offset for op in instructions if op.opname == 'RESUME')
+    for name in ('run_vectorcall', 'enter', 'resume_python', 'leave_raw'):
+        symbols.register_external('rc_ir_frame_' + name, frames.addresses()[name], frames)
+    symbols.register_external('rc_ir_deopt_reify', _deopt_native.addresses()['reify'], _deopt_native)
+    module = builder.module
+    thunk = ir.Function(module, ir.FunctionType(p, [p, p.as_pointer(), word, p]),
+                        module.get_unique_name('deopt_resume'))
+    cold = ir.IRBuilder(thunk.append_basic_block('entry'))
+    cold_original, payload, _, _ = thunk.args
+    def integer(value):
+        return ir.Constant(word, value)
+    def pointer(value):
+        return integer(id(value)).inttoptr(p)
+    def call(name, result, operands):
+        return cold.call(symbols.declare(module, name, result, [value.type for value in operands]), operands)
+    null = ir.Constant(p, None)
+    words = cold.bitcast(payload, word.as_pointer())
+    def materialize():
+        return call('rc_ir_frame_enter', p, [cold_original, pointer(code), payload,
+                                           integer(code.co_argcount), integer(resume_pc)])
+    def reify(frame):
+        return call('rc_ir_deopt_reify', status, [frame, pointer(plan),
+                    cold.gep(words, [integer(code.co_argcount)]), integer(len(raw))])
+    def error(frame):
+        return call('rc_ir_frame_leave_raw', status, [frame, ir.Constant(status, 0), integer(cause_offset)])
+    def resume(frame):
+        pending = call('PyErr_Occurred', p, [])
+        with cold.if_then(cold.icmp_unsigned('!=', pending, null)):
+            error(frame)
+            cold.ret(null)
+        return call('rc_ir_frame_resume_python', p, [frame])
+    emit_lazy_guard(cold, ir.Constant(ir.IntType(1), 0), materialize=materialize,
+                    reify=reify, resume=resume, error=error)
+    cold.unreachable()
+    packed = builder.alloca(word, integer(max(1, code.co_argcount + len(raw))), name='deopt_live_table')
+    for index in range(code.co_argcount):
+        value = builder.load(builder.gep(args, [integer(index)]))
+        builder.store(builder.ptrtoint(value, word), builder.gep(packed, [integer(index)]))
+    for index, value in enumerate(raw, code.co_argcount):
+        builder.store(value, builder.gep(packed, [integer(index)]))
+    operands = [builder.bitcast(thunk, p), original, builder.bitcast(packed, p.as_pointer()),
+                integer(code.co_argcount), null]
+    runner = symbols.declare(module, 'rc_ir_frame_run_vectorcall', p, [value.type for value in operands])
+    builder.ret(builder.call(runner, operands))
