@@ -4,7 +4,7 @@ import json
 import os
 import sys
 from time import perf_counter
-from bench.libs.programs import manifest
+from bench.libs.programs import manifest,SPLITS
 from bench.libs.workloads import output_digest
 
 
@@ -29,30 +29,32 @@ def body_map(session):
     from recompyler.libraries.hook import _functions
     from recompyler.ir import compilation_info
     from recompyler.ir._entry_native import _compilation_owner
-    from llvmlite import binding
     result=[];seen=set()
     for name,module in tuple(sys.modules.items()):
         if module is None or not session.selected(name): continue
         for fn in _functions(module):
             info=compilation_info(fn)
             if not info or not info.get('installed') or info['body_address'] in seen: continue
-            seen.add(info['body_address']);state=_compilation_owner(fn)
-            owner=state[1]
-            native=getattr(owner,'native_module',None)
-            if native is None:
-                result.append(dict(start=info['body_address'],size=1,function=fn.__module__+':'+fn.__qualname__,bounds='entry address only; cached object extent unavailable'))
-                continue
-            target=binding.Target.from_default_triple().create_target_machine()
-            obj=binding.ObjectFileRef.from_data(target.emit_object(native))
-            result.append(dict(start=info['body_address'],size=sum(section.size() for section in obj.sections() if section.is_text()),
-                function=fn.__module__+':'+fn.__qualname__,bounds='single body object text extent'))
+            address=info['body_address'];seen.add(address)
+            state=_compilation_owner(fn)
+            owner=state[1] if state is not None else None
+            ranges=getattr(owner,'native_ranges',()) if getattr(owner,'body_address',None)==address else ()
+            valid=(type(ranges) is tuple and bool(ranges)
+                   and all(type(item) is tuple and len(item)==2 and type(item[0]) is int and item[0]>0
+                           and type(item[1]) is int and item[1]>0 for item in ranges)
+                   and any(start<=address<start+size for start,size in ranges))
+            if valid:
+                for start,size in ranges:
+                    result.append(dict(start=start,size=size,function=fn.__module__+':'+fn.__qualname__,bounds='published native owner range'))
+            else:
+                result.append(dict(start=address,size=1,function=fn.__module__+':'+fn.__qualname__,bounds='entry address only; native extent not published'))
     return result
 
 
 def main():
     p=argparse.ArgumentParser(description=__doc__)
     p.add_argument('name');p.add_argument('--engine',choices=['cpython_off','cpython_on','recompyler','pypy'],required=True)
-    p.add_argument('--split',choices=['train','heldout'],default='train');p.add_argument('--repeats',type=int,default=1)
+    p.add_argument('--split',choices=SPLITS,default='train');p.add_argument('--repeats',type=int,default=1)
     p.add_argument('--body-map')
     args=p.parse_args()
     if args.repeats<1: raise ValueError('positive repeats required')
@@ -65,6 +67,9 @@ def main():
             from recompyler.libraries.hook import enable
             session=enable(packages=(case.package,),profile=False)
         run=case.prepare()
+        if session is not None and args.split in ('cpu','cpu_long'):
+            module=sys.modules.get(case.package)
+            if module is not None:session.process_module(module)
         start=perf_counter();digests=[]
         for _ in range(args.repeats): digests.append(output_digest(run()))
         elapsed=perf_counter()-start

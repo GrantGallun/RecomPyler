@@ -137,6 +137,8 @@ class LibrarySession:
         if type(module) is not types.ModuleType or self.closed: return
         module_name=vars(module).get('__name__')
         if not self.selected(module_name): return
+        if (not self.profile and type(self.cache) is DecisionCache and 'receipt' not in vars(self.cache)
+                and not any(self.cache.directory.glob('*.json'))): return
         for function in _functions(module):
             self._enroll(function)
             try:
