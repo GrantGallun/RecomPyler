@@ -40,3 +40,48 @@ def test_worker_tools_changes_invalidate_saved_measurements(tmp_path,monkeypatch
     assert before!=after
     with __import__('pytest').raises(ValueError,match='source'):
         harness.resume_rows(dict(split='train',source_sha256=before,rows=[]),'train',after)
+
+
+def test_cold_observations_use_distinct_empty_library_caches(tmp_path, monkeypatch):
+    from types import SimpleNamespace
+    from bench.libs import shared_harness as harness
+    monkeypatch.setattr(harness, 'ROOT', tmp_path)
+    seen = []
+    def launch(command, **kwargs):
+        cache = Path(kwargs['env']['RECOMPYLER_LIBRARY_CACHE'])
+        assert cache.is_dir() and not list(cache.iterdir())
+        seen.append(cache)
+        (cache/'residue.json').write_text('{}')
+        return SimpleNamespace(returncode=0, stdout=json.dumps(dict(status='ok',digest='same',installed=0)))
+    monkeypatch.setattr(harness.subprocess, 'run', launch)
+    for _ in range(2):
+        row = harness.observe('json_encode','recompyler',cache_state='cold')
+        assert row['cache_state'] == 'cold'
+    assert seen[0] != seen[1] and not any(p.exists() for p in seen)
+
+
+def test_warm_observations_require_a_frozen_explicit_library_cache(tmp_path, monkeypatch):
+    import pytest
+    from types import SimpleNamespace
+    from bench.libs import shared_harness as harness
+    monkeypatch.setattr(harness, 'ROOT', tmp_path)
+    with pytest.raises(ValueError, match='explicit'):
+        harness.observe('json_encode','recompyler',cache_state='warm')
+    cache = tmp_path/'prepared'; cache.mkdir()
+    artifact = cache/'body.o'; artifact.write_bytes(b'object')
+    def launch(command, **kwargs):
+        assert Path(kwargs['env']['RECOMPYLER_LIBRARY_CACHE']) == cache
+        return SimpleNamespace(returncode=0, stdout=json.dumps(dict(status='ok',digest='same',installed=0)))
+    monkeypatch.setattr(harness.subprocess, 'run', launch)
+    row = harness.observe('json_encode','recompyler',cache_state='warm',library_cache=cache)
+    assert row['cache_state'] == 'warm'
+    assert row['cache_sha256_before'] == row['cache_sha256_after']
+    assert artifact.read_bytes() == b'object'
+    original = launch
+    def changed(command, **kwargs):
+        result = original(command, **kwargs)
+        artifact.write_bytes(b'changed')
+        return result
+    monkeypatch.setattr(harness.subprocess, 'run', changed)
+    with pytest.raises(ValueError, match='cache changed'):
+        harness.observe('json_encode','recompyler',cache_state='warm',library_cache=cache)

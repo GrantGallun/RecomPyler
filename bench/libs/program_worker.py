@@ -74,7 +74,8 @@ def main():
             from pathlib import Path
             Path(args.body_map).write_text(json.dumps(body_map(session),indent=2))
         row=dict(status='ok',digest=digests[0],work_seconds=elapsed,repeats=args.repeats,
-                 pid=os.getpid(),jit=jit,python=sys.version,installed=installed,installed_ids=ids)
+                 pid=os.getpid(),jit=jit,python=sys.version,installed=installed,installed_ids=ids,
+                 delivery=dict(session.report) if session else None)
     except ModuleNotFoundError as error:
         row=dict(status='unavailable',reason=str(error))
     finally:

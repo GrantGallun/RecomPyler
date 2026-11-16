@@ -92,7 +92,7 @@ def test_persistent_receipt_does_not_measure_a_new_native_body(tmp_path):
         cache.record(m.f,calls=100,cpython_ns=10,native_ns=5,verified=True)
         session=enable(packages=(m.__name__,),cache=cache)
         try:
-            assert not compilation_info(m.f)['installed'], 'cached times were assigned to an unmeasured body'
+            assert compilation_info(m.f) is None, 'runtime delivery compiled an unmeasured body'
             assert m.f(marker) is marker
         finally: disable()
     ''')
@@ -138,3 +138,52 @@ def test_loader_creation_preserves_original_specification(tmp_path):
     spec = ModuleSpec('fixture_custom_lib',wrapper)
     assert wrapper.create_module(spec) is None
     assert spec.loader is wrapper
+
+
+@pytest.mark.parametrize('artifact_digest', [None, 'f'*64])
+def test_receipt_without_artifact_never_calls_the_compiler(tmp_path, monkeypatch, artifact_digest):
+    import types
+    from recompyler.libraries.cache import DecisionCache
+    from recompyler.libraries.hook import LibrarySession
+    import recompyler.ir as ir
+    module = types.ModuleType('fixture_no_artifact')
+    exec('def f(x): return x+1', module.__dict__)
+    cache = DecisionCache(tmp_path/'cache', compiler_tag='fixture')
+    cache.record(module.f, calls=100, cpython_ns=10, native_ns=5, verified=True, artifact_digest=artifact_digest)
+    calls = []
+    monkeypatch.setattr(ir, 'compile_function', lambda *a, **kw: calls.append(a))
+    session = LibrarySession((module.__name__,), cache, False)
+    session.process_module(module)
+    assert calls == [], 'application import compiled a body on the critical path'
+    assert session.report['prepared'] == session.report['installed'] == 0
+    assert session.report['declined']
+
+
+def test_cold_session_does_not_initialize_the_compiler_identity(tmp_path, monkeypatch):
+    from recompyler.libraries import cache as policy
+    from recompyler.libraries.hook import enable, disable
+    def unexpected():
+        raise AssertionError('cold delivery inspected the compiler')
+    monkeypatch.setattr(policy, 'compiler_identity', unexpected)
+    session = enable(packages=('fixture_cold_identity',), cache_dir=tmp_path/'cache')
+    try:
+        assert session.report['installed'] == 0
+        assert not (tmp_path/'cache').exists()
+    finally:
+        disable()
+
+
+def test_library_cache_environment_is_shared_with_aot_and_explicit_path_wins(tmp_path, monkeypatch):
+    from recompyler.libraries.hook import enable, disable
+    from recompyler.libraries.cli import cache_directory
+    configured = tmp_path/'configured'
+    explicit = tmp_path/'explicit'
+    monkeypatch.setenv('RECOMPYLER_LIBRARY_CACHE', str(configured))
+    assert cache_directory() == configured
+    assert cache_directory(explicit) == explicit
+    for requested, expected in [(None, configured), (explicit, explicit)]:
+        session = enable(packages=('fixture_environment',), cache_dir=requested)
+        try:
+            assert session.cache.directory == expected
+        finally:
+            disable()

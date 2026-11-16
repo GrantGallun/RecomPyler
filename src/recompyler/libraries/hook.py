@@ -144,19 +144,15 @@ class LibrarySession:
                 if not (receipt and receipt['verified'] and receipt['calls']>=self.cache.minimum_calls
                         and receipt['native_ns']<=receipt['cpython_ns']): continue
                 self.report['eligible'] += 1
-                from recompyler.ir import compile_function, compilation_info, _entry_native
+                if not receipt.get('artifact_digest'):
+                    self.report['declined'].append({'function':function.__qualname__,'reason':'verified native artifact required; prepare offline'})
+                    continue
+                from recompyler.ir import compilation_info
                 before=compilation_info(function)
                 if before and before.get('installed'): continue
-                if receipt.get('artifact_digest'):
-                    if before is not None:
-                        raise ValueError('existing prepared body has no cached artifact provenance')
-                    handle=self._install_artifact(function,receipt)
-                else:
-                    # A newly compiled body has no canonical measurement. Only
-                    # the existing candidate can be installed by compile_function.
-                    handle=_entry_native._compilation_handle(function) if before else None
-                    compile_function(function,strict=True)
-                    self.report['prepared'] += 1
+                if before is not None:
+                    raise ValueError('existing prepared body has no cached artifact provenance')
+                handle=self._install_artifact(function,receipt)
                 if handle is not None and handle.active:
                     self.handles.append(handle)
                     self.report['installed'] += 1
@@ -181,15 +177,15 @@ class LibrarySession:
 def enable(*, packages=(), cache_dir=None, cache=None, profile=False):
     """Enable only verified hot library decisions; returns a closable session.
 
-    Eligible receipts can name a verified relocatable native object. Otherwise
-    only an actual current canonical measurement can admit a prepared body.
+    Eligible receipts must name the exact verified relocatable native object.
+    Missing or stale artifacts remain Python; this path never compiles a body.
     Persistent decisions never supply raw process addresses or invented timings.
     """
     global _active
     if _active is not None and not _active.closed: return _active
     if isinstance(packages,str): packages = (packages,)
     if cache is None:
-        directory = cache_dir or Path(os.environ.get('RECOMPYLER_CACHE','.recompyler-cache'))/'libraries'
+        directory = cache_dir if cache_dir is not None else os.environ.get('RECOMPYLER_LIBRARY_CACHE') or Path(os.environ.get('RECOMPYLER_CACHE','.recompyler-cache'))/'libraries'
         cache = DecisionCache(directory)
     session = LibrarySession(packages,cache,profile)
     try:
