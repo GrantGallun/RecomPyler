@@ -95,10 +95,9 @@ static _PyInterpreterFrame *enter(PyObject *function, PyObject *expected,
     }
     PyCodeObject *code = (PyCodeObject *)expected;
     if (nargs < 0 || nargs > MAX_POSITIONAL || nargs != code->co_argcount ||
-        code->co_kwonlyargcount ||
         (code->co_flags & (CO_OPTIMIZED|CO_NEWLOCALS)) != (CO_OPTIMIZED|CO_NEWLOCALS) ||
-        code->co_flags & (CO_VARARGS|CO_VARKEYWORDS|CO_GENERATOR|CO_COROUTINE|CO_ASYNC_GENERATOR)) {
-        PyErr_SetString(PyExc_TypeError, "source activation requires fixed ordinary scope");
+        code->co_flags & (CO_GENERATOR|CO_COROUTINE|CO_ASYNC_GENERATOR)) {
+        PyErr_SetString(PyExc_TypeError, "source activation requires ordinary scope");
         return NULL;
     }
     if (!valid_pc(code, pc)) return NULL;
@@ -113,6 +112,8 @@ static _PyInterpreterFrame *enter(PyObject *function, PyObject *expected,
     if (Py_EnterRecursiveCall(" while entering compiled source")) return NULL;
     _PyStackRef actuals[MAX_POSITIONAL];
     for (Py_ssize_t i=0; i<nargs; i++) actuals[i] = PyStackRef_FromPyObjectNew(args[i]);
+    /* The interpreter binds defaults, keyword-only defaults, empty *args and
+       **kwargs. No application body runs while constructing this real frame. */
     _PyInterpreterFrame *frame = _PyEvalFramePushAndInit(thread,
         PyStackRef_FromPyObjectNew(function), NULL, actuals, nargs, NULL, thread->current_frame);
     if (!frame) {Py_LeaveRecursiveCall(); return NULL;}
