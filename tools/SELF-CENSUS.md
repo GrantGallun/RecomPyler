@@ -46,3 +46,25 @@ in the same disposable process. Nested functions and decorators without a live
 matching binding remain explicitly unavailable. Per-function counters distinguish
 compiled execution, whole-function fallback and unexercised replacements. A
 subset smoke pass is never evidence that all census admissions execute correctly.
+
+The IR-native S82 check is separate from the legacy managed wrapper above:
+
+    python tools/ir_self_host.py --label s82-self-host tests
+
+It starts a below-normal fresh child with child-only PYTHON_JIT=1 and persistent
+per-clone caches. It discovers real live functions, wrappers and descriptor
+accessors without substituting function identities. Every body is prepared
+before installation. Compiler entry/bridge modules ir.compiler, ir.entry and
+ir.symbols are explicitly excluded to avoid bootstrap recursion. Future nested
+functions without a live closure are not manufactured or claimed as installed.
+Generated annotation functions are additional runtime machinery, outside the
+source-definition census, and their refusals are visible separately.
+
+The harness counts actual native entries with an opt-in LLVM counter around each
+prepared body. Reports include live/prepared/installed/actually-executed counts,
+canonical seed declines, bootstrap exclusions, test results and ranked failure
+locations. A passing suite with zero native entries is not self-host acceptance.
+Cold eviction or explicit invalidation can reduce the active count during tests;
+active_before_tests and active_after_tests make that visible. No candidate here
+is measured for deployment. suite_seconds stays null during correctness work;
+reported performance comparisons require TIMING.lock.

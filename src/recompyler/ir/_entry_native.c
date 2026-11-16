@@ -204,6 +204,17 @@ static FrameHandle *find_frame_handle(PyObject *executor) {
     return NULL;
 }
 static _Py_CODEUNIT *frame_dispatch(_PyInterpreterFrame *frame,_PyStackRef *stack,PyThreadState *thread);
+static void frame_detach_executor(FrameHandle *self) {
+    if(!self->installed)return;
+    FrameHandle **link=&frame_handles[frame_bucket(self->executor)];
+    while(*link && *link!=self)link=&(*link)->next;
+    if(*link)*link=self->next;
+    self->next=NULL;self->installed=0;
+    _PyExecutorObject *executor=(_PyExecutorObject*)self->executor;
+    if(executor->jit_code==(void*)frame_dispatch)executor->jit_code=(void*)self->saved;
+    self->saved=NULL;
+    Py_CLEAR(self->executor);
+}
 static int frame_clear(FrameHandle *self) {
     self->valid=0;
     int managed=self->managed;
@@ -213,16 +224,9 @@ static int frame_clear(FrameHandle *self) {
         if(*link)*link=self->managed_next;
         self->managed_next=NULL;self->managed=0;
     }
-    if(self->installed) {
-        FrameHandle **link=&frame_handles[frame_bucket(self->executor)];
-        while(*link && *link!=self)link=&(*link)->next;
-        if(*link)*link=self->next;
-        self->next=NULL;self->installed=0;
-        _PyExecutorObject *executor=(_PyExecutorObject*)self->executor;
-        if(executor->jit_code==(void*)frame_dispatch)executor->jit_code=(void*)self->saved;
-    }
+    frame_detach_executor(self);
     /* A running dispatch holds its OWN code keepalive until LLVM returns. */
-    Py_CLEAR(self->keepalive);Py_CLEAR(self->executor);
+    Py_CLEAR(self->keepalive);
     if(managed) {self->original=NULL;self->code=NULL;}
     else {Py_CLEAR(self->code);Py_CLEAR(self->original);}
     Py_CLEAR(self->module);
@@ -260,6 +264,14 @@ static _Py_CODEUNIT *frame_dispatch(_PyInterpreterFrame *frame,_PyStackRef *stac
         && PyStackRef_AsPyObjectBorrow(frame->f_funcobj)==self->original
         && !observed(thread,(PyCodeObject*)self->code)
         && !(_Py_atomic_load_uintptr_relaxed(&thread->eval_breaker)&_PY_EVAL_EVENTS_MASK);
+    if(valid) {
+        /* Match CPython's _MAKE_WARM, which our replacement body bypasses.
+         * A native entry that ran must survive the next cold-code sweep;
+         * the saved interpreter executor performs its own bookkeeping. */
+        ((_PyExecutorObject*)self->executor)->vm_data.warm=true;
+        if(--thread->interp->trace_run_counter==0)
+            _Py_set_eval_breaker_bit(thread,_PY_EVAL_JIT_INVALIDATE_COLD_BIT);
+    }
     _Py_CODEUNIT *next=(valid?body:saved)(frame,stack,thread);
     if(!next && !PyErr_Occurred())PyErr_SetString(PyExc_SystemError,"frame body returned NULL without an exception");
     Py_XDECREF(pin);Py_DECREF(self);
@@ -471,6 +483,11 @@ static PyObject *install_frame(PyObject *module,PyObject *args) {
             Py_DECREF(code);PyErr_SetString(PyExc_TypeError,"prepared frame handle required");return NULL;
         }
         prepared=(FrameHandle *)expected_prepared;
+        /* Cold eviction retires CPython's executor, not the prepared LLVM
+         * body or its watcher subscription. Reuse that same valid handle. */
+        if(prepared->valid && prepared->managed && prepared->installed && prepared->executor
+                && !((_PyExecutorObject*)prepared->executor)->vm_data.valid)
+            frame_detach_executor(prepared);
         if(!prepared_matches(prepared,function,code,body,keepalive)) {
             Py_DECREF(code);PyErr_SetString(PyExc_ValueError,"prepared frame changed before installation");return NULL;
         }
