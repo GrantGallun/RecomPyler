@@ -62,7 +62,9 @@ def install_candidate(function):
     if state is None or prepared is None: raise ValueError('prepared body invalidated')
     code, owner = state
     handle = install_frame_entry(function, owner.body_address, owner,
-        seed_arguments=(None,)*code.co_argcount, entry_offset=owner.entry_offset,
+        seed_arguments=(None,)*code.co_argcount,
+        seed_keywords={name:None for name in code.co_varnames[code.co_argcount:code.co_argcount+code.co_kwonlyargcount]} if code.co_kwonlyargcount else None,
+        entry_offset=owner.entry_offset,
         expected_code=code, expected_prepared=prepared)
     return handle is prepared and handle.active
 
