@@ -609,6 +609,36 @@ static void retire_call(_PyInterpreterFrame *frame, _PyStackRef *base, Py_ssize_
     }
     frame->stackpointer=base;
 }
+/* Partial inlining may remove only a child frame that cannot be observed.
+ * No guard invokes user code or changes the CALL operands on a miss. */
+static int inline_call_guard(_PyInterpreterFrame *frame, _PyStackRef *base,
+        Py_ssize_t nargs, PyObject *expected) {
+    PyThreadState *thread=PyThreadState_Get();
+    if (!PyStackRef_IsNull(base[1])) return 0;
+    PyObject *function=PyStackRef_AsPyObjectBorrow(base[0]);
+    if (!PyFunction_Check(function) || PyFunction_GetCode(function)!=expected ||
+            ((PyFunctionObject *)function)->vectorcall!=standard_function_vectorcall ||
+            (!(base[0].bits&Py_TAG_REFCNT) && Py_REFCNT(function)<=1) ||
+            thread->py_recursion_remaining<=2 || observed(thread,(PyCodeObject *)expected) ||
+            (_Py_atomic_load_uintptr_relaxed(&thread->eval_breaker)&_PY_EVAL_EVENTS_MASK)) return 0;
+    for (Py_ssize_t i=0;i<nargs;i++) {
+        PyObject *value=PyStackRef_AsPyObjectBorrow(base[i+2]);
+        if (value!=Py_None && !PyBool_Check(value) && !PyLong_CheckExact(value) &&
+                !PyFloat_CheckExact(value) && !PyComplex_CheckExact(value) &&
+                !PyUnicode_CheckExact(value) && !PyBytes_CheckExact(value)) return 0;
+    }
+    return 1;
+}
+static PyObject *inline_return_owned(_PyInterpreterFrame *frame, _PyStackRef *base,
+        Py_ssize_t nargs, PyObject *expected, Py_ssize_t condition_index,
+        PyObject *condition_value, Py_ssize_t result_index, PyObject *constant) {
+    if (condition_index>=0 && PyStackRef_AsPyObjectBorrow(base[condition_index+2])!=condition_value)
+        return NULL;
+    if (!inline_call_guard(frame,base,nargs,expected)) return NULL;
+    PyObject *result=Py_NewRef(result_index<0 ? constant : PyStackRef_AsPyObjectBorrow(base[result_index+2]));
+    retire_call(frame,base,nargs+2);
+    return result;
+}
 static PyObject *call_owned(_PyInterpreterFrame *frame, _PyStackRef *base,
         Py_ssize_t nargs, int keywords, int *check_pending) {
     PyThreadState *thread=PyThreadState_Get();
@@ -846,6 +876,9 @@ static PyObject *addresses(PyObject *self, PyObject *unused) {
      Py_DECREF(address);}
     {PyObject *address=PyLong_FromVoidPtr((void *)(uintptr_t)global_load_owned);
      if (!address || PyDict_SetItemString(result,"global_load_owned",address)<0) {Py_XDECREF(address);Py_DECREF(result);return NULL;}
+     Py_DECREF(address);}
+    {PyObject *address=PyLong_FromVoidPtr((void *)(uintptr_t)inline_return_owned);
+     if (!address || PyDict_SetItemString(result,"inline_return_owned",address)<0) {Py_XDECREF(address);Py_DECREF(result);return NULL;}
      Py_DECREF(address);}
     return result;
 }
