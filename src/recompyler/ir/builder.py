@@ -2,6 +2,7 @@
 import dis
 import inspect
 import sys
+import types
 from collections import deque
 from .ops import Block, Edge, ExceptionRegion, FunctionIR, Operation, Value
 from .types import PYOBJECT, INT64, NULL, Ownership, join_types
@@ -143,7 +144,23 @@ def build(function):
         raise UnsupportedBytecode('IR bytecode ABI requires CPython 3.14.4')
     if not inspect.isfunction(function):
         raise TypeError('IR builder requires a Python function')
-    code = function.__code__
+    return _build_code(function.__code__, function)
+
+
+def build_code(code):
+    """Construct callee IR from original code without a function or fake cells.
+
+    The runtime still binds an actual original function and its live cells.
+    This entry supplies only code-derived compilation facts.
+    """
+    if sys.implementation.name != 'cpython' or sys.version_info[:3] != (3,14,4):
+        raise UnsupportedBytecode('IR bytecode ABI requires CPython 3.14.4')
+    if type(code) is not types.CodeType:
+        raise TypeError('IR builder requires an original code object')
+    return _build_code(code, None)
+
+
+def _build_code(code, function):
     entry, raw, following, regions = _layout(code)
     interpreter = _Interpreter(raw,following,regions)
     incoming = {entry: ()}

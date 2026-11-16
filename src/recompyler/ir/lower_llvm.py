@@ -15,7 +15,7 @@ from .semantics import contract
 from .symbols import CPythonSymbols
 from .. import _source_frames_native as provider
 
-SUPPORTED={'get_aiter','get_anext','get_awaitable','get_yield_from_iter','send','yield','list_append','set_add','list_extend','set_update','delete_attr','delete_subscr','map_add','load_build_class','frame.take','frame.delete','raise','reraise','unary','intrinsic_unary','intrinsic_binary','load_special','resume','nop','frame.borrow','frame.load','frame.load_check','frame.borrow_borrow',
+SUPPORTED={'match_class','load_dict_or_globals','get_aiter','get_anext','get_awaitable','get_yield_from_iter','send','yield','list_append','set_add','list_extend','set_update','delete_attr','delete_subscr','map_add','load_build_class','frame.take','frame.delete','raise','reraise','unary','intrinsic_unary','intrinsic_binary','load_special','resume','nop','frame.borrow','frame.load','frame.load_check','frame.borrow_borrow',
            'frame.load_load','frame.store','frame.store_load','frame.store_store','load_attr','store_attr','store_subscr','contains','binary','branch','jump','return',
            'constant','small_int','null','is','pop','pop_iter','get_iter','for_iter','build_map','build_set','build_list',
            'cell.new','cell.copy_free','cell.get','cell.set','cell.delete',
@@ -72,7 +72,7 @@ class LoweredFunction:
                               self.abi,self.entry_offset)
 
 
-def lower(graph,*,structure_calls=None,readonly_loops=False,frame_entry=False,entry_offset=None,owned_readonly_loops=False,refcounts=True,constant_words=True):
+def lower(graph,*,structure_calls=None,readonly_loops=False,frame_entry=False,entry_offset=None,owned_readonly_loops=False,inline_returns=False,inline_counter_address=0,refcounts=True,constant_words=True):
     """Generate code; callers separately establish semantic entry admission."""
     verify(graph)
     code=graph.code
@@ -172,6 +172,10 @@ def lower(graph,*,structure_calls=None,readonly_loops=False,frame_entry=False,en
                 raise UnsupportedBytecode('probe missing binary operation')
             if op.name=='branch' and op.instruction.opname not in ('POP_JUMP_IF_NONE','POP_JUMP_IF_NOT_NONE','POP_JUMP_IF_TRUE','POP_JUMP_IF_FALSE'):
                 raise UnsupportedBytecode('probe missing branch')
+    inline_sites={}
+    if inline_returns:
+        from .inline_returns import local_return_sites
+        inline_sites=local_return_sites(graph)
     frame_plan=None
     if owned_readonly_loops:
         from .readonly import plan_readonly_loop
@@ -209,6 +213,7 @@ def lower(graph,*,structure_calls=None,readonly_loops=False,frame_entry=False,en
         original,args,nargsf,kwnames=body.args
     builder=ir.IRBuilder(body.append_basic_block('entry'))
     call_pending=builder.alloca(i32,name='call_pending') if any(op.name in ('call','call_kw') for block in blocks.values() for op in block.operations) else None
+    mapping_result=builder.alloca(p,name='mapping_lookup_result') if any(op.name=='load_dict_or_globals' for block in blocks.values() for op in block.operations) else None
     values={}
     null_pointer=ir.Constant(p,None)
     zero=ir.Constant(word,0)
@@ -463,6 +468,26 @@ def lower(graph,*,structure_calls=None,readonly_loops=False,frame_entry=False,en
                 slot=builder.gep(locals_pointer,[integer(arg)])
                 prior=builder.load(slot);builder.store(operands[0],slot)
                 sync(prefix);close(prior)
+            elif name=='load_dict_or_globals':
+                status=call('PyMapping_GetOptionalItem',i32,[raw(operands[0]),pointer(code.co_names[arg]),mapping_result])
+                sync(prefix);close(operands[0])
+                fail_if(builder.icmp_signed('<',status,ir.Constant(i32,0)),prefix,pc)
+                with builder.if_then(builder.icmp_unsigned('==',builder.load(mapping_result),null_pointer)):
+                    result=helper('global_load_owned',p,[frame,integer(arg)])
+                    fail_if(builder.icmp_unsigned('==',result,null_pointer),prefix,pc)
+                    builder.store(result,mapping_result)
+                results=[helper('word_from_owned',word,[builder.load(mapping_result)])]
+            elif name=='match_class':
+                result=call('_PyEval_MatchClass',p,[thread,raw(operands[0]),raw(operands[1]),integer(arg),raw(operands[2])])
+                retiring=list(before)
+                for index in (2,1,0):
+                    retiring[len(prefix)+index]=null_word;sync(retiring);close(operands[index])
+                sync(prefix)
+                missing=builder.icmp_unsigned('==',result,null_pointer)
+                error=call('PyErr_Occurred',p,[])
+                fail_if(builder.and_(missing,builder.icmp_unsigned('!=',error,null_pointer)),prefix,pc)
+                result_word=helper('word_from_owned',word,[result])
+                results=[builder.select(missing,integer(id(None)|layout['tag_refcnt']),result_word)]
             elif name=='global.load':
                 value=helper('global_load',word,[frame,integer(arg>>1)])
                 fail_if(builder.icmp_unsigned('==',value,null_word),before,pc)
@@ -503,7 +528,14 @@ def lower(graph,*,structure_calls=None,readonly_loops=False,frame_entry=False,en
                 fail_if(builder.icmp_unsigned('==',result,null_pointer),before,pc)
                 results=[helper('word_from_owned',word,[result])]
             elif name in ('call','call_kw'):
-                result=helper('call_owned',p,[frame,builder.gep(stack_base,[integer(len(prefix))]),integer(arg),ir.Constant(i32,int(name=='call_kw')),call_pending])
+                call_base=builder.gep(stack_base,[integer(len(prefix))])
+                def canonical_call():return helper('call_owned',p,[frame,call_base,integer(arg),ir.Constant(i32,int(name=='call_kw')),call_pending])
+                if name=='call' and pc in inline_sites:
+                    from .inline_returns import emit
+                    result=emit(builder,inline_sites[pc],operands,frame=frame,base=call_base,nargs=arg,pending=call_pending,
+                                canonical=canonical_call,helper=helper,integer=integer,pointer=pointer,raw=raw,p=p,word=word,i32=i32,
+                                counter_address=inline_counter_address)
+                else:result=canonical_call()
                 with builder.if_then(builder.icmp_signed('<',builder.load(call_pending),ir.Constant(i32,0))):
                     if frame_entry:
                         clear_executor()
@@ -871,7 +903,7 @@ def lower(graph,*,structure_calls=None,readonly_loops=False,frame_entry=False,en
                 with builder.if_then(builder.not_(condition)):observer_resume(stack,fall)
             if name in {'get_yield_from_iter','cell.new','map_add','frame.delete','unary','intrinsic_unary','intrinsic_binary','load_special','load_build_class',
                         'list_append','set_add','list_extend','set_update','delete_attr','delete_subscr',
-                        'frame.store_load','frame.store_store','get_aiter','get_anext','get_awaitable','get_iter','for_iter','pop_iter','unpack','unpack_ex',
+                        'frame.store_load','frame.store_store','match_class','load_dict_or_globals','get_aiter','get_anext','get_awaitable','get_iter','for_iter','pop_iter','unpack','unpack_ex',
                         'load_super_attr','format_simple','format_spec','convert','build_string',
                         'frame.store','cell.set','cell.delete','make_function','set_function_attribute',
                         'build_tuple','build_list','build_map','build_set','global.load','call','call_kw',

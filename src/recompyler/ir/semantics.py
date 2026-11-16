@@ -44,6 +44,7 @@ SIMPLE = {
     'RERAISE': (1,0,'reraise'), 'POP_EXCEPT': (1,0,'pop_except'),
     'PUSH_EXC_INFO': (1,2,'push_exc_info'),
     'CHECK_EXC_MATCH': (2,2,'check_exc_match'),
+    'MATCH_CLASS': (3,1,'match_class'),
     'WITH_EXCEPT_START': (0,1,'with_except_start'),
     'BEFORE_WITH': (1,2,'with_enter'),
     'MAKE_FUNCTION': (1,1,'make_function'),
