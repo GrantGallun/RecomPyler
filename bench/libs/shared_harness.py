@@ -93,6 +93,7 @@ def observe(name,engine,*,executable=None,repeats=1,split='train',timeout=1800,b
     if body_map is not None: command+=['--body-map',str(body_map)]
     with observation_cache(cache_state,library_cache) as directory:
         env=environment(engine);env['RECOMPYLER_TIMING_RUN']=run_name
+        env.update(RECOMPYLER_BENCH_RUN_NAME=run_name,RECOMPYLER_BENCH_LOCK=str(ROOT.parent/'TIMING.lock'))
         before=cache_fingerprint(directory) if directory is not None else None
         if directory is not None: env['RECOMPYLER_LIBRARY_CACHE']=str(directory)
         start=perf_counter()
@@ -148,10 +149,12 @@ def source_fingerprint(worker_module=None):
     paths=sorted(p for p in (ROOT/'src').rglob('*') if p.suffix in ('.py','.c','.h','.pyd'))
     paths+=sorted((ROOT/'bench/libs').glob('*.py'))
     paths+=sorted((ROOT/'tools').rglob('*.py'))
-    if worker_module:
+    if worker_module is not None:
+        if not all(part.isidentifier() for part in worker_module.split('.')):
+            raise ValueError('local worker module required')
         worker=ROOT.joinpath(*worker_module.split('.')).with_suffix('.py')
-        if not worker.is_file(): raise ValueError('worker source is outside this checkout')
-        if worker not in paths: paths.append(worker)
+        if not worker.is_file():raise ValueError('worker source must exist in this checkout')
+        if worker not in paths:paths.append(worker)
     digest=hashlib.sha256()
     for path in paths:
         digest.update(path.relative_to(ROOT).as_posix().encode());digest.update(path.read_bytes())
