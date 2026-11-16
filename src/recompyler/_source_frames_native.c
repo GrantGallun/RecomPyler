@@ -853,7 +853,7 @@ static PyObject *localsplus_count(PyObject *self, PyObject *code) {
     return PyLong_FromLong(((PyCodeObject *)code)->co_nlocalsplus);
 }
 static PyObject *layout(PyObject *self, PyObject *unused) {
-    return Py_BuildValue("{s:n,s:n,s:n,s:n,s:K,s:K,s:n,s:n,s:n,s:n,s:K,s:n,s:n,s:n}",
+    return Py_BuildValue("{s:n,s:n,s:n,s:n,s:K,s:K,s:n,s:n,s:n,s:n,s:K,s:n,s:n,s:n,s:n,s:n}",
         "locals_offset",(Py_ssize_t)offsetof(_PyInterpreterFrame,localsplus),
         "stackpointer_offset",(Py_ssize_t)offsetof(_PyInterpreterFrame,stackpointer),
         "instrptr_offset",(Py_ssize_t)offsetof(_PyInterpreterFrame,instr_ptr),
@@ -867,7 +867,9 @@ static PyObject *layout(PyObject *self, PyObject *unused) {
         "eval_events_mask",(unsigned long long)_PY_EVAL_EVENTS_MASK,
         "object_refcount_offset",(Py_ssize_t)offsetof(PyObject,ob_refcnt),
         "object_refcount_size",(Py_ssize_t)sizeof(((PyObject *)0)->ob_refcnt),
-        "frame_globals_offset",(Py_ssize_t)offsetof(_PyInterpreterFrame,f_globals));
+        "frame_globals_offset",(Py_ssize_t)offsetof(_PyInterpreterFrame,f_globals),
+        "object_type_offset",(Py_ssize_t)offsetof(PyObject,ob_type),
+        "float_value_offset",(Py_ssize_t)offsetof(PyFloatObject,ob_fval));
 }
 /* Re-enter Tier 1 at the NEXT original opcode when a completed operation
  * enabled observers. The caller owns the real frame and publishes its stack. */
