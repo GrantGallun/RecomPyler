@@ -308,9 +308,10 @@ static PyTypeObject FrameHandleType={
     .tp_methods=frame_methods,.tp_getset=frame_getsets,.tp_weaklistoffset=offsetof(FrameHandle,weakrefs)
 };
 typedef _PyInterpreterFrame *(*SeedEnter)(PyObject*,PyObject*,PyObject*const*,Py_ssize_t,Py_ssize_t);
+typedef _PyInterpreterFrame *(*SeedEnterKeywords)(PyObject*,PyObject*,PyObject*const*,Py_ssize_t,PyObject*,Py_ssize_t);
 typedef int (*SeedLeave)(_PyInterpreterFrame*,int,Py_ssize_t);
 typedef PyObject *(*SeedRun)(void*,PyObject*,PyObject*const*,size_t,PyObject*);
-typedef struct FrameSeed {SeedEnter enter;SeedLeave leave;PyObject *code,*branches;Py_ssize_t pc;struct FrameSeed *previous;} FrameSeed;
+typedef struct FrameSeed {SeedEnter enter;SeedEnterKeywords enter_keywords;SeedLeave leave;PyObject *code,*branches,*names;Py_ssize_t pc,nargs;struct FrameSeed *previous;} FrameSeed;
 #ifdef _MSC_VER
 static __declspec(thread) FrameSeed *frame_seed=NULL;
 #else
@@ -358,7 +359,9 @@ static int optimize_frame(_PyInterpreterFrame *frame,FrameSeed *seed) {
 }
 static PyObject *seed_frame_body(PyObject *function,PyObject *const *args,size_t nargsf,PyObject *names) {
     FrameSeed *seed=frame_seed;
-    _PyInterpreterFrame *frame=seed->enter(function,seed->code,args,PyVectorcall_NARGS(nargsf),seed->pc);
+    _PyInterpreterFrame *frame=seed->enter_keywords
+        ? seed->enter_keywords(function,seed->code,args,PyVectorcall_NARGS(nargsf),names,seed->pc)
+        : seed->enter(function,seed->code,args,PyVectorcall_NARGS(nargsf),seed->pc);
     if(!frame)return NULL;
     int result=optimize_frame(frame,seed);
     if(seed->leave(frame,result>=0,seed->pc)<0)return NULL;
@@ -408,7 +411,8 @@ static PyObject *seed_suspended_frame(PyObject *function,PyObject *values,
     if(PyFunction_GetCode(function)!=(PyObject *)code) {
         PyErr_SetString(CompilationChangedError,"generator changed before seeding");return NULL;
     }
-    PyObject *object=PyObject_Vectorcall(function,&PyTuple_GET_ITEM(values,0),(size_t)PyTuple_GET_SIZE(values),NULL);
+    PyObject *const *arguments=PyTuple_GET_SIZE(values)?&PyTuple_GET_ITEM(values,0):NULL;
+    PyObject *object=PyObject_Vectorcall(function,arguments,(size_t)seed->nargs,seed->names);
     if(!object)return NULL;
     int exact=kind==CO_GENERATOR ? PyGen_CheckExact(object)
         : kind==CO_COROUTINE ? PyCoro_CheckExact(object) : PyAsyncGen_CheckExact(object);
@@ -455,12 +459,15 @@ static int prepared_matches(FrameHandle *self,PyObject *function,PyObject *code,
         && managed_for(function)==self;
 }
 static PyObject *install_frame(PyObject *module,PyObject *args) {
-    PyObject *function,*address,*keepalive,*values,*enter_address,*leave_address,*run_address,*branches,*entry_offset=Py_None,*expected_code=Py_None,*expected_prepared=Py_None;
+    PyObject *function,*address,*keepalive,*values,*enter_address,*leave_address,*run_address,*branches,*entry_offset=Py_None,*expected_code=Py_None,*expected_prepared=Py_None,*seed_names=Py_None,*keyword_enter_address=Py_None;
     Py_ssize_t seed_depth=0;
-    if(!PyArg_ParseTuple(args,"OOOOOOOO|OOOn:install_frame_entry",&function,&address,&keepalive,&values,
-                         &enter_address,&leave_address,&run_address,&branches,&entry_offset,&expected_code,&expected_prepared,&seed_depth))return NULL;
+    if(!PyArg_ParseTuple(args,"OOOOOOOO|OOOnOO:install_frame_entry",&function,&address,&keepalive,&values,
+                         &enter_address,&leave_address,&run_address,&branches,&entry_offset,&expected_code,&expected_prepared,&seed_depth,&seed_names,&keyword_enter_address))return NULL;
     if(!PyFunction_Check(function)||!PyTuple_CheckExact(values)||!PyTuple_CheckExact(branches)) {
         PyErr_SetString(PyExc_TypeError,"Python function and exact seed argument tuple required");return NULL;
+    }
+    if(seed_names!=Py_None && (!PyTuple_CheckExact(seed_names) || PyTuple_GET_SIZE(seed_names)>PyTuple_GET_SIZE(values))) {
+        PyErr_SetString(PyExc_TypeError,"exact keyword names with corresponding seed values required");return NULL;
     }
     if(PyInterpreterState_GetID(PyInterpreterState_Get())!=0 || !PyThreadState_Get()->interp->jit) {
         PyErr_SetString(PyExc_RuntimeError,"frame entry requires enabled JIT in the main interpreter");return NULL;
@@ -523,6 +530,14 @@ static PyObject *install_frame(PyObject *module,PyObject *args) {
     if(executor && (!executor->vm_data.valid || !executor->jit_code))Py_CLEAR(executor);
     if(!executor) {
         FrameSeed seed={0};seed.code=code;seed.branches=branches;seed.pc=pc;seed.previous=frame_seed;
+        seed.names=seed_names==Py_None?NULL:seed_names;
+        seed.nargs=PyTuple_GET_SIZE(values)-(seed.names?PyTuple_GET_SIZE(seed.names):0);
+        if(seed.names) {
+            seed.enter_keywords=(SeedEnterKeywords)PyLong_AsVoidPtr(keyword_enter_address);
+            if(!seed.enter_keywords) {
+                Py_DECREF(code);if(!PyErr_Occurred())PyErr_SetString(PyExc_ValueError,"canonical keyword seed provider required");return NULL;
+            }
+        }
         seed.enter=(SeedEnter)PyLong_AsVoidPtr(enter_address);
         if(!PyErr_Occurred())seed.leave=(SeedLeave)PyLong_AsVoidPtr(leave_address);
         SeedRun run=NULL;if(!PyErr_Occurred())run=(SeedRun)PyLong_AsVoidPtr(run_address);
@@ -531,7 +546,7 @@ static PyObject *install_frame(PyObject *module,PyObject *args) {
         }
         frame_seed=&seed;
         PyObject *result=suspended ? seed_suspended_frame(function,values,&seed,seed_depth)
-            : run((void*)seed_frame_body,function,&PyTuple_GET_ITEM(values,0),(size_t)PyTuple_GET_SIZE(values),NULL);
+            : run((void*)seed_frame_body,function,PyTuple_GET_SIZE(values)?&PyTuple_GET_ITEM(values,0):NULL,(size_t)seed.nargs,seed.names);
         frame_seed=seed.previous;
         if(!result){Py_DECREF(code);return NULL;}
         int admitted=PyObject_IsTrue(result);Py_DECREF(result);

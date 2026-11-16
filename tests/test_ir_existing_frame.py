@@ -9,8 +9,8 @@ from recompyler.ir.entry import create_callable
 from recompyler.ir.symbols import CPythonSymbols
 
 
-def frame_entry(function,*,compile_as=None,entry_offset=None,pending_callback=None,interrupt=False,lowering_options=None,graph=None,structure_calls=None):
-    if function.__code__.co_exceptiontable:
+def frame_entry(function,*,compile_as=None,entry_offset=None,pending_callback=None,interrupt=False,lowering_options=None,graph=None,structure_calls=None,allow_protected=False):
+    if function.__code__.co_exceptiontable and not allow_protected:
         from recompyler.ir.builder import UnsupportedBytecode
         raise UnsupportedBytecode('protected frame tests require real executor entry')
     options=dict(lowering_options or {})

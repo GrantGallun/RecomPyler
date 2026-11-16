@@ -21,14 +21,16 @@ def create_callable(original_function,body_address,keepalive,guards=(),*,runner_
     return _entry_native.create_callable(original_function,body_address,keepalive,tuple(guards),runner_address,owned_runner_address)
 
 
-def install_frame_entry(original_function,body_address,keepalive,*,seed_arguments=(),entry_offset=None,expected_code=None,expected_prepared=None):
+def install_frame_entry(original_function,body_address,keepalive,*,seed_arguments=(),seed_keywords=None,entry_offset=None,expected_code=None,expected_prepared=None):
     """Install a low-level real-frame body while preserving the original function.
 
     Requires process-enabled CPython JIT. Keep the returned non-callable handle
     alive and call the ORIGINAL function. close()/GC restores CPython's executor;
     active code stays pinned until it returns. A body has (frame, stack, thread)
     ABI and returns an original continuation PC, or NULL with an error. Seeding
-    uses the canonical provider and does not invoke the target body. CPython may
+    uses the canonical provider and does not invoke the target body. Optional
+    seed_keywords bind through CPython, including required keyword-only names;
+    the established positional ABI is unchanged. CPython may
     decline a seed (for example a root-return-only or specialized-property trace);
     this raises before installing native code. This API
     does not establish semantic admission or permit borrowed-input loop bodies.
@@ -54,5 +56,14 @@ def install_frame_entry(original_function,body_address,keepalive,*,seed_argument
         if selected!=resumes[0]:
             from .builder import build
             seed_depth=len(build(original_function).blocks[selected].parameters)
+    values=tuple(seed_arguments)
+    if seed_keywords is not None:
+        if type(seed_keywords) is not dict:raise TypeError('exact seed keyword dictionary required')
+        pairs=tuple(seed_keywords.items())
+        names=tuple(key for key,value in pairs)
+        values+=tuple(value for key,value in pairs)
+        return _entry_native.install_frame_entry(original_function,body_address,keepalive,
+            values,addresses['enter'],addresses['leave_raw'],addresses['run_vectorcall'],branches,
+            entry_offset,expected_code,expected_prepared,seed_depth,names,addresses['enter_keywords'])
     return _entry_native.install_frame_entry(original_function,body_address,keepalive,
-        tuple(seed_arguments),addresses['enter'],addresses['leave_raw'],addresses['run_vectorcall'],branches,entry_offset,expected_code,expected_prepared,seed_depth)
+        values,addresses['enter'],addresses['leave_raw'],addresses['run_vectorcall'],branches,entry_offset,expected_code,expected_prepared,seed_depth)

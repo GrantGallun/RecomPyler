@@ -15,7 +15,7 @@ from .semantics import contract
 from .symbols import CPythonSymbols
 from .. import _source_frames_native as provider
 
-SUPPORTED={'get_aiter','get_anext','get_awaitable','get_yield_from_iter','send','yield','list_append','set_add','list_extend','set_update','delete_attr','delete_subscr','map_add','load_build_class','frame.take','frame.delete','raise','reraise','unary','intrinsic_unary','intrinsic_binary','load_special','resume','nop','frame.borrow','frame.load','frame.load_check','frame.borrow_borrow',
+SUPPORTED={'match_class','load_dict_or_globals','get_aiter','get_anext','get_awaitable','get_yield_from_iter','send','yield','list_append','set_add','list_extend','set_update','delete_attr','delete_subscr','map_add','load_build_class','frame.take','frame.delete','raise','reraise','unary','intrinsic_unary','intrinsic_binary','load_special','resume','nop','frame.borrow','frame.load','frame.load_check','frame.borrow_borrow',
            'frame.load_load','frame.store','frame.store_load','frame.store_store','load_attr','store_attr','store_subscr','contains','binary','branch','jump','return',
            'constant','small_int','null','is','pop','pop_iter','get_iter','for_iter','build_map','build_set','build_list',
            'cell.new','cell.copy_free','cell.get','cell.set','cell.delete',
@@ -58,6 +58,8 @@ class LoweredFunction:
     abi: str = "vectorcall"
     entry_offset: int = 0
     execution_providers: tuple = ()
+    reference_plan: object = None
+    refcount_stats: dict | None = None
 
     @property
     def keepalive(self):
@@ -70,7 +72,7 @@ class LoweredFunction:
                               self.abi,self.entry_offset)
 
 
-def lower(graph,*,structure_calls=None,readonly_loops=False,frame_entry=False,entry_offset=None,owned_readonly_loops=False):
+def lower(graph,*,structure_calls=None,readonly_loops=False,frame_entry=False,entry_offset=None,owned_readonly_loops=False,inline_returns=False,inline_counter_address=0,refcounts=True,builtin_calls=False,constant_words=True):
     """Generate code; callers separately establish semantic entry admission."""
     verify(graph)
     code=graph.code
@@ -170,6 +172,10 @@ def lower(graph,*,structure_calls=None,readonly_loops=False,frame_entry=False,en
                 raise UnsupportedBytecode('probe missing binary operation')
             if op.name=='branch' and op.instruction.opname not in ('POP_JUMP_IF_NONE','POP_JUMP_IF_NOT_NONE','POP_JUMP_IF_TRUE','POP_JUMP_IF_FALSE'):
                 raise UnsupportedBytecode('probe missing branch')
+    inline_sites={}
+    if inline_returns:
+        from .inline_returns import local_return_sites
+        inline_sites=local_return_sites(graph)
     frame_plan=None
     if owned_readonly_loops:
         from .readonly import plan_readonly_loop
@@ -178,10 +184,26 @@ def lower(graph,*,structure_calls=None,readonly_loops=False,frame_entry=False,en
             if structure_calls is None:
                 raise UnsupportedBytecode('owned readonly loop requires guarded structure primitives')
             frame_plan=candidate
+    from .refcount_lowering import prepare_reference_plan
+    reference_plan=prepare_reference_plan(graph) if refcounts and frame_plan is None and not readonly_loops else None
+    reference_stats={'active':reference_plan is not None,'noop_closes':0,'noop_dups':0}
+    skip_close_words=frozenset()
     binding.initialize_native_target();binding.initialize_native_asmprinter()
     symbols=CPythonSymbols()
     for name,address in provider.addresses().items():symbols.register_external('rc_ir_frame_'+name,address,provider)
+    from .builtin_calls import type_sites
+    builtin_type_sites=type_sites(graph) if builtin_calls else frozenset()
     layout=provider.layout()
+    immortal_constants={}
+    if constant_words:
+        try:from .. import _structure_ops_native as constant_provider
+        except ImportError:pass
+        else:
+            predicate=getattr(constant_provider,'is_immortal',None)
+            if predicate is not None:
+                immortal_constants={index:id(value)|layout['tag_refcnt']
+                                    for index,value in enumerate(code.co_consts)
+                                    if predicate(value)}
     module=ir.Module(name='generic_floor')
     module.triple=binding.get_process_triple()
     p=ir.IntType(8).as_pointer();word=ir.IntType(64);i32=ir.IntType(32);void=ir.VoidType()
@@ -193,6 +215,7 @@ def lower(graph,*,structure_calls=None,readonly_loops=False,frame_entry=False,en
         original,args,nargsf,kwnames=body.args
     builder=ir.IRBuilder(body.append_basic_block('entry'))
     call_pending=builder.alloca(i32,name='call_pending') if any(op.name in ('call','call_kw') for block in blocks.values() for op in block.operations) else None
+    mapping_result=builder.alloca(p,name='mapping_lookup_result') if any(op.name=='load_dict_or_globals' for block in blocks.values() for op in block.operations) else None
     values={}
     null_pointer=ir.Constant(p,None)
     zero=ir.Constant(word,0)
@@ -280,7 +303,9 @@ def lower(graph,*,structure_calls=None,readonly_loops=False,frame_entry=False,en
             status=call('_Py_HandlePending',i32,[thread])
             fail_if(builder.icmp_signed('<',status,ir.Constant(i32,0)),stack,pc)
             observer_resume(stack,continuation)
-    def close(value):helper('word_close',void,[value])
+    def close(value):
+        if value in skip_close_words:reference_stats['noop_closes']+=1
+        else:helper('word_close',void,[value])
     entry_predecessor=builder.block
     entry_words=[builder.load(builder.gep(stack_base,[integer(n)]))
                  for n in range(len(graph.blocks[start].parameters))]
@@ -351,6 +376,9 @@ def lower(graph,*,structure_calls=None,readonly_loops=False,frame_entry=False,en
             consumed,_,_,_=contract(op.instruction)
             prefix=before[:-consumed] if consumed else before
             operands=[values[v.id] for v in op.arguments]
+            skipped=reference_plan.skip_retire.get(pc,()) if reference_plan is not None else ()
+            # Preserve a close if an aliased LLVM word also has an owned use.
+            skip_close_words=frozenset(operands[i] for i in skipped)-frozenset(value for i,value in enumerate(operands) if i not in skipped)
             results=[]
             name=op.name;arg=op.attributes['oparg'] or 0
             if name=='cell.copy_free' or name=='cell.new' and pc<resume:pass
@@ -442,6 +470,26 @@ def lower(graph,*,structure_calls=None,readonly_loops=False,frame_entry=False,en
                 slot=builder.gep(locals_pointer,[integer(arg)])
                 prior=builder.load(slot);builder.store(operands[0],slot)
                 sync(prefix);close(prior)
+            elif name=='load_dict_or_globals':
+                status=call('PyMapping_GetOptionalItem',i32,[raw(operands[0]),pointer(code.co_names[arg]),mapping_result])
+                sync(prefix);close(operands[0])
+                fail_if(builder.icmp_signed('<',status,ir.Constant(i32,0)),prefix,pc)
+                with builder.if_then(builder.icmp_unsigned('==',builder.load(mapping_result),null_pointer)):
+                    result=helper('global_load_owned',p,[frame,integer(arg)])
+                    fail_if(builder.icmp_unsigned('==',result,null_pointer),prefix,pc)
+                    builder.store(result,mapping_result)
+                results=[helper('word_from_owned',word,[builder.load(mapping_result)])]
+            elif name=='match_class':
+                result=call('_PyEval_MatchClass',p,[thread,raw(operands[0]),raw(operands[1]),integer(arg),raw(operands[2])])
+                retiring=list(before)
+                for index in (2,1,0):
+                    retiring[len(prefix)+index]=null_word;sync(retiring);close(operands[index])
+                sync(prefix)
+                missing=builder.icmp_unsigned('==',result,null_pointer)
+                error=call('PyErr_Occurred',p,[])
+                fail_if(builder.and_(missing,builder.icmp_unsigned('!=',error,null_pointer)),prefix,pc)
+                result_word=helper('word_from_owned',word,[result])
+                results=[builder.select(missing,integer(id(None)|layout['tag_refcnt']),result_word)]
             elif name=='global.load':
                 value=helper('global_load',word,[frame,integer(arg>>1)])
                 fail_if(builder.icmp_unsigned('==',value,null_word),before,pc)
@@ -482,7 +530,19 @@ def lower(graph,*,structure_calls=None,readonly_loops=False,frame_entry=False,en
                 fail_if(builder.icmp_unsigned('==',result,null_pointer),before,pc)
                 results=[helper('word_from_owned',word,[result])]
             elif name in ('call','call_kw'):
-                result=helper('call_owned',p,[frame,builder.gep(stack_base,[integer(len(prefix))]),integer(arg),ir.Constant(i32,int(name=='call_kw')),call_pending])
+                call_base=builder.gep(stack_base,[integer(len(prefix))])
+                def generic_call():return helper('call_owned',p,[frame,call_base,integer(arg),ir.Constant(i32,int(name=='call_kw')),call_pending])
+                def canonical_call():
+                    if pc not in builtin_type_sites:return generic_call()
+                    from .builtin_calls import emit_type
+                    return emit_type(builder,operands,frame=frame,base=call_base,pending=call_pending,canonical=generic_call,
+                                     helper=helper,integer=integer,pointer=pointer,raw=raw,p=p,i32=i32,null_word=null_word)
+                if name=='call' and pc in inline_sites:
+                    from .inline_returns import emit
+                    result=emit(builder,inline_sites[pc],operands,frame=frame,base=call_base,nargs=arg,pending=call_pending,
+                                canonical=canonical_call,helper=helper,integer=integer,pointer=pointer,raw=raw,p=p,word=word,i32=i32,
+                                counter_address=inline_counter_address)
+                else:result=canonical_call()
                 with builder.if_then(builder.icmp_signed('<',builder.load(call_pending),ir.Constant(i32,0))):
                     if frame_entry:
                         clear_executor()
@@ -781,14 +841,19 @@ def lower(graph,*,structure_calls=None,readonly_loops=False,frame_entry=False,en
                         status=call('PySequence_Contains',i32,[raw(operands[1]),raw(operands[0])])
                 else:
                     status=builder.zext(builder.icmp_unsigned('==',raw(operands[0]),raw(operands[1])),i32)
-                sync(prefix+[null_word,operands[1]]);close(operands[0])
-                sync(prefix+[null_word,null_word]);close(operands[1])
+                # IS_OP and CONTAINS_OP retire right, then left, including
+                # user finalizers and their original source stack/PC.
+                sync(prefix+[operands[0],null_word]);close(operands[1])
+                sync(prefix+[null_word,null_word]);close(operands[0])
                 sync(prefix)
                 if name=='contains':fail_if(builder.icmp_signed('<',status,ir.Constant(i32,0)),prefix,pc)
                 status=builder.xor(status,ir.Constant(i32,arg))
                 results=[builder.select(builder.icmp_signed('!=',status,ir.Constant(i32,0)),integer(id(True)|layout['tag_refcnt']),integer(id(False)|layout['tag_refcnt']))]
             elif name=='common_constant':results=[helper('common_constant',word,[integer(arg)])]
-            elif name=='copy':results=[helper('word_dup',word,[operands[0]])]
+            elif name=='copy':
+                if reference_plan is not None and pc in reference_plan.skip_copy:
+                    results=[operands[0]];reference_stats['noop_dups']+=1
+                else:results=[helper('word_dup',word,[operands[0]])]
             elif name=='swap':prefix[-1],prefix[-arg]=prefix[-arg],prefix[-1]
             elif name=='to_bool':
                 status=call('PyObject_IsTrue',i32,[raw(operands[0])])
@@ -806,7 +871,12 @@ def lower(graph,*,structure_calls=None,readonly_loops=False,frame_entry=False,en
                     fail_if(builder.icmp_signed('<',status,ir.Constant(i32,0)),prefix,pc)
                     results=[builder.select(builder.icmp_signed('!=',status,ir.Constant(i32,0)),integer(id(True)|layout['tag_refcnt']),integer(id(False)|layout['tag_refcnt']))]
                 else:results=[helper('word_from_owned',word,[result])]
-            elif name=='constant':results=[helper('word_newref',word,[pointer(code.co_consts[arg])])]
+            elif name=='constant':
+                # Same word as pinned PyStackRef_FromPyObjectNew's immortal
+                # branch. Mortal constants retain the original owning helper.
+                bits=immortal_constants.get(arg)
+                results=[integer(bits) if bits is not None else
+                         helper('word_newref',word,[pointer(code.co_consts[arg])])]
             elif name=='small_int':results=[integer(id(arg)|layout['tag_refcnt'])]
             elif name=='null':results=[null_word]
             elif name in ('pop','pop_iter'):sync(prefix);close(operands[0])
@@ -840,7 +910,7 @@ def lower(graph,*,structure_calls=None,readonly_loops=False,frame_entry=False,en
                 with builder.if_then(builder.not_(condition)):observer_resume(stack,fall)
             if name in {'get_yield_from_iter','cell.new','map_add','frame.delete','unary','intrinsic_unary','intrinsic_binary','load_special','load_build_class',
                         'list_append','set_add','list_extend','set_update','delete_attr','delete_subscr',
-                        'frame.store_load','frame.store_store','get_aiter','get_anext','get_awaitable','get_iter','for_iter','pop_iter','unpack','unpack_ex',
+                        'frame.store_load','frame.store_store','match_class','load_dict_or_globals','get_aiter','get_anext','get_awaitable','get_iter','for_iter','pop_iter','unpack','unpack_ex',
                         'load_super_attr','format_simple','format_spec','convert','build_string',
                         'frame.store','cell.set','cell.delete','make_function','set_function_attribute',
                         'build_tuple','build_list','build_map','build_set','global.load','call','call_kw',
@@ -868,10 +938,10 @@ def lower(graph,*,structure_calls=None,readonly_loops=False,frame_entry=False,en
     for edge,source in incoming:
         for argument,param in zip(edge.arguments,graph.blocks[edge.target].parameters):
             values[param.id].add_incoming(values[argument.id],source)
-    return _finish(graph,module,structure_calls,symbols,frame_entry=frame_entry,entry_offset=start)
+    return _finish(graph,module,structure_calls,symbols,frame_entry=frame_entry,entry_offset=start,reference_plan=reference_plan,refcount_stats=reference_stats)
 
 
-def _finish(graph,module,structure_calls,symbols,*,frame_entry=False,entry_offset=None):
+def _finish(graph,module,structure_calls,symbols,*,frame_entry=False,entry_offset=None,reference_plan=None,refcount_stats=None):
     target=binding.Target.from_default_triple().create_target_machine(opt=2)
     module.data_layout=str(target.target_data)
     parsed=binding.parse_assembly(str(module));parsed.verify()
@@ -882,7 +952,7 @@ def _finish(graph,module,structure_calls,symbols,*,frame_entry=False,entry_offse
     if structure_calls is not None:
         providers+=(structure_calls,structure_calls.keepalive)
         execution_providers+=structure_calls.keepalive
-    return LoweredFunction(graph,module,parsed,engine,engine.get_function_address('body'),providers,'frame' if frame_entry else 'vectorcall',graph.entry if entry_offset is None else entry_offset,execution_providers)
+    return LoweredFunction(graph,module,parsed,engine,engine.get_function_address('body'),providers,'frame' if frame_entry else 'vectorcall',graph.entry if entry_offset is None else entry_offset,execution_providers,reference_plan,refcount_stats or {'active':False,'noop_closes':0,'noop_dups':0})
 
 
 def _emit_readonly(builder,original,args,code,plan,calls,symbols,attribute_feedback=None):
