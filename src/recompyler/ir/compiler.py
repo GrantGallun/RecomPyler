@@ -62,7 +62,7 @@ def compilation_info(function):
     return _entry_native.compilation_info(function)
 
 
-def compile_function(function, *, strict=False):
+def compile_function(function, *, strict=False, structure_calls_factory=None, library_calls=None):
     """Compile without executing the target; leave unsupported functions in Python.
 
     Native compilation and measured deployment are distinct. A prepared body is
@@ -73,6 +73,9 @@ def compile_function(function, *, strict=False):
         return function
     info=compilation_info(function)
     if info is not None:
+        if structure_calls_factory is not None or library_calls:
+            if strict:raise UnsupportedBytecode('existing prepared body has different model options')
+            return function
         _install_if_measured(function,info)
         return function
     _measurements.pop(function,None)
@@ -82,7 +85,8 @@ def compile_function(function, *, strict=False):
         from .structure_lowerings import StructureCalls,select_structure_calls,specialize_structure_calls
         graph=specialize_structure_calls(build(function),immediate_offsets=True)
         graph=select_structure_calls(graph,{'load_attr','store_attr','getitem','setitem','contains'})
-        calls=StructureCalls(CPythonSymbols(),_structure_ops_native)
+        factory=StructureCalls if structure_calls_factory is None else structure_calls_factory
+        calls=factory(CPythonSymbols(),_structure_ops_native)
         # S80: suspended functions compile their first real RESUME prefix;
         # YIELD/SEND hand the untouched real frame to canonical Tier 1.
         entry_offset=None
@@ -92,7 +96,7 @@ def compile_function(function, *, strict=False):
                     entry_offset=instruction.offset;break
             if entry_offset is None:raise UnsupportedBytecode('suspended function has no original RESUME')
         lowered=lower(graph,frame_entry=True,entry_offset=entry_offset,
-                      structure_calls=calls,owned_readonly_loops=True)
+                      structure_calls=calls,owned_readonly_loops=True,library_calls=library_calls)
     except (UnsupportedBytecode,NotImplementedError):
         if strict:raise
         return function

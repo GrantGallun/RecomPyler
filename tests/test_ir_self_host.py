@@ -304,3 +304,37 @@ def test_fresh_selfhost_monitor_population_preserves_shutdown(tmp_path):
     details=json.loads(report.read_text()) if report.exists() else {}
     assert result.returncode==0,(result.stdout,result.stderr,details.get('status'))
     assert details['status']=='passed' and details['native_entries']>=4
+
+
+def test_counter_batch_uses_one_engine_and_preserves_each_body_and_count(monkeypatch):
+    import ctypes,gc
+    from dataclasses import dataclass
+    from llvmlite import binding
+    runner=tool()
+    binding.initialize_native_target();binding.initialize_native_asmprinter()
+    created=[];factory=binding.create_mcjit_compiler
+    def create(*args,**kwargs):
+        engine=factory(*args,**kwargs);created.append(engine)
+        return engine
+    monkeypatch.setattr(binding,'create_mcjit_compiler',create)
+    pool=runner.CountedBodyPool()
+    @dataclass
+    class Owner:
+        body_address:int
+        module:object
+        keepalive:tuple
+        entry_offset:int=0
+    signature=ctypes.CFUNCTYPE(ctypes.c_void_p,ctypes.c_void_p,ctypes.c_void_p,ctypes.c_void_p)
+    bodies=[]
+    for offset in (1,2,3):
+        callback=signature(lambda frame,stack,thread,offset=offset:thread+offset)
+        owner=Owner(ctypes.cast(callback,ctypes.c_void_p).value,object(),(callback,))
+        bodies.append(runner.CountedBody(owner,pool=pool))
+    del pool
+    gc.collect()
+    for index,repeats in enumerate((2,1,3)):
+        call=signature(bodies[index].body_address)
+        for _ in range(repeats): assert call(None,None,0x100)==0x101+index
+    assert [body.calls.value for body in bodies]==[2,1,3]
+    assert all(body.original.module is None for body in bodies)
+    assert len(created)==1

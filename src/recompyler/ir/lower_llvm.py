@@ -72,7 +72,7 @@ class LoweredFunction:
                               self.abi,self.entry_offset)
 
 
-def lower(graph,*,structure_calls=None,readonly_loops=False,frame_entry=False,entry_offset=None,owned_readonly_loops=False,inline_returns=False,inline_counter_address=0,refcounts=True,builtin_calls=False,constant_words=True,native_calls=None):
+def lower(graph,*,structure_calls=None,readonly_loops=False,frame_entry=False,entry_offset=None,owned_readonly_loops=False,inline_returns=False,inline_counter_address=0,refcounts=True,builtin_calls=False,constant_words=True,native_calls=None,library_calls=None):
     """Generate code; callers separately establish semantic entry admission."""
     verify(graph)
     code=graph.code
@@ -82,6 +82,15 @@ def lower(graph,*,structure_calls=None,readonly_loops=False,frame_entry=False,en
         valid_sites={op.offset for block in graph.blocks.values() for op in block.operations if op.name in ('call','call_kw')}
         if any(type(candidate) is not NativeCandidate or offset not in valid_sites for offset,candidate in native_calls.items()):
             raise UnsupportedBytecode('native children require original call sites and prepared candidates')
+    library_calls=dict(library_calls or {})
+    if library_calls:
+        from ..libraries.c_calls import CFunctionCall
+        valid_sites={op.offset for block in graph.blocks.values() for op in block.operations if op.name in ('call','call_kw')}
+        if any(type(offset) is not int or type(candidate) is not CFunctionCall or offset not in valid_sites
+               for offset,candidate in library_calls.items()):
+            raise UnsupportedBytecode('library calls require guarded original call sites')
+        if library_calls.keys() & native_calls.keys():
+            raise UnsupportedBytecode('a call site cannot select two call providers')
     instructions=list(dis.get_instructions(code))
     next_instruction={left.offset:right.offset for left,right in zip(instructions,instructions[1:])}
     async_scope=bool(code.co_flags & (inspect.CO_COROUTINE|inspect.CO_ASYNC_GENERATOR))
@@ -551,7 +560,12 @@ def lower(graph,*,structure_calls=None,readonly_loops=False,frame_entry=False,en
                 def generic_call():
                     candidate=native_calls.get(pc)
                     arguments=[frame,call_base,integer(arg),ir.Constant(i32,int(name=='call_kw')),call_pending]
-                    if candidate is None:return helper('call_owned',p,arguments)
+                    if candidate is None:
+                        library=library_calls.get(pc)
+                        if library is None:return helper('call_owned',p,arguments)
+                        return helper('call_library_owned',p,arguments+[
+                            integer(library.dispatcher_address).inttoptr(p),
+                            integer(library.context_address).inttoptr(p)])
                     return helper('call_native_owned',p,arguments+[pointer(candidate.code),integer(candidate.body_address).inttoptr(p),integer(candidate.entry_offset),pointer(candidate)])
                 def canonical_call():
                     if pc not in builtin_type_sites:return generic_call()
@@ -960,6 +974,9 @@ def lower(graph,*,structure_calls=None,readonly_loops=False,frame_entry=False,en
         for argument,param in zip(edge.arguments,graph.blocks[edge.target].parameters):
             values[param.id].add_incoming(values[argument.id],source)
     lowered=_finish(graph,module,structure_calls,symbols,frame_entry=frame_entry,entry_offset=start,reference_plan=reference_plan,refcount_stats=reference_stats)
+    if library_calls:
+        candidates=tuple(library_calls.values())
+        lowered.providers+=candidates;lowered.execution_providers+=candidates
     if native_calls:
         candidates=tuple(native_calls.values())
         lowered.providers+=candidates;lowered.execution_providers+=candidates
