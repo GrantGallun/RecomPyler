@@ -212,3 +212,75 @@ def test_native_sampler_timeout_returns_a_failed_receipt():
     from bench.libs.profile_programs import record
     result=record([sys.executable,'-c','import time;time.sleep(30)'],env=os.environ.copy(),timeout=.1)
     assert result.returncode==124
+
+
+def test_shared_program_cohort_uses_callers_ledger_and_native_worker(tmp_path, monkeypatch):
+    from contextlib import contextmanager
+    from bench.libs import shared_harness as harness, timing_runner
+    locks=[];observations=[]
+    @contextmanager
+    def locked(lock, ledger, **options):
+        locks.append((lock, ledger, options))
+        yield
+    def observe(name, engine, **options):
+        observations.append((engine, options))
+        return dict(status='ok', digest='exact', seconds=1, installed=0)
+    monkeypatch.setattr(harness, 'timing_lock', locked)
+    monkeypatch.setattr(harness, 'observe', observe)
+    monkeypatch.setattr(timing_runner, 'test_processes', lambda: [])
+    ledger=tmp_path/'own-ledger.md'
+    row=harness.run_case('json_encode', pairs=3, run_name='wave17-matrix',
+                         ledger=ledger, worker_module='bench.libs.selected_program_worker')
+    assert row['status']=='ok'
+    assert locks[0][1]==ledger and locks[0][2]['run_name']=='wave17-matrix'
+    assert len(observations)==9
+    for engine, options in observations:
+        assert options['worker_module']==('bench.libs.selected_program_worker' if engine=='recompyler'
+                                         else 'bench.libs.program_worker')
+
+
+def test_resume_fingerprint_includes_selection_policy(tmp_path, monkeypatch):
+    from bench.libs import shared_harness as harness
+    (tmp_path/'src').mkdir()
+    (tmp_path/'bench/libs').mkdir(parents=True)
+    (tmp_path/'tools').mkdir()
+    policy=tmp_path/'tools/default_installation.py'
+    policy.write_text('selection_policy = 1\n')
+    monkeypatch.setattr(harness, 'ROOT', tmp_path)
+    before=harness.source_fingerprint()
+    policy.write_text('selection_policy = 2\n')
+    assert harness.source_fingerprint()!=before, 'changed selection policy reused an old speed receipt'
+
+
+def test_shared_timing_lock_reports_the_callers_name(tmp_path):
+    from bench.libs.runner import timing_lock
+    lock=tmp_path/'TIMING.lock';ledger=tmp_path/'ledger.md'
+    with timing_lock(lock, ledger, run_name='wave17-matrix', purpose='owner fixture'):
+        assert (lock/'owner.txt').read_text().splitlines()[0]=='wave17-matrix'
+    assert not lock.exists()
+    assert 'acquire' in ledger.read_text() and 'release' in ledger.read_text()
+
+
+def test_counter_sites_bind_code_pc_and_distinguish_same_line_guards():
+    import dis,hashlib,marshal
+    from bench.libs.redundancy import instrument
+    from recompyler.ir import build
+    from recompyler.ir.lower_llvm import lower
+    def add(x,y): return x+y
+    binary_pc=next(i.offset for i in dis.get_instructions(add) if i.opname=='BINARY_OP')
+    with instrument(add.__code__) as counters: lower(build(add))
+    rows=counters.rows()
+    expected=hashlib.sha256(marshal.dumps(add.__code__)).hexdigest()
+    assert all(row['code_sha256']==expected for row in rows)
+    assert len({row['site_index'] for row in rows})==len(rows)
+    guards=[row for row in rows if row['kind']=='guard' and row['original_pc']==binary_pc]
+    assert guards and all(row['predicate_llvm'] and row['proof_required'] for row in guards)
+    assert all(row['graph_sha256'] is None for row in rows)
+
+
+def test_native_package_dll_is_identified_without_inventing_internal_symbols():
+    from bench.libs.attribution import classify
+    dll='C:/Users/user/site-packages/llvmlite/binding/llvmlite.dll'
+    assert classify([{'name':'0x1234','file':dll}],[])==('c_extensions',None)
+    assert classify([{'name':'0x1234','file':'C:/Windows/System32/VCRUNTIME140.dll'}],[])==('unknown',None)
+    assert classify([{'name':'0x1234','file':dll}],[dict(start=0x1234,size=1,function='body')])==('compiled_body','body')

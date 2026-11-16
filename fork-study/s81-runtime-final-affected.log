@@ -1,9 +1,0 @@
-........................................................................ [ 66%]
-....................................                                     [100%]
-============================== warnings summary ===============================
-tests/test_ir_native_prefix.py::test_code_change_while_lowering_prefix_never_publishes_stale_body
-  D:\Code\Datathon\recompyler-codex-20261111\wave20-cinder\tests\test_ir_native_prefix.py:58: DeprecationWarning: Assigning a code object of non-matching type is deprecated (e.g., from a generator to a plain function)
-    result=lower(*args,**kwargs);fn.__code__=ordinary.__code__;return result
-
--- Docs: https://docs.pytest.org/en/stable/how-to/capture-warnings.html
-108 passed, 12 deselected, 1 warning in 2.48s

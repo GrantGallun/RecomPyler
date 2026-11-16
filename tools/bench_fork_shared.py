@@ -46,9 +46,18 @@ def timing_session(root, purpose):
 
 
 def run_case(name, *, stock, fork, pypy=None, pairs=3, split='train',
-             root=ROOT.parent, harness=None, test_processes=None):
+             root=ROOT.parent, harness=None, test_processes=None,
+             cache_state='cold', library_cache=None):
     if type(pairs) is not int or pairs < 3:
         raise ValueError('at least three fresh process pairs required')
+    if cache_state not in ('cold', 'warm'):
+        raise ValueError('explicit cold or warm cache state required')
+    if cache_state == 'warm':
+        if library_cache is None or not Path(library_cache).is_dir():
+            raise ValueError('warm requires an existing explicit library cache')
+        library_cache = Path(library_cache).resolve()
+    elif library_cache is not None:
+        raise ValueError('cold must not supply a library cache')
     if harness is None:
         from bench.libs import shared_harness as harness
     if test_processes is None:
@@ -60,16 +69,18 @@ def run_case(name, *, stock, fork, pypy=None, pairs=3, split='train',
     repeats = 1 if name == 'selfcompile' else 64
     samples = []
     before = test_processes()
-    with timing_session(root, 'S94 fork whole-program ' + name):
+    with timing_session(root, 'S97 fork '+cache_state+' whole-program ' + name):
         for pair in range(pairs):
             sample = {}
             for engine in engines[::1 if pair % 2 == 0 else -1]:
                 sample[engine] = harness.observe(name, engine, executable=executables[engine],
-                    repeats=repeats, split=split)
+                    repeats=repeats, split=split, run_name='wave20-cinder',
+                    cache_state=cache_state if engine == 'recompyler' else 'existing',
+                    library_cache=library_cache if engine == 'recompyler' else None)
             samples.append(sample)
     after = test_processes()
     ok = harness.validate_samples(samples)
-    return dict(name=name, status='ok' if ok else 'error', repeats=repeats, samples=samples,
+    return dict(name=name, status='ok' if ok else 'error', repeats=repeats, samples=samples, cache_state=cache_state,
         summary={e: harness.interval([s[e]['seconds'] for s in samples])
                  for e in engines if all(s[e]['status'] == 'ok' for s in samples)},
         concurrent_tests_before=before, concurrent_tests_after=after)
@@ -95,8 +106,14 @@ def main(argv=None):
     parser.add_argument('--only', nargs='+')
     parser.add_argument('--output', type=Path, required=True)
     parser.add_argument('--resume', action='store_true')
+    parser.add_argument('--cache-state', choices=('cold', 'warm'), required=True)
+    parser.add_argument('--library-cache', type=Path)
     args = parser.parse_args(argv)
     if args.pairs < 3: parser.error('at least three pairs required')
+    if args.cache_state == 'warm' and (args.library_cache is None or not args.library_cache.is_dir()):
+        parser.error('warm requires --library-cache pointing to an existing directory')
+    if args.cache_state == 'cold' and args.library_cache is not None:
+        parser.error('--library-cache requires warm cache state')
     if os.name == 'nt':
         import ctypes
         ctypes.windll.kernel32.SetPriorityClass(ctypes.windll.kernel32.GetCurrentProcess(), 0x4000)
@@ -106,11 +123,17 @@ def main(argv=None):
     selected = args.only or names
     if not set(selected) <= set(names): parser.error('program outside frozen training set')
     def fingerprint():
-        return hashlib.sha256((shared.source_fingerprint() + file_hash(Path(__file__))).encode()).hexdigest()
+        digest = hashlib.sha256((shared.source_fingerprint() + file_hash(Path(__file__))).encode())
+        for path in sorted((ROOT/'src/recompyler/stencils').glob('*.json')):
+            digest.update(path.name.encode()); digest.update(path.read_bytes())
+        return digest.hexdigest()
     source_hash = fingerprint()
     config = dict(pairs=args.pairs, stock=executable_identity(args.stock),
         fork=executable_identity(args.fork), pypy=executable_identity(args.pypy) if args.pypy else None,
-        candidate='fork current default library hook, JIT on; fork-native/numeric_ops off')
+        candidate='fork current default library hook, JIT on; fork-native/numeric_ops off',
+        cache_state=args.cache_state,
+        library_cache=str(args.library_cache.resolve()) if args.library_cache else None,
+        cache_sha256=shared.cache_fingerprint(args.library_cache) if args.library_cache else None)
     rows = []
     if args.resume and args.output.exists():
         previous = json.loads(args.output.read_text())
@@ -119,7 +142,8 @@ def main(argv=None):
         if any(r['name'] == name and r['status'] == 'ok' for r in rows): continue
         if fingerprint() != source_hash: raise RuntimeError('source changed during measurement')
         print('MEASURE ' + name, flush=True)
-        row = run_case(name, stock=args.stock, fork=args.fork, pypy=args.pypy, pairs=args.pairs)
+        row = run_case(name, stock=args.stock, fork=args.fork, pypy=args.pypy, pairs=args.pairs,
+            cache_state=args.cache_state, library_cache=args.library_cache)
         if fingerprint() != source_hash: raise RuntimeError('source changed during measurement')
         # Detect interpreter rebuilds just as strictly as native-provider changes.
         if executable_identity(args.stock) != config['stock'] or executable_identity(args.fork) != config['fork']:

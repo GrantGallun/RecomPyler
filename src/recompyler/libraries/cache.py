@@ -45,13 +45,19 @@ class DecisionCache:
         if type(minimum_calls) is not int or minimum_calls < 1:
             raise ValueError('minimum_calls must be a positive integer')
         self.directory = Path(directory)
-        self.compiler_tag = compiler_tag if compiler_tag is not None else compiler_identity()
+        self._compiler_tag = compiler_tag
         self.minimum_calls = minimum_calls
+
+    @property
+    def compiler_tag(self):
+        if self._compiler_tag is None:
+            self._compiler_tag = compiler_identity()
+        return self._compiler_tag
 
     def key(self, function):
         return function_identity(function, self.compiler_tag)
 
-    def record(self, function, *, calls, cpython_ns, native_ns, verified, artifact_digest=None):
+    def record(self, function, *, calls, cpython_ns, native_ns, verified, artifact_digest=None, artifact_manifest_digest=None):
         """Persist externally measured evidence; this method takes no timings."""
         if type(calls) is not int or calls < 0: raise ValueError('nonnegative call count required')
         if not _positive(cpython_ns) or not _positive(native_ns):
@@ -59,9 +65,11 @@ class DecisionCache:
         if type(verified) is not bool: raise ValueError('verification verdict required')
         if artifact_digest is not None and (type(artifact_digest) is not str or re.fullmatch('[0-9a-f]{64}',artifact_digest) is None):
             raise ValueError('SHA256 native artifact identity required')
+        if artifact_manifest_digest is not None and (type(artifact_manifest_digest) is not str or re.fullmatch('[0-9a-f]{64}',artifact_manifest_digest) is None):
+            raise ValueError('SHA256 artifact manifest identity required')
         key = self.key(function)
         row = dict(schema=1,key=key,compiler=self.compiler_tag,calls=calls,
-                   cpython_ns=cpython_ns,native_ns=native_ns,verified=verified,artifact_digest=artifact_digest)
+                   cpython_ns=cpython_ns,native_ns=native_ns,verified=verified,artifact_digest=artifact_digest,artifact_manifest_digest=artifact_manifest_digest)
         self.directory.mkdir(parents=True, exist_ok=True)
         temporary = None
         try:
@@ -74,6 +82,9 @@ class DecisionCache:
         return row
 
     def receipt(self, function):
+        # A cold run has no evidence to validate and needs no LLVM dependency.
+        if not any(self.directory.glob('*.json')):
+            return None
         key = self.key(function)
         try: row = json.loads((self.directory/(key+'.json')).read_text(encoding='utf-8'))
         except (OSError, ValueError, TypeError): return None
@@ -83,6 +94,8 @@ class DecisionCache:
             return None
         artifact=row.get('artifact_digest')
         if artifact is not None and (type(artifact) is not str or re.fullmatch('[0-9a-f]{64}',artifact) is None): return None
+        manifest=row.get('artifact_manifest_digest')
+        if manifest is not None and (type(manifest) is not str or re.fullmatch('[0-9a-f]{64}',manifest) is None):return None
         if not _positive(row.get('cpython_ns')) or not _positive(row.get('native_ns')): return None
         return row
 

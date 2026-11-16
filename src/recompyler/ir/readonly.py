@@ -16,6 +16,7 @@ class ReadonlyLoop:
     attribute:str
     loop_offset:int
     effect_offset:int
+    initial_state_slot:int|None=None
 
 
 def _symbolic(block):
@@ -41,13 +42,24 @@ def _symbolic(block):
     return assignments,condition,returned
 
 
-def plan_readonly_loop(graph):
+def plan_readonly_loop(graph,*,preserved_arguments=False):
     """Recognize a single readonly while traversal without using function names."""
     verify(graph)
     if graph.exceptions or graph.code.co_cellvars or graph.code.co_freevars:return None
-    if graph.code.co_nlocals!=graph.code.co_argcount or len(graph.blocks)!=4:return None
+    if len(graph.blocks)!=4:return None
     entry=graph.blocks[graph.entry]
-    if any(op.name not in ('resume','nop') for op in entry.operations) or len(entry.edges)!=1:return None
+    initial=None
+    if preserved_arguments:
+        if graph.code.co_nlocals!=graph.code.co_argcount+1:return None
+        seed=_symbolic(entry)
+        if seed is None or len(seed[0])!=1 or seed[1] is not None or seed[2] is not None:return None
+        slot,value=seed[0][0]
+        if slot<graph.code.co_argcount or value[0]!='local' or value[1]>=graph.code.co_argcount:return None
+        initial=(slot,value[1])
+    else:
+        if graph.code.co_nlocals!=graph.code.co_argcount:return None
+        if any(op.name not in ('resume','nop') for op in entry.operations):return None
+    if len(entry.edges)!=1:return None
     header=graph.blocks[entry.edges[0].target]
     if header.parameters or len(header.edges)!=2:return None
     taken=next((edge for edge in header.edges if edge.kind=='taken'),None)
@@ -63,6 +75,8 @@ def plan_readonly_loop(graph):
     if h[0] or h[2] is not None or b[1] is not None or b[2] is not None or len(b[0])!=1:return None
     if e[0] or e[1] is not None:return None
     state,update=b[0][0]
+    if initial is not None and state!=initial[0]:return None
+    initial_slot=state if initial is None else initial[1]
     if e[2]!=('local',state):return None
     condition=h[1]
     if condition is None:return None
@@ -70,12 +84,12 @@ def plan_readonly_loop(graph):
     if spelling=='POP_JUMP_IF_NONE' and test and test[0]=='attr':
         if test!=update or test[1]!=('local',state):return None
         return ReadonlyLoop('attribute',state,state,test[2],header.offset,
-            next(op.offset for op in header.operations if op.name=='load_attr'))
+            next(op.offset for op in header.operations if op.name=='load_attr'),initial_slot)
     if spelling=='POP_JUMP_IF_FALSE' and test and test[0]=='contains':
         key,container=test[1:]
         if key!=('local',state) or container[0]!='attr' or container[1][0]!='local':return None
         owner=container[1][1]
-        if owner==state or update!=('getitem',container,key):return None
+        if owner==state or owner>=graph.code.co_argcount or update!=('getitem',container,key):return None
         return ReadonlyLoop('mapping',state,owner,container[2],header.offset,
-            next(op.offset for op in header.operations if op.name=='contains'))
+            next(op.offset for op in header.operations if op.name=='contains'),initial_slot)
     return None

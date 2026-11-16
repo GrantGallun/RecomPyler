@@ -1,6 +1,5 @@
 """Container construction calls CPython's own paths and keeps stack lifetimes."""
-import importlib.util,sys,weakref
-from pathlib import Path
+import sys,weakref
 import pytest
 from test_ir_existing_frame import frame_entry
 
@@ -18,10 +17,17 @@ def temporary_set(a,b,c):return {a+0,b+0,c+0}
 
 
 def test_six_colliding_dictionary_keys_do_not_repeat_equality():
-    path=Path(__file__).resolve().parents[2]/'provenance-cases/wave16-inplace-s71-literal-order.py'
-    spec=importlib.util.spec_from_file_location('literal_reference',path)
-    cases=importlib.util.module_from_spec(spec);spec.loader.exec_module(cases)
-    assert cases.dict_outcome(native(cases.dictionary))==cases.dict_outcome(cases.dictionary)==('returned',6)
+    def dictionary(a,b,c,d,e,f): return {a:0,b:1,c:2,d:3,e:4,f:5}
+    class Key:
+        def __init__(self): self.compared=set()
+        def __hash__(self): return 32
+        def __eq__(self,other):
+            identity=id(other)
+            if identity in self.compared: raise RuntimeError('repeated equality')
+            self.compared.add(identity)
+            return False
+    for target in (dictionary,native(dictionary)):
+        assert len(target(*(Key() for _ in range(6))))==6
 
 
 @pytest.mark.parametrize('function',[empty_map,empty_list])

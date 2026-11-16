@@ -1,7 +1,0 @@
-{
-  "rounds": 65,
-  "cases": 130000,
-  "protocol_steps": 910359,
-  "native_calls": 168193,
-  "mismatches": 0
-}

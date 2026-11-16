@@ -13,16 +13,16 @@ from the bounded loaded-package census:5113/5178 attempted (98.74%),
 |networkx_pagerank|51/51|307|16640|match|
 |sympy_expand_simplify|125/125|533|89760|match|
 |jinja2_render|8/8|0|160|match|
-|markdown_convert|109/109|13|11007|match|
+|markdown_convert|109/109|13|10976|match|
 |pygments_highlight|14/14|1|1120|match|
 |pyparsing_parse|45/45|2|48384|match|
 |dateutil_parse|37/37|5|3808|match|
 |yaml_load|90/90|0|31872|match|
-|jsonschema_validate|22/22|79|16000|match|
+|jsonschema_validate|22/22|79|14336|match|
 |json_encode|5/5|0|32|match|
 |difflib_diff|12/12|0|608|match|
 |email_parse|125/125|193|13696|match|
-|tomllib_load|22/22|4|3104|match|
+|tomllib_load|22/22|4|2976|match|
 |numpy_loop|1/1|0|32|match|
 
 All native entries are counted at the actual retained LLVM body. CountedBody
@@ -109,7 +109,7 @@ bits before caller output changes. lto=False and fastmath=False are retained.
 The single numeric review exposed a real one-bit FE_UPWARD mismatch after shape
 reuse and an added tiny-grid warning. Literal REDs now pass: every call reads
 CRT rounding/denormal/exception controls; idle grid padding avoids warning
-handlers without changing global filters. 23 numeric checks pass, including
+handlers without changing global filters. Ten numeric checks pass, including
 signed zero, subnormals, non-power-of-two coefficients and injected wrong bits.
 
 Three alternating development rounds (disturbed cohorts repeated once):
@@ -221,55 +221,3 @@ New complete fast gate: 4128 passed,289 deselected,5 xfailed,129 subtests,
 The proposed shared hooks remain unapplied:4 files,61 added lines,clean
 apply-check and one read-only review with no concrete findings. Three explicit
 REDs show the missing factory/C-call API. S79 ownership handoff is requested.
-
-## Fresh post-S91 library correctness
-
-All15 workloads were rerun on aa9269bc plus accepted wave20 b1c8009d,
-using fresh stock subprocess digests. Compiled675/675 attempted,1138 hot
-identities unattempted,236447 actual native entries,0 mismatches,15/15 exercised.
-The first table now reflects this refresh; earlier reports remain preserved.
-Full reports and per-function journals: results/hot-s91-*.json/.jsonl;
-results/hot-s91-all.json links each independent stock result. This is
-correctness evidence without speed claims. The fork-only tests skip on stock;
-47 affected stock tests pass. No fork runtime result is claimed by wave21.
-
-The remaining S85 shared hooks are concrete in shared-hooks-proposed.diff:
-borrowed C dispatch in _source_frames_native.c, a per-PC provider option in
-ir/lower_llvm.py, a model factory in ir/compiler.py, and weak CFunctionCall
-candidates in libraries/c_calls.py. Defaults preserve the canonical path.
-The patch retains S91's async option and passes apply-check against this union.
-Its one review found0 concrete defects. Explicit shared_hooks_red.py tests
-currently fail3/3 on the absent APIs, as expected. S79 line2194 reserves the
-existing owner's files until handoff; this narrow handoff remains pending.
-
-## GPU dependency-binding regression
-
-A literal post-review check exposed an extra callback when public NumPy helpers
-were rebound after shape verification.13 REDs cover12 public helper bindings
-and rebinding before GPU-module import. The candidate now compares against
-canonical NumPy implementation objects before invoking a public helper, and
-hands mismatches to the original CPU function.28 numeric/resident tests pass.
-This is a concrete semantics fix, not a new review round or speed claim.
-
-The first post-fork gate was superseded after9 completed clean groups; only
-owned parent21272 and worker3492 were stopped. Its partial logs remain, and
-it is not accepted as a full gate. Replacement:16 fresh groups,2 below-normal
-workers,source frozen. Timing tables retain the earlier1103 provenance; the
-additional helper guard has not been promoted from development measurements.
-
-## Frozen corpus experiment handling and accepted frame entry
-
-The replacement post-fork gate exposed five import failures from the shared
-wave17 S90 raw lifetime RED, which was added during the run. That run remains
-unaccepted. Its owned parent27996 and workers52360/48244 were stopped. The
-pending20 merge was aborted with all owned edits preserved byte-for-byte, and
-accepted17 3da4e947 is now merged through git pending the full gate.
-
-The corpus loader treats frozen -red.py/_red.py experiments as source witnesses,
-matching its existing _pending.py handling. All original top-level function
-bodies remain analyzed; missing globals remain explicit unknown provenance.
-Ordinary fixtures retain executable module context. Two literal REDs preceded
-the fix;4 boundary tests and128 affected union tests pass after offline native
-rebuild. One review found0 concrete defects. The actual saved-pointer argument
-lifetime RED remains unfixed and unadmitted; this change does not certify it.
-ACK S92/S93; shared numeric_ops stays with its owners, with no second mechanism.

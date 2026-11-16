@@ -144,7 +144,7 @@ def test_fused_mapping_codegen_uses_guarded_one_lookup_and_fixed_scratch():
     fast,result=readonly_entry(heap._Program.canon)
     text=str(result.native_module)
     assert 'rc_structure_identity_dict_guard' in text
-    assert text.count('call ptr @PyDict_GetItemWithError(')==1
+    assert text.count('call ptr @_PyDict_GetItem_KnownHash(')==1
     assert 'PyDict_GetItemRef' not in text and 'Py_DecRef' not in text
     assert 'word_close' not in text
     # The scratch array is in entry, rather than allocated on every backedge.

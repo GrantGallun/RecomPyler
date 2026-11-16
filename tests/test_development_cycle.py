@@ -68,6 +68,7 @@ def test_fast_gate_creates_pytest_temp_parent_before_starting_workers(tmp_path,m
     def run(command,**kwargs):
         base=next(value.split('=',1)[1] for value in command if value.startswith('--basetemp='))
         assert Path(base).parent.is_dir()
+        assert Path(base).is_relative_to(root/'.cache')
         return SimpleNamespace(returncode=0)
     monkeypatch.setattr(full_suite.subprocess,'run',run)
     assert full_suite.main(['fresh','--workers','1'])==0

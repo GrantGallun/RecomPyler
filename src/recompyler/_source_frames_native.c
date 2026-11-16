@@ -663,8 +663,10 @@ static PyObject *inline_return_owned(_PyInterpreterFrame *frame, _PyStackRef *ba
     retire_call(frame,base,nargs+2);
     return result;
 }
-static PyObject *call_owned(_PyInterpreterFrame *frame, _PyStackRef *base,
-        Py_ssize_t nargs, int keywords, int *check_pending) {
+typedef PyObject *(*LibraryBorrowedCall)(PyObject *,PyObject *const *,size_t,PyObject *,void *);
+static PyObject *call_owned_dispatch(_PyInterpreterFrame *frame, _PyStackRef *base,
+        Py_ssize_t nargs, int keywords, int *check_pending,
+        LibraryBorrowedCall dispatch, void *context) {
     PyThreadState *thread=PyThreadState_Get();
     *check_pending=0;
     Py_ssize_t count=nargs+2+keywords;
@@ -721,12 +723,22 @@ static PyObject *call_owned(_PyInterpreterFrame *frame, _PyStackRef *base,
     PyObject *result=NULL;
     if (objects) {
         Py_ssize_t positional=total-(names ? PyTuple_GET_SIZE(names) : 0);
-        result=PyObject_Vectorcall(callable,objects,
-            (size_t)positional|PY_VECTORCALL_ARGUMENTS_OFFSET,names);
+        size_t nargsf=(size_t)positional|PY_VECTORCALL_ARGUMENTS_OFFSET;
+        result=dispatch ? dispatch(callable,objects,nargsf,names,context) :
+                          PyObject_Vectorcall(callable,objects,nargsf,names);
         _PyObjectArray_Free(objects-1,scratch);
     }
     retire_call(frame,base,count);
     return result;
+}
+static PyObject *call_owned(_PyInterpreterFrame *frame, _PyStackRef *base,
+        Py_ssize_t nargs, int keywords, int *check_pending) {
+    return call_owned_dispatch(frame,base,nargs,keywords,check_pending,NULL,NULL);
+}
+static PyObject *call_library_owned(_PyInterpreterFrame *frame, _PyStackRef *base,
+        Py_ssize_t nargs, int keywords, int *check_pending,void *dispatch,void *context) {
+    return call_owned_dispatch(frame,base,nargs,keywords,check_pending,
+                               (LibraryBorrowedCall)dispatch,context);
 }
 /* Ordinary unprotected children use CPython's binder and real frame. The body
  * returns an original PC; CPython executes that continuation, including RETURN.
@@ -853,7 +865,7 @@ static PyObject *localsplus_count(PyObject *self, PyObject *code) {
     return PyLong_FromLong(((PyCodeObject *)code)->co_nlocalsplus);
 }
 static PyObject *layout(PyObject *self, PyObject *unused) {
-    return Py_BuildValue("{s:n,s:n,s:n,s:n,s:K,s:K,s:n,s:n,s:n,s:n,s:K,s:n,s:n,s:n}",
+    return Py_BuildValue("{s:n,s:n,s:n,s:n,s:K,s:K,s:n,s:n,s:n,s:n,s:K,s:n,s:n,s:n,s:n,s:n}",
         "locals_offset",(Py_ssize_t)offsetof(_PyInterpreterFrame,localsplus),
         "stackpointer_offset",(Py_ssize_t)offsetof(_PyInterpreterFrame,stackpointer),
         "instrptr_offset",(Py_ssize_t)offsetof(_PyInterpreterFrame,instr_ptr),
@@ -867,7 +879,9 @@ static PyObject *layout(PyObject *self, PyObject *unused) {
         "eval_events_mask",(unsigned long long)_PY_EVAL_EVENTS_MASK,
         "object_refcount_offset",(Py_ssize_t)offsetof(PyObject,ob_refcnt),
         "object_refcount_size",(Py_ssize_t)sizeof(((PyObject *)0)->ob_refcnt),
-        "frame_globals_offset",(Py_ssize_t)offsetof(_PyInterpreterFrame,f_globals));
+        "frame_globals_offset",(Py_ssize_t)offsetof(_PyInterpreterFrame,f_globals),
+        "object_type_offset",(Py_ssize_t)offsetof(PyObject,ob_type),
+        "float_value_offset",(Py_ssize_t)offsetof(PyFloatObject,ob_fval));
 }
 /* Re-enter Tier 1 at the NEXT original opcode when a completed operation
  * enabled observers. The caller owns the real frame and publishes its stack. */
@@ -967,6 +981,9 @@ static PyObject *addresses(PyObject *self, PyObject *unused) {
      Py_DECREF(address);}
     {PyObject *address=PyLong_FromVoidPtr((void *)(uintptr_t)call_owned);
      if (!address || PyDict_SetItemString(result,"call_owned",address)<0) {Py_XDECREF(address);Py_DECREF(result);return NULL;}
+     Py_DECREF(address);}
+    {PyObject *address=PyLong_FromVoidPtr((void *)(uintptr_t)call_library_owned);
+     if (!address || PyDict_SetItemString(result,"call_library_owned",address)<0) {Py_XDECREF(address);Py_DECREF(result);return NULL;}
      Py_DECREF(address);}
     {PyObject *address=PyLong_FromVoidPtr((void *)(uintptr_t)cell_load);
      if (!address || PyDict_SetItemString(result,"cell_load",address)<0) {Py_XDECREF(address);Py_DECREF(result);return NULL;}

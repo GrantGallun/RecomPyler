@@ -117,9 +117,41 @@ def install_functions(prepared, report, install, info, publish):
 
 
 
+class CountedBodyPool:
+    """Share LLVM execution infrastructure, never source/counter ownership."""
+    def __init__(self):
+        import itertools
+        from threading import Lock
+        from llvmlite import binding
+        self.names=itertools.count()
+        self.lock=Lock()
+        self.engine=binding.create_mcjit_compiler(binding.parse_assembly(''),
+                    binding.Target.from_default_triple().create_target_machine())
+
+    def compile(self,module,name):
+        from llvmlite import binding
+        parsed=binding.parse_assembly(str(module));parsed.verify()
+        with self.lock:
+            self.engine.add_module(parsed)
+            self.engine.finalize_object()
+            return self.engine.get_function_address(name)
+
+
+_shared_counter_pool=None
+
+
+def _counter_pool():
+    import weakref
+    global _shared_counter_pool
+    pool=_shared_counter_pool() if _shared_counter_pool is not None else None
+    if pool is None:
+        pool=CountedBodyPool();_shared_counter_pool=weakref.ref(pool)
+    return pool
+
+
 class CountedBody:
     """Harness-only native entry counter; retains the exact compiled body."""
-    def __init__(self, original):
+    def __init__(self, original, *, pool=None):
         import ctypes
         from llvmlite import ir, binding
         from dataclasses import replace
@@ -131,16 +163,16 @@ class CountedBody:
         pointer = ir.IntType(8).as_pointer(); word = ir.IntType(64)
         signature = ir.FunctionType(pointer, [pointer, word.as_pointer(), pointer])
         module = ir.Module()
-        function = ir.Function(module, signature, 'self_host_counted_body')
+        self.pool=pool if pool is not None else _counter_pool()
+        name='self_host_counted_body_'+str(next(self.pool.names))
+        function = ir.Function(module, signature, name)
         builder = ir.IRBuilder(function.append_basic_block('entry'))
         counter = ir.Constant(word, ctypes.addressof(self.calls)).inttoptr(word.as_pointer())
         builder.store(builder.add(builder.load(counter), ir.Constant(word, 1)), counter)
         target = builder.inttoptr(ir.Constant(word, original.body_address), signature.as_pointer())
         builder.ret(builder.call(target, list(function.args)))
-        self.engine = binding.create_mcjit_compiler(binding.parse_assembly(str(module)),
-                    binding.Target.from_default_triple().create_target_machine())
-        self.engine.finalize_object()
-        self.body_address = self.engine.get_function_address('self_host_counted_body')
+        self.engine=self.pool.engine
+        self.body_address=self.pool.compile(module,name)
 
 
 def write_report(path, report):

@@ -47,7 +47,7 @@ class TaggedIntOps:
         def field(obj, offset, kind):
             return builder.load(builder.bitcast(builder.gep(obj, [number(offset)]), kind.as_pointer()))
 
-        int_type = number(id(int)).inttoptr(pointer)
+        int_type = number(ctypes.addressof(ctypes.c_byte.in_dll(ctypes.pythonapi,'PyLong_Type'))).inttoptr(pointer)
         types_match = builder.and_(
             builder.icmp_unsigned('==', field(left, _LongHead.type.offset, pointer), int_type),
             builder.icmp_unsigned('==', field(right, _LongHead.type.offset, pointer), int_type))
@@ -118,6 +118,65 @@ class TaggedIntOps:
         builder.branch(done)
         builder.position_at_end(miss)
         slow = generic()
+        slow_end = builder.block
+        builder.branch(done)
+        builder.position_at_end(done)
+        result = builder.phi(pointer)
+        result.add_incoming(fast, fast_end)
+        result.add_incoming(slow, slow_end)
+        return result
+
+
+class _FloatHead(ctypes.Structure):
+    _fields_ = [("refcount", ctypes.c_ssize_t), ("type", ctypes.c_void_p),
+                ("value", ctypes.c_double)]
+
+
+class FloatOps(TaggedIntOps):
+    """Exact finite doubles, plus the accepted signed62 lane, on numeric_ops.
+
+    Box at this same operation boundary. Nonfinite/mixed/subclass operands take
+    the canonical original operation once; inspect exponent bits without an FP
+    comparison so the guard cannot alter floating-point exception flags.
+    LLVM arithmetic has no fast-math/contraction/reassociation permissions.
+    """
+    def emit_binary(self, builder, oparg, left, right, generic):
+        if oparg not in (0, 10, 5):
+            return super().emit_binary(builder, oparg, left, right, generic)
+        word = ir.IntType(64)
+        double = ir.DoubleType()
+        pointer = left.type
+        number = lambda value: ir.Constant(word, value)
+        body = builder.function
+        exact = body.append_basic_block('numeric.float.exact')
+        finite = body.append_basic_block('numeric.float.finite')
+        miss = body.append_basic_block('numeric.float.generic')
+        done = body.append_basic_block('numeric.float.done')
+
+        def field(obj, offset, kind):
+            return builder.load(builder.bitcast(builder.gep(obj, [number(offset)]), kind.as_pointer()))
+
+        float_type = number(ctypes.addressof(ctypes.c_byte.in_dll(ctypes.pythonapi,'PyFloat_Type'))).inttoptr(pointer)
+        match = builder.and_(
+            builder.icmp_unsigned('==', field(left, _FloatHead.type.offset, pointer), float_type),
+            builder.icmp_unsigned('==', field(right, _FloatHead.type.offset, pointer), float_type))
+        builder.cbranch(match, exact, miss)
+        builder.position_at_end(exact)
+        a = field(left, _FloatHead.value.offset, double)
+        b = field(right, _FloatHead.value.offset, double)
+        exponent = number(0x7ff0000000000000)
+        is_finite = builder.and_(
+            builder.icmp_unsigned('!=', builder.and_(builder.bitcast(a, word), exponent), exponent),
+            builder.icmp_unsigned('!=', builder.and_(builder.bitcast(b, word), exponent), exponent))
+        builder.cbranch(is_finite, finite, miss)
+        builder.position_at_end(finite)
+        value = {0: builder.fadd, 10: builder.fsub, 5: builder.fmul}[oparg](a, b)
+        box = self.symbols.declare(builder.module, 'PyFloat_FromDouble', pointer, [double])
+        fast = builder.call(box, [value])
+        fast_end = builder.block
+        builder.branch(done)
+        builder.position_at_end(miss)
+        slow = super().emit_binary(builder, oparg, left, right, generic)
         slow_end = builder.block
         builder.branch(done)
         builder.position_at_end(done)

@@ -82,3 +82,29 @@ def test_relative_executable_paths_are_resolved_before_worker_changes_directory(
     module.run_case('nbody', stock=Path('stock.exe'), fork=Path('fork.exe'),
         pypy=Path('pypy.exe'), root=tmp_path, harness=harness, test_processes=lambda: [])
     assert observed[:4] == [paths['stock'], paths['stock'], paths['fork'], paths['pypy']]
+
+@pytest.mark.parametrize('state',['cold','warm'])
+def test_cache_state_is_candidate_only_and_run_lock_name_is_explicit(tmp_path,state):
+    module=adapter()
+    cache=tmp_path/'cache';cache.mkdir()
+    calls=[]
+    def observe(name,engine,**kwargs):
+        calls.append((engine,kwargs))
+        return dict(status='ok',digest='same',seconds=1.0,installed=0,installed_ids=[])
+    harness=SimpleNamespace(ENGINES=('cpython_off','cpython_on','recompyler'),
+        observe=observe,validate_samples=lambda samples:True,interval=lambda values:{'n':len(values)})
+    row=module.run_case('nbody',stock=Path('stock'),fork=Path('fork'),pairs=3,root=tmp_path,
+        harness=harness,test_processes=lambda:[],cache_state=state,library_cache=cache if state=='warm' else None)
+    assert row['cache_state']==state
+    for engine,arguments in calls:
+        assert arguments['run_name']=='wave20-cinder'
+        assert arguments['cache_state']==(state if engine=='recompyler' else 'existing')
+        assert arguments['library_cache']==(cache if state=='warm' and engine=='recompyler' else None)
+
+
+def test_missing_warm_cache_declines_before_lock_or_observation(tmp_path):
+    module=adapter()
+    with pytest.raises(ValueError,match='warm'):
+        module.run_case('nbody',stock=Path('stock'),fork=Path('fork'),root=tmp_path,
+            cache_state='warm',library_cache=tmp_path/'absent',harness=SimpleNamespace(),test_processes=lambda:[])
+    assert not (tmp_path/'TIMING.lock').exists()

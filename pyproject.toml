@@ -20,6 +20,7 @@ recompyler = "recompyler.__main__:main"
 where = ["src"]
 
 [tool.setuptools.package-data]
+"recompyler" = ["stencils/*.json"]
 # The vendored ahead-of-time compiler needs its C source and Numba's licence.
 "recompyler._pycc" = ["modulemixin.c", "LICENSE.numba"]
 

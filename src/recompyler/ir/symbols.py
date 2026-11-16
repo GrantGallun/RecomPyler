@@ -65,14 +65,15 @@ class CPythonSymbols:
             raise ValueError('AOT module target differs from this CPython process')
         # llvmlite's jitdefault intentionally emits ELF on Windows for MCJIT.
         # AOT must select the ordinary code model to produce linkable COFF.
-        target=binding.Target.from_triple(triple).create_target_machine(codemodel='default')
+        target=binding.Target.from_triple(triple).create_target_machine(codemodel='default',opt=3)
         module.triple=triple
         module.data_layout=str(target.target_data)
         native=binding.parse_assembly(str(module))
         if sys.platform=='win32':
             for name in self.global_exports.intersection(module.globals):
                 native.get_global_variable(name).storage_class='dllimport'
-        native.verify()
+        from .llvm_semantics import optimize_module
+        optimize_module(native,target)
         return target.emit_object(native)
 
     def resolve(self,name):
@@ -114,7 +115,8 @@ class CPythonSymbols:
                 raise TypeError('conflicting C-API prototype: '+name)
             return value
         self.install([name])
-        return ir.Function(module,signature,name=name)
+        from .llvm_semantics import annotate_api
+        return annotate_api(ir.Function(module,signature,name=name))
 
     def aot_linkage(self):
         if sys.platform!='win32':

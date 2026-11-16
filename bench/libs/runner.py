@@ -46,15 +46,17 @@ def exit_status(rows):
 
 
 @contextmanager
-def timing_lock(lock, ledger, *, purpose='S85 library baseline', expected=90):
+def timing_lock(lock, ledger, *, purpose='S85 library baseline', expected=90, run_name='wave21-libs'):
     """Acquire atomically and release even if receipt initialization fails."""
+    if type(run_name) is not str or not run_name or '\n' in run_name or '\r' in run_name:
+        raise ValueError('single-line run name required')
     try: lock.mkdir()
     except FileExistsError: raise SystemExit('timing deferred: root TIMING.lock is held')
     def record(action):
         with ledger.open('a', encoding='utf-8') as f:
             f.write('\nTIMING '+action+': '+purpose+' '+datetime.now(timezone.utc).isoformat()+'\n')
     try:
-        (lock/'owner.txt').write_text('wave21-libs\nclass: development\npurpose: '+purpose+'\nstart: '+datetime.now(timezone.utc).isoformat()+'\nexpected: '+str(expected)+' seconds\n')
+        (lock/'owner.txt').write_text(run_name+'\nclass: development\npurpose: '+purpose+'\nstart: '+datetime.now(timezone.utc).isoformat()+'\nexpected: '+str(expected)+' seconds\n')
         record('acquire')
         yield
     finally:
@@ -68,7 +70,7 @@ def main():
     parser.add_argument('--timing', action='store_true')
     parser.add_argument('--pypy', type=Path)
     parser.add_argument('--only', nargs='*')
-    parser.add_argument('--output', type=Path, default=ROOT/'bench/libs/results/stock.json')
+    parser.add_argument('--output', type=Path, default=ROOT/'.cache/wave21-evidence/stock.json')
     args = parser.parse_args()
     if os.name=='nt': ctypes.windll.kernel32.SetPriorityClass(ctypes.windll.kernel32.GetCurrentProcess(),0x4000)
     sys.path.insert(0, str(ROOT))

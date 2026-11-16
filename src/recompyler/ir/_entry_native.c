@@ -50,7 +50,8 @@ static int changed(PyFunction_WatchEvent event,PyFunctionObject *function,PyObje
 }
 
 static int observed(PyThreadState *thread,PyCodeObject *code) {
-    if (thread->c_tracefunc || thread->c_profilefunc
+    if ((_Py_atomic_load_uintptr_relaxed(&thread->eval_breaker)&_PY_EVAL_EVENTS_MASK)
+            || thread->c_tracefunc || thread->c_profilefunc
             || (thread->exc_info && thread->exc_info->exc_value
                 && thread->exc_info->exc_value!=Py_None)) return 1;
     _PyFrameEvalFunction eval=thread->interp->eval_frame;
@@ -190,7 +191,7 @@ struct FrameHandle {
     PyObject *original,*code,*executor,*keepalive,*module,*weakrefs;
     FrameBody body,saved;
     FrameHandle *next,*managed_next;
-    int installed,managed,valid;
+    int installed,managed,valid,frameless;
     Py_ssize_t entry_offset;
 };
 #define FRAME_BUCKETS 4096
@@ -465,7 +466,7 @@ static PyObject *seed_suspended_frame(PyObject *function,PyObject *values,
 static FrameHandle *managed_for(PyObject *function);
 static int prepared_matches(FrameHandle *self,PyObject *function,PyObject *code,
                             FrameBody body,PyObject *keepalive) {
-    return self->valid && self->managed && !self->installed
+    return self->valid && self->managed && !self->installed && !self->frameless
         && self->original==function && self->code==code
         && self->body==body && self->keepalive==keepalive
         && managed_for(function)==self;
@@ -596,7 +597,7 @@ static PyObject *install_frame(PyObject *module,PyObject *args) {
     self->original=Py_NewRef(function);self->code=code;self->executor=(PyObject*)executor;
     self->keepalive=Py_NewRef(keepalive);self->module=Py_NewRef(module);self->weakrefs=NULL;
     self->body=body;self->saved=(FrameBody)executor->jit_code;self->installed=1;self->valid=1;self->entry_offset=pc;
-    self->managed=0;self->managed_next=NULL;
+    self->managed=0;self->frameless=0;self->managed_next=NULL;
     size_t bucket=frame_bucket((PyObject*)executor);self->next=frame_handles[bucket];frame_handles[bucket]=self;
     executor->jit_code=(void*)frame_dispatch;PyObject_GC_Track(self);
     return (PyObject*)self;
@@ -610,7 +611,7 @@ static FrameHandle *managed_for(PyObject *function) {
         if(item->original==function)return item;
     return NULL;
 }
-static PyObject *prepare_frame(PyObject *module,PyObject *args) {
+static PyObject *prepare_compilation(PyObject *module,PyObject *args,int frameless) {
     PyObject *function,*address,*keepalive,*expected_code;
     if(!PyArg_ParseTuple(args,"OOOO:prepare_frame_entry",&function,&address,&keepalive,&expected_code))return NULL;
     if(!PyFunction_Check(function)) {PyErr_SetString(PyExc_TypeError,"Python function required");return NULL;}
@@ -631,10 +632,16 @@ static PyObject *prepare_frame(PyObject *module,PyObject *args) {
     if(!self)return NULL;
     self->original=function;self->code=PyFunction_GetCode(function); /* non-owning */
     self->executor=NULL;self->keepalive=Py_NewRef(keepalive);self->module=Py_NewRef(module);self->weakrefs=NULL;
-    self->body=body;self->saved=NULL;self->installed=0;self->valid=1;self->entry_offset=((PyCodeObject *)expected_code)->_co_firsttraceable*2;self->next=NULL;self->managed=1;
+    self->body=body;self->saved=NULL;self->installed=0;self->valid=1;self->entry_offset=((PyCodeObject *)expected_code)->_co_firsttraceable*2;self->next=NULL;self->managed=1;self->frameless=frameless;
     self->managed_next=managed_frames;managed_frames=self;
     Py_INCREF(self);PyObject_GC_Track(self);
     return (PyObject*)self;
+}
+static PyObject *prepare_frame(PyObject *module,PyObject *args) {
+    return prepare_compilation(module,args,0);
+}
+static PyObject *prepare_frameless(PyObject *module,PyObject *args) {
+    return prepare_compilation(module,args,1);
 }
 static PyObject *retain_frame(PyObject *module,PyObject *args) {
     PyObject *object,*keepalive;
@@ -655,7 +662,7 @@ static PyObject *compilation_info(PyObject *module,PyObject *function) {
     if(!self)Py_RETURN_NONE;
     int prefix=(((PyCodeObject *)self->code)->co_flags & (CO_GENERATOR|CO_COROUTINE|CO_ASYNC_GENERATOR))!=0;
     return Py_BuildValue("{s:O,s:O,s:K,s:s,s:O,s:s}","compiled",Py_True,"installed",frame_is_active(self)?Py_True:Py_False,
-        "body_address",(unsigned long long)(uintptr_t)self->body,"abi","frame",
+        "body_address",(unsigned long long)(uintptr_t)self->body,"abi",self->frameless?"callback-free-vectorcall":"frame",
         "native_prefix",prefix?Py_True:Py_False,"compilation_kind",prefix?"native-prefix":"native-body");
 }
 static PyObject *compilation_owner(PyObject *module,PyObject *function) {
@@ -664,6 +671,8 @@ static PyObject *compilation_owner(PyObject *module,PyObject *function) {
     return Py_BuildValue("(OO)",self->code,self->keepalive);
 }
 static PyObject *forget_compilation(PyObject *module,PyObject *function) {
+    for(VectorHandle *item=vector_handles[vector_bucket(function)];item;item=item->next)
+        if(item->function==function)vector_detach(item);
     FrameHandle *self=managed_for(function);
     if(self){Py_INCREF(self);frame_clear(self);Py_DECREF(self);}
     Py_RETURN_NONE;
@@ -690,9 +699,12 @@ static PyObject *compilation_handle(PyObject *module,PyObject *function) {
 }
 static PyMethodDef methods[]={
     {"install_vectorcall_entry",install_vectorcall,METH_VARARGS,NULL},
+    {"_install_callback_free_entry",install_callback_free,METH_VARARGS,NULL},
+    {"_callback_free_addresses",callback_free_addresses,METH_NOARGS,NULL},
     {"invalidation_api",invalidation_api,METH_NOARGS,NULL},
     {"_compilation_handle",compilation_handle,METH_O,NULL},
     {"prepare_frame_entry",prepare_frame,METH_VARARGS,NULL},
+    {"prepare_frameless_entry",prepare_frameless,METH_VARARGS,NULL},
     {"retain_frame_entry",retain_frame,METH_VARARGS,NULL},
     {"compilation_info",compilation_info,METH_O,NULL},
     {"forget_compilation",forget_compilation,METH_O,NULL},
