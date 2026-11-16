@@ -302,7 +302,12 @@ def lower(graph,*,structure_calls=None,readonly_loops=False,frame_entry=False,en
             fail_if(builder.icmp_signed('<',status,ir.Constant(i32,0)),stack,pc)
             observer_resume(stack,continuation)
     def close(value):
-        if value in skip_close_words:reference_stats['noop_closes']+=1
+        # XCLOSE has no work for a literal immortal/NULL tagged stack word.
+        # This local fact does not require whole-graph ownership support.
+        static_tagged=(refcounts and isinstance(value,ir.Constant) and
+                       value.type==word and type(value.constant) is int and
+                       value.constant & layout['tag_refcnt'])
+        if static_tagged or value in skip_close_words:reference_stats['noop_closes']+=1
         else:helper('word_close',void,[value])
     entry_predecessor=builder.block
     entry_words=[builder.load(builder.gep(stack_base,[integer(n)]))
