@@ -55,9 +55,11 @@ def headline(rows, expected):
 
 
 def environment(engine):
-    return dict(os.environ,PYTHONHASHSEED='0',PYTHONPATH=str(ROOT/'src')+os.pathsep+str(ROOT),
+    env=dict(os.environ,PYTHONHASHSEED='0',PYTHONPATH=str(ROOT/'src')+os.pathsep+str(ROOT),
         PYTHON_JIT='1' if engine in ('cpython_on','recompyler') else '0',
-        RECOMPYLER_CACHE=str(ROOT/'.cache/rc'),NUMBA_CACHE_DIR=str(ROOT/'.cache/numba'),NUMBA_NUM_THREADS='2')
+        RECOMPYLER_CACHE=str(ROOT/'.cache/rc'),NUMBA_CACHE_DIR=str(ROOT/'.cache/numba'),NUMBA_NUM_THREADS='2',PYTHONPYCACHEPREFIX=str(ROOT/'.cache/pyc'))
+    env.pop('PYTHONDONTWRITEBYTECODE',None)
+    return env
 
 
 def cache_fingerprint(directory):
@@ -127,7 +129,10 @@ def run_case(name,*,pairs=5,pypy=None,split='train',lock=None,ledger=None,worker
     if pairs<3: raise ValueError('at least three fresh processes required')
     engines=list(ENGINES)+(['pypy'] if pypy else [])
     # Fixed repetition count is shared across engines; no engine-specific calibration.
-    repeats=1 if name=='selfcompile' else 64
+    from bench.libs.programs import manifest
+    repeats=manifest(split)[name].repeats
+    from bench.libs.bytecode_cache import prepare
+    bytecode={engine:prepare(pypy if engine=='pypy' else sys.executable,split=split,names=[name]) for engine in ('cpython_off',)+(('pypy',) if pypy else ())}
     samples=[]
     from bench.libs.timing_runner import test_processes
     before=test_processes()
@@ -139,7 +144,7 @@ def run_case(name,*,pairs=5,pypy=None,split='train',lock=None,ledger=None,worker
             samples.append(sample)
     after=test_processes()
     ok=validate_samples(samples)
-    return dict(name=name,status='ok' if ok else 'error',repeats=repeats,samples=samples,cache_state=cache_state,
+    return dict(name=name,status='ok' if ok else 'error',repeats=repeats,samples=samples,cache_state=cache_state,bytecode=bytecode,
         summary={e:interval([s[e]['seconds'] for s in samples]) for e in engines if all(s[e]['status']=='ok' for s in samples)},
         concurrent_tests_before=before,concurrent_tests_after=after)
 
@@ -167,7 +172,8 @@ def resume_rows(report,split,source_sha256,config=None):
 
 
 def main():
-    p=argparse.ArgumentParser(description=__doc__);p.add_argument('--split',choices=['train','heldout'],default='train')
+    from bench.libs.programs import SPLITS
+    p=argparse.ArgumentParser(description=__doc__);p.add_argument('--split',choices=SPLITS,default='train')
     p.add_argument('--pairs',type=int,default=5);p.add_argument('--pypy',type=Path);p.add_argument('--only',nargs='+')
     p.add_argument('--lock',type=Path,default=ROOT.parent/'TIMING.lock');p.add_argument('--ledger',type=Path,default=ROOT.parent/'WAVE21-LIBS-PLAN.md')
     p.add_argument('--run-name',default='wave21-libs')
@@ -182,16 +188,20 @@ def main():
     names=list(manifest(args.split));selected=args.only or names
     if not set(selected)<=set(names): p.error('program outside selected split')
     source_hash=source_fingerprint(args.worker_module)
-    config=dict(pairs=args.pairs,python=str(Path(sys.executable).resolve()),python_version=sys.version,pypy=str(args.pypy.resolve()) if args.pypy else None,lock=str(args.lock.resolve()),ledger=str(args.ledger.resolve()),worker_module=args.worker_module,cache_state=args.cache_state,library_cache=str(args.library_cache.resolve()) if args.library_cache else None,cache_sha256=cache_fingerprint(args.library_cache) if args.library_cache else None,run_name=args.run_name)
+    from bench.libs.cpu_programs import fixture_identity
+    fixture_hash=fixture_identity() if args.split in ('cpu','cpu_long') else None
+    config=dict(bytecode_treatment='pyc-fixed; checked-hash runtime precompile; inherited disable unset; clone-local pycache prefix',pairs=args.pairs,python=str(Path(sys.executable).resolve()),python_version=sys.version,pypy=str(args.pypy.resolve()) if args.pypy else None,lock=str(args.lock.resolve()),ledger=str(args.ledger.resolve()),worker_module=args.worker_module,cache_state=args.cache_state,library_cache=str(args.library_cache.resolve()) if args.library_cache else None,cache_sha256=cache_fingerprint(args.library_cache) if args.library_cache else None,run_name=args.run_name,fixture_sha256=fixture_hash)
     rows=[]
     if args.resume and args.output.exists(): rows=resume_rows(json.loads(args.output.read_text()),args.split,source_hash,config)
     for name in selected:
         if any(r['name']==name and r['status']=='ok' for r in rows): continue
         print('MEASURE '+name,flush=True)
         if source_fingerprint(args.worker_module)!=source_hash: raise ValueError('source changed during measurement cohort')
+        if fixture_hash is not None and fixture_identity()!=fixture_hash:raise ValueError('CPU fixture source changed during cohort')
         if args.library_cache and cache_fingerprint(args.library_cache)!=config['cache_sha256']: raise ValueError('warm library cache changed during cohort')
         row=run_case(name,pairs=args.pairs,pypy=args.pypy,split=args.split,lock=args.lock,ledger=args.ledger,worker_module=args.worker_module,cache_state=args.cache_state,library_cache=args.library_cache,run_name=args.run_name)
         if source_fingerprint(args.worker_module)!=source_hash: raise ValueError('source changed during measurement cohort')
+        if fixture_hash is not None and fixture_identity()!=fixture_hash:raise ValueError('CPU fixture source changed during cohort')
         if args.library_cache and cache_fingerprint(args.library_cache)!=config['cache_sha256']: raise ValueError('warm library cache changed during cohort')
         row['source_sha256']=source_hash
         rows=[r for r in rows if r['name']!=name]+[row]
