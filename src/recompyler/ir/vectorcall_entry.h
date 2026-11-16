@@ -14,7 +14,7 @@ struct VectorHandle {
     VectorBody body;
     vectorcallfunc saved;
     VectorHandle *next;
-    int valid;
+    int valid,callback_free;
 };
 #define VECTOR_BUCKETS 4096
 static VectorHandle *vector_handles[VECTOR_BUCKETS];
@@ -26,7 +26,8 @@ static size_t vector_bucket(PyObject *function) {
 }
 static int vector_active(VectorHandle *self) {
     return self->valid && self->function &&
-        ((PyFunctionObject *)self->function)->vectorcall==vector_dispatch;
+        ((PyFunctionObject *)self->function)->vectorcall==
+            (self->callback_free?(vectorcallfunc)self->body:vector_dispatch);
 }
 static void vector_detach(VectorHandle *self) {
     if(vector_active(self))PyFunction_SetVectorcall((PyFunctionObject *)self->function,self->saved);
@@ -106,11 +107,14 @@ static PyObject *vector_dispatch(PyObject *function,PyObject *const *args,size_t
     /* A callback can close the handle or change the source while body machine
      * code is on the C stack. Pin BOTH objects before allowing that callback. */
     Py_INCREF(self);
+    /* C API callers may borrow the function from a container that a callback
+     * clears. Match the real Python frame's active function ownership. */
+    Py_INCREF(function);
     PyObject *owner=Py_NewRef(self->keepalive);
     PyObject *result=self->body(function,args,nargsf,names,saved);
     _Py_LeaveRecursiveCallTstate(thread);
     if(!result && !PyErr_Occurred())PyErr_SetString(PyExc_SystemError,"IR body returned NULL without an exception");
-    Py_DECREF(owner);Py_DECREF(self);
+    Py_DECREF(function);Py_DECREF(owner);Py_DECREF(self);
     return result;
 }
 static int vector_traverse(VectorHandle *self,visitproc visit,void *arg) {
@@ -167,9 +171,9 @@ static PyTypeObject VectorHandleType={
     .tp_methods=vector_methods,.tp_getset=vector_getsets,
     .tp_weaklistoffset=offsetof(VectorHandle,weakrefs),
 };
-static PyObject *install_vectorcall(PyObject *module,PyObject *args) {
-    PyObject *function,*address,*owner;
-    if(!PyArg_ParseTuple(args,"OOO:install_vectorcall_entry",&function,&address,&owner))return NULL;
+static PyObject *install_vectorcall_common(PyObject *module,PyObject *args,int callback_free) {
+    PyObject *function,*address,*owner,*expected_code=Py_None;
+    if(!PyArg_ParseTuple(args,callback_free?"OOOO:_install_callback_free_entry":"OOO:install_vectorcall_entry",&function,&address,&owner,&expected_code))return NULL;
     if(!PyFunction_Check(function)){PyErr_SetString(PyExc_TypeError,"original Python function required");return NULL;}
     if(PyInterpreterState_GetID(PyInterpreterState_Get())!=0) {
         PyErr_SetString(PyExc_RuntimeError,"vectorcall entry requires main interpreter");return NULL;
@@ -177,6 +181,9 @@ static PyObject *install_vectorcall(PyObject *module,PyObject *args) {
     VectorBody body=(VectorBody)PyLong_AsVoidPtr(address);
     if(!body){if(!PyErr_Occurred())PyErr_SetString(PyExc_ValueError,"nonzero body address required");return NULL;}
     PyFunctionObject *fn=(PyFunctionObject *)function;
+    if(callback_free && (!PyCode_Check(expected_code) || fn->func_code!=expected_code)) {
+        PyErr_SetString(CompilationChangedError,"frameless source changed before installation");return NULL;
+    }
     if(fn->vectorcall!=standard_vectorcall) {
         PyErr_SetString(PyExc_ValueError,"function already has a custom vectorcall entry");return NULL;
     }
@@ -199,14 +206,39 @@ static PyObject *install_vectorcall(PyObject *module,PyObject *args) {
     VectorHandle *self=PyObject_GC_New(VectorHandle,&VectorHandleType);
     if(!self)return NULL;
     self->function=function;self->keepalive=Py_NewRef(owner);self->module=Py_NewRef(module);
-    self->weakrefs=NULL;self->body=body;self->saved=fn->vectorcall;self->valid=1;
+    self->weakrefs=NULL;self->body=body;self->saved=fn->vectorcall;self->valid=1;self->callback_free=callback_free;
     size_t bucket=vector_bucket(function);
     for(VectorHandle *old=vector_handles[bucket];old;old=old->next)
         if(old->function==function)old->valid=0;
     self->next=vector_handles[bucket];vector_handles[bucket]=self;
     PyObject_GC_Track(self);
-    if(!source_changed && vector_audit_registered && vector_observers_ready(PyThreadState_Get(),(PyCodeObject *)fn->func_code))
-        PyFunction_SetVectorcall(fn,vector_dispatch);
+    if(!source_changed && (!callback_free || fn->func_code==expected_code) && vector_audit_registered && vector_observers_ready(PyThreadState_Get(),(PyCodeObject *)fn->func_code))
+        PyFunction_SetVectorcall(fn,callback_free?(vectorcallfunc)body:vector_dispatch);
     else self->valid=0;
     return (PyObject *)self;
+}
+
+static PyObject *install_vectorcall(PyObject *module,PyObject *args) {
+    return install_vectorcall_common(module,args,0);
+}
+static PyObject *install_callback_free(PyObject *module,PyObject *args) {
+    return install_vectorcall_common(module,args,1);
+}
+
+/* Every callee below is callback-free. A failed check takes a musttail jump to
+ * the saved CPython slot; no JIT return address or executable owner is live. */
+static int callback_free_guard(void) {
+    PyThreadState *thread=PyThreadState_Get();
+    _PyFrameEvalFunction eval=thread->interp->eval_frame;
+    return !(_Py_atomic_load_uintptr_relaxed(&thread->eval_breaker)&_PY_EVAL_EVENTS_MASK) &&
+        !thread->c_tracefunc && !thread->c_profilefunc &&
+        !(thread->exc_info && thread->exc_info->exc_value && thread->exc_info->exc_value!=Py_None) &&
+        (!eval || eval==_PyEval_EvalFrameDefault) && thread->py_recursion_remaining>0 &&
+        !_Py_MakeRecCheck(thread);
+}
+static PyObject *callback_free_addresses(PyObject *module,PyObject *unused) {
+    return Py_BuildValue("{s:K,s:K,s:n,s:K}","guard",(unsigned long long)(uintptr_t)callback_free_guard,
+        "saved",(unsigned long long)(uintptr_t)standard_vectorcall,
+        "refcount",(Py_ssize_t)offsetof(PyObject,ob_refcnt),
+        "immortal",(unsigned long long)_Py_IMMORTAL_INITIAL_REFCNT);
 }

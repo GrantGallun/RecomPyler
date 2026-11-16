@@ -1,6 +1,8 @@
 ﻿"""Fail-closed ruleopt-style proof front end for checked signed word rules.
 
 Only raw integer expressions belong here; Python calls/ownership are not pure.
+Translation is linear in rule text; each rule has two timeout-bounded solver
+queries. The fixed catalogue is process-cached and never on default lowering.
 Adapted from PyPy optimizeopt/intutils.py and ruleopt/proof.py (PyPy 8.0.1).
 Copyright (c) the PyPy authors (see reference/pypy/LICENSE).
 The MIT License

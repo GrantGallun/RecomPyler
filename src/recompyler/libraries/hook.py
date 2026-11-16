@@ -154,9 +154,14 @@ class LibrarySession:
                 else:
                     # A newly compiled body has no canonical measurement. Only
                     # the existing candidate can be installed by compile_function.
-                    handle=_entry_native._compilation_handle(function) if before else None
                     compile_function(function,strict=True)
                     self.report['prepared'] += 1
+                    current=compilation_info(function)
+                    if current and current.get('deployment_abi')=='callback-free-vectorcall':
+                        from recompyler.ir.compiler import _frameless_candidates
+                        handle=_frameless_candidates.get(function)
+                    else:
+                        handle=_entry_native._compilation_handle(function) if before else None
                 if handle is not None and handle.active:
                     self.handles.append(handle)
                     self.report['installed'] += 1

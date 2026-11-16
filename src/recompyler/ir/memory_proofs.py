@@ -27,6 +27,7 @@ from collections import deque
 from .types import INT64
 from .ruleproof import Rule, prove
 from .verifier import verify
+from .cfg_analysis import AnalysisBudget, AnalysisLimit, dominator_tree
 from .proof_checks import graph_digest
 
 
@@ -58,6 +59,8 @@ class MemoryPlan:
     rule_digests: tuple
     iterations: int
     digest: str
+    limited: bool = False
+    work: int = 0
 
 
 def _join(states):
@@ -71,17 +74,7 @@ def _dominance(graph):
         for v in b.parameters:definitions[v.id]=(key,-1)
         for n,op in enumerate(b.operations):
             for v in op.results:definitions[v.id]=(key,n)
-    dom={k:({k} if k==graph.entry else set(graph.blocks)) for k in graph.blocks}
-    changed=True
-    while changed:
-        changed=False
-        for key in graph.blocks:
-            if key==graph.entry:continue
-            predecessors=[b.offset for b,e in graph.predecessors(key)]
-            new={key}|set.intersection(*(dom[p] for p in predecessors))
-            if new!=dom[key]:dom[key]=new;changed=True
-    return definitions,dom
-
+    return definitions,dominator_tree(graph)
 
 
 def _edge_transfer(graph,edge,definitions,dominators):
@@ -93,12 +86,26 @@ def _edge_transfer(graph,edge,definitions,dominators):
     rename={v.id:p for v,p in zip(edge.arguments,graph.blocks[edge.target].parameters)}
     def transfer(value):
         source,_=definitions[value.id]
-        if source!=edge.target and source in dominators[edge.target]:return value
+        if source!=edge.target and dominators.dominates(source,edge.target):return value
         return rename.get(value.id)
     return transfer
 
 
-def plan_memory(graph,effects=None):
+def plan_memory(graph,effects=None,*,work_limit=None):
+    """O(N+E) bounded availability; exhaustion authorizes no replacements.
+
+    Fixed-width rules add at most six bounded, process-cached Z3 queries.
+    Effects supplied by the backend must have O(1) lookup cost.
+    """
+    verify(graph)
+    budget=AnalysisBudget(graph,work_limit)
+    try:return _plan_memory(graph,effects,budget)
+    except AnalysisLimit:
+        return MemoryPlan(MappingProxyType({}),MappingProxyType({}),(),budget.iterations,
+                          graph_digest(graph),True,budget.used)
+
+
+def _plan_memory(graph,effects,budget):
     """Compute replacement candidates; require a separate verified emitter.
 
     Effects are keyed by bytecode offset, or supplied by a compiler callable.
@@ -106,7 +113,6 @@ def plan_memory(graph,effects=None):
     entire region. Exceptional/resume edges discard all available expressions.
     Missing, raising, observing or finalizing operations are full barriers.
     """
-    verify(graph)
     effects={} if effects is None else effects
     definitions,dominators=_dominance(graph)
     values={v.id:v for block in graph.blocks.values() for v in block.parameters}
@@ -120,16 +126,19 @@ def plan_memory(graph,effects=None):
                  'and':'x & y','or':'x | y','xor':'x ^ y'}
     while queue:
         block_id=queue.popleft();queued.remove(block_id)
-        iterations+=1
-        if iterations>max(100,len(graph.blocks)*sum(len(b.operations) for b in graph.blocks.values())*20):
-            raise ValueError('memory availability did not converge')
+        iterations+=1;budget.iterations=iterations;budget.charge()
         block=graph.blocks[block_id]
+        budget.charge(2*len(incoming[block_id]))
         state=dict(incoming[block_id]);replacements={}
+        heap_keys={}
+        for expression in state:
+            if expression[0]=='heap':heap_keys.setdefault(expression[1].region,set()).add(expression)
         for position,op in enumerate(block.operations):
+            budget.charge(1+len(op.arguments)+len(op.results))
             effect=effects(op) if callable(effects) else effects.get(op.offset,MemoryEffect())
             if not isinstance(effect,MemoryEffect):raise ValueError('explicit MemoryEffect required')
             if not effect.inert or effect.may_raise:
-                state.clear();continue
+                state.clear();heap_keys.clear();continue
             if effect.kind=='neutral':continue
             if effect.kind in ('read','write'):
                 location=effect.location
@@ -137,31 +146,37 @@ def plan_memory(graph,effects=None):
                     raise ValueError('memory owner must be an operation operand')
                 expression=('heap',location)
                 if effect.kind=='write':
-                    state={k:v for k,v in state.items() if k[0]!='heap' or k[1].region!=location.region}
+                    invalidated=heap_keys.pop(location.region,())
+                    budget.charge(len(invalidated))
+                    for expression_to_drop in invalidated:state.pop(expression_to_drop,None)
                     stored=next((v for v in op.arguments if v.id==effect.stored),None)
                     if stored is None:raise ValueError('stored value must be an operation operand')
-                    if stored.type==INT64:state[expression]=stored
+                    if stored.type==INT64:
+                        state[expression]=stored
+                        heap_keys.setdefault(location.region,set()).add(expression)
                     continue
             elif effect.kind=='pure':
                 if effect.operator not in expressions or len(op.arguments)!=2:
-                    state.clear();continue
-                if any(v.type!=INT64 for v in op.arguments):state.clear();continue
+                    state.clear();heap_keys.clear();continue
+                if any(v.type!=INT64 for v in op.arguments):state.clear();heap_keys.clear();continue
                 rule=prove(Rule('cse_'+effect.operator,expressions[effect.operator],expressions[effect.operator]))
                 digests.add(rule.digest)
                 expression=('pure',effect.operator,tuple(v.id for v in op.arguments))
             else:
-                state.clear();continue
+                state.clear();heap_keys.clear();continue
             if len(op.results)!=1 or op.results[0].type!=INT64:
-                state.clear();continue
+                state.clear();heap_keys.clear();continue
             previous=state.get(expression)
             if previous is not None:
                 source,number=definitions[previous.id]
-                if source in dominators[block_id] and (source!=block_id or number<position):
+                if dominators.dominates(source,block_id) and (source!=block_id or number<position):
                     replacements[op.offset]=previous
                     continue
             state[expression]=op.results[0]
+            if expression[0]=='heap':heap_keys.setdefault(expression[1].region,set()).add(expression)
         records[block_id]=replacements
         for index,edge in enumerate(block.edges):
+            budget.charge(1+len(edge.arguments)+len(state))
             if edge.kind in ('exception','resume','send_return','send_yield','next','exhausted'):
                 mapped={}
             else:
@@ -184,15 +199,15 @@ def plan_memory(graph,effects=None):
             if outgoing.get(edge_key)==mapped:continue
             outgoing[edge_key]=mapped
             target=edge.target
-            states=[s for (source,n),s in outgoing.items() if graph.blocks[source].edges[n].target==target]
-            if target==graph.entry:states.append({})
-            merged=_join(states)
-            if incoming.get(target)!=merged:
+            old=incoming.get(target)
+            budget.charge(2*len(old or {})+len(mapped))
+            merged=_join([old,mapped]) if old is not None else dict(mapped)
+            if old!=merged:
                 incoming[target]=merged
                 if target not in queued:queue.append(target);queued.add(target)
     replacements={offset:value for rows in records.values() for offset,value in rows.items()}
     return MemoryPlan(MappingProxyType(replacements),
                       MappingProxyType({k:MappingProxyType(v) for k,v in incoming.items()}),
-                      tuple(sorted(digests)),iterations,graph_digest(graph))
+                      tuple(sorted(digests)),iterations,graph_digest(graph),work=budget.used)
 
 

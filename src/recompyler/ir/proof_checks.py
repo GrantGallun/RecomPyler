@@ -3,10 +3,13 @@
 Counts only rank candidates. Only code-derived facts may justify removal.
 The lowerer must consume a matching graph certificate at the original PC;
 annotation alone does not change runtime behavior or ownership.
+Digest/annotation work is linear in bytecode, constants and IR elements; the
+integer fixpoint and common verification have explicit linear work limits.
 """
 from dataclasses import dataclass, replace
 from hashlib import sha256
 import marshal
+import dis
 from .int_analysis import analyze_intbounds
 from .ops import Block
 from .verifier import verify
@@ -20,7 +23,10 @@ def graph_digest(graph):
         return (v.id,t.kind,t.exact is None,t.exact is int,t.exact is bool,
                 t.maybe_unbound,v.ownership.value)
     rows=[]
-    for key,block in sorted(graph.blocks.items()):
+    for instruction in dis.get_instructions(graph.code):
+        key=instruction.offset
+        if key not in graph.blocks:continue
+        block=graph.blocks[key]
         operations=[]
         for op in block.operations:
             arg=op.attributes.get('oparg')
@@ -67,6 +73,7 @@ def decide_checks(graph,observations):
         if valid and row.digest!=digest:reason='stale graph digest'
         elif valid and row.executed==0:reason='unobserved check'
         elif valid and row.failed:action,reason='watcher','check has observed failures'
+        elif valid and facts.limited:action,reason='watcher','integer analysis work budget exceeded'
         elif valid and row.offset not in facts.at:reason='unknown source offset'
         elif valid:
             fact=facts.at[row.offset]

@@ -8,6 +8,7 @@ from collections import deque
 from types import MappingProxyType
 from .intbounds import IntBound
 from .verifier import verify
+from .cfg_analysis import AnalysisBudget, AnalysisLimit
 
 UNBOUND='unbound-local'
 BINARY={0:'add',10:'sub',5:'mul',1:'and',7:'or',12:'xor'}
@@ -28,6 +29,8 @@ class IntegerAnalysis:
     at: object
     incoming: object
     iterations: int
+    limited: bool = False
+    work: int = 0
 
 
 def _merge(states):
@@ -41,16 +44,25 @@ def _merge(states):
     return result
 
 
-def analyze_intbounds(graph):
+def analyze_intbounds(graph,*,work_limit=None):
+    """O(N+E) bounded work; exhaustion produces no integer certificates."""
+    verify(graph)
+    budget=AnalysisBudget(graph,work_limit)
+    try:return _analyze_intbounds(graph,budget)
+    except AnalysisLimit:
+        return IntegerAnalysis(MappingProxyType({}),MappingProxyType({}),budget.iterations,True,budget.used)
+
+
+def _analyze_intbounds(graph,budget):
     """Compute a conservative fixpoint. Missing facts mean unknown, not bottom.
 
     Tracking locals is disabled at every potential observer, including decrefs
     of unknown objects, backedge periodic work and suspension. Exception edges
     receive no local facts; handler/trace machinery can mutate frame locals.
     """
-    verify(graph)
     code=graph.code
     arguments=code.co_argcount+code.co_kwonlyargcount+bool(code.co_flags & 4)+bool(code.co_flags & 8)
+    budget.charge(code.co_nlocals)
     initial={('local',n):UNBOUND for n in range(arguments,code.co_nlocals)}
     incoming={graph.entry:initial}
     outgoing={}
@@ -61,14 +73,16 @@ def analyze_intbounds(graph):
     iterations=0
     while queue:
         key=queue.popleft();queued.remove(key)
-        iterations+=1
+        iterations+=1;budget.iterations=iterations;budget.charge()
         block=graph.blocks[key]
+        budget.charge(3*len(incoming[key])+len(block.parameters))
         state=dict(incoming[key])
         values={p.id:state[('stack',n)] for n,p in enumerate(block.parameters)
                 if ('stack',n) in state}
         locals_={n:bound for (kind,n),bound in state.items() if kind=='local'}
         local_records={}
         for op in block.operations:
+            budget.charge(1+len(op.arguments)+len(op.results))
             args=tuple(values.get(v.id) for v in op.arguments)
             results=(None,)*len(op.results)
             no_overflow=False
@@ -121,6 +135,7 @@ def analyze_intbounds(graph):
                 if bound is not None:values[v.id]=bound
         records[key]=local_records
         for index,edge in enumerate(block.edges):
+            budget.charge(1+2*len(locals_)+len(edge.arguments))
             # Resume/exception work and iterator protocol may call Python.
             safe=edge.kind not in ('exception','resume','send_return','send_yield','next','exhausted')
             edge_state={('local',n):b for n,b in locals_.items()} if safe else {}
@@ -130,13 +145,13 @@ def analyze_intbounds(graph):
             if outgoing.get(edge_key)==edge_state:continue
             outgoing[edge_key]=edge_state
             target=edge.target
-            states=[outgoing[(p.offset,j)] for p in graph.blocks.values()
-                    for j,e in enumerate(p.edges) if e.target==target and (p.offset,j) in outgoing]
-            # Entry is externally reachable with unknown argument/local state.
-            if target==graph.entry:states.append(initial)
-            merged=_merge(states)
             old=incoming.get(target)
+            budget.charge(2*len(old or {})+len(edge_state))
+            # Meet historical incoming states too: lost facts never reappear.
+            # This may forgo an optimization, but is a sound overapproximation.
+            merged=_merge([old,edge_state]) if old is not None else dict(edge_state)
             if old is not None and revisions.get(target,0)>=2:
+                budget.charge(len(merged))
                 merged={k:(old[k].widen(v) if isinstance(v,IntBound) and isinstance(old[k],IntBound) else UNBOUND)
                         for k,v in merged.items() if k in old and
                         (isinstance(v,IntBound) and isinstance(old[k],IntBound) or v==old[k]==UNBOUND)}
@@ -147,6 +162,6 @@ def analyze_intbounds(graph):
     at={offset:fact for rows in records.values() for offset,fact in rows.items()}
     return IntegerAnalysis(MappingProxyType(at),
                            MappingProxyType({k:MappingProxyType(v) for k,v in incoming.items()}),
-                           iterations)
+                           iterations,work=budget.used)
 
 

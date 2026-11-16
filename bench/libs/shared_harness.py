@@ -58,12 +58,14 @@ def environment(engine):
         RECOMPYLER_CACHE=str(ROOT/'.cache/rc'),NUMBA_CACHE_DIR=str(ROOT/'.cache/numba'),NUMBA_NUM_THREADS='2')
 
 
-def observe(name,engine,*,executable=None,repeats=1,split='train',timeout=1800,body_map=None):
-    command=[str(executable or sys.executable),'-m','bench.libs.program_worker',name,'--engine',engine,'--split',split,'--repeats',str(repeats)]
+def observe(name,engine,*,executable=None,repeats=1,split='train',timeout=1800,body_map=None,worker_module='bench.libs.program_worker',run_name='wave21-libs'):
+    command=[str(executable or sys.executable),'-m',worker_module,name,'--engine',engine,'--split',split,'--repeats',str(repeats)]
     if body_map is not None: command+=['--body-map',str(body_map)]
+    env=environment(engine)
+    env.update(RECOMPYLER_BENCH_RUN_NAME=run_name,RECOMPYLER_BENCH_LOCK=str(ROOT.parent/'TIMING.lock'))
     start=perf_counter()
     try:
-        result=subprocess.run(command,cwd=ROOT,env=environment(engine),capture_output=True,text=True,timeout=timeout,
+        result=subprocess.run(command,cwd=ROOT,env=env,capture_output=True,text=True,timeout=timeout,
             creationflags=0x08004000 if os.name=='nt' else 0)
     except (OSError,subprocess.TimeoutExpired) as error: return dict(status='error',reason=str(error))
     elapsed=perf_counter()-start
@@ -86,7 +88,7 @@ def validate_samples(samples):
     return valid
 
 
-def run_case(name,*,pairs=5,pypy=None,split='train'):
+def run_case(name,*,pairs=5,pypy=None,split='train',ledger=None,run_name='wave21-libs',worker_module='bench.libs.program_worker'):
     if pairs<3: raise ValueError('at least three fresh processes required')
     engines=list(ENGINES)+(['pypy'] if pypy else [])
     # Fixed repetition count is shared across engines; no engine-specific calibration.
@@ -94,11 +96,13 @@ def run_case(name,*,pairs=5,pypy=None,split='train'):
     samples=[]
     from bench.libs.timing_runner import test_processes
     before=test_processes()
-    with timing_lock(ROOT.parent/'TIMING.lock',ROOT.parent/'WAVE21-LIBS-PLAN.md',purpose='S94 whole-program '+name,expected=600 if name=='selfcompile' else 30):
+    ledger=Path(ledger) if ledger is not None else ROOT.parent/'WAVE21-LIBS-PLAN.md'
+    with timing_lock(ROOT.parent/'TIMING.lock',ledger,run_name=run_name,purpose='S94 whole-program '+name,expected=600 if name=='selfcompile' else 30):
         for pair in range(pairs):
             sample={}
             for engine in engines[::1 if pair%2==0 else -1]:
-                sample[engine]=observe(name,engine,executable=pypy if engine=='pypy' else None,repeats=repeats,split=split)
+                sample[engine]=observe(name,engine,executable=pypy if engine=='pypy' else None,repeats=repeats,split=split,run_name=run_name,
+                    worker_module=worker_module if engine=='recompyler' else 'bench.libs.program_worker')
             samples.append(sample)
     after=test_processes()
     ok=validate_samples(samples)
@@ -107,9 +111,16 @@ def run_case(name,*,pairs=5,pypy=None,split='train'):
         concurrent_tests_before=before,concurrent_tests_after=after)
 
 
-def source_fingerprint():
+def source_fingerprint(worker_module=None):
     paths=sorted(p for p in (ROOT/'src').rglob('*') if p.suffix in ('.py','.c','.h','.pyd'))
     paths+=sorted((ROOT/'bench/libs').glob('*.py'))
+    paths+=sorted((ROOT/'tools').glob('*.py'))
+    if worker_module is not None:
+        if not all(part.isidentifier() for part in worker_module.split('.')):
+            raise ValueError('local worker module required')
+        worker=ROOT.joinpath(*worker_module.split('.')).with_suffix('.py')
+        if not worker.is_file():raise ValueError('worker source must exist in this checkout')
+        if worker not in paths:paths.append(worker)
     digest=hashlib.sha256()
     for path in paths:
         digest.update(path.relative_to(ROOT).as_posix().encode());digest.update(path.read_bytes())
@@ -127,20 +138,23 @@ def main():
     p=argparse.ArgumentParser(description=__doc__);p.add_argument('--split',choices=['train','heldout'],default='train')
     p.add_argument('--pairs',type=int,default=5);p.add_argument('--pypy',type=Path);p.add_argument('--only',nargs='+')
     p.add_argument('--output',type=Path,required=True);p.add_argument('--resume',action='store_true')
+    p.add_argument('--run-name',default='wave21-libs');p.add_argument('--ledger',type=Path)
+    p.add_argument('--worker-module',default='bench.libs.program_worker')
     args=p.parse_args()
     from bench.libs.programs import manifest
     names=list(manifest(args.split));selected=args.only or names
     if not set(selected)<=set(names): p.error('program outside selected split')
-    source_hash=source_fingerprint()
+    source_hash=source_fingerprint(args.worker_module)
     config=dict(pairs=args.pairs,python=str(Path(sys.executable).resolve()),python_version=sys.version,pypy=str(args.pypy.resolve()) if args.pypy else None)
+    config.update(run_name=args.run_name,ledger=str(args.ledger.resolve()) if args.ledger else None,worker_module=args.worker_module)
     rows=[]
     if args.resume and args.output.exists(): rows=resume_rows(json.loads(args.output.read_text()),args.split,source_hash,config)
     for name in selected:
         if any(r['name']==name and r['status']=='ok' for r in rows): continue
         print('MEASURE '+name,flush=True)
-        if source_fingerprint()!=source_hash: raise ValueError('source changed during measurement cohort')
-        row=run_case(name,pairs=args.pairs,pypy=args.pypy,split=args.split)
-        if source_fingerprint()!=source_hash: raise ValueError('source changed during measurement cohort')
+        if source_fingerprint(args.worker_module)!=source_hash: raise ValueError('source changed during measurement cohort')
+        row=run_case(name,pairs=args.pairs,pypy=args.pypy,split=args.split,ledger=args.ledger,run_name=args.run_name,worker_module=args.worker_module)
+        if source_fingerprint(args.worker_module)!=source_hash: raise ValueError('source changed during measurement cohort')
         row['source_sha256']=source_hash
         rows=[r for r in rows if r['name']!=name]+[row]
         provenance=subprocess.check_output(['git','rev-parse','HEAD'],cwd=ROOT,text=True).strip()

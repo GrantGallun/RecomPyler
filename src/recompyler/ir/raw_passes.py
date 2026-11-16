@@ -3,8 +3,12 @@
 The caller certifies inert, nonraising raw operations through explicit effects.
 Boxed Python operations never become raw by annotation. Source PCs stay as nops
 when a computation disappears; Python ownership and frame operations stay put.
+
+SSA substitution uses path compression; raw origins change at most twice per
+value. Total element work is linear, plus the bounded planners and verifier.
 """
 from dataclasses import replace
+from collections import deque
 from types import MappingProxyType
 from .ops import Block
 from .types import INT64
@@ -35,15 +39,19 @@ def _nop(op,reason,proof=None):
 
 def _rewrite(graph,changes,substitutions,removed_parameters=frozenset()):
     if not changes:return graph
+    resolved={}
     def resolve(value):
-        seen=set()
+        seen=set();trail=[]
         while value.id in substitutions:
+            if value.id in resolved:
+                value=resolved[value.id];break
             if value.id in seen:raise ValueError('cyclic raw substitution')
-            seen.add(value.id)
+            seen.add(value.id);trail.append(value.id)
             replacement=substitutions[value.id]
             if value.type!=INT64 or replacement.type!=INT64:
                 raise ValueError('only raw scalar values may be substituted')
             value=replacement
+        for identifier in trail:resolved[identifier]=value
         return value
     blocks={}
     for key,block in graph.blocks.items():
@@ -121,24 +129,26 @@ def optimize_raw_virtuals(graph,effects):
     plan=plan_virtuals(graph,effects)
     if not plan.removable:return graph
     removable=set(plan.removable)
-    origins={}
+    # Three-point origin lattice: unseen -> one allocation -> ambiguous.
+    # Each raw value changes at most twice, regardless of CFG insertion order.
+    unknown=object();origins={};users={}
     for block in graph.blocks.values():
-        origins.update((p.id,set()) for p in block.parameters if p.type==RAW_RECORD)
+        origins.update((p.id,None) for p in block.parameters if p.type==RAW_RECORD)
         for op in block.operations:
             for value in op.results:
                 if value.type==RAW_RECORD:
-                    origins[value.id]={op.offset if effects[op.offset].kind=='alloc' else None}
-    changed=True
-    while changed:
-        changed=False
-        for block in graph.blocks.values():
-            for edge in block.edges:
-                for value,param in zip(edge.arguments,graph.blocks[edge.target].parameters):
-                    if param.type==RAW_RECORD:
-                        incoming=origins.get(value.id,{None})
-                        old=len(origins[param.id]);origins[param.id].update(incoming)
-                        changed|=len(origins[param.id])!=old
-    handles={key for key,values in origins.items() if len(values)==1 and next(iter(values)) in removable}
+                    origins[value.id]=op.offset if effects[op.offset].kind=='alloc' else unknown
+        for edge in block.edges:
+            for value,param in zip(edge.arguments,graph.blocks[edge.target].parameters):
+                if param.type==RAW_RECORD:users.setdefault(value.id,[]).append(param.id)
+    pending=deque(key for key,value in origins.items() if value is not None)
+    while pending:
+        source=pending.popleft();origin=origins[source]
+        for target in users.get(source,()):
+            old=origins[target]
+            merged=origin if old is None else old if old==origin else unknown
+            if merged!=old:origins[target]=merged;pending.append(target)
+    handles={key for key,origin in origins.items() if type(origin) is int and origin in removable}
     changes={};substitutions={}
     for block in graph.blocks.values():
         for op in block.operations:
