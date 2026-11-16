@@ -45,8 +45,14 @@ class DecisionCache:
         if type(minimum_calls) is not int or minimum_calls < 1:
             raise ValueError('minimum_calls must be a positive integer')
         self.directory = Path(directory)
-        self.compiler_tag = compiler_tag if compiler_tag is not None else compiler_identity()
+        self._compiler_tag = compiler_tag
         self.minimum_calls = minimum_calls
+
+    @property
+    def compiler_tag(self):
+        if self._compiler_tag is None:
+            self._compiler_tag = compiler_identity()
+        return self._compiler_tag
 
     def key(self, function):
         return function_identity(function, self.compiler_tag)
@@ -74,6 +80,9 @@ class DecisionCache:
         return row
 
     def receipt(self, function):
+        # A cold run has no evidence to validate and needs no LLVM dependency.
+        if not any(self.directory.glob('*.json')):
+            return None
         key = self.key(function)
         try: row = json.loads((self.directory/(key+'.json')).read_text(encoding='utf-8'))
         except (OSError, ValueError, TypeError): return None

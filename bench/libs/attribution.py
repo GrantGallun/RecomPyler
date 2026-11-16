@@ -20,6 +20,9 @@ def classify(frames,bodies):
             for body in bodies:
                 if body['start']<=address<body['start']+body['size']: return 'compiled_body',body['function']
         if frame.get('file','').endswith(('.py','.pyc')) or frame.get('file','').startswith('<'): return 'interpreter',None
+        file=frame.get('file','').replace('\\','/').lower()
+        if file.endswith('.dll') and any(folder in file for folder in ('/site-packages/','/dist-packages/')):
+            return 'c_extensions',None
         if re.search(r'Malloc|Calloc|Realloc|Free|_PyObject_GC|gc_collect|collect_generations',name,re.I): return 'allocation_gc',None
         if re.search(r'rc_ir_frame_(enter|leave)|run_vectorcall|vectorcall_entry|eval_frame_handle|frame_entry|reifyFrame',name): return 'entry_exit',None
         if re.search(r'_PyEval_|_PyInterpreter|_PyEvalFrame|PyEval_Eval',name): return 'interpreter',None
