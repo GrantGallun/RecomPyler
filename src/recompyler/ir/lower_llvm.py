@@ -72,7 +72,7 @@ class LoweredFunction:
                               self.abi,self.entry_offset)
 
 
-def lower(graph,*,structure_calls=None,readonly_loops=False,frame_entry=False,entry_offset=None,owned_readonly_loops=False,inline_returns=False,inline_counter_address=0,refcounts=True,constant_words=True):
+def lower(graph,*,structure_calls=None,readonly_loops=False,frame_entry=False,entry_offset=None,owned_readonly_loops=False,inline_returns=False,inline_counter_address=0,refcounts=True,constant_words=True,builtin_calls=False):
     """Generate code; callers separately establish semantic entry admission."""
     verify(graph)
     code=graph.code
@@ -191,6 +191,8 @@ def lower(graph,*,structure_calls=None,readonly_loops=False,frame_entry=False,en
     binding.initialize_native_target();binding.initialize_native_asmprinter()
     symbols=CPythonSymbols()
     for name,address in provider.addresses().items():symbols.register_external('rc_ir_frame_'+name,address,provider)
+    from .builtin_calls import type_sites
+    builtin_type_sites=type_sites(graph) if builtin_calls else frozenset()
     layout=provider.layout()
     immortal_constants={}
     if constant_words:
@@ -534,7 +536,12 @@ def lower(graph,*,structure_calls=None,readonly_loops=False,frame_entry=False,en
                 results=[helper('word_from_owned',word,[result])]
             elif name in ('call','call_kw'):
                 call_base=builder.gep(stack_base,[integer(len(prefix))])
-                def canonical_call():return helper('call_owned',p,[frame,call_base,integer(arg),ir.Constant(i32,int(name=='call_kw')),call_pending])
+                def generic_call():return helper('call_owned',p,[frame,call_base,integer(arg),ir.Constant(i32,int(name=='call_kw')),call_pending])
+                def canonical_call():
+                    if pc not in builtin_type_sites:return generic_call()
+                    from .builtin_calls import emit_type
+                    return emit_type(builder,operands,frame=frame,base=call_base,pending=call_pending,canonical=generic_call,
+                                     helper=helper,integer=integer,pointer=pointer,raw=raw,p=p,i32=i32,null_word=null_word)
                 if name=='call' and pc in inline_sites:
                     from .inline_returns import emit
                     result=emit(builder,inline_sites[pc],operands,frame=frame,base=call_base,nargs=arg,pending=call_pending,

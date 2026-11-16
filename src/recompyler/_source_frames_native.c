@@ -609,6 +609,14 @@ static void retire_call(_PyInterpreterFrame *frame, _PyStackRef *base, Py_ssize_
     }
     frame->stackpointer=base;
 }
+/* The LLVM guard has established exact builtin type, one argument and no self.
+ * Own the heap type before the ordinary CALL retirement can finalize its input. */
+static PyObject *type_call_owned(_PyInterpreterFrame *frame, _PyStackRef *base, int *check_pending) {
+    *check_pending=_Py_OPCODE(*frame->instr_ptr)==CALL_TYPE_1 ? 0 : 1;
+    PyObject *result=Py_NewRef((PyObject *)Py_TYPE(PyStackRef_AsPyObjectBorrow(base[2])));
+    retire_call(frame,base,3);
+    return result;
+}
 /* Partial inlining may remove only a child frame that cannot be observed.
  * No guard invokes user code or changes the CALL operands on a miss. */
 static int inline_call_guard(_PyInterpreterFrame *frame, _PyStackRef *base,
@@ -685,7 +693,11 @@ static PyObject *call_owned(_PyInterpreterFrame *frame, _PyStackRef *base,
        boundaries. Let Tier 1 execute the current original instruction, including
        its adaptive counter/guard, instead of guessing its future specialization. */
     if (keywords) {*check_pending=-1;return NULL;}
-    *check_pending=1;
+    /* CALL_TYPE_1 has no _CHECK_PERIODIC. A stale specialization whose guard
+       misses must still use the generic CALL boundary. Capture it before input
+       retirement can run a finalizer and change the interpreter state. */
+    *check_pending=!(_Py_OPCODE(*frame->instr_ptr)==CALL_TYPE_1 &&
+        callable==(PyObject *)&PyType_Type && PyStackRef_IsNull(base[1]) && nargs==1);
     /* MAX_STACKREF_SCRATCH is 10 in pinned CPython ceval_macros.h; the extra
        leading slot is reserved by PY_VECTORCALL_ARGUMENTS_OFFSET. */
     PyObject *scratch[11];
@@ -876,6 +888,9 @@ static PyObject *addresses(PyObject *self, PyObject *unused) {
      Py_DECREF(address);}
     {PyObject *address=PyLong_FromVoidPtr((void *)(uintptr_t)global_load_owned);
      if (!address || PyDict_SetItemString(result,"global_load_owned",address)<0) {Py_XDECREF(address);Py_DECREF(result);return NULL;}
+     Py_DECREF(address);}
+    {PyObject *address=PyLong_FromVoidPtr((void *)(uintptr_t)type_call_owned);
+     if (!address || PyDict_SetItemString(result,"type_call_owned",address)<0) {Py_XDECREF(address);Py_DECREF(result);return NULL;}
      Py_DECREF(address);}
     {PyObject *address=PyLong_FromVoidPtr((void *)(uintptr_t)inline_return_owned);
      if (!address || PyDict_SetItemString(result,"inline_return_owned",address)<0) {Py_XDECREF(address);Py_DECREF(result);return NULL;}
