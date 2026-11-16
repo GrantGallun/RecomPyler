@@ -4017,8 +4017,15 @@ class Lifted:
         if backend == "gpu":
             from numba import cuda
 
-            scope.update(_rc_root=self._load(cuda.jit(device=True), build=False)[self._root], grid=cuda.grid)
-            decorate = cuda.jit
+            # numba-cuda defaults to LTO, whose final linker can fuse again
+            # after NVVM's fma=False. Emit strict PTX for both device and kernel.
+            # Pass the function directly: the decorator factory in 0.30.4
+            # does not forward its explicit lto argument.
+            strict_jit = functools.partial(cuda.jit, lto=False) if 'lto' in inspect.signature(cuda.jit).parameters else cuda.jit
+            def device_jit(function):
+                return strict_jit(function, device=True)
+            scope.update(_rc_root=self._load(device_jit, build=False)[self._root], grid=cuda.grid)
+            decorate = strict_jit
         else:
             decorate = njit(parallel=backend == "parallel")
         exec(compile(textwrap.dedent(source), f"<recompyler:{self.original.__name__}:{backend}>", "exec"), scope)
