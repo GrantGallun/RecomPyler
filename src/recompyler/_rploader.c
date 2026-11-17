@@ -12,6 +12,7 @@
 #include "opcode_ids.h"
 #include "native_artifact.h"
 #include "native_fingerprint.h"
+#include "native_arena.h"
 #if PY_VERSION_HEX != 0x030e04f0 || defined(Py_GIL_DISABLED) || defined(Py_DEBUG) || defined(Py_TRACE_REFS)
 #error Native artifacts require release GIL-enabled CPython 3.14.4
 #endif
@@ -286,6 +287,7 @@ done:
     Py_XDECREF(native);Py_DECREF(owner);Py_DECREF(expected);return result;
 }
 static PyMethodDef methods[]={
+    {"heap_buffers",rploader_heap_buffers,METH_O,NULL},
     {"build_stamp",build_stamp,METH_NOARGS,NULL},
     {"code_digest",code_digest,METH_O,NULL},
     {"attach",attach,METH_VARARGS,NULL},{NULL}
@@ -293,6 +295,6 @@ static PyMethodDef methods[]={
 static PyModuleDef definition={PyModuleDef_HEAD_INIT,"_rploader",NULL,-1,methods};
 PyMODINIT_FUNC PyInit__rploader(void){
     if(Py_Version!=PY_VERSION_HEX){PyErr_SetString(PyExc_ImportError,"native loader CPython ABI mismatch");return NULL;}
-    if(PyType_Ready(&ArtifactOwnerType)<0)return NULL;
+    if(PyType_Ready(&ArtifactOwnerType)<0 || rploader_arena_ready()<0)return NULL;
     return PyModule_Create(&definition);
 }

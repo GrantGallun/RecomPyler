@@ -13,16 +13,19 @@ class RuntimeBuildExt(build_ext):
     def build_extensions(self):
         # Native artifact compatibility is computed once, offline. Runtime never
         # hashes source files or imports a compiler to decide whether to attach.
+        # Include compiler/proof policy, so a corrected rewrite invalidates old
+        # bodies even when their user bytecode and C runtime ABI are unchanged.
         import hashlib
         from pathlib import Path
         import sysconfig
 
         package = Path(__file__).resolve().parent / "src" / "recompyler"
         identity = hashlib.sha256()
+        identity.update(b"recompyler-native-artifact-policy-v1\0")
         identity.update(sys.version.encode())
         identity.update(str(sysconfig.get_config_var("SOABI")).encode())
         for source in sorted(package.rglob("*")):
-            if source.suffix in (".c", ".h"):
+            if source.suffix in (".py", ".c", ".h", ".json"):
                 identity.update(source.relative_to(package).as_posix().encode())
                 identity.update(b"\0")
                 identity.update(source.read_bytes().replace(b"\r\n", b"\n"))
