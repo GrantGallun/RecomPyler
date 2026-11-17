@@ -29,7 +29,6 @@ import math
 import operator
 import os
 from pathlib import Path
-import platform
 import random
 import struct
 import sys
@@ -42,6 +41,7 @@ from ._lazy import defer as _defer
 _defer(globals(), "_facts", "recompyler.facts")
 _defer(globals(), "_text_owners", "recompyler._text_owners")
 _defer(globals(), "inspect", "inspect")
+_defer(globals(), "platform", "platform")
 
 try:
     from . import _heap as _guard_native

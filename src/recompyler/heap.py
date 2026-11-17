@@ -49,9 +49,9 @@ from ._lazy import defer as _defer
 
 for _alias, _module in (("_facts", "recompyler.facts"), ("_escape", "recompyler.escape"),
                         ("_scalar", "recompyler.scalar"), ("_numeric_versions", "recompyler.numeric_versions"),
-                        ("_provenance", "recompyler.provenance"), ("dis", "dis"), ("inspect", "inspect")):
+                        ("_provenance", "recompyler.provenance"), ("_flow", "recompyler.flow"),
+                        ("dis", "dis"), ("inspect", "inspect")):
     _defer(globals(), _alias, _module)
-from . import flow as _flow
 
 from .lift import (INT_MAX, INT_MIN, MATH, MATH_CONSTANTS, TRANSCENDENTAL, Unsupported, _check_flow, _init_fields,
                    _cache_dir, _local_names, _math_agrees, _record_problem, _runtime_key, _start_numba, _unwrap,
