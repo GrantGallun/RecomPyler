@@ -252,3 +252,35 @@ def test_scoreboard_import_diagnostics_are_separate_and_tiered(tmp_path,monkeypa
     assert len(calls)==4 and all(options['importtime'] for engine,options in calls)
     assert row['us_default']['importtime']['ours_self_seconds']==3e-6
     assert row['c']['status']=='unavailable'
+
+
+@pytest.mark.parametrize('engine', ['cpython_off', 'cpython_on', 'us_default', 'us_full'])
+def test_scoreboard_refuses_ratios_from_asymmetric_source_compiles(engine):
+    from bench.libs.scoreboard_runner import summarize, ENGINES
+    samples = [{name: dict(status='ok', seconds=1, digest='same', installed=0,
+        installed_ids=[], counters={'compile_source_calls_after_bootstrap': 0})
+        for name in ENGINES} for _ in range(3)]
+    samples[1][engine]['counters']['compile_source_calls_after_bootstrap'] = 16
+    with pytest.raises(ValueError, match='source compilation differs'):
+        summarize([dict(name='nbody', samples=samples)], ['nbody'])
+
+
+def test_scoreboard_keeps_legacy_bytecode_fairness_explicitly_unknown():
+    from bench.libs.scoreboard_runner import summarize, ENGINES
+    sample = {name: dict(status='ok', seconds=1, digest='same', installed=0,
+        installed_ids=[]) for name in ENGINES}
+    result = summarize([dict(name='nbody', samples=[sample]*3)], ['nbody'])
+    assert result['rows'][0]['bytecode_fairness']['default']['comparable'] is None
+    assert result['rows'][0]['bytecode_fairness']['full']['status'] == 'unknown'
+
+
+def test_full_candidate_native_share_is_not_inferred_from_default_install_count():
+    from bench.libs.scoreboard_runner import summarize, ENGINES
+    sample = {name: dict(status='ok', seconds=1, digest='same', installed=0,
+        installed_ids=[]) for name in ENGINES}
+    sample['us_full'].update(candidate_native_calls=64, candidate_aot_calls=64,
+        candidate_jit_calls=0, candidate_fallback_calls=0)
+    result = summarize([dict(name='nbody', samples=[sample]*3)], ['nbody'])
+    assert result['headline']['installed_default'] == 0
+    assert result['rows'][0]['native_share']['default']['fraction'] == 0
+    assert result['rows'][0]['native_share']['full']['fraction'] is None

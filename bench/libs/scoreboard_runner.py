@@ -17,7 +17,7 @@ import sys
 from time import perf_counter
 from .cpu_scoreboard import parse_checks,checks_digest,rank_opportunities
 from .cpu_c_fixtures import PORTS,REPETITIONS,PARAMETERS,c_root
-from .shared_harness import ROOT,environment,observe,interval,source_fingerprint,cache_fingerprint
+from .shared_harness import ROOT,environment,observe,interval,source_fingerprint,cache_fingerprint,bytecode_fairness
 
 ENGINES=('cpython_off','cpython_on','pypy_cold','pypy_warm','c','us_default','us_full')
 
@@ -55,6 +55,14 @@ def summarize(rows,expected,*,source=None,profiles=()):
     for row in rows:
         samples=row['samples']
         if len(samples)<3:raise ValueError('three fresh processes required')
+        fairness={}
+        for mode in ('default','full'):
+            engine='us_'+mode
+            if all(sample[engine].get('status')=='ok' for sample in samples):
+                fairness[mode]=bytecode_fairness([dict(cpython_off=sample['cpython_off'],
+                    cpython_on=sample['cpython_on'],recompyler=sample[engine]) for sample in samples])
+                if fairness[mode]['comparable'] is False:raise ValueError(fairness[mode]['reason'])
+            else:fairness[mode]=dict(status='unavailable',comparable=None,reason='mode unavailable')
         reference=samples[0]['cpython_off']['digest'];columns={}
         for engine in ENGINES:
             values=[sample[engine] for sample in samples]
@@ -74,12 +82,12 @@ def summarize(rows,expected,*,source=None,profiles=()):
                 values=[sample[engine]['seconds']/sample[opponent]['seconds'] for sample in samples] if columns[engine]['status']=='ok' and columns[opponent]['status']=='ok' else []
                 mode_reports[mode]['us_over_'+opponent]=interval(values) if values else None
                 if values:ratios[mode][opponent].append(values)
-            # No product-native entries installed is an exact zero, not a
-            # zero inferred from a sampling miss. Otherwise require a map.
-            if columns[engine]['status']=='ok' and all(sample[engine].get('installed')==0 for sample in samples):
+            # Only default's install count proves no native entries. Full
+            # prepared candidates report default0 and require their own map.
+            if mode=='default' and columns[engine]['status']=='ok' and all(sample[engine].get('installed')==0 for sample in samples):
                 native[mode]=dict(fraction=0,source='no product functions installed',ranges_complete=True)
             else:native[mode]=matched.get(engine,matched.get('recompyler') if mode=='default' else None) or dict(fraction=None,source='native profile unavailable')
-        reports.append(dict(name=row['name'],digest=reference,columns=columns,comparisons=mode_reports,native_share=native,
+        reports.append(dict(name=row['name'],digest=reference,columns=columns,comparisons=mode_reports,native_share=native,bytecode_fairness=fairness,
             ceilings={engine:matched.get(engine,dict(status='unavailable',reason='plain CPython native profile unavailable')) for engine in ('cpython_off','cpython_on')}))
     headline={'installed_default':len(identities) if count_known else None}
     for mode in ratios:
