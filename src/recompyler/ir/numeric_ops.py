@@ -154,7 +154,6 @@ class FloatOps(TaggedIntOps):
         number = lambda value: ir.Constant(word, value)
         body = builder.function
         exact = body.append_basic_block('numeric.float.exact')
-        finite = body.append_basic_block('numeric.float.finite')
         miss = body.append_basic_block('numeric.float.generic')
         done = body.append_basic_block('numeric.float.done')
 
@@ -169,21 +168,7 @@ class FloatOps(TaggedIntOps):
         builder.position_at_end(exact)
         a = field(left, _FloatHead.value.offset, double)
         b = field(right, _FloatHead.value.offset, double)
-        exponent = number(0x7ff0000000000000)
-        is_finite = builder.and_(
-            builder.icmp_unsigned('!=', builder.and_(builder.bitcast(a, word), exponent), exponent),
-            builder.icmp_unsigned('!=', builder.and_(builder.bitcast(b, word), exponent), exponent))
-        if oparg == 11:
-            # Zero and subnormal divisors use CPython's comparison under the
-            # caller's FP mode (DAZ may make a subnormal compare equal to zero).
-            # LLVM can fold an ordinary fcmp into a mode-independent fpclass;
-            # keep this classification in bits and admit only normal divisors.
-            normal_divisor = builder.icmp_unsigned('!=', builder.and_(
-                builder.bitcast(b, word), exponent), number(0))
-            is_finite = builder.and_(is_finite, normal_divisor)
-        builder.cbranch(is_finite, finite, miss)
-        builder.position_at_end(finite)
-        value = {0: builder.fadd, 10: builder.fsub, 5: builder.fmul, 11: builder.fdiv}[oparg](a, b)
+        value = self.emit_unboxed_binary(builder, oparg, a, b, miss)
         box = self.symbols.declare(builder.module, 'PyFloat_FromDouble', pointer, [double])
         fast = builder.call(box, [value])
         fast_end = builder.block
@@ -197,3 +182,38 @@ class FloatOps(TaggedIntOps):
         result.add_incoming(fast, fast_end)
         result.add_incoming(slow, slow_end)
         return result
+
+
+    def emit_unboxed_binary(self, builder, oparg, left, right, miss):
+        """Emit the same strict binary64 lane for a certified native region.
+
+        The caller proves exact-float origins and owns the source-PC snapshot.
+        On miss it must materialize CURRENT operands/locals, never replay prior
+        operations. This emitter creates no Python object, callback or frame.
+        A later operation rechecks an overflowed nonfinite intermediate value.
+        """
+        if type(oparg) is not int or oparg not in (0, 10, 5, 11):
+            raise ValueError('unsupported raw binary operation')
+        double = ir.DoubleType()
+        if left.type != double or right.type != double:
+            raise TypeError('raw float operands require binary64 SSA values')
+        if not isinstance(miss, ir.Block) or miss.parent is not builder.function or miss is builder.block:
+            raise ValueError('raw float miss block must be separate in the same function')
+        word = ir.IntType(64)
+        number = lambda value: ir.Constant(word, value)
+        exponent = number(0x7ff0000000000000)
+        left_exponent = builder.and_(builder.bitcast(left, word), exponent)
+        right_exponent = builder.and_(builder.bitcast(right, word), exponent)
+        is_finite = builder.and_(builder.icmp_unsigned('!=', left_exponent, exponent),
+                                 builder.icmp_unsigned('!=', right_exponent, exponent))
+        if oparg == 11:
+            # CPython compares under the caller's FP mode. LLVM may fold an
+            # ordinary fcmp into mode-independent fpclass, so zero/subnormal
+            # divisors go to CPython instead of admitting a DAZ zero divisor.
+            is_finite = builder.and_(is_finite,
+                builder.icmp_unsigned('!=', right_exponent, number(0)))
+        finite = builder.function.append_basic_block('numeric.float.finite')
+        builder.cbranch(is_finite, finite, miss)
+        builder.position_at_end(finite)
+        return {0: builder.fadd, 10: builder.fsub, 5: builder.fmul,
+                11: builder.fdiv}[oparg](left, right)
