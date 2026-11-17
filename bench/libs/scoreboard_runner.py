@@ -160,18 +160,18 @@ def render(report):
     for row in report['summary']['rows']:
         def cell(engine):
             data=row['columns'][engine]
-            return f"{data['median']*1000:.3f}" if data['status']=='ok' else 'â€”'
+            return f"{data['median']*1000:.3f}" if data['status']=='ok' else '—'
         comparison=row['comparisons']['default']
         def ratio(name):
             value=comparison[name]
-            return f"{value['median']:.3f}" if value else 'â€”'
+            return f"{value['median']:.3f}" if value else '—'
         share=row['native_share']['default']['fraction']
-        lines.append('| '+' | '.join([row['name'],*(cell(engine) for engine in ENGINES[:-2]),cell('cython_typed'),cell('us_default'),cell('us_full'),ratio('us_over_pypy_warm'),ratio('us_over_c'),f'{share:.1%}' if share is not None else 'â€”',row['timing_quality']['status']])+' |')
+        lines.append('| '+' | '.join([row['name'],*(cell(engine) for engine in ENGINES[:-2]),cell('cython_typed'),cell('us_default'),cell('us_full'),ratio('us_over_pypy_warm'),ratio('us_over_c'),f'{share:.1%}' if share is not None else '—',row['timing_quality']['status']])+' |')
     lines+=['','Typed Cython reference availability:']
     lines += [row['name']+': '+'; '.join(row['columns']['cython_typed'].get('reasons',[]))+'.' for row in report['summary']['rows']]
     lines+=['','C-matched preset: unchanged existing C and Python DRIVERS, matching fixed repetitions and exact emitted numeric checks. Earlier CPU/CPU-long/64-call sets remain separate. Dash means unavailable, never a substituted baseline. Full mode requires an explicit cache-only worker and runtime compilation count0. JSON includes fresh-process bootstrap intervals, both ceiling scopes, unavailable reasons and native-map completeness. Unknown native samples remain unknown.','', '| Rank | Program | Gap to C | Us time share | Gap x share |','|---|---|---:|---:|---:|']
     for row in report['summary']['opportunities']:
-        gap=f"{row['gap_to_c']:.3f}" if row['gap_to_c'] is not None else 'â€”';score=f"{row['gap_times_share']:.3f}" if row['gap_times_share'] is not None else 'â€”'
+        gap=f"{row['gap_to_c']:.3f}" if row['gap_to_c'] is not None else '—';score=f"{row['gap_times_share']:.3f}" if row['gap_times_share'] is not None else '—'
         lines.append(f"| {row['rank']} | {row['name']} | {gap} | {row['time_share']:.1%} | {score} |")
     instruction_accounts=report['summary']['account_summary'].get('instruction_accounts',{})
     lines += ['', 'Instruction accounts (offline):',
