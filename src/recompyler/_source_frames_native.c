@@ -778,6 +778,64 @@ static void native_child_unwind(_PyInterpreterFrame *child) {
     pop_frame(child);
     if(error)PyErr_SetRaisedException(error);
 }
+/* Fixed positional children that never retire an argument before RETURN.
+ * The caller already owns these stackrefs. Consume them in the same order as
+ * the unlinked source child frame, including cached-bound-self conversion.
+ * No second binder, function, child frame, or vectorcall registry is created. */
+typedef PyObject *(*FramelessChildBody)(PyObject *,PyObject *const *,size_t,PyObject *);
+static PyObject *call_frameless_owned(_PyInterpreterFrame *frame,_PyStackRef *base,
+        Py_ssize_t nargs,int keywords,int *check_pending,PyObject *expected,
+        void *body,Py_ssize_t entry_offset,PyObject *owner) {
+    PyThreadState *thread=PyThreadState_Get();
+    PyObject *function=PyStackRef_AsPyObjectBorrow(base[0]);
+    if(Py_TYPE(function)==&PyMethod_Type && PyStackRef_IsNull(base[1]))
+        function=((PyMethodObject *)function)->im_func;
+    if(!body || !owner || keywords || !PyCode_Check(expected) || !PyFunction_Check(function) ||
+       PyFunction_GetCode(function)!=expected || ((PyFunctionObject *)function)->vectorcall!=standard_function_vectorcall)
+        return call_owned(frame,base,nargs,keywords,check_pending);
+    PyCodeObject *code=(PyCodeObject *)expected;
+    Py_ssize_t total=nargs+(!PyStackRef_IsNull(base[1]) || Py_TYPE(PyStackRef_AsPyObjectBorrow(base[0]))==&PyMethod_Type);
+    if(total!=code->co_argcount || total>8 || code->co_kwonlyargcount || code->co_ncellvars || code->co_nfreevars ||
+       code->co_flags&(CO_GENERATOR|CO_COROUTINE|CO_ASYNC_GENERATOR|CO_VARARGS|CO_VARKEYWORDS) ||
+       PyBytes_GET_SIZE(code->co_exceptiontable) || code->co_nlocals!=code->co_argcount ||
+       (code->co_flags&(CO_OPTIMIZED|CO_NEWLOCALS))!=(CO_OPTIMIZED|CO_NEWLOCALS) ||
+       entry_offset!=code->_co_firsttraceable*2 || thread->py_recursion_remaining<=1 || observed(thread,code))
+        return call_owned(frame,base,nargs,keywords,check_pending);
+    _PyThreadStateImpl *state=(_PyThreadStateImpl *)thread;
+    if(!state->c_stack_hard_limit)_Py_InitializeRecursionLimits(thread);
+    uintptr_t here=_Py_get_machine_stack_pointer();
+#if _Py_STACK_GROWS_DOWN
+    if(here<=state->c_stack_soft_limit+2*_PyOS_STACK_MARGIN_BYTES)
+#else
+    if(here>=state->c_stack_soft_limit-2*_PyOS_STACK_MARGIN_BYTES)
+#endif
+        return call_owned(frame,base,nargs,keywords,check_pending);
+    Py_INCREF(owner);
+    if(Py_TYPE(PyStackRef_AsPyObjectBorrow(base[0]))==&PyMethod_Type && PyStackRef_IsNull(base[1])) {
+        PyObject *method=PyStackRef_AsPyObjectBorrow(base[0]);_PyStackRef previous=base[0];
+        base[1]=PyStackRef_FromPyObjectNew(((PyMethodObject *)method)->im_self);
+        base[0]=PyStackRef_FromPyObjectNew(((PyMethodObject *)method)->im_func);
+        PyStackRef_CLOSE(previous);
+    }
+    function=PyStackRef_AsPyObjectBorrow(base[0]);
+    if(PyFunction_GetCode(function)!=expected || observed(thread,code) ||
+       ((PyFunctionObject *)function)->vectorcall!=standard_function_vectorcall) {
+        PyObject *result=call_owned(frame,base,nargs,keywords,check_pending);Py_DECREF(owner);return result;
+    }
+    _PyStackRef *args=base+(PyStackRef_IsNull(base[1])?2:1);
+    PyObject *borrowed[8];
+    for(Py_ssize_t i=0;i<total;i++)borrowed[i]=PyStackRef_AsPyObjectBorrow(args[i]);
+    /* The real caller no longer exposes consumed CALL operands. Body hits are
+     * callback-free; a miss uses the ordinary source slot before any effects. */
+    frame->stackpointer=base;*check_pending=0;
+    PyObject *result=((FramelessChildBody)body)(function,borrowed,(size_t)total,NULL);
+    for(Py_ssize_t i=total;i-- > 0;) {
+        _PyStackRef previous=args[i];args[i]=PyStackRef_NULL;PyStackRef_CLOSE(previous);
+    }
+    _PyStackRef previous=base[0];base[0]=PyStackRef_NULL;PyStackRef_CLOSE(previous);
+    Py_DECREF(owner);
+    return result;
+}
 static PyObject *call_native_owned(_PyInterpreterFrame *frame,_PyStackRef *base,
         Py_ssize_t nargs,int keywords,int *check_pending,PyObject *expected,
         void *body,Py_ssize_t entry_offset,PyObject *owner) {
@@ -1044,6 +1102,9 @@ static PyObject *addresses(PyObject *self, PyObject *unused) {
      Py_DECREF(address);}
     {PyObject *address=PyLong_FromVoidPtr((void *)(uintptr_t)global_load_owned);
      if (!address || PyDict_SetItemString(result,"global_load_owned",address)<0) {Py_XDECREF(address);Py_DECREF(result);return NULL;}
+     Py_DECREF(address);}
+    {PyObject *address=PyLong_FromVoidPtr((void *)(uintptr_t)call_frameless_owned);
+     if (!address || PyDict_SetItemString(result,"call_frameless_owned",address)<0) {Py_XDECREF(address);Py_DECREF(result);return NULL;}
      Py_DECREF(address);}
     {PyObject *address=PyLong_FromVoidPtr((void *)(uintptr_t)call_native_owned);
      if (!address || PyDict_SetItemString(result,"call_native_owned",address)<0) {Py_XDECREF(address);Py_DECREF(result);return NULL;}

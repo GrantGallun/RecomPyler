@@ -741,7 +741,7 @@ def lower(graph,*,structure_calls=None,readonly_loops=False,frame_entry=False,en
                         return helper('call_library_owned',p,arguments+[
                             integer(library.dispatcher_address).inttoptr(p),
                             integer(library.context_address).inttoptr(p)])
-                    return helper('call_native_owned',p,arguments+[pointer(candidate.code),integer(candidate.body_address).inttoptr(p),integer(candidate.entry_offset),pointer(candidate)])
+                    return helper('call_frameless_owned' if candidate.abi=='callback-free-vectorcall' else 'call_native_owned',p,arguments+[pointer(candidate.code),integer(candidate.body_address).inttoptr(p),integer(candidate.entry_offset),pointer(candidate)])
                 def canonical_call():
                     if pc not in builtin_type_sites:return generic_call()
                     from .builtin_calls import emit_type

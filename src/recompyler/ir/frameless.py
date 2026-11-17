@@ -109,6 +109,13 @@ def _emit_loop_cold(module, symbols, code, state, plans):
     resume(plans[0])
 
 
+def _source_scope(code):
+    return not (code.co_flags & (inspect.CO_OPTIMIZED | inspect.CO_NEWLOCALS) != (inspect.CO_OPTIMIZED | inspect.CO_NEWLOCALS)
+        or code.co_exceptiontable or code.co_cellvars or code.co_freevars or code.co_kwonlyargcount
+        or code.co_flags & (inspect.CO_GENERATOR | inspect.CO_COROUTINE | inspect.CO_ASYNC_GENERATOR
+                           | inspect.CO_VARARGS | inspect.CO_VARKEYWORDS))
+
+
 def prepare_frameless(function, *, counted=False):
     """Return a lifetime-certified candidate, or None; never invoke the target.
 
@@ -120,14 +127,20 @@ def prepare_frameless(function, *, counted=False):
     if type(counted) is not bool: raise TypeError('counted must be bool')
     if type(function) is not FunctionType: return None
     code = function.__code__
-    if (code.co_flags & (inspect.CO_OPTIMIZED | inspect.CO_NEWLOCALS) != (inspect.CO_OPTIMIZED | inspect.CO_NEWLOCALS)
-        or code.co_exceptiontable or code.co_cellvars or code.co_freevars or code.co_kwonlyargcount
-        or code.co_flags & (inspect.CO_GENERATOR | inspect.CO_COROUTINE | inspect.CO_ASYNC_GENERATOR
-                           | inspect.CO_VARARGS | inspect.CO_VARKEYWORDS)):
-        return None
-    try: graph = build(function)
-    except UnsupportedBytecode: return None
-    plan = plan_readonly_loop(graph, preserved_arguments=True)
+    if not _source_scope(code):return None
+    try:graph=build(function)
+    except UnsupportedBytecode:return None
+    result=_prepare_frameless_graph(graph,counted=counted)
+    if result is None or function.__code__ is not code:return None
+    owner,counter=result
+    return FramelessCandidate(function,code,owner,counter)
+
+
+def _prepare_frameless_graph(graph, *, counted=False, owned_call=False):
+    """One emitter; owned callers supply original code without a fake function."""
+    code=graph.code
+    if not _source_scope(code):return None
+    plan = None if owned_call else plan_readonly_loop(graph, preserved_arguments=True)
     if plan is not None and code.co_argcount>64:return None
     operations = None if plan is not None else _straight_operations(graph)
     if plan is None and (operations is None or code.co_nlocals != code.co_argcount): return None
@@ -225,5 +238,4 @@ def prepare_frameless(function, *, counted=False):
     if counter is not None:
         owner = replace(owner, providers=owner.providers + (counter,))
     # Never retain graph/code/function in the source-independent execution owner.
-    if function.__code__ is not code: return None
-    return FramelessCandidate(function, code, owner, counter)
+    return owner,counter
