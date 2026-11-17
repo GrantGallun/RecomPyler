@@ -49,6 +49,15 @@ PyObject *_JIT_ENTRY(PyObject *fn, PyObject *const *args, size_t aux, PyObject *
 #elif defined(RP_PASS)
     __asm__ volatile("nop");
     __attribute__((musttail)) return _JIT_CONTINUE(fn, args, aux, top);
+#elif defined(RP_COPY)
+    __attribute__((musttail)) return _JIT_CONTINUE(fn,args,(size_t)top,top);
+#elif defined(RP_POP)
+    __attribute__((musttail)) return _JIT_CONTINUE(fn,args,0,NULL);
+#elif defined(RP_POP_KEEP)
+    __attribute__((musttail)) return _JIT_CONTINUE(fn,args,0,(PyObject *)aux);
+#elif defined(RP_UNARY_NOT)
+    if (top!=Py_True && top!=Py_False) goto branch_miss;
+    __attribute__((musttail)) return _JIT_CONTINUE(fn,args,aux,top==Py_True ? Py_False : Py_True);
 #elif defined(RP_COMPARE)
     PyObject *left=(PyObject *)aux;
     if (!PyLong_CheckExact(left) || !PyLong_CheckExact(top) ||
@@ -84,14 +93,14 @@ PyObject *_JIT_ENTRY(PyObject *fn, PyObject *const *args, size_t aux, PyObject *
         truth=!PyUnstable_Long_IsCompact((PyLongObject *)top) ||
             PyUnstable_Long_CompactValue((PyLongObject *)top)!=0;
     else goto branch_miss;
-    __attribute__((musttail)) return _JIT_CONTINUE(fn,args,0,truth ? Py_True : Py_False);
+    __attribute__((musttail)) return _JIT_CONTINUE(fn,args,aux,truth ? Py_True : Py_False);
 #elif defined(RP_JUMP)
     __attribute__((musttail)) return ((RPEntry)&_JIT_OPERAND0)(fn,args,aux,top);
-#elif defined(RP_JUMP_FALSE) || defined(RP_JUMP_TRUE) || defined(RP_JUMP_NONE) || defined(RP_JUMP_NOT_NONE)
+#elif defined(RP_JUMP_FALSE) || defined(RP_JUMP_TRUE) || defined(RP_JUMP_NONE) || defined(RP_JUMP_NOT_NONE) || defined(RP_JUMP_FALSE_KEEP) || defined(RP_JUMP_TRUE_KEEP)
     int taken;
-#if defined(RP_JUMP_FALSE) || defined(RP_JUMP_TRUE)
+#if defined(RP_JUMP_FALSE) || defined(RP_JUMP_TRUE) || defined(RP_JUMP_FALSE_KEEP) || defined(RP_JUMP_TRUE_KEEP)
     if (top!=Py_True && top!=Py_False) goto branch_miss;
-#if defined(RP_JUMP_TRUE)
+#if defined(RP_JUMP_TRUE) || defined(RP_JUMP_TRUE_KEEP)
     taken=top==Py_True;
 #else
     taken=top==Py_False;
@@ -101,10 +110,15 @@ PyObject *_JIT_ENTRY(PyObject *fn, PyObject *const *args, size_t aux, PyObject *
 #else
     taken=top!=Py_None;
 #endif
+#if defined(RP_JUMP_FALSE_KEEP) || defined(RP_JUMP_TRUE_KEEP)
+    PyObject *restored=(PyObject *)aux;
+#else
+    PyObject *restored=NULL;
+#endif
     if (taken) {
-        __attribute__((musttail)) return ((RPEntry)&_JIT_OPERAND0)(fn,args,0,NULL);
+        __attribute__((musttail)) return ((RPEntry)&_JIT_OPERAND0)(fn,args,0,restored);
     }
-    __attribute__((musttail)) return _JIT_CONTINUE(fn,args,0,NULL);
+    __attribute__((musttail)) return _JIT_CONTINUE(fn,args,0,restored);
 #elif defined(RP_CACHED_ADD) || defined(RP_CACHED_SUB) || defined(RP_CACHED_MUL)
 #if PyLong_SHIFT > 30
 #error "compact integer arithmetic requires digits of at most 30 bits"
@@ -203,7 +217,7 @@ index_miss:;
 #else
 #error "Choose a stencil"
 #endif
-#if defined(RP_COMPARE) || defined(RP_TRUTH) || defined(RP_JUMP_FALSE) || defined(RP_JUMP_TRUE)
+#if defined(RP_COMPARE) || defined(RP_TRUTH) || defined(RP_UNARY_NOT) || defined(RP_JUMP_FALSE) || defined(RP_JUMP_TRUE) || defined(RP_JUMP_FALSE_KEEP) || defined(RP_JUMP_TRUE_KEEP)
 branch_miss:;
     PyCodeObject *source_code=(PyCodeObject *)PyFunction_GET_CODE(fn);
     __attribute__((musttail)) return rc_ir_saved_vectorcall(fn,args,(size_t)source_code->co_argcount,NULL);

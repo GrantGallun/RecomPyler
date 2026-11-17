@@ -70,7 +70,7 @@ def test_plan_is_immutable_and_bytecode_prefix_is_fully_checked():
 def test_pack_is_bound_to_build_and_rejects_modified_stencils(tmp_path):
     _, load_pack, _ = api()
     pack = load_pack()
-    assert set(pack.stencils) == {'entry', 'entry_arg', 'arg', 'const', 'small_int', 'cached_add', 'cached_sub', 'cached_mul', 'attr', 'global', 'index_const', 'index', 'return', 'counted_return', 'pass', 'compare', 'is', 'truth', 'jump', 'jump_false', 'jump_true', 'jump_none', 'jump_not_none'}
+    assert set(pack.stencils) == {'entry', 'entry_arg', 'arg', 'const', 'small_int', 'cached_add', 'cached_sub', 'cached_mul', 'attr', 'global', 'index_const', 'index', 'return', 'counted_return', 'pass', 'compare', 'is', 'truth', 'jump', 'jump_false', 'jump_true', 'jump_none', 'jump_not_none', 'copy', 'pop', 'pop_keep', 'unary_not', 'jump_false_keep', 'jump_true_keep'}
     assert all(stencil.code for stencil in pack.stencils.values())
     document = json.loads(pack.path.read_text())
     document['stencils']['arg']['code'] = 'c3'
@@ -346,6 +346,16 @@ def test_precompiled_t1_import_and_identity_compile_generate_no_python_source():
         body=compile_function(identity,counted=True)
         with body.install(identity):assert identity(7)==7
         assert body.native_calls==1
+        class Node:pass
+        root=Node();root.value=17
+        GLOBAL=root
+        def global_read(flag):return GLOBAL.value if flag else 3
+        def index_read(root,key):return root[key].value
+        def arithmetic(a,b):return (a+1) and b
+        for function,args in ((global_read,(1,)),(index_read,([root],0)),(arithmetic,(3,17))):
+            compiled=compile_function(function,counted=True)
+            with compiled.install(function):assert function(*args)==17
+            assert compiled.native_calls==1
         assert tuple(generated)==(),tuple(generated)
         assert 'dataclasses' not in sys.modules and 'inspect' not in sys.modules
         assert not any(name=='llvmlite' or name.startswith('llvmlite.') for name in sys.modules)

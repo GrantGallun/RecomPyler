@@ -1,6 +1,6 @@
 {
   "compiler": "clang version 19.1.7",
-  "digest": "e34a00297fd742c539302e394e61353f8197baf971bc0801bc15d829238d97a3",
+  "digest": "0142b46cd8208a4409afab979182345ceb574238df99f3a21ca727b7b4b07011",
   "global_layout": [
     32,
     0,
@@ -18,7 +18,7 @@
   "pointer_bits": 64,
   "runtime": "3.14.4 (heads/rp/main-dirty:57d676b, Nov 16 2026, 15:41:14) [MSC v.1944 64 bit (AMD64)]",
   "schema": 1,
-  "source_sha256": "96fafc9a2b7024a2fb95df694e000fb7348bc8c8ca4914f4dfc46dd861a9ceba",
+  "source_sha256": "b2f0d0b3b1337c64af26f17bb9c97e3009cf4316647149daf03148c7d3b0a7b6",
   "stencils": {
     "arg": {
       "code": "4d89c8488b05000000004c8b0cc2",
@@ -460,6 +460,11 @@
           "source": "operand0"
         }
       ]
+    },
+    "copy": {
+      "code": "4d89c8",
+      "data": "0000000000000000",
+      "holes": []
     },
     "counted_return": {
       "code": "488b050000000048ff004c89c8418b0981f9ffffffbf7704ffc18908c3",
@@ -1089,6 +1094,89 @@
         }
       ]
     },
+    "jump_false_keep": {
+      "code": "4c89c04c3b0d00000000410f95c04c3b0d00000000410f95c24584d07412488b41304c6340344531c948ff25000000004531c04c3b0d00000000740a4989c148ff25000000004989c148ff2500000000",
+      "data": "000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000",
+      "holes": [
+        {
+          "addend": 8,
+          "kind": "rel32",
+          "offset": 6,
+          "section": "code",
+          "source": "$data"
+        },
+        {
+          "addend": 16,
+          "kind": "rel32",
+          "offset": 17,
+          "section": "code",
+          "source": "$data"
+        },
+        {
+          "addend": 24,
+          "kind": "rel32",
+          "offset": 44,
+          "section": "code",
+          "source": "$data"
+        },
+        {
+          "addend": 16,
+          "kind": "rel32",
+          "offset": 54,
+          "section": "code",
+          "source": "$data"
+        },
+        {
+          "addend": 32,
+          "kind": "rel32",
+          "offset": 66,
+          "section": "code",
+          "source": "$data"
+        },
+        {
+          "addend": 40,
+          "kind": "rel32",
+          "offset": 76,
+          "section": "code",
+          "source": "$data"
+        },
+        {
+          "addend": 0,
+          "kind": "abs64",
+          "offset": 8,
+          "section": "data",
+          "source": "external:_Py_TrueStruct"
+        },
+        {
+          "addend": 0,
+          "kind": "abs64",
+          "offset": 16,
+          "section": "data",
+          "source": "external:_Py_FalseStruct"
+        },
+        {
+          "addend": 0,
+          "kind": "abs64",
+          "offset": 24,
+          "section": "data",
+          "source": "external:rc_ir_saved_vectorcall"
+        },
+        {
+          "addend": 0,
+          "kind": "abs64",
+          "offset": 32,
+          "section": "data",
+          "source": "$next"
+        },
+        {
+          "addend": 0,
+          "kind": "abs64",
+          "offset": 40,
+          "section": "data",
+          "source": "operand0"
+        }
+      ]
+    },
     "jump_none": {
       "code": "4531c04c3b0d00000000740a4531c948ff25000000004531c948ff2500000000",
       "data": "0000000000000000000000000000000000000000000000000000000000000000",
@@ -1254,8 +1342,101 @@
         }
       ]
     },
+    "jump_true_keep": {
+      "code": "4c89c04c3b0d00000000410f95c04c3b0d00000000410f95c24584d07412488b41304c6340344531c948ff25000000004531c04c3b0d00000000740a4989c148ff25000000004989c148ff2500000000",
+      "data": "000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000",
+      "holes": [
+        {
+          "addend": 8,
+          "kind": "rel32",
+          "offset": 6,
+          "section": "code",
+          "source": "$data"
+        },
+        {
+          "addend": 16,
+          "kind": "rel32",
+          "offset": 17,
+          "section": "code",
+          "source": "$data"
+        },
+        {
+          "addend": 24,
+          "kind": "rel32",
+          "offset": 44,
+          "section": "code",
+          "source": "$data"
+        },
+        {
+          "addend": 8,
+          "kind": "rel32",
+          "offset": 54,
+          "section": "code",
+          "source": "$data"
+        },
+        {
+          "addend": 32,
+          "kind": "rel32",
+          "offset": 66,
+          "section": "code",
+          "source": "$data"
+        },
+        {
+          "addend": 40,
+          "kind": "rel32",
+          "offset": 76,
+          "section": "code",
+          "source": "$data"
+        },
+        {
+          "addend": 0,
+          "kind": "abs64",
+          "offset": 8,
+          "section": "data",
+          "source": "external:_Py_TrueStruct"
+        },
+        {
+          "addend": 0,
+          "kind": "abs64",
+          "offset": 16,
+          "section": "data",
+          "source": "external:_Py_FalseStruct"
+        },
+        {
+          "addend": 0,
+          "kind": "abs64",
+          "offset": 24,
+          "section": "data",
+          "source": "external:rc_ir_saved_vectorcall"
+        },
+        {
+          "addend": 0,
+          "kind": "abs64",
+          "offset": 32,
+          "section": "data",
+          "source": "$next"
+        },
+        {
+          "addend": 0,
+          "kind": "abs64",
+          "offset": 40,
+          "section": "data",
+          "source": "operand0"
+        }
+      ]
+    },
     "pass": {
       "code": "90",
+      "data": "0000000000000000",
+      "holes": []
+    },
+    "pop": {
+      "code": "4531c04531c9",
+      "data": "0000000000000000",
+      "holes": []
+    },
+    "pop_keep": {
+      "code": "4d89c14531c0",
       "data": "0000000000000000",
       "holes": []
     },
@@ -1299,27 +1480,27 @@
       ]
     },
     "truth": {
-      "code": "4c8b05000000004d39c1743d488b05000000004939c1410f94c24c3b0d00000000410f94c34508d37522498b4108483b05000000007422488b41304c6340344531c948ff25000000004c89c04531c04989c148ff25000000004d8b51104c89c04983fa0f77e64183e20341837918004c8b05000000004c89c07407488b05000000004183fa01490f44c0ebc0",
+      "code": "534c8b15000000004d39d1743d488b05000000004939c1410f94c34c3b0d000000000f94c34408db7523498b4108483b05000000007421488b41304c6340344531c95b48ff25000000004c89d04989c15b48ff25000000004d8b59104c89d04983fb0f77e84183e30341837918004c8b0d000000004c89c87407488b05000000004183fb01490f44c1ebc2",
       "data": "0000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000",
       "holes": [
         {
           "addend": 8,
           "kind": "rel32",
-          "offset": 3,
+          "offset": 4,
           "section": "code",
           "source": "$data"
         },
         {
           "addend": 16,
           "kind": "rel32",
-          "offset": 15,
+          "offset": 16,
           "section": "code",
           "source": "$data"
         },
         {
           "addend": 24,
           "kind": "rel32",
-          "offset": 29,
+          "offset": 30,
           "section": "code",
           "source": "$data"
         },
@@ -1333,28 +1514,28 @@
         {
           "addend": 40,
           "kind": "rel32",
-          "offset": 69,
+          "offset": 70,
           "section": "code",
           "source": "$data"
         },
         {
           "addend": 48,
           "kind": "rel32",
-          "offset": 85,
+          "offset": 84,
           "section": "code",
           "source": "$data"
         },
         {
           "addend": 16,
           "kind": "rel32",
-          "offset": 114,
+          "offset": 113,
           "section": "code",
           "source": "$data"
         },
         {
           "addend": 8,
           "kind": "rel32",
-          "offset": 126,
+          "offset": 125,
           "section": "code",
           "source": "$data"
         },
@@ -1399,6 +1580,68 @@
           "offset": 48,
           "section": "data",
           "source": "$next"
+        }
+      ]
+    },
+    "unary_not": {
+      "code": "4c3b0d000000000f95c04c3b0d00000000410f95c24484d07412488b41304c6340344531c948ff2500000000488b05000000004939c17507488b05000000004989c1",
+      "data": "0000000000000000000000000000000000000000000000000000000000000000",
+      "holes": [
+        {
+          "addend": 8,
+          "kind": "rel32",
+          "offset": 3,
+          "section": "code",
+          "source": "$data"
+        },
+        {
+          "addend": 16,
+          "kind": "rel32",
+          "offset": 13,
+          "section": "code",
+          "source": "$data"
+        },
+        {
+          "addend": 24,
+          "kind": "rel32",
+          "offset": 40,
+          "section": "code",
+          "source": "$data"
+        },
+        {
+          "addend": 8,
+          "kind": "rel32",
+          "offset": 47,
+          "section": "code",
+          "source": "$data"
+        },
+        {
+          "addend": 16,
+          "kind": "rel32",
+          "offset": 59,
+          "section": "code",
+          "source": "$data"
+        },
+        {
+          "addend": 0,
+          "kind": "abs64",
+          "offset": 8,
+          "section": "data",
+          "source": "external:_Py_TrueStruct"
+        },
+        {
+          "addend": 0,
+          "kind": "abs64",
+          "offset": 16,
+          "section": "data",
+          "source": "external:_Py_FalseStruct"
+        },
+        {
+          "addend": 0,
+          "kind": "abs64",
+          "offset": 24,
+          "section": "data",
+          "source": "external:rc_ir_saved_vectorcall"
         }
       ]
     }

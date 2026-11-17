@@ -35,7 +35,7 @@ def classify(function):
         if body[position:end]!=b'\0'*cache_bytes:raise Unsupported('noncanonical inline cache')
         position=end
         instructions.append((start,end,opcode,argument))
-    if not any(opcode in _BRANCHES or opcode==56 for _,_,opcode,_ in instructions):
+    if not any(opcode in _BRANCHES or opcode in (39,42,56,74) for _,_,opcode,_ in instructions):
         raise Unsupported('forward conditional or comparison required')
     starts={start for start,_,_,_ in instructions}
     incoming={2:0};operations=[Step('entry',code.co_argcount)];returns=0
@@ -72,10 +72,14 @@ def classify(function):
             name='compare';operand=argument>>5;depth=1
         elif opcode==74 and depth==2 and argument in (0,1):
             name='is';depth=1
-        elif opcode==39 and depth==1 and argument==0:
-            name='truth'
-        elif opcode in _BRANCHES and depth==1:
-            name=_BRANCHES[opcode];target=end+argument*2;depth=0
+        elif opcode==59 and argument==1 and depth==1:
+            name='copy';depth=2
+        elif opcode==31 and argument==0 and depth in (1,2):
+            name='pop' if depth==1 else 'pop_keep';depth-=1
+        elif opcode in (39,42) and depth in (1,2) and argument==0:
+            name='truth' if opcode==39 else 'unary_not'
+        elif opcode in _BRANCHES and (depth==1 or depth==2 and opcode in (100,103)):
+            name=_BRANCHES[opcode]+('_keep' if depth==2 else '');target=end+argument*2;depth-=1
             successors.append(target)
         elif opcode==77:
             name='jump';target=end+argument*2;successors=[target]
