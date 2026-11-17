@@ -203,3 +203,28 @@ def test_rebinding_before_gpu_module_import_is_also_refused(monkeypatch):
             assert events==[] and candidate.last_backend=='python'
             assert candidate.note=='NumPy helper binding changed'
     finally:importlib.reload(loops)
+
+@pytest.mark.parametrize('operation', ['add','subtract','multiply'])
+def test_loop_arithmetic_uses_canonical_numeric_oparg_under_poisoned_dis(operation, monkeypatch):
+    import dis
+    from recompyler.libraries.gpu import plan_loop
+    def add(array, output):
+        for index in range(len(array)):
+            output[index] = array[index] + 0.25
+        return output
+    def subtract(array, output):
+        for index in range(len(array)):
+            output[index] = array[index] - 0.25
+        return output
+    def multiply(array, output):
+        for index in range(len(array)):
+            output[index] = array[index] * 0.25
+        return output
+    source = {'add':add,'subtract':subtract,'multiply':multiply}[operation]
+    # Display metadata must never select the arithmetic operation or subscripting.
+    table = [(name, '-' if text == '+' else '+' if text == '-' else text)
+             for name,text in dis._nb_ops]
+    with monkeypatch.context() as patch:
+        patch.setattr(dis, '_nb_ops', table)
+        plan = plan_loop(build(source))
+    assert plan.expression == (operation, ('load',), ('constant', 0.25))

@@ -176,7 +176,8 @@ def plan_loop(graph):
             if type(value) is not float or not math.isfinite(value):_decline('finite float constants only')
             put(op,[('constant',value)])
         elif op.name in ('binary','subscr'):
-            values=args(op);operator=op.instruction.argrepr if op.name=='binary' else '[]'
+            values=args(op)
+            operator={0:'+',10:'-',5:'*',26:'[]'}.get(op.attributes['oparg'],'unsupported') if op.name=='binary' else '[]'
             if operator=='[]':
                 if values!=[('argument',source_slot),('index',)]:_decline('only same-index source loads')
                 put(op,[('load',)])
