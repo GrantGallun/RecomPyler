@@ -233,6 +233,7 @@ def main():
         forwarded=['--pypy',str(args.pypy),'--output',str(args.output),'--only',*args.only,'--pairs',str(args.pairs),'--tier',args.tier,'--warmup-seconds',str(args.warmup_seconds)]
         for option,value in (('--lock',lock),('--ledger',ledger),('--library-cache',args.library_cache),('--full-worker',args.full_worker),('--full-cache',args.full_cache)):
             if value is not None:forwarded += [option,str(value)]
+        if args.run_name!='wave21-libs':forwarded += ['--run-name',args.run_name]
         if args.native_profiles:forwarded += ['--profiles',str(args.native_profiles)]
         return scoreboard_main(forwarded)
     if args.full_worker or args.full_cache:p.error('these options require cpu_scoreboard')
