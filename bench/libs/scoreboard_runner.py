@@ -15,7 +15,7 @@ from statistics import median
 import subprocess
 import sys
 from time import perf_counter
-from .cpu_scoreboard import parse_checks,checks_digest,rank_opportunities
+from .cpu_scoreboard import parse_checks,checks_digest,rank_opportunities,typed_cython_reference
 from .cpu_c_fixtures import PORTS,REPETITIONS,PARAMETERS,c_root
 from .shared_harness import ROOT,environment,observe,interval,source_fingerprint,cache_fingerprint,bytecode_fairness
 
@@ -69,6 +69,7 @@ def summarize(rows,expected,*,source=None,profiles=()):
             values=[sample[engine] for sample in samples]
             good=all(value.get('status')=='ok' and value.get('digest')==reference for value in values)
             columns[engine]=dict(status='ok',**interval(value['seconds'] for value in values)) if good else dict(status='unavailable',reasons=sorted(set(('different-output' if value.get('status')=='ok' and value.get('digest')!=reference else value.get('reason',value.get('status','missing'))) for value in values)))
+        columns['cython_typed']=typed_cython_reference(row['name'])
         for sample in samples:
             for engine in ('cpython_off','cpython_on','us_default'):
                 if sample[engine].get('status')!='ok' or sample[engine].get('digest')!=reference:raise ValueError('stock/default output mismatch or unavailable')
@@ -156,7 +157,7 @@ def render(report):
         '',report['summary']['headline']['timing_quality']['line'],
         '',report['summary']['account_summary']['line'],
         'Uninstrumented C/full-worker intervals remain unexplained and request native sampling. Warm PyPy also carries a separate resident-work account.',
-        '', '| Program | CP off ms | CP on ms | PyPy cold ms | PyPy warm ms | C ms | Us default ms | Us full ms | Us/PyPy warm | Us/C | Native share | Timing quality |','|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---|']
+        '', '| Program | CP off ms | CP on ms | PyPy cold ms | PyPy warm ms | C ms | Typed Cython ms | Us default ms | Us full ms | Us/PyPy warm | Us/C | Native share | Timing quality |','|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---|']
     for row in report['summary']['rows']:
         def cell(engine):
             data=row['columns'][engine]
@@ -166,7 +167,9 @@ def render(report):
             value=comparison[name]
             return f"{value['median']:.3f}" if value else '—'
         share=row['native_share']['default']['fraction']
-        lines.append('| '+' | '.join([row['name'],*(cell(engine) for engine in ENGINES[:-2]),cell('us_default'),cell('us_full'),ratio('us_over_pypy_warm'),ratio('us_over_c'),f'{share:.1%}' if share is not None else '—',row['timing_quality']['status']])+' |')
+        lines.append('| '+' | '.join([row['name'],*(cell(engine) for engine in ENGINES[:-2]),cell('cython_typed'),cell('us_default'),cell('us_full'),ratio('us_over_pypy_warm'),ratio('us_over_c'),f'{share:.1%}' if share is not None else '—',row['timing_quality']['status']])+' |')
+    lines+=['','Typed Cython reference availability:']
+    lines += [row['name']+': '+'; '.join(row['columns']['cython_typed'].get('reasons',[]))+'.' for row in report['summary']['rows']]
     lines+=['','C-matched preset: unchanged existing C and Python DRIVERS, matching fixed repetitions and exact emitted numeric checks. Earlier CPU/CPU-long/64-call sets remain separate. Dash means unavailable, never a substituted baseline. Full mode requires an explicit cache-only worker and runtime compilation count0. JSON includes fresh-process bootstrap intervals, both ceiling scopes, unavailable reasons and native-map completeness. Unknown native samples remain unknown.','', '| Rank | Program | Gap to C | Us time share | Gap x share |','|---|---|---:|---:|---:|']
     for row in report['summary']['opportunities']:
         gap=f"{row['gap_to_c']:.3f}" if row['gap_to_c'] is not None else '—';score=f"{row['gap_times_share']:.3f}" if row['gap_times_share'] is not None else '—'

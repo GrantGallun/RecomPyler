@@ -46,3 +46,18 @@ def rank_opportunities(rows):
     ranked.sort(key=lambda row:row['gap_times_share'] if row['gap_times_share'] is not None else -1,reverse=True)
     for index,row in enumerate(ranked,1):row['rank']=index
     return ranked
+
+
+def typed_cython_reference(name):
+    """S116 inventory only: no matched CPU-scoreboard typed ports are supplied.
+
+    The steering nbody reference is a different kernel and output contract;
+    its timings cannot be scaled or inserted into these measured columns.
+    """
+    if name=='nbody':
+        from .cpu_c_fixtures import PARAMETERS,REPETITIONS
+        return dict(status='unavailable',reasons=['typed-Cython workload mismatch: S116 12-body kernel differs from S107 C-matched driver'],
+            reference='evidence/claude-cython/nb_cyt.pyx and RESULT.md (S116)',
+            available_workload=dict(bodies=12,steps=120,calls=64),
+            required_workload=dict(PARAMETERS[name],repetitions=REPETITIONS[name]))
+    return dict(status='unavailable',reasons=['no existing matched typed-Cython port supplied; no new port, build or download'])

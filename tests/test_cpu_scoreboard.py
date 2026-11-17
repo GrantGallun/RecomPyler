@@ -320,3 +320,25 @@ def test_scoreboard_load_quality_uses_only_selected_repeat_and_keeps_legacy_unkn
     assert result['rows'][0]['timing_quality']['status'] == 'quiet'
     assert result['rows'][1]['timing_quality']['status'] == 'unknown'
     assert 'UNKNOWN' in render(dict(summary=result))
+
+@pytest.mark.parametrize('name', ['nbody', 'spectral_norm'])
+def test_typed_cython_reference_column_never_borrows_another_workload(name):
+    from bench.libs.scoreboard_runner import summarize, render, ENGINES
+    samples = [{engine: dict(status='ok', seconds=1, digest='same', installed=0,
+        installed_ids=[]) for engine in ENGINES} for _ in range(3)]
+    result = summarize([dict(name=name, samples=samples)], [name])
+    column = result['rows'][0]['columns']['cython_typed']
+    assert column['status'] == 'unavailable'
+    assert 'median' not in column
+    if name == 'nbody':
+        assert 'workload mismatch' in column['reasons'][0]
+        assert column['available_workload'] == dict(bodies=12, steps=120, calls=64)
+        assert column['required_workload'] == dict(bodies=5, steps=20000, dt=.01,
+            repetitions=256)
+    else:
+        assert 'no existing matched typed-Cython port' in column['reasons'][0]
+    markdown = render(dict(summary=result))
+    assert 'Typed Cython ms' in markdown
+    assert column['reasons'][0] in markdown
+    assert result['headline']['default']['us_over_c']['median'] == 1
+    assert result['headline']['installed_default'] == 0
