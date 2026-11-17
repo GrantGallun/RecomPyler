@@ -93,13 +93,24 @@ def _normalise(function, owner, *, code=None):
             except (TypeError,ValueError): continue
             targets[address] = ['structure_cache',cache_index]
             cache_index += 1
+    numeric=dict(owner.compile_options).get('body_kind')=='numeric'
     if owner.cold_state is not None:
-        targets[ctypes.addressof(owner.cold_state)]=['cold_state']
+        descriptor=['raw_state',code.co_stacksize+1] if numeric else ['cold_state']
+        if numeric and len(owner.cold_state)!=code.co_stacksize+1:
+            raise UnportableBody('numeric cold state differs from source capacity')
+        targets[ctypes.addressof(owner.cold_state)]=descriptor
     for plan in owner.cold_plans:
         from recompyler.ir import _deopt_native
-        if not _deopt_native._readonly_plan_matches(plan.capsule,code,plan.offset):
-            raise UnportableBody('cold plan differs from original native source map')
-        targets[id(plan.capsule)]=['cold_plan',plan.offset]
+        if numeric:
+            try:data=_deopt_native._export_weak_plan(plan.capsule,code)
+            except (TypeError,ValueError) as error:raise UnportableBody('cold plan source mismatch') from error
+            if data[0]!=plan.offset or data[1]!=plan.offset:
+                raise UnportableBody('cold plan differs from original native source map')
+            targets[id(plan.capsule)]=['deopt_plan',*data]
+        else:
+            if not _deopt_native._readonly_plan_matches(plan.capsule,code,plan.offset):
+                raise UnportableBody('cold plan differs from original native source map')
+            targets[id(plan.capsule)]=['cold_plan',plan.offset]
     descriptors=[]; names={}
     def symbol(address):
         if address in ambiguous:raise UnportableBody('ambiguous code-owned object relocation')
@@ -161,6 +172,23 @@ def _resolve(code, descriptors, calls):
             if cold_state is None:
                 cold_state=(ctypes.c_uint64*2)();resources.append(cold_state)
             address=ctypes.addressof(cold_state)
+        elif kind=='raw_state':
+            capacity=descriptor[1]
+            if type(capacity) is not int or capacity!=code.co_stacksize+1:
+                raise UnportableBody('invalid raw cold-state capacity')
+            if cold_state is None:
+                cold_state=(ctypes.c_uint64*capacity)();resources.append(cold_state)
+            elif len(cold_state)!=capacity:
+                raise UnportableBody('conflicting raw cold-state capacity')
+            address=ctypes.addressof(cold_state)
+        elif kind=='deopt_plan':
+            from recompyler.ir import _deopt_native
+            from recompyler.ir.frameless import ColdPlan
+            if len(descriptor)!=7:raise UnportableBody('invalid serialized deopt map')
+            cause,next_pc,*maps=descriptor[1:]
+            plan=ColdPlan(_deopt_native.plan(code,cause,next_pc,*(tuple(items) for items in maps),True),cause)
+            cold_plans.append(plan);resources.append(plan)
+            address=id(plan.capsule)
         elif kind=='cold_plan':
             from recompyler.ir.frameless import cold_plan
             plan=cold_plan(code,descriptor[1]);cold_plans.append(plan);resources.append(plan)
@@ -300,8 +328,11 @@ class ArtifactCache:
             if function.__code__ is not expected or self.key(function)!=key: return None
             if not hit: return None
             from dataclasses import replace
+            from recompyler.ir.lower_llvm import EmissionCertificate
             owner=replace(owner,entry_offset=metadata['entry_offset'],optimization_level=3,
-                          compile_options=tuple(sorted(provenance['compile_options'].items())))
+                          compile_options=tuple(sorted(provenance['compile_options'].items())),
+                          emission_certificate=EmissionCertificate.from_verified_object(
+                              expected,bytes.fromhex(metadata['object_digest'])))
             if owner.abi=='callback-free-vectorcall':
                 from recompyler.ir.frameless import FramelessCandidate
                 from recompyler.ir.compiler import _frameless_candidates
