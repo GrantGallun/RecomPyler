@@ -1,11 +1,13 @@
-﻿/* Build-time only: each definition is compiled to one immutable stencil.
+/* Build-time only: each definition is compiled to one immutable stencil.
  * Runtime code only copies and patches these bytes. No LLVM runtime is used. */
 #include "Python.h"
 #include <stdint.h>
 PyAPI_FUNC(int) rc_ir_callback_free_guard(void);
 PyAPI_FUNC(PyObject *) rc_ir_saved_vectorcall(PyObject *, PyObject *const *, size_t, PyObject *);
 PyAPI_FUNC(PyObject *) _JIT_CONTINUE(PyObject *, PyObject *const *, size_t, PyObject *);
-PyAPI_DATA(const char) _JIT_OPERAND0;
+PyAPI_DATA(uint64_t) _JIT_OPERAND0;
+PyAPI_DATA(const char) _JIT_OPERAND1;
+PyAPI_FUNC(PyObject *) rc_structure_try_load_attr(PyObject *, PyObject *, void *);
 
 PyObject *_JIT_ENTRY(PyObject *fn, PyObject *const *args, size_t aux, PyObject *top)
 {
@@ -20,6 +22,25 @@ PyObject *_JIT_ENTRY(PyObject *fn, PyObject *const *args, size_t aux, PyObject *
     PyCodeObject *code = (PyCodeObject *)PyFunction_GET_CODE(fn);
     PyObject *value = PyTuple_GET_ITEM(code->co_consts, (size_t)&_JIT_OPERAND0);
     __attribute__((musttail)) return _JIT_CONTINUE(fn, args, (size_t)top, value);
+#elif defined(RP_SMALL_INT)
+    /* Classifier proves 0..255: these are canonical immortal cached ints, so
+     * this helper allocates nothing, cannot fail or call application code. */
+    PyObject *value = PyLong_FromLong((long)(size_t)&_JIT_OPERAND0);
+    __attribute__((musttail)) return _JIT_CONTINUE(fn, args, aux, value);
+#elif defined(RP_ATTR)
+    PyCodeObject *code = (PyCodeObject *)PyFunction_GET_CODE(fn);
+    PyObject *name = PyTuple_GET_ITEM(code->co_names, (size_t)&_JIT_OPERAND0);
+    PyObject *value = rc_structure_try_load_attr(top, name, (void *)&_JIT_OPERAND1);
+    if (!value) {
+        /* Every preceding operation is a callback-free borrowed read. The
+         * original source graph and positional binding remain unchanged. */
+        __attribute__((musttail)) return rc_ir_saved_vectorcall(fn, args, (size_t)code->co_argcount, NULL);
+    }
+    __attribute__((musttail)) return _JIT_CONTINUE(fn, args, aux, value);
+#elif defined(RP_COUNTED_RETURN)
+    ++_JIT_OPERAND0;
+    Py_INCREF(top);
+    return top;
 #elif defined(RP_RETURN)
     Py_INCREF(top);
     return top;

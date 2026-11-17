@@ -38,7 +38,7 @@ def test_identity_and_constant_plans_do_not_retain_source_or_constants():
     'def f(x):\n x=1\n return x',
     'def f(*x):\n return x',
     'def f(x, *, y=1):\n return x',
-    'def f(x):\n return x.missing',
+    'def f(x):\n return x.missing()',
     'def f(x):\n yield x',
 ])
 def test_effects_and_unproved_shapes_decline_without_executing(source):
@@ -71,7 +71,7 @@ def test_plan_is_immutable_and_bytecode_prefix_is_fully_checked():
 def test_pack_is_bound_to_build_and_rejects_modified_stencils(tmp_path):
     _, load_pack, _ = api()
     pack = load_pack()
-    assert set(pack.stencils) == {'entry', 'arg', 'const', 'return'}
+    assert set(pack.stencils) == {'entry', 'arg', 'const', 'small_int', 'attr', 'return', 'counted_return'}
     assert all(stencil.code for stencil in pack.stencils.values())
     document = json.loads(pack.path.read_text())
     document['stencils']['arg']['code'] = 'c3'
