@@ -86,3 +86,84 @@ def prove_squared_sum_nonzero(constant_bits, *, timeout_ms=2000):
     payload = ('ordered-squares-positive-nonzero-v1', constant_bits, roundings, version, 'predicate-only')
     return ProvedFloatPredicate(constant_bits, roundings, 15, version,
                                 sha256(marshal.dumps(payload)).hexdigest())
+
+
+def _squared_sum_parts(value):
+    """Inspect four current instructions; no IR traversal, mutation or solver."""
+    import struct
+    from llvmlite import ir
+    double = ir.DoubleType()
+    def operands(node, name):
+        if (type(node) is not ir.instructions.Instruction or node.opname != name
+                or node.type != double or node.flags or node.metadata
+                or len(node.operands) != 2
+                or any(operand.type != double for operand in node.operands)):
+            raise ProofFailure('ordered strict binary64 squared sum required')
+        return node.operands
+    total, literal = operands(value, 'fadd')
+    left, right = operands(total, 'fadd')
+    x, x_again = operands(left, 'fmul')
+    y, y_again = operands(right, 'fmul')
+    if x is not x_again or y is not y_again:
+        raise ProofFailure('square operands must be the same SSA value')
+    function = value.function
+    if any(node.function is not function for node in (total, left, right)):
+        raise ProofFailure('squared sum crosses LLVM functions')
+    for operand in (x, y):
+        if isinstance(operand, ir.instructions.Instruction):
+            valid = operand.function is function
+        elif type(operand) is ir.Argument:
+            valid = operand.parent is function
+        else:
+            valid = type(operand) is ir.Constant and type(operand.constant) in (int, float)
+        if not valid:raise ProofFailure('defined same-function binary64 inputs required')
+    if type(literal) is not ir.Constant or type(literal.constant) is not float:
+        raise ProofFailure('literal binary64 bits required')
+    bits = struct.unpack('>Q', struct.pack('>d', literal.constant))[0]
+    if not 0 < bits < 0x7ff0000000000000:
+        raise ProofFailure('positive finite binary64 literal required')
+    return (value, total, left, right, x, y, literal, function), bits
+
+
+@dataclass(frozen=True, eq=False)
+class SquaredSumBinding:
+    """Compiler-only SSA witness, conditional on strict IEEE execution.
+
+    This proves only that this value does not compare equal to zero. The caller
+    still verifies the LLVM module, source/PC/SSA mapping, exact-float origins,
+    IEEE subnormal mode, target options, and comparison/fenv effects before any
+    guard change. It grants no finite/normal result, division or owner witness.
+    Keep it offline and recheck matches immediately before use, after IR edits.
+    """
+    predicate: ProvedFloatPredicate
+    _values: tuple
+    _function_attributes: frozenset
+    requires_ieee_subnormals: bool = True
+
+    @property
+    def value(self):return self._values[0]
+
+    @property
+    def inputs(self):return self._values[4:6]
+
+    def matches(self, value):
+        """Revalidate identities, bits, flags and attributes without a solver."""
+        if value is not self.value:return False
+        try:values, bits = _squared_sum_parts(value)
+        except ProofFailure:return False
+        return (all(a is b for a, b in zip(values, self._values))
+                and bits == self.predicate.constant_bits
+                and frozenset(values[-1].attributes) == self._function_attributes)
+
+
+def bind_squared_sum_nonzero(value):
+    """Bind the existing Z3 theorem to ((x*x)+(y*y))+c in emitted LLVM SSA.
+
+    Uses the accepted FloatOps raw lane, with no boxed-type/profile inference,
+    new IR kind, provider or emitted instruction. Four-instruction inspection
+    plus function-attribute snapshot; the existing constant-key proof is cached.
+    No source operations, comparisons or guards are removed by this API.
+    """
+    values, bits = _squared_sum_parts(value)
+    return SquaredSumBinding(prove_squared_sum_nonzero(bits), values,
+                             frozenset(values[-1].attributes))
