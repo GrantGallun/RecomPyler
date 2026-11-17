@@ -218,3 +218,58 @@ def test_noncanonical_entry_module_is_declined_without_crash(artifact):
         print('noncanonical-declined')
     ''',artifact)
     assert 'noncanonical-declined' in out
+
+
+def test_cached_deopt_bootstrap_uses_real_weak_plan_without_compiler_imports():
+    out=run_isolated('''
+        import sys,gc,weakref
+        sys.path.insert(0,sys.argv[1])
+        forbidden=('recompyler.ir','recompyler.heap','recompyler.lift','recompyler._pycc','numpy','numba','llvmlite')
+        class Block:
+            def find_spec(self,name,path=None,target=None):
+                assert not any(name==n or name.startswith(n+'.') for n in forbidden),name
+        sys.meta_path.insert(0,Block())
+        compiles=[]
+        def audit(event,args):
+            if event=='compile':compiles.append(args[1])
+        sys.addaudithook(audit)
+        from recompyler import _rploader
+        native=_rploader._load_deopt_native()
+        assert native is sys.modules['recompyler.ir._deopt_native']
+        assert _rploader._load_deopt_native() is native
+        assert type(native.addresses()['reify']) is int and native.addresses()['reify']>0
+        def source(value):return value
+        code=source.__code__.replace()
+        ref=weakref.ref(code)
+        plan=native.plan(code,0,0,(0,),(),(0,),(0,),True)
+        try:native.plan(code,0,0,(),(),(0,),(0,),True)
+        except ValueError:pass
+        else:raise AssertionError('invalid plan accepted')
+        del code;gc.collect();assert ref() is None
+        assert type(plan).__name__=='DeoptPlan'
+        assert 'recompyler.ir' not in sys.modules
+        assert compiles==[],compiles
+        print('native-deopt-exact-no-compiler')
+    ''')
+    assert 'native-deopt-exact-no-compiler' in out
+
+
+@pytest.mark.parametrize('poison',['object','python-module'])
+def test_deopt_bootstrap_declines_noncanonical_module_and_allows_retry(poison):
+    out=run_isolated('''
+        import sys,types
+        sys.path.insert(0,sys.argv[1])
+        from recompyler import _rploader
+        name='recompyler.ir._deopt_native'
+        sys.modules[name]=object() if sys.argv[2]=='object' else types.ModuleType(name)
+        try:_rploader._load_deopt_native()
+        except ImportError:pass
+        else:raise AssertionError('noncanonical deopt module accepted')
+        del sys.modules[name]
+        native=_rploader._load_deopt_native()
+        assert _rploader._load_deopt_native() is native
+        assert native.addresses()['reify']>0
+        assert 'recompyler.ir' not in sys.modules
+        print('native-deopt-retry-exact')
+    ''',poison)
+    assert 'native-deopt-retry-exact' in out
