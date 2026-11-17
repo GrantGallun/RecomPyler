@@ -109,6 +109,9 @@ def main(argv=None):
     aot.add_argument("--cache-dir", type=Path)
     aot.add_argument("--json", type=Path)
     aot.add_argument("--budget", type=positive, default=120)
+    aot.add_argument('--measure',metavar='WORKLOAD',help='offline whole-program admission using a shared benchmark workload')
+    aot.add_argument('--measure-predictions',type=Path,help='independent saving models for exact candidate sets')
+    aot.add_argument('--measure-split',default='libraries',choices=('libraries','train','cpu','cpu_long','cpu_scoreboard'))
     aot.add_argument("package")
     bench = commands.add_parser("benchmark", help="compare CPU and CUDA on a particle simulation")
     bench.add_argument("--json", type=Path, help="also save the results as JSON")
@@ -148,7 +151,7 @@ def main(argv=None):
                 if args.json==source or args.json.exists() and args.json.samefile(source):
                     parser.error('the report path must differ from the package source')
         from .libraries.cli import compile_package
-        report=compile_package(args.package,cache_dir=args.cache_dir,budget=args.budget)
+        report=compile_package(args.package,cache_dir=args.cache_dir,budget=args.budget,measure=args.measure,measure_split=args.measure_split,measure_predictions=args.measure_predictions)
         if args.json:
             for filename in report['source_files']:
                 source=Path(filename)

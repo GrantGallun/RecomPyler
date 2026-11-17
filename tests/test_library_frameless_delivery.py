@@ -1,10 +1,10 @@
-"""Measured frameless delivery owns the same handle it installs and closes."""
+"""Load-only delivery requires an artifact even for an already measured owner."""
 import types
 import pytest
 
 
 @pytest.mark.parametrize('measured', [False, True])
-def test_current_frameless_measurement_is_delivered_and_restored(tmp_path, measured):
+def test_artifactless_frameless_measurement_requires_offline_artifact(tmp_path, measured):
     from recompyler.ir import compile_function, compilation_info, _entry_native
     from recompyler.ir.compiler import _record_measurement, _frameless_candidates
     from recompyler.libraries.cache import DecisionCache
@@ -26,12 +26,15 @@ def test_current_frameless_measurement_is_delivered_and_restored(tmp_path, measu
     marker = object()
     try:
         session.process_module(module)
-        assert candidate.active is measured
-        assert compilation_info(function)['installed'] is measured
-        assert session.report['installed'] == int(measured)
+        assert not candidate.active
+        assert not compilation_info(function)['installed']
+        assert session.report['installed'] == 0
+        assert session.handles == []
+        assert session.report['eligible']==0
         assert function(marker) is marker
+        assert session.report['eligible']==0
         session.process_module(module)
-        assert session.report['installed'] == int(measured)
+        assert session.report['installed'] == 0
     finally:
         session.close()
         restored = not candidate.active

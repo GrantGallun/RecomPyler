@@ -1,4 +1,0 @@
-Command: ['C:\\Python314\\python.exe', '-m', 'pytest', '-q', '--basetemp=D:\\Code\\Datathon\\recompyler-codex-20261111\\wave22-proofs\\lift-evidence\\temp\\wave22-proofs-safe-15', '-m', 'not slow', 'tests\\test_corpus_loader.py', 'tests\\test_direct_module.py', 'tests\\test_heap_indices.py', 'tests\\test_heap_list_indices.py', 'tests\\test_heap_text_ownership.py', 'tests\\test_ir_compile.py', 'tests\\test_ir_container_builds.py', 'tests\\test_ir_entry.py', 'tests\\test_ir_stores.py', 'tests\\test_ir_structure_lowerings.py', 'tests\\test_library_numpy.py', 'tests\\test_range_facts.py']
-........................................................................ [ 54%]
-.............................................................            [100%]
-133 passed, 1 deselected in 8.36s

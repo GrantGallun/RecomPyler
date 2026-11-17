@@ -47,22 +47,47 @@ def exit_status(rows):
 
 @contextmanager
 def timing_lock(lock, ledger, *, purpose='S85 library baseline', expected=90, run_name='wave21-libs'):
-    """Acquire atomically and release even if receipt initialization fails."""
+    """Atomic directory ownership, pinned owner file, and guarded release.
+
+    Holding the owner file open denies unlink on Windows without changing ACLs.
+    A nonce detects overwritten ownership on every platform. Never remove a
+    replacement owner's file/directory, and never accept a lost-lock cohort.
+    """
+    import uuid
     if type(run_name) is not str or not run_name or '\n' in run_name or '\r' in run_name:
         raise ValueError('single-line run name required')
     try: lock.mkdir()
     except FileExistsError: raise SystemExit('timing deferred: root TIMING.lock is held')
+    owner=lock/'owner.txt';stream=None;initialized=False
+    token=uuid.uuid4().hex
+    metadata=(run_name+'\nclass: development\npurpose: '+purpose+'\nstart: '+datetime.now(timezone.utc).isoformat()
+              +'\nexpected: '+str(expected)+' seconds\npid: '+str(os.getpid())+'\nnonce: '+token+'\n')
+    directory_id=lock.stat().st_ino
     def record(action):
         with ledger.open('a', encoding='utf-8') as f:
             f.write('\nTIMING '+action+': '+purpose+' '+datetime.now(timezone.utc).isoformat()+'\n')
+    def owns():
+        try:return lock.stat().st_ino==directory_id and owner.read_text(encoding='utf-8')==metadata
+        except OSError:return False
     try:
-        (lock/'owner.txt').write_text(run_name+'\nclass: development\npurpose: '+purpose+'\nstart: '+datetime.now(timezone.utc).isoformat()+'\nexpected: '+str(expected)+' seconds\n')
-        record('acquire')
+        if lock.stat().st_ino!=directory_id:raise RuntimeError('timing lock ownership changed during acquisition')
+        stream=owner.open('x',encoding='utf-8');stream.write(metadata);stream.flush()
+        initialized=True;record('acquire')
         yield
     finally:
-        (lock/'owner.txt').unlink(missing_ok=True)
-        lock.rmdir()
-        record('release')
+        current=owns()
+        if stream is not None:stream.close()
+        if current:
+            owner.unlink();lock.rmdir();record('release')
+        elif not initialized and stream is not None:
+            # Exclusive creation plus the live Windows handle owns this partial
+            # initialization; no body or replacement owner has run here.
+            try:
+                if lock.stat().st_ino==directory_id:owner.unlink(missing_ok=True);lock.rmdir()
+            except OSError:pass
+        elif initialized:
+            record('lost ownership; invalid cohort')
+            raise RuntimeError('timing lock ownership lost; cohort invalid; replacement preserved')
 
 
 def main():
@@ -70,7 +95,7 @@ def main():
     parser.add_argument('--timing', action='store_true')
     parser.add_argument('--pypy', type=Path)
     parser.add_argument('--only', nargs='*')
-    parser.add_argument('--output', type=Path, default=ROOT/'bench/libs/results/stock.json')
+    parser.add_argument('--output', type=Path, default=ROOT/'.cache/wave21-evidence/stock.json')
     args = parser.parse_args()
     if os.name=='nt': ctypes.windll.kernel32.SetPriorityClass(ctypes.windll.kernel32.GetCurrentProcess(),0x4000)
     sys.path.insert(0, str(ROOT))

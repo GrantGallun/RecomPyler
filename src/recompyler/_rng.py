@@ -18,8 +18,6 @@ and _randbelow(n) draws getrandbits(n.bit_length()) until the value is below n.
 import ctypes
 import random
 
-import numpy as np
-
 N = 624
 RNG_SLOTS = N + 2
 # The Python methods whose compiled forms follow; their code is guarded.
@@ -35,14 +33,14 @@ def _probe():
         version, state, gauss = made.getstate()
         base, position = id(made), 16
         index = ctypes.c_int.from_address(base + position)
-        words = np.frombuffer((ctypes.c_uint32 * N).from_address(base + position + 4), dtype=np.uint32)
-        if index.value != state[-1] or words.tolist() != list(state[:N]):
+        words = (ctypes.c_uint32 * N).from_address(base + position + 4)
+        if index.value != state[-1] or list(words) != list(state[:N]):
             return None
         # Writing through the view must be what setstate would have done.
         other = random.Random(7)
         other.random()
         wanted = other.getstate()
-        words[:] = np.array(wanted[1][:N], dtype=np.uint32)
+        words[:] = wanted[1][:N]
         index.value = wanted[1][-1]
         if made.getstate() != wanted or made.random() != other.random():
             return None
@@ -64,6 +62,8 @@ def supported(value):
 
 def state_of(value):
     """The block of RNG_SLOTS int64 values that stands for generator ``value``."""
+    import numpy as np
+
     block = np.zeros(RNG_SLOTS, dtype=np.int64)
     if _LAYOUT is not None:
         base = id(value)
@@ -81,6 +81,8 @@ def store(value, I, handle):
     words = I[handle:handle + N]
     position = int(I[handle + N])
     if _LAYOUT is not None:
+        import numpy as np
+
         base = id(value)
         view = np.frombuffer((ctypes.c_uint32 * N).from_address(base + _LAYOUT[1]), dtype=np.uint32)
         np.copyto(view, words, casting="unsafe")

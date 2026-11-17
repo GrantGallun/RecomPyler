@@ -1,0 +1,154 @@
+"""The interim heap artifact can load without NumPy or the Python heap runtime."""
+import json
+import os
+from pathlib import Path
+import struct
+import subprocess
+import sys
+import textwrap
+
+import pytest
+
+ROOT = Path(__file__).resolve().parents[1]
+
+
+@pytest.mark.parametrize("value", [None, 0, 1, "memoryview"])
+def test_buffer_abi_requires_literal_bool(tmp_path, value):
+    from recompyler import heap
+    with pytest.raises(TypeError, match="buffer_abi must be a bool"):
+        heap.build_regions([], tmp_path, buffer_abi=value)
+
+
+@pytest.fixture(scope="module")
+def artifact(tmp_path_factory):
+    from bench.libs.programs import manifest
+    from recompyler import heap
+
+    folder = tmp_path_factory.mktemp("heap-buffer-artifact")
+    function = manifest("train")["nbody"].prepare()
+    expected = function()
+    region = heap.lift_region(function)
+    assert region() == expected
+    assert region.compiled_calls == 1, region.problem
+    section = heap.build_regions(
+        [(("run", function.__code__.co_firstlineno), function, region)],
+        folder, buffer_abi=True)
+    assert section["buffer_abi"] == "memoryview-v1"
+    assert section["prepared"]["manifest"]["buffer_abi"] == "memoryview-v1"
+    export = sorted(set(section["functions"][0]["exports"].values()))
+    bits = [[struct.pack("=d", value).hex() for value in row] for row in expected]
+    return folder, section, export, bits, function
+
+
+def test_canonical_nbody_buffer_artifact_runs_without_numpy_or_heap(artifact):
+    folder, section, export, bits, _ = artifact
+    script = textwrap.dedent("""
+        import importlib, json, struct, sys
+        sys.path[:0] = sys.argv[1:3]
+        name, export, expected = sys.argv[3], sys.argv[4], json.loads(sys.argv[5])
+        forbidden = {'numpy', 'numba', 'llvmlite', 'recompyler.heap',
+                     'recompyler.lift', 'recompyler._pycc'}
+        class Forbidden:
+            def find_spec(self, name, path=None, target=None):
+                if name in forbidden or name.split('.')[0] in forbidden:
+                    raise AssertionError('forbidden heap artifact import: ' + name)
+        sys.meta_path.insert(0, Forbidden())
+        compiles = []
+        def audit(event, args):
+            if event == 'compile':
+                compiles.append(args[1])
+                raise AssertionError('runtime source compilation: ' + str(args[1]))
+        sys.addaudithook(audit)
+        from recompyler import _rploader
+        native = importlib.import_module(name)
+        runs = [getattr(native, symbol) for symbol in json.loads(export)]
+        completed = 0
+        for run in runs:
+            F, I, top, status = _rploader.heap_buffers(8)
+            run(F, I, top, status)
+            assert status[0] == 2, (status.tolist(), top.tolist())
+            for _ in range(3):
+                F, I, top, status = _rploader.heap_buffers(1 << 18)
+                handle = run(F, I, top, status)
+                assert status[0] == 0, (status.tolist(), top.tolist())
+                # The test decodes nbody's existing nested-list arena layout.
+                rows = []
+                for index in range(I[handle]):
+                    child = I[I[handle + 2] + index]
+                    start, count = I[child + 2], I[child]
+                    rows.append([struct.pack('=d', value).hex()
+                                 for value in F[start:start + count]])
+                assert rows == expected, (rows, expected)
+                completed += 1
+        assert not compiles
+        assert not forbidden.intersection(sys.modules)
+        print(json.dumps({'completed': completed, 'variants': len(runs),
+                          'compile_calls': len(compiles),
+                          'forbidden_imports': [], 'exact_bits': True}))
+    """)
+    options = {"creationflags": subprocess.BELOW_NORMAL_PRIORITY_CLASS} if os.name == "nt" else {}
+    child = subprocess.run(
+        [sys.executable, "-I", "-S", "-c", script, str(ROOT / "src"), str(folder),
+         section["module"], json.dumps(export), json.dumps(bits)],
+        capture_output=True, text=True, timeout=45, **options)
+    assert child.returncode == 0, child.stdout + child.stderr
+    assert json.loads(child.stdout) == dict(completed=3 * len(export), variants=len(export), compile_calls=0,
+                                          forbidden_imports=[], exact_bits=True)
+
+
+@pytest.mark.parametrize("marker", [None, "array", "memoryview-v2"])
+def test_prepared_index_authenticates_buffer_abi_marker(artifact, marker):
+    from copy import deepcopy
+    from recompyler import _prepared as pc
+
+    _, section, _, _, _ = artifact
+    def opened(candidate):
+        snapshot = dict(mode="standalone", functions=[], plan=dict(aot_regions=candidate))
+        return pc.open_index(candidate, candidate["functions"][0], plan_snapshot=snapshot)
+    assert opened(section) is not None, pc.last_miss()
+    changed = deepcopy(section)
+    if marker is None:
+        changed.pop("buffer_abi")
+    else:
+        changed["buffer_abi"] = marker
+    assert opened(changed) is None
+    assert pc.last_miss()["reason"] == "artifact"
+
+
+@pytest.mark.parametrize("fault", ["short", "dtype", "readonly", "strided", "dimensions"])
+def test_buffer_signature_declines_other_array_layouts(fault):
+    from numba import types
+    from recompyler import heap
+    arrays = [types.float64[::1], types.int64[::1], types.int64[::1], types.uint8[::1]]
+    if fault == "short": arrays.pop()
+    elif fault == "dtype": arrays[0] = types.int64[::1]
+    elif fault == "readonly": arrays[0] = types.Array(types.float64, 1, "C", readonly=True)
+    elif fault == "strided": arrays[0] = types.float64[:]
+    else: arrays[0] = types.float64[:, ::1]
+    with pytest.raises(heap.Unsupported, match="four writable contiguous heap arrays"):
+        heap._buffer_signature(types.int64(*arrays))
+
+
+def test_buffer_signature_preserves_scalar_arguments_and_result():
+    from numba import types
+    from recompyler import heap
+    result = types.Tuple((types.int64, types.float64))
+    signature = result(types.float64[::1], types.int64[::1], types.int64[::1],
+                       types.uint8[::1], types.int64, types.float64)
+    converted = heap._buffer_signature(signature)
+    assert converted.return_type == result
+    assert converted.args[4:] == signature.args[4:]
+    assert all(type(kind) is types.MemoryView for kind in converted.args[:4])
+
+
+def test_buffer_artifact_remains_usable_by_existing_prepared_runtime(artifact):
+    from recompyler import heap, _prepared as pc
+    _, section, _, bits, function = artifact
+    snapshot = dict(mode="standalone", functions=[], plan=dict(aot_regions=section))
+    index = pc.open_index(section, section["functions"][0], plan_snapshot=snapshot)
+    assert index is not None, pc.last_miss()
+    region = heap.lift_region(function, index.exports, prepared=index, prepared_only=True)
+    result = region()
+    assert [[struct.pack("=d", value).hex() for value in row] for row in result] == bits
+    assert region.aot_calls == region.compiled_calls == region.prepared_hits == 1, region.problem
+    assert region.fallback_calls == 0

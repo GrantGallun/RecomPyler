@@ -23,7 +23,7 @@ SOFTWARE.
 
 """
 from dataclasses import dataclass
-import dis
+from . import bytecode as dis
 from types import FunctionType
 import weakref
 from .symbols import require_runtime

@@ -30,7 +30,8 @@ def test_large_integer_timings_are_finite_and_do_not_crash_receipts(tmp_path):
     def target(): return 1
     cache=DecisionCache(tmp_path,compiler_tag='large-finite')
     cache.record(target,calls=100,cpython_ns=10**400,native_ns=10**399,verified=True)
-    assert cache.eligible(target)
+    assert cache.receipt(target) is not None
+    assert not cache.eligible(target)
 
 
 def test_enumeration_releases_unrelated_values_before_receipt_io(tmp_path):
@@ -41,7 +42,7 @@ def test_enumeration_releases_unrelated_values_before_receipt_io(tmp_path):
     reference=weakref.ref(module.resource)
     observed=[]
     class WatchingCache(DecisionCache):
-        def receipt(self,function):
+        def program_receipt(self,context):
             if not observed:
                 del module.resource
                 gc.collect()
@@ -49,6 +50,7 @@ def test_enumeration_releases_unrelated_values_before_receipt_io(tmp_path):
             return None
     sys.modules[name]=module
     try:
-        enable(packages=(name,),cache=WatchingCache(tmp_path/'cache',compiler_tag='lifetime'))
+        from recompyler.libraries.hook import LibrarySession
+        LibrarySession((name,),WatchingCache(tmp_path/'cache',compiler_tag='lifetime'),False,program_context='a'*64).process_module(module)
         assert observed and all(observed),'import enumeration retained unrelated module values across receipt I/O'
     finally: disable();sys.modules.pop(name,None)

@@ -2,12 +2,68 @@
 
 Exception sources are indexed once; no per-edge operation/predecessor scans.
 """
-import dis
+from . import bytecode as dis
 from .semantics import UnsupportedBytecode
 from .cfg_analysis import dominator_tree
 
 class VerificationError(ValueError):
     pass
+
+
+
+def _dominance_intervals(blocks,entry):
+    """Indexed Lengauer-Tarjan dominators, then half-open tree intervals.
+
+    DFS/link-eval uses only linear storage and no Python recursion. Simple
+    link with path compression takes O((V+E) log V); queries are O(1).
+    The caller has already checked edge destinations. Exceptional/resume
+    edges participate exactly like normal edges, as in the old fixedpoint.
+    """
+    successors={key:tuple(edge.target for edge in block.edges) for key,block in blocks.items()}
+    vertices=[None,entry];number={entry:1};parent=[0,0]
+    work=[(entry,iter(successors[entry]))]
+    while work:
+        node,targets=work[-1]
+        try:target=next(targets)
+        except StopIteration:work.pop();continue
+        if target in number:continue
+        number[target]=len(vertices);vertices.append(target);parent.append(number[node])
+        work.append((target,iter(successors[target])))
+    if len(number)!=len(blocks):raise VerificationError('unreachable blocks in IR')
+    count=len(number);predecessors=[[] for _ in vertices]
+    for node,targets in successors.items():
+        for target in targets:predecessors[number[target]].append(number[node])
+    semi=list(range(count+1));label=list(range(count+1))
+    ancestor=[0]*(count+1);immediate=[0]*(count+1);buckets=[[] for _ in vertices]
+    def evaluate(node):
+        original=node;path=[]
+        while ancestor[node] and ancestor[ancestor[node]]:
+            path.append(node);node=ancestor[node]
+        for node in reversed(path):
+            previous=ancestor[node]
+            if semi[label[previous]]<semi[label[node]]:label[node]=label[previous]
+            ancestor[node]=ancestor[previous]
+        return label[original]
+    for node in range(count,1,-1):
+        for previous in predecessors[node]:semi[node]=min(semi[node],semi[evaluate(previous)])
+        buckets[semi[node]].append(node)
+        ancestor[node]=parent[node]
+        for pending in buckets[parent[node]]:
+            candidate=evaluate(pending)
+            immediate[pending]=candidate if semi[candidate]<semi[pending] else parent[node]
+        buckets[parent[node]].clear()
+    for node in range(2,count+1):
+        if immediate[node]!=semi[node]:immediate[node]=immediate[immediate[node]]
+    children=[[] for _ in vertices]
+    for node in range(2,count+1):children[immediate[node]].append(node)
+    starts=[0]*(count+1);ends=[0]*(count+1);clock=0
+    work=[(1,False)]
+    while work:
+        node,leaving=work.pop()
+        if leaving:ends[node]=clock;continue
+        starts[node]=clock;clock+=1;work.append((node,True))
+        work.extend((child,False) for child in reversed(children[node]))
+    return {vertices[node]:(starts[node],ends[node]) for node in range(1,count+1)}
 
 
 def verify(graph):
@@ -59,13 +115,13 @@ def verify(graph):
                     'resume edge must reach the original continuation')
         else:
             require(all(edge.kind!='resume' for edge in normal),'resume edge requires a suspension operation')
-    try:dominators=dominator_tree(graph)
-    except ValueError as error:raise VerificationError(str(error)) from error
+    dominance=_dominance_intervals(blocks,graph.entry)
     def use(value,key,position):
         require(value.id in definitions,f'undefined SSA value {value.id}')
         owner,number,original=definitions[value.id]
         require(original==value,f'inconsistent SSA value {value.id}')
-        require(owner==key or dominators.dominates(owner,key),f'SSA value {value.id} definition does not dominate use')
+        require(dominance[owner][0]<=dominance[key][0]<dominance[owner][1],
+                f'SSA value {value.id} definition does not dominate use')
         require(owner!=key or number<position,f'SSA value {value.id} used before definition')
     for key,block in blocks.items():
         for number,op in enumerate(block.operations):

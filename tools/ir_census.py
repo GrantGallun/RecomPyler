@@ -76,7 +76,7 @@ def main(argv=None):
     if args.worker:
         worker(repo,args.worker,grouped[args.worker]);return 0
     output=(args.output or repo.parent/'selfcompile-progress'/'wave18-lift-ir-census.json').resolve()
-    scratch=repo/'lift-evidence'/'s77-ir-census';scratch.mkdir(parents=True,exist_ok=True)
+    scratch=repo/'.cache/evidence'/'ir-census';scratch.mkdir(parents=True,exist_ok=True)
     rows={(r['path'],r['index']):dict(r,legacy_status=r['status'],status='not-attempted',
         native_compiled=False,installed=False,execution_verified=False,native_prefix=False) for r in baseline['functions']}
     deadline=time.monotonic()+args.budget_seconds

@@ -9,7 +9,7 @@ integer fixpoint and common verification have explicit linear work limits.
 from dataclasses import dataclass, replace
 from hashlib import sha256
 import marshal
-import dis
+from . import bytecode as dis
 from types import CodeType
 from .int_analysis import analyze_intbounds
 from .ops import Block

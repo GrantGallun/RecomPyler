@@ -8,14 +8,12 @@ import subprocess
 import time
 import types
 
-from .cache import DecisionCache
-from . import hook
-from .hook import enable, disable, _functions
-from .artifacts import ArtifactCache
 
 
 def cache_directory(directory=None):
-    return Path(directory) if directory is not None else Path(os.environ.get('RECOMPYLER_CACHE','.recompyler-cache'))/'libraries'
+    if directory is not None: return Path(directory)
+    configured=os.environ.get('RECOMPYLER_LIBRARY_CACHE')
+    return Path(configured) if configured else Path(os.environ.get('RECOMPYLER_CACHE','.recompyler-cache'))/'libraries'
 
 
 def ensure_entry_backend():
@@ -39,13 +37,18 @@ def run_script(script, arguments=(), *, cache_dir=None, packages=(), profile=Fal
                            __package__=None,__spec__=None,__loader__=None,__cached__=None)
     previous=sys.modules.get('__main__'),sys.argv,sys.path[:]
     session=None
-    previous_session=hook._active
+    import recompyler
+    from recompyler import enable,disable
+    existing_hook=sys.modules.get('recompyler.libraries.hook')
+    legacy_session=existing_hook._active if existing_hook is not None else None
+    previous_session=legacy_session if legacy_session is not None and not legacy_session.closed else recompyler._startup
     report=None
     try:
         sys.modules['__main__']=module
         sys.argv=[str(script),*arguments]
         sys.path.insert(0,str(script.parent))
-        session=enable(packages=packages,cache_dir=cache_directory(cache_dir),profile=profile)
+        session=previous_session if previous_session is not None and not previous_session.closed else enable(
+            packages=packages,cache_dir=cache_dir,profile=profile)
         exit_code=None;exit_message=None
         try: exec(code,module.__dict__)
         except SystemExit as exc:
@@ -56,15 +59,18 @@ def run_script(script, arguments=(), *, cache_dir=None, packages=(), profile=Fal
     finally:
         if session is not None and session is not previous_session:
             session.close()
-            if hook._active is session: disable()
+            if recompyler._startup is session: disable()
         if restore:
             sys.modules['__main__'],sys.argv=previous[0],previous[1]
             sys.path[:]=previous[2]
     return report
 
 
-def compile_package(package, *, cache_dir=None, budget=120):
+def compile_package(package, *, cache_dir=None, budget=120, measure=None, measure_split="libraries", measure_predictions=None):
     """Import and prepare loaded package definitions; never invoke a target."""
+    from .cache import DecisionCache
+    from .artifacts import ArtifactCache
+    from .hook import _functions
     from recompyler.ir import compile_function,compilation_info
     importlib.import_module(package)
     decisions=DecisionCache(cache_directory(cache_dir))
@@ -97,4 +103,17 @@ def compile_package(package, *, cache_dir=None, budget=120):
         except Exception as exc:
             report['declined'].append(dict(function=name,reason=type(exc).__name__+': '+str(exc)))
     report['installed']=sum(bool((compilation_info(f) or {}).get('installed')) for f in targets)
+    if measure is not None:
+        # Measurement is an explicit offline operation. Production imports never
+        # depend on the benchmark harness or invoke a workload to prepare code.
+        from bench.libs.admit import prepare_program,measure_program
+        from bench.libs.programs import manifest
+        case=manifest(measure_split)[measure]
+        if case.package.split('.')[0]!=package.split('.')[0]:
+            raise ValueError('measurement workload must use the prepared package')
+        spec=prepare_program(measure,measure_split,decisions.directory,budget=budget)
+        if measure_predictions is not None:
+            import json
+            spec['predictions']=json.loads(Path(measure_predictions).read_text(encoding='utf-8'))
+        report['measurement']=measure_program(measure,measure_split,decisions.directory,spec) if spec.get('members') else spec
     return report

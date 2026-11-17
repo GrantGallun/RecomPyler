@@ -7,17 +7,33 @@ TBAA labels describe physical fields, never the Python variable's inferred type.
 from llvmlite import binding, ir
 
 
-# Only exports inspected in CPython 3.14.4 Objects/{type,object}.c.
+# Only exports inspected in CPython 3.14.4 Objects/{type,object}.c and Include/refcount.h.
 # No generic protocol, allocation, decref, error or watcher helper is pure.
 API_ATTRIBUTES={
     # Subtype walks indirect MRO/base objects, not just its direct arguments.
     'PyType_IsSubtype': ('readonly','nounwind'),
     'Py_NewRef': ('nounwind',),
+    'Py_XNewRef': ('nounwind',),
     'Py_IncRef': ('nounwind',),
     'Py_Is': ('readnone','nounwind'),
     'Py_IsNone': ('readnone','nounwind'),
     'Py_IsTrue': ('readnone','nounwind'),
     'Py_IsFalse': ('readnone','nounwind'),
+}
+# These implementations normalize all success/error exits in the pinned ABI:
+# Objects/typeobject.c PyType_IsSubtype; Objects/object.c Py_Is*;
+# Objects/dictobject.c PyDict_GetItemRef/PyDict_Contains; Objects/setobject.c
+# PySet_Contains. Do not infer this from an API's documented error sentinel:
+# PyObject_IsTrue/Not and generic protocols can pass through other slot values.
+API_RESULT_RANGES={
+    'PyType_IsSubtype': (0,2),
+    'Py_Is': (0,2),
+    'Py_IsNone': (0,2),
+    'Py_IsTrue': (0,2),
+    'Py_IsFalse': (0,2),
+    'PyDict_GetItemRef': (-1,2),
+    'PyDict_Contains': (-1,2),
+    'PySet_Contains': (-1,2),
 }
 IMMUTABLE_FIELDS=frozenset({'type.basicsize'})
 
@@ -25,7 +41,26 @@ IMMUTABLE_FIELDS=frozenset({'type.basicsize'})
 def annotate_api(function):
     for attribute in API_ATTRIBUTES.get(function.name,()):
         function.attributes.add(attribute)
+    # Both helpers return the same pointer after their reference-count effect.
+    # Only Py_NewRef requires/returns non-NULL; Py_XNewRef(NULL) stays NULL.
+    if function.name in ('Py_NewRef','Py_XNewRef'):
+        function.args[0].attributes.add('returned')
+        if function.name=='Py_NewRef':
+            function.args[0].attributes.add('nonnull')
+            function.return_value.attributes.add('nonnull')
     return function
+
+
+def annotate_call(instruction):
+    """Describe normalized C-int results without changing call memory effects."""
+    callee=instruction.callee
+    if not isinstance(callee,ir.Function) or not callee.is_declaration:return instruction
+    bounds=API_RESULT_RANGES.get(callee.name)
+    if bounds is not None and instruction.type==ir.IntType(32):
+        module=instruction.parent.function.module
+        instruction.set_metadata('range',module.add_metadata([
+            ir.Constant(instruction.type,value) for value in bounds]))
+    return instruction
 
 
 def annotate_access(instruction,semantic,*,nonnull=False,value_range=None,immutable=False):

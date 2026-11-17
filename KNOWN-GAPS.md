@@ -55,5 +55,3 @@ Managed library calls: functions carrying future compiler flags decline before e
 S87 constant-word lowering: no isolated runtime regression combines an optimized immortal non-singleton with code replacement or error handoff; emitted word is identical to pinned CPython, and mortal replacement/error cases pass. Single review found no executable defect.
 
 S87 local tagged words: no direct COPY-of-OR/SELECT or mixed-tag SELECT/PHI regression in this slice; those forms stay conservative unless both SELECT choices prove tagged. Single review found no executable defect.
-
-S90 frameless traversal bodies are low-level producers, with no automatic admission. The caller-supplied cold emitter must reify the original source frame at the supplied cause/next PC, claim original caller arguments where required, and retain source-independent executable leases. Entry-provider validation, including bound-self lifetime behavior, remains wave17/wave18 work. The test-only saved-pointer adapter covers anchored fixtures and is not a production cold reifier.

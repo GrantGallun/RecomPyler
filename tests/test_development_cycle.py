@@ -72,6 +72,8 @@ def test_fast_gate_creates_pytest_temp_parent_before_starting_workers(tmp_path,m
         return SimpleNamespace(returncode=0)
     monkeypatch.setattr(full_suite.subprocess,'run',run)
     assert full_suite.main(['fresh','--workers','1'])==0
+    assert (root/'.cache/evidence/fresh-shard0.log').exists()
+    assert not (root/'lift-evidence').exists()
 
 
 def test_gate_can_bound_retained_memory_with_fresh_chunks(tmp_path,monkeypatch):
