@@ -170,7 +170,7 @@ def main():
                     if module is not None and hasattr(session,'process_module'):session.process_module(module)
             else:
                 from recompyler import enable
-                session=enable(packages=(case.package,),profile=False,program_context=args.program_context)
+                session=enable(packages=case.package_roots,profile=False,program_context=args.program_context)
         enable_end=perf_counter()
         prepare_begin=perf_counter()
         run=case.prepare()
@@ -184,9 +184,10 @@ def main():
         install_begin=perf_counter()
         if component_candidate is not None:component_candidate.install()
         if session is not None: run=session.process_function(run)
-        if session is not None and args.split in ('cpu','cpu_long','cpu_scoreboard'):
-            module=sys.modules.get(case.package)
-            if module is not None and hasattr(session,'process_module'):session.process_module(module)
+        if session is not None and args.split in ('cpu','cpu_long','cpu_scoreboard') and hasattr(session,'process_module'):
+            for root in case.package_roots:
+                module=sys.modules.get(root)
+                if module is not None:session.process_module(module)
         install_end=perf_counter()
         start=perf_counter();digests=[]
         for _ in range(args.repeats): digests.append(output_digest(run()))

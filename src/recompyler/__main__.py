@@ -1,5 +1,3 @@
-import json
-from pathlib import Path
 import sys
 
 
@@ -32,6 +30,8 @@ def quick_run(argv):
             return None
     if at >= len(argv) or options["plan"] is None:
         return None
+    from pathlib import Path
+
     forwarded = argv[at + 1:]
     return argparse_free(command="run", plan=Path(options["plan"]), json=options["json"] and Path(options["json"]),
                          force=options["force"], script=Path(argv[at]),
@@ -68,6 +68,8 @@ def run_main(args):
     report = run_script(script, args.script_args, args.plan.resolve(), args.force)
     print_run(report)
     if args.json:
+        import json
+
         try:
             args.json.write_text(json.dumps(report, indent=2, allow_nan=False) + "\n", encoding="utf-8")
         except OSError as exc:
@@ -78,13 +80,38 @@ def run_main(args):
     return 0
 
 
+def run_library(script, arguments, *, reexec, **options):
+    from .libraries.cli import ensure_entry_backend, run_script
+
+    if reexec:
+        ensure_entry_backend()
+    return run_script(script, arguments, restore=False, **options)
+
+
+def library_exit_status(report):
+    if report["exit_message"] is not None:
+        print(report["exit_message"], file=sys.stderr)
+    return report["exit_code"] if report["exit_code"] is not None else 0
+
+
 def main(argv=None):
-    quick = quick_run(sys.argv[1:] if argv is None else list(argv))
+    arguments = sys.argv[1:] if argv is None else list(argv)
+    if len(arguments) >= 2 and arguments[0] == "run" and not arguments[1].startswith("-"):
+        from os.path import isfile
+
+        # Options and invalid paths still use argparse's normal diagnostics.
+        if isfile(arguments[1]):
+            forwarded = arguments[2:]
+            if forwarded[:1] == ["--"]:
+                forwarded = forwarded[1:]
+            return library_exit_status(run_library(arguments[1], forwarded, reexec=argv is None))
+    quick = quick_run(arguments)
     if quick is not None:
         status = run_main(quick)
         if status is not None:
             return status
     import argparse
+    from pathlib import Path
 
     parser = argparse.ArgumentParser(prog="recompyler", description="Profile Python and test verified speedups.")
     commands = parser.add_subparsers(dest="command", required=True)
@@ -130,7 +157,7 @@ def main(argv=None):
     bench.add_argument("--sizes", nargs="+", type=positive, default=[32, 512, 4096, 32768])
     bench.add_argument("--repeats", type=positive, default=3)
     bench.add_argument("--cpu-only", action="store_true")
-    args = parser.parse_args(argv)
+    args = parser.parse_args(arguments)
     if args.json:
         args.json = args.json.resolve()
         if args.command in ("run", "map"):
@@ -139,21 +166,22 @@ def main(argv=None):
                 parser.error(f"the report path must differ from the {conflict} path")
 
     compact = args.command == "profile" and args.format == "compact"
-    if args.command == "run":
-        from .runner import print_run, run_script
+    if args.json or compact:
+        import json
 
+    if args.command == "run":
         script = args.script.resolve()
         if not script.is_file():
             parser.error(f"script does not exist: {script}")
         forwarded = args.script_args[1:] if args.script_args[:1] == ["--"] else args.script_args
         if args.plan is None:
             if args.force: parser.error('--force requires --plan')
-            from .libraries.cli import run_script as run_library_script, ensure_entry_backend
-            if argv is None: ensure_entry_backend()
-            report=run_library_script(script,forwarded,cache_dir=args.cache_dir,
-                                      packages=args.library_package,profile=args.library_profile,restore=False)
+            report = run_library(script, forwarded, reexec=argv is None, cache_dir=args.cache_dir,
+                                 packages=args.library_package, profile=args.library_profile)
         else:
             if not args.plan.is_file(): parser.error(f"plan does not exist: {args.plan}")
+            from .runner import print_run, run_script
+
             report = run_script(script, forwarded, args.plan.resolve(), args.force)
             print_run(report)
     elif args.command == "compile":
@@ -224,8 +252,7 @@ def main(argv=None):
         except OSError as exc:
             parser.error(f"could not write report: {exc}")
     if args.command == 'run' and args.plan is None:
-        if report.get('exit_message') is not None: print(report['exit_message'],file=sys.stderr)
-        return report['exit_code'] if report['exit_code'] is not None else 0
+        return library_exit_status(report)
     if args.command == "run" and report["exit_code"] not in (None, 0):
         return report["exit_code"] if isinstance(report["exit_code"], int) else 1
     return 0

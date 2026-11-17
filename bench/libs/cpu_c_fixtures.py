@@ -12,7 +12,7 @@ import io
 import json
 import os
 from pathlib import Path
-from .cpu_programs import NAMES,LONG_REPEATS,load_fixture,prepare as prepare_cpu
+from .cpu_programs import cpu_workloads,load_fixture,prepare as prepare_cpu
 from .workloads import Workload
 from .runner import ROOT
 
@@ -85,4 +85,7 @@ def prepare(name):
 
 
 def workloads():
-    return {name:Workload(name,'benchmark' if name=='poker' else '_recompyler_cpu_'+name,partial(prepare,name),1 if name in PORTS else LONG_REPEATS[name]) for name in NAMES}
+    cases = cpu_workloads(long=True)
+    for name in PORTS:
+        cases[name] = Workload(name, cases[name].package, partial(prepare, name), 1)
+    return cases
