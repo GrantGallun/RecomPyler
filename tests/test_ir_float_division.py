@@ -28,7 +28,7 @@ def test_float_provider_emits_strict_division_on_the_same_interface():
     assert entry(3.0, 2.0) == 1.5 and status.value == 1
     assert provider in lowered.execution_owner.providers
     text = str(lowered.module)
-    assert 'fdiv double' in text
+    assert 'constrained.fdiv.f64' in text
     assert ' fast ' not in text and 'contract ' not in text
 
 

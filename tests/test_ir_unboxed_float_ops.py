@@ -63,8 +63,9 @@ def test_raw_chain_has_no_boxing_or_api_calls_and_keeps_strict_operation_order(c
     invoke, module, _, native = chain
     assert invoke(1.25, 2.5, -3.0) == (0, (-4.5, 0.0))
     text = str(module)
-    assert all(operation in text for operation in ('fadd double', 'fmul double', 'fdiv double'))
-    assert ' call ' not in text and 'PyFloat_FromDouble' not in str(native)
+    assert all(operation in text for operation in ('constrained.fadd.f64', 'constrained.fmul.f64', 'constrained.fdiv.f64'))
+    assert 'PyFloat_FromDouble' not in str(native)
+    assert all('llvm.experimental.constrained.' in line for line in text.splitlines() if ' call ' in line)
     assert ' fast ' not in text and 'contract ' not in text
     rng = random.Random(17157)
     for _ in range(1000):
