@@ -67,6 +67,13 @@ def body_map(session):
     return result
 
 
+def loader_counters():
+    """Read the canonical C image only when the program already loaded it."""
+    native=sys.modules.get('recompyler._rploader')
+    snapshot=getattr(native,'loader_snapshot',None)
+    return snapshot() if snapshot is not None else None
+
+
 def main():
     main_entered=perf_counter()
     p=argparse.ArgumentParser(description=__doc__)
@@ -141,6 +148,9 @@ def main():
                 native_attachments=session.report['prepared'] if session else 0,
                 boundary_crossings=0 if installed==0 else None,deopts_by_reason={} if installed==0 else None,
                 guard_checks=0 if installed==0 else None,allocations=None)
+            counters['loader']=loader_counters()
+            if counters['loader'] is not None:
+                counters['artifacts_loaded']=counters['loader']['artifact_load_calls']
             row['counters']=counters
             row['counter_caveats']=['compile audit starts at neutral helper bootstrap; interpreter bootstrap compilation is outside scope',
                 'allocation totals and active native event counters need owner instrumentation; null never means zero']

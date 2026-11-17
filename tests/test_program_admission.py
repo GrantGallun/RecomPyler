@@ -267,3 +267,14 @@ def test_wall_clock_and_prediction_need_a_valid_cached_time_account(tmp_path,def
     row=cache.record_program('a'*64,members=members,observations=samples,
         native_entries={members[0]['identity']:1},artifact=artifact(tmp_path),prediction=prediction())
     assert not row['accepted']
+
+
+def test_cached_source_rule_preserves_legitimate_dynamic_compile_counts(tmp_path):
+    cache=DecisionCache(tmp_path/'cache',compiler_tag='test');members=[member()]
+    samples=observations(members)
+    for sample in samples:
+        for row in sample.values():
+            row['counters'].update(compile_calls_after_bootstrap=18,compile_source_calls_after_bootstrap=0)
+    result=cache.record_program('a'*64,members=members,observations=samples,
+        native_entries={members[0]['identity']:1},artifact=artifact(tmp_path),prediction=prediction())
+    assert result['accepted'] and result['cached_compile_free']

@@ -6,13 +6,23 @@
 #ifdef _WIN32
 #include <windows.h>
 #endif
-static uint64_t compile_calls, audit_events, import_events;
+static uint64_t compile_calls, compile_source_calls, audit_events, import_events;
 static int started;
 static PyObject *initial_names;
 static int audit_event(const char *event, PyObject *args, void *context){
     (void)args; (void)context;
     audit_events++;
-    if(!strcmp(event,"compile"))compile_calls++;
+    if(!strcmp(event,"compile")){
+        compile_calls++;
+        if(PyTuple_CheckExact(args) && PyTuple_GET_SIZE(args)>=2){
+            PyObject *filename=PyTuple_GET_ITEM(args,1);
+            if(PyUnicode_CheckExact(filename)){
+                Py_ssize_t n=PyUnicode_GET_LENGTH(filename);
+                if((n>=3 && PyUnicode_READ_CHAR(filename,n-3)=='.' && PyUnicode_READ_CHAR(filename,n-2)=='p' && PyUnicode_READ_CHAR(filename,n-1)=='y') ||
+                   (n>=4 && PyUnicode_READ_CHAR(filename,n-4)=='.' && PyUnicode_READ_CHAR(filename,n-3)=='p' && PyUnicode_READ_CHAR(filename,n-2)=='y' && PyUnicode_READ_CHAR(filename,n-1)=='w'))compile_source_calls++;
+            }
+        }
+    }
     if(!strcmp(event,"import"))import_events++;
     return 0;
 }
@@ -45,8 +55,8 @@ static PyObject *snapshot(PyObject *self,PyObject *ignored){
         if(known<0)return NULL;
         if(own){ours++;if(!known)new_ours++;}else{stock++;if(!known)new_stock++;}
     }
-    return Py_BuildValue("{sK,sK,sK,sn,sn,sn,sn}",
-        "compile_calls_after_bootstrap",compile_calls,"audit_events_after_bootstrap",audit_events,
+    return Py_BuildValue("{sK,sK,sK,sK,sn,sn,sn,sn}",
+        "compile_calls_after_bootstrap",compile_calls,"compile_source_calls_after_bootstrap",compile_source_calls,"audit_events_after_bootstrap",audit_events,
         "import_events_after_bootstrap",import_events,"modules_imported_ours",new_ours,
         "modules_imported_stock",new_stock,"modules_total_ours",ours,"modules_total_stock",stock);
 }

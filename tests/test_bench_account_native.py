@@ -19,3 +19,14 @@ def test_start_is_idempotent_and_snapshot_never_imports_product_modules():
     counter.start();before=tuple(sys.modules)
     counter.start();counter.snapshot()
     assert tuple(sys.modules)==before
+
+
+def test_source_file_compilation_is_separate_from_dynamic_compile():
+    counter.start();before=counter.snapshot()
+    compile('value=42','<dynamic fixture>','exec')
+    middle=counter.snapshot()
+    compile('value=42','cached-source-fixture.py','exec')
+    after=counter.snapshot()
+    assert after['compile_calls_after_bootstrap']==before['compile_calls_after_bootstrap']+2
+    assert middle['compile_source_calls_after_bootstrap']==before['compile_source_calls_after_bootstrap']
+    assert after['compile_source_calls_after_bootstrap']==before['compile_source_calls_after_bootstrap']+1

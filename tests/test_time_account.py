@@ -57,3 +57,16 @@ def test_result_import_diagnostics_do_not_perturb_ratio_processes(tmp_path,monke
     account.run_accounts('json_encode','libraries',pairs=3,cache_state='cold',library_cache=None,
         folder=tmp_path,lock=tmp_path/'lock',ledger=tmp_path/'ledger',tier='inner')
     assert calls==[]
+
+
+def test_worker_uses_loader_events_without_calling_them_program_allocations(monkeypatch):
+    import sys
+    from types import SimpleNamespace
+    from bench.libs.program_worker import loader_counters
+    monkeypatch.setitem(sys.modules,'recompyler._rploader',SimpleNamespace(loader_snapshot=lambda:dict(
+        schema_version=1,artifact_load_calls=2,artifact_attach_successes=3,arena_backing_allocations=4)))
+    row=loader_counters()
+    assert row['artifact_load_calls']==2 and row['artifact_attach_successes']==3
+    assert 'allocations' not in row and 'boundary_crossings' not in row
+    monkeypatch.setitem(sys.modules,'recompyler._rploader',SimpleNamespace())
+    assert loader_counters() is None

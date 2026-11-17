@@ -87,7 +87,8 @@ def verdict(members,observations,native_entries,artifact,*,prediction=None):
             verified &= row['digest']==digest
         accounted &= all(_accounted(sample[engine]) for engine in ('cpython_off','cpython_on','recompyler'))
         candidate=sample['recompyler']
-        calls=candidate.get('counters',{}).get('compile_calls_after_bootstrap')
+        counters=candidate.get('counters',{})
+        calls=counters.get('compile_source_calls_after_bootstrap',counters.get('compile_calls_after_bootstrap'))
         compile_free &= type(calls) is int and calls==0
         ids=candidate.get('installed_ids')
         membership &= (type(ids) is list and all(type(value) is str for value in ids) and len(ids)==len(expected) and set(ids)==expected

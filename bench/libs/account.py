@@ -48,6 +48,8 @@ def stamp_account(stamps,*,installed,counters=None):
     selected={'parent_started__worker_entered','enable_begin__enable_end','install_begin__install_end','work_begin__work_end'}
     result['other']=sum(value for key,value in parts.items() if key not in selected)
     result['cache_or_stamp_checks']=None
+    result['boxing_and_allocation']=None
+    result['interpreted_work']=None
     result['compile']=0.0 if counters and type(counters.get('compile_calls_after_bootstrap')) is int and counters['compile_calls_after_bootstrap']==0 else None
     if installed:
         result['boundary_crossings']=result['guards_and_deopts']=result['boxing_and_allocation']=result['native_work']=None
@@ -99,9 +101,47 @@ def summary(rows):
         max_sum_error_fraction=max((row['sum_error_fraction'] for row in accounts),default=None),
         max_unexplained_fraction=max((row['unexplained_fraction'] for row in accounts),default=None),
         compile_calls_after_bootstrap=sorted({row.get('counters',{}).get('compile_calls_after_bootstrap') for row in observations},key=repr),
+        compile_source_calls_after_bootstrap=sorted({row.get('counters',{}).get('compile_source_calls_after_bootstrap') for row in observations},key=repr),
         missing_native_counters=any(row.get('installed',0)>0 and row.get('counters',{}).get('boundary_crossings') is None for row in observations),
         line='accounts %d/%d; max unexplained %s; unknown counters stay null'%(len(accounts),len(observations),
             format(max((row['unexplained_fraction'] for row in accounts),default=0),'.2%')))
+
+
+def verify_counter_budget(rows,*,lock,ledger):
+    """One local audit microcost cohort, conservatively including helper startup.
+
+    This is a cost model, not a sub-permille wall-clock speedup claim. A failed
+    model explicitly leaves the always-on overhead acceptance open.
+    """
+    command=[sys.executable,'-c',
+        'import json;from bench.libs import _account_native as c;print(json.dumps(c.budget(20000)))']
+    probes=[]
+    with timing_lock(Path(lock),Path(ledger),purpose='S111a one-time native audit counter cost',expected=10):
+        for _ in range(3):
+            result=subprocess.run(command,cwd=ROOT,env=environment('cpython_off'),capture_output=True,text=True,
+                creationflags=0x08004000 if os.name=='nt' else 0,timeout=30)
+            if result.returncode:raise ValueError('native audit budget probe failed: '+result.stderr[-2000:])
+            probes.append(json.loads(result.stdout.splitlines()[-1]))
+    toll=max(max(0,p['audit_enabled_seconds']-p['audit_baseline_seconds']) for p in probes)
+    snapshot=max(p['snapshot_seconds'] for p in probes)
+    estimates=[]
+    for row in rows:
+        for sample in row['samples']:
+            for engine in ENGINES:
+                observed=sample[engine];stamps=observed.get('phase_stamps',{});counters=observed.get('counters',{})
+                if not stamps or counters.get('backend')!='native-audit':continue
+                startup=stamps['counter_ready']-stamps['worker_entered']
+                # Snapshot work is linear in sys.modules. Probe starts with only
+                # the helper's minimal imports; scaling by total modules is a
+                # conservative allowance, not a claim about Python allocations.
+                cost=startup+toll*counters['audit_events_after_bootstrap']+snapshot*max(1,
+                    (counters['modules_total_stock']+counters['modules_total_ours'])/50)
+                estimates.append(dict(program=row['name'],engine=engine,whole_seconds=observed['seconds'],
+                    helper_startup_seconds=startup,modeled_counter_seconds=cost,fraction=cost/observed['seconds']))
+    passed=bool(estimates) and all(row['fraction']<.001 for row in estimates)
+    return dict(probes=probes,estimates=estimates,budget_fraction=.001,budget_met_by_cost_model=passed,
+        scope='selected processes only; C audit microcost plus full helper-startup phase and module-scaled snapshot',
+        work_items=[] if passed else ['counter startup/model exceeds 0.1%; always-on overhead acceptance remains open'])
 
 
 def main():
@@ -110,7 +150,7 @@ def main():
     p.add_argument('--only',nargs='+',required=True);p.add_argument('--split',choices=SPLITS,default='libraries')
     p.add_argument('--tier',choices=('inner','result'),default='result');p.add_argument('--pairs',type=int,default=3);p.add_argument('--output',type=Path,required=True)
     p.add_argument('--cache-state',choices=('cold','warm','existing'),default='cold');p.add_argument('--library-cache',type=Path)
-    p.add_argument('--native-profiles',type=Path);p.add_argument('--redundancy',type=Path)
+    p.add_argument('--verify-counter-budget',action='store_true');p.add_argument('--native-profiles',type=Path);p.add_argument('--redundancy',type=Path)
     p.add_argument('--spy',type=Path,help='existing py-spy executable; adds native samples without installation')
     args=p.parse_args();ensure_counter();root=workspace();folder=args.output.parent.resolve();folder.mkdir(parents=True,exist_ok=True)
     rows=[];source=source_fingerprint()
@@ -148,7 +188,12 @@ def main():
         if args.tier=='result' and needs_samples and not args.spy:
             report['native_sampling_deviation']='unexplained time exceeds 5%; pass existing --spy executable; no download attempted'
         args.output.write_text(json.dumps(report,indent=2),encoding='utf-8')
+        report['timing_quality']='correctness load present; no acceptance claim' if any(r.get('concurrent_tests_before') or r.get('concurrent_tests_after') for r in rows) else 'no correctness processes observed at cohort boundaries'
+        args.output.write_text(json.dumps(report,indent=2),encoding='utf-8')
         print(name,report['account_summary']['line'],flush=True)
+    if args.verify_counter_budget:
+        report['counter_budget']=verify_counter_budget(rows,lock=root/'TIMING.lock',ledger=root/'WAVE21-LIBS-PLAN.md')
+        args.output.write_text(json.dumps(report,indent=2),encoding='utf-8')
     return 0
 
 
