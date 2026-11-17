@@ -12,6 +12,17 @@
 #include "opcode_ids.h"
 #include "native_artifact.h"
 #include "native_fingerprint.h"
+/* GIL-held lifecycle events only: never updated by a program call, operation,
+ * guard or unrelated import. C-image scope, shared by package/loader aliases. */
+static struct {
+    unsigned long long artifact_load_calls, artifact_unload_calls;
+    unsigned long long artifact_owners_live, artifact_attach_successes;
+    unsigned long long arena_backing_allocations, arena_backing_frees;
+    unsigned long long arena_backing_bytes_live, module_filters_live;
+} rploader_events;
+static void rploader_release_image(HMODULE image){
+    if(FreeLibrary(image))++rploader_events.artifact_unload_calls;
+}
 #include "native_arena.h"
 #include "native_index.h"
 #include "native_filter.h"
@@ -32,7 +43,10 @@ static int owner_clear(ArtifactOwner *self){Py_CLEAR(self->resources);return 0;}
 static void owner_dealloc(ArtifactOwner *self){
     PyObject_GC_UnTrack(self);
     owner_clear(self); /* Native resource destructors execute while DLL is mapped. */
-    if(self->image)FreeLibrary(self->image);
+    if(self->image){
+        rploader_release_image(self->image);
+        --rploader_events.artifact_owners_live;
+    }
     Py_TYPE(self)->tp_free((PyObject*)self);
 }
 static PyTypeObject ArtifactOwnerType={
@@ -185,7 +199,9 @@ static HMODULE load_image(PyObject *filename){
     DWORD actual=GetFullPathNameW(wide,required,absolute,NULL);PyMem_Free(wide);
     HMODULE image=actual && actual<required?LoadLibraryExW(absolute,NULL,
         LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR|LOAD_LIBRARY_SEARCH_DEFAULT_DIRS):NULL;
-    PyMem_Free(absolute);return image;
+    PyMem_Free(absolute);
+    if(image)++rploader_events.artifact_load_calls;
+    return image;
 }
 static PyObject *build_stamp(PyObject *module,PyObject *unused){return PyUnicode_FromString(RECOMPYLER_RUNTIME_STAMP);}
 static PyObject *code_digest(PyObject *module,PyObject *code){
@@ -223,16 +239,20 @@ static PyObject *attach(PyObject *module,PyObject *args){
     }
     if(!entry || !entry->body || (entry->entry_abi!=3 && entry->entry_abi!=4 && entry->entry_abi!=5) ||
        memcmp(entry->code_digest,PyBytes_AS_STRING(digest),32)){
-        FreeLibrary(image);Py_DECREF(expected);Py_DECREF(digest);Py_RETURN_NONE;
+        rploader_release_image(image);Py_DECREF(expected);Py_DECREF(digest);Py_RETURN_NONE;
     }
     Py_DECREF(digest);
     if(entry->entry_abi==3){
         int valid=PyThreadState_Get()->interp->jit?frame_metadata_valid(entry->frame,(PyCodeObject*)expected):0;
-        if(valid<=0){FreeLibrary(image);Py_DECREF(expected);if(valid<0)return NULL;Py_RETURN_NONE;}
+        if(valid<=0){rploader_release_image(image);Py_DECREF(expected);if(valid<0)return NULL;Py_RETURN_NONE;}
+    }
+    if(!(ArtifactOwnerType.tp_flags & Py_TPFLAGS_READY) && PyType_Ready(&ArtifactOwnerType)<0){
+        rploader_release_image(image);Py_DECREF(expected);return NULL;
     }
     ArtifactOwner *owner=PyObject_GC_New(ArtifactOwner,&ArtifactOwnerType);
-    if(!owner){FreeLibrary(image);Py_DECREF(expected);return NULL;}
-    owner->image=image;owner->resources=NULL;PyObject_GC_Track(owner);
+    if(!owner){rploader_release_image(image);Py_DECREF(expected);return NULL;}
+    owner->image=image;owner->resources=NULL;
+    ++rploader_events.artifact_owners_live;PyObject_GC_Track(owner);
     PyObject *native=canonical_native("_entry_native"),*heap=NULL,*installer=NULL,*result=NULL,*prepared=NULL;
     PyObject *address=PyLong_FromVoidPtr(entry->body);
     if(!address)goto done;
@@ -279,6 +299,7 @@ check_active:
         int admitted=active?PyObject_IsTrue(active):-1;Py_XDECREF(active);
         if(admitted<0)Py_CLEAR(result);
         else if(!admitted){Py_DECREF(result);result=Py_NewRef(Py_None);}
+        else ++rploader_events.artifact_attach_successes;
     }
 done:
     if(prepared && (!result || result==Py_None)){
@@ -293,7 +314,26 @@ done:
 /* Only this fixed native module is exposed to factories; no caller-selected
  * module name or path. Existing weak-plan and native registry ABIs are reused. */
 static PyObject *load_deopt_native(PyObject *module,PyObject *unused){return canonical_native("_deopt_native");}
+static PyObject *loader_snapshot(PyObject *module,PyObject *unused){
+    return Py_BuildValue("{s:i,s:K,s:K,s:K,s:K,s:K,s:K,s:K,s:K}",
+        "schema_version",1,
+        "artifact_load_calls",rploader_events.artifact_load_calls,
+        "artifact_unload_calls",rploader_events.artifact_unload_calls,
+        "artifact_owners_live",rploader_events.artifact_owners_live,
+        "artifact_attach_successes",rploader_events.artifact_attach_successes,
+        "arena_backing_allocations",rploader_events.arena_backing_allocations,
+        "arena_backing_frees",rploader_events.arena_backing_frees,
+        "arena_backing_bytes_live",rploader_events.arena_backing_bytes_live,
+        "module_filters_live",rploader_events.module_filters_live);
+}
 static PyMethodDef methods[]={
+    {"loader_snapshot",loader_snapshot,METH_NOARGS,
+     "C-image cumulative loader lifecycle events, returned in a new dictionary.\n"
+     "Successful artifact OS load/release calls count references, not unique DLLs;\n"
+     "attach successes count completed active attaches, not default approvals.\n"
+     "Arena counts cover backing storage only, not total Python allocations.\n"
+     "Live owner/filter/arena byte counts reflect retained native resources.\n"
+     "No reset, program crossing/guard/deopt counts, or DLL body extents."},
     {"module_filter",rploader_module_filter,METH_VARARGS,NULL},
     {"approved_modules",rploader_approved_modules,METH_O,NULL},
     {"_load_deopt_native",load_deopt_native,METH_NOARGS,NULL},
@@ -305,7 +345,6 @@ static PyMethodDef methods[]={
 static PyModuleDef definition={PyModuleDef_HEAD_INIT,"_rploader",NULL,-1,methods};
 static PyObject *rploader_new_module(PyModuleDef *module_definition){
     if(Py_Version!=PY_VERSION_HEX){PyErr_SetString(PyExc_ImportError,"native loader CPython ABI mismatch");return NULL;}
-    if(PyType_Ready(&ArtifactOwnerType)<0 || rploader_arena_ready()<0)return NULL;
     return PyModule_Create(module_definition);
 }
 PyMODINIT_FUNC PyInit__rploader(void){return rploader_new_module(&definition);}
