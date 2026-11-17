@@ -91,11 +91,24 @@ def _edge_transfer(graph,edge,definitions,dominators):
     return transfer
 
 
+def _unique_source_pcs(graph,budget):
+    # Public raw plans and allocation origins identify operations by source PC.
+    # Check the whole CFG before evaluating any backend effect provider.
+    seen=set()
+    for block in graph.blocks.values():
+        budget.charge(len(block.operations))
+        for op in block.operations:
+            if op.offset in seen:return False
+            seen.add(op.offset)
+    return True
+
+
 def plan_memory(graph,effects=None,*,work_limit=None):
     """O(N+E) bounded availability; exhaustion authorizes no replacements.
 
     Fixed-width rules add at most ten cached proofs, two bounded Z3 queries each.
     Effects supplied by the backend must have O(1) lookup cost.
+    Duplicate source PCs return an empty plan before any effect lookup.
     """
     verify(graph)
     budget=AnalysisBudget(graph,work_limit)
@@ -115,6 +128,9 @@ def _plan_memory(graph,effects,budget):
     Pure shifts additionally require backend count-in-word and signed-result
     witnesses; a proof here never grants hardware count masking or overflow.
     """
+    if not _unique_source_pcs(graph,budget):
+        return MemoryPlan(MappingProxyType({}),MappingProxyType({}),(),0,
+                          graph_digest(graph),work=budget.used)
     effects={} if effects is None else effects
     definitions,dominators=_dominance(graph)
     values={v.id:v for block in graph.blocks.values() for v in block.parameters}
