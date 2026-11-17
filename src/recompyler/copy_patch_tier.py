@@ -162,7 +162,7 @@ def load_pack(path=None):
     if hashlib.sha256(body).hexdigest() != digest:
         raise ValueError('stencil digest mismatch')
     stencils = {}
-    if set(document['stencils']) != {'entry', 'arg', 'const', 'small_int', 'attr', 'index_const', 'index', 'return', 'counted_return'}:
+    if set(document['stencils']) != {'entry', 'entry_arg', 'arg', 'const', 'small_int', 'attr', 'index_const', 'index', 'return', 'counted_return'}:
         raise ValueError('stencil operation set mismatch')
     for name, record in document['stencils'].items():
         stencils[name] = Stencil(bytes.fromhex(record['code']), bytes.fromhex(record['data']),
@@ -261,11 +261,18 @@ def compile_function(function, *, pack=None, counted=False):
         if source_code is None: raise Unsupported('source changed during compilation')
         resources.extend((provider, library))
         symbols['rc_structure_try_load_attr'] = address
-    for step in plan.operations:
+    steps = plan.operations
+    if len(steps) > 1 and steps[1].name == 'arg':
+        # A local emission fusion, after complete classification and lift.
+        steps = (Step('entry_arg', steps[1].operand),) + steps[2:]
+    for step in steps:
         name = 'counted_return' if counted and step.name == 'return' else step.name
         stencil = pack.stencils[name]
         bindings = pack.fixed_bindings[name].copy()
         if pack.operand_masks[name] & 1: bindings['operand0'] = step.operand
+        if name == 'entry_arg':
+            bindings['operand0'] = plan.operations[0].operand
+            bindings['operand1'] = step.operand
         if name == 'counted_return':
             bindings['operand0'] = ctypes.addressof(counter)
         if step.name == 'attr':

@@ -1,11 +1,11 @@
 {
   "compiler": "clang version 19.1.7",
-  "digest": "a00a4a2a2f9b9580a474ee00933b0ac2518f6291b60d558e73c368d2c43d1b5a",
+  "digest": "8d74278d6398b7fce1bb1b1102b27bbbe49b270fe045fa1a82cace77770dd33e",
   "platform": "win32",
   "pointer_bits": 64,
   "runtime": "3.14.4 (heads/rp/main-dirty:57d676b, Nov 16 2026, 15:41:14) [MSC v.1944 64 bit (AMD64)]",
   "schema": 1,
-  "source_sha256": "9090ed3f45d47b27fdf7e6ebae1deb3f9a7429a0f9e8c8592dd6eaf60d1eeab6",
+  "source_sha256": "11ffed002c4396acb97b91dfe39e8e3acc6817cb73835f8bb8ae91ede5b1fa72",
   "stencils": {
     "arg": {
       "code": "4d89c8488b05000000004c8b0cc2",
@@ -235,6 +235,82 @@
           "addend": 0,
           "kind": "abs64",
           "offset": 32,
+          "section": "data",
+          "source": "external:rc_ir_saved_vectorcall"
+        }
+      ]
+    },
+    "entry_arg": {
+      "code": "41565657534883ec2848b8ffffffffffffff7f4c21c0483305000000004c09c875404889d64c89cb4889cf4d89c6ff15000000004d89f04889f94989d94889f285c0741e488b05000000004c8b0cc24531c04883c4285b5f5e415e48ff25000000004883c4285b5f5e415e48ff2500000000",
+      "data": "000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000",
+      "holes": [
+        {
+          "addend": 8,
+          "kind": "rel32",
+          "offset": 25,
+          "section": "code",
+          "source": "$data"
+        },
+        {
+          "addend": 16,
+          "kind": "rel32",
+          "offset": 48,
+          "section": "code",
+          "source": "$data"
+        },
+        {
+          "addend": 24,
+          "kind": "rel32",
+          "offset": 71,
+          "section": "code",
+          "source": "$data"
+        },
+        {
+          "addend": 32,
+          "kind": "rel32",
+          "offset": 94,
+          "section": "code",
+          "source": "$data"
+        },
+        {
+          "addend": 40,
+          "kind": "rel32",
+          "offset": 110,
+          "section": "code",
+          "source": "$data"
+        },
+        {
+          "addend": 0,
+          "kind": "abs64",
+          "offset": 8,
+          "section": "data",
+          "source": "operand0"
+        },
+        {
+          "addend": 0,
+          "kind": "abs64",
+          "offset": 16,
+          "section": "data",
+          "source": "external:rc_ir_callback_free_guard"
+        },
+        {
+          "addend": 0,
+          "kind": "abs64",
+          "offset": 24,
+          "section": "data",
+          "source": "operand1"
+        },
+        {
+          "addend": 0,
+          "kind": "abs64",
+          "offset": 32,
+          "section": "data",
+          "source": "$next"
+        },
+        {
+          "addend": 0,
+          "kind": "abs64",
+          "offset": 40,
           "section": "data",
           "source": "external:rc_ir_saved_vectorcall"
         }

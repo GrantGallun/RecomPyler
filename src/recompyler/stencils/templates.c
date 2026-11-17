@@ -20,11 +20,15 @@ PyAPI_FUNC(PyObject *) rc_structure_try_load_attr(PyObject *, PyObject *, void *
 
 PyObject *_JIT_ENTRY(PyObject *fn, PyObject *const *args, size_t aux, PyObject *top)
 {
-#if defined(RP_ENTRY)
+#if defined(RP_ENTRY) || defined(RP_ENTRY_ARG)
     if (PyVectorcall_NARGS(aux) != (size_t)&_JIT_OPERAND0 || top || !rc_ir_callback_free_guard()) {
         __attribute__((musttail)) return rc_ir_saved_vectorcall(fn, args, aux, top);
     }
+#if defined(RP_ENTRY_ARG)
+    __attribute__((musttail)) return _JIT_CONTINUE(fn, args, 0, args[(size_t)&_JIT_OPERAND1]);
+#else
     __attribute__((musttail)) return _JIT_CONTINUE(fn, args, 0, NULL);
+#endif
 #elif defined(RP_ARG)
     __attribute__((musttail)) return _JIT_CONTINUE(fn, args, (size_t)top, args[(size_t)&_JIT_OPERAND0]);
 #elif defined(RP_CONST)

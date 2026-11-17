@@ -38,7 +38,7 @@ async def build(options):
     source = ROOT/'src/recompyler/stencils/templates.c'
     options.work.mkdir(parents=True, exist_ok=True)
     stencils = {}
-    for name in ('entry', 'arg', 'const', 'small_int', 'attr', 'attr_miss', 'index_const', 'index', 'return', 'counted_return'):
+    for name in ('entry', 'entry_arg', 'arg', 'const', 'small_int', 'attr', 'attr_miss', 'index_const', 'index', 'return', 'counted_return'):
         obj = options.work/(name+'.obj')
         command = [str(compiler), '--target=x86_64-pc-windows-msvc', '-DNDEBUG',
             '-DRP_'+name.upper(), '-I'+str(options.config.resolve()),

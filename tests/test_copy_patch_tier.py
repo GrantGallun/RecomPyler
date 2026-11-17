@@ -71,7 +71,7 @@ def test_plan_is_immutable_and_bytecode_prefix_is_fully_checked():
 def test_pack_is_bound_to_build_and_rejects_modified_stencils(tmp_path):
     _, load_pack, _ = api()
     pack = load_pack()
-    assert set(pack.stencils) == {'entry', 'arg', 'const', 'small_int', 'attr', 'index_const', 'index', 'return', 'counted_return'}
+    assert set(pack.stencils) == {'entry', 'entry_arg', 'arg', 'const', 'small_int', 'attr', 'index_const', 'index', 'return', 'counted_return'}
     assert all(stencil.code for stencil in pack.stencils.values())
     document = json.loads(pack.path.read_text())
     document['stencils']['arg']['code'] = 'c3'
@@ -212,3 +212,32 @@ def test_complete_cache_spans_are_checked_and_logical_words_counted(operation):
     # Truncation leaves an incomplete final read/cache span, never valid IR.
     truncated=types.FunctionType(code.replace(co_code=code.co_code[:-6]),{})
     with pytest.raises(Unsupported):classify(truncated)
+
+@pytest.mark.slow
+def test_argument_root_positions_and_temporary_finalizers_match_source():
+    import subprocess,sys,textwrap
+    program=r'''
+        import sys,types
+        from recompyler.copy_patch_tier import compile_function
+        for source in ('def read(a,b):return None','def read(a,b):return a','def read(a,b):return b'):
+            namespace={};exec(source,namespace);original=namespace['read']
+            native=types.FunctionType(original.__code__,{})
+            body=compile_function(native,counted=True);handle=body.install(native)
+            def exercise(function):
+                events=[]
+                class Item:
+                    def __init__(self,label):self.label=label
+                    def __del__(self):
+                        frame=sys._getframe(1);events.append((self.label,frame.f_code,frame.f_lasti))
+                result=function(Item('a'),Item('b'));events.append('returned');del result
+                return events
+            assert exercise(native)==exercise(original) and body.native_calls==1
+            handle.close()
+        names=['arg'+str(i) for i in range(20)];arguments=[object() for i in names]
+        for index in (0,1,10,19):
+            namespace={};exec('def read('+','.join(names)+'):return '+names[index],namespace)
+            native=namespace['read'];body=compile_function(native,counted=True)
+            with body.install(native):assert native(*arguments) is arguments[index]
+            assert body.native_calls==1
+    '''
+    subprocess.run([sys.executable,'-c',textwrap.dedent(program)],check=True)
