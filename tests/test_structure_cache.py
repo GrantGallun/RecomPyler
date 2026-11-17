@@ -94,3 +94,25 @@ def test_non_data_descriptor_yields_to_current_inline_value():
     assert ops.load(node, 'value', cache) is marker
     del node.value
     assert ops.load(node, 'value', cache) == 'descriptor'
+
+def test_borrowed_helper_declines_hostile_mro_keys_without_hash_or_equality():
+    import ctypes
+    from recompyler import _structure_ops_native as ops
+    events=[]
+    class Key(str):
+        __hash__=str.__hash__
+        def __eq__(self,other):events.append(other);return False
+    base=type('Base',(),{Key('value'):17})
+    kind=type('Kind',(base,),{})
+    value=kind();value.value=31
+    cache=ops.new_cache()
+    library=ctypes.PyDLL(ops.__file__)
+    borrowed=library.rc_structure_try_load_attr
+    borrowed.argtypes=[ctypes.py_object,ctypes.py_object,ctypes.c_void_p]
+    borrowed.restype=ctypes.c_void_p
+    kind.changed=1;events.clear()
+    assert borrowed(value,'value',ops.address(cache)) is None
+    assert events==[]
+    # The real-frame owned API still performs the original lookup exactly once.
+    kind.changed=2;events.clear()
+    assert ops.load(value,'value',cache)==31 and events==['value']
