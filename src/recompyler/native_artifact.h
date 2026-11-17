@@ -39,6 +39,8 @@ typedef struct {
     const char *name;
     unsigned char source_digest[32];
     RecompylerBufferBodyV1 body;
+    uint32_t result_schema_size;
+    const char *result_schema; /* optional closed list code: L* then f/i/b */
 } RecompylerBufferEntryV1;
 typedef struct {
     uint32_t struct_size,version;

@@ -39,6 +39,8 @@ class BufferKernel:
     symbol: str
     function_count: int
     source_digest: str
+    result_schema_code: str = ''
+    representation: str = 'checked-heap-v1'
 
 
 class _Function:
@@ -156,9 +158,9 @@ class _Function:
 
 
 class _Compiler:
-    def __init__(self,source):
+    def __init__(self,source,schema_code):
         self.module=ir.Module(name='checked_heap_buffers')
-        self.digest=hashlib.sha256(source.encode()).hexdigest()
+        self.digest=hashlib.sha256(source.encode()+(b'\0result-schema-v1:'+schema_code.encode() if schema_code else b'')).hexdigest()
         self.prefix='rph_'+self.digest[:16]+'_'
         tree=ast.parse(source)
         self.nodes={}
@@ -356,17 +358,21 @@ class _Emitter:
             else:raise UnsupportedBufferKernel('unsupported statement during raw emission')
 
 
-def lower_buffer_kernel(source,entry):
+def lower_buffer_kernel(source,entry,*,_result_schema_code=''):
     """Lower a trusted generated four-arena entry; never execute/install source.
 
     Public native signature is int64(F*,Flen,I*,Ilen,top*,toplen,st*,stlen).
     F and I MUST alias the same writable backing with equal lengths; top has at
-    least four words and st at least one byte. No pointer has noalias metadata.
+    least four words and st at least one byte. Data/top/status spans must be
+    disjoint (guarded before any body access). A private call scope gives only
+    top/status noalias attributes after these guards; F/I retain full aliasing.
     The caller pins all buffers and holds the GIL. Status 0 is success; 1 declines
     and 2 requests arena growth. Partially written private arenas are discarded.
     """
     if type(source) is not str or type(entry) is not str:raise TypeError('literal source and entry strings required')
-    compiler=_Compiler(source);info=compiler.analyse(entry,('F','I','top','st'))
+    if type(_result_schema_code) is not str or len(_result_schema_code)>32 or (_result_schema_code and (not _result_schema_code.startswith('L') or any(c!='L' for c in _result_schema_code[:-1]) or _result_schema_code[-1] not in 'fib')):
+        raise UnsupportedBufferKernel('closed list result schema required')
+    compiler=_Compiler(source,_result_schema_code);info=compiler.analyse(entry,('F','I','top','st'))
     if info.result not in ('i','u'):raise UnsupportedBufferKernel('integer handle result required')
     for item in compiler.functions.values():_Emitter(item)
     arguments=[]
@@ -381,11 +387,57 @@ def lower_buffer_kernel(source,entry):
         valid=builder.and_(valid,builder.icmp_signed('>=',length,ir.Constant(_WORD,4 if kind=='top' else 1 if kind=='st' else 0)))
     valid=builder.and_(valid,builder.icmp_unsigned('==',builder.bitcast(wrapper.args[0],wrapper.args[2].type),wrapper.args[2]))
     valid=builder.and_(valid,builder.icmp_unsigned('==',wrapper.args[1],wrapper.args[3]))
+    # Per-invocation separation, not a global type/lifetime assumption.
+    # F/I alias. Top/status must be disjoint from data and each other.
+    spans=[]
+    for number,width in ((0,8),(2,8),(3,1)):
+        base=builder.ptrtoint(wrapper.args[2*number],_WORD)
+        length=wrapper.args[2*number+1]
+        valid=builder.and_(valid,builder.icmp_unsigned('<=',length,ir.Constant(_WORD,((1<<64)-1)//width)))
+        size=builder.shl(length,ir.Constant(_WORD,3)) if width==8 else length
+        summed=builder.uadd_with_overflow(base,size)
+        valid=builder.and_(valid,builder.not_(builder.extract_value(summed,1)))
+        spans.append((base,builder.extract_value(summed,0)))
+    for left,right in ((0,1),(0,2),(1,2)):
+        a,ae=spans[left];b,be=spans[right]
+        valid=builder.and_(valid,builder.or_(builder.icmp_unsigned('<=',ae,b),builder.icmp_unsigned('<=',be,a)))
     ready=wrapper.append_basic_block('buffers.valid');bad=wrapper.append_basic_block('buffers.invalid')
     builder.cbranch(valid,ready,bad);builder.position_at_end(bad);builder.ret(ir.Constant(_WORD,-1));builder.position_at_end(ready)
+    scope=ir.Function(compiler.module,wrapper.function_type,symbol+'_checked')
+    scope.linkage='internal'
+    for index in (0,2,4,6):scope.args[index].attributes.add('nonnull')
+    for index in (4,6):scope.args[index].attributes.add('noalias')
+    builder.ret(builder.call(scope,list(wrapper.args)))
+    builder=ir.IRBuilder(scope.append_basic_block('entry'))
     for number,kind in enumerate(('F','I','top','st')):
         value=ir.Constant(_type(kind),ir.Undefined)
-        value=builder.insert_value(value,wrapper.args[2*number],0);value=builder.insert_value(value,wrapper.args[2*number+1],1);values.append(value)
+        value=builder.insert_value(value,scope.args[2*number],0);value=builder.insert_value(value,scope.args[2*number+1],1);values.append(value)
     builder.ret(builder.call(info.function,values))
     binding.parse_assembly(str(compiler.module)).verify()
-    return BufferKernel(compiler.module,symbol,len(compiler.functions),compiler.digest)
+    return BufferKernel(compiler.module,symbol,len(compiler.functions),compiler.digest,_result_schema_code)
+
+
+def lower_heap_program(program):
+    """Seal the generated return representation of a closed zero-argument region.
+
+    This is explicit native program construction, not source-function admission.
+    Ordinary source guards, current-PC state and exact GC/lifetime proofs remain
+    separate. Build-only heap inference is never imported by the native caller.
+    """
+    from recompyler import heap
+    if type(program) is not heap._Program:raise TypeError('canonical heap program required')
+    if program.entry.params or program.global_objects or not heap._buffer_stamp_compatible(program):
+        raise UnsupportedBufferKernel('closed zero-argument numeric/list region required')
+    kind=program.entry.ret;code='';seen=set()
+    while type(kind) is heap.ListT:
+        cell=heap._find(kind.cell)
+        if id(cell) in seen:raise UnsupportedBufferKernel('recursive list result requires a separate representation')
+        seen.add(id(cell));code+='L';kind=cell.elem
+        if len(code)>=32:raise UnsupportedBufferKernel('list result schema is too deep')
+    if not code or type(kind) is not str or kind not in (heap.FLOAT,heap.INT,heap.BOOL):
+        raise UnsupportedBufferKernel('closed numeric list result required')
+    if code+kind=='LLf':
+        from .fixed_lists import lower_fixed_float_matrix
+        try:return lower_fixed_float_matrix(program)
+        except UnsupportedBufferKernel:pass
+    return lower_buffer_kernel(program.source,program.entry.name,_result_schema_code=code+kind)

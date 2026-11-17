@@ -171,6 +171,18 @@ static int rpm_views(PyObject *floats,PyObject *ints,Py_buffer *F,Py_buffer *I){
     }
     return 0;
 }
+/* Private raw program path: copy only the validated used prefix. Reentrant
+ * GC can call the same program again, so no scratch pointer survives copying. */
+static PyObject *rpm_private_result(const void *bytes,Py_ssize_t slots,int64_t handle,const char *schema,int depth){
+    RPMGraph graph={0};PyObject *result=NULL;
+    if(slots<=0 || slots>PY_SSIZE_T_MAX/8){rpm_invalid("invalid used native result arena");return NULL;}
+    graph.slots=slots;graph.depth=depth;memcpy(graph.schema,schema,(size_t)depth);
+    graph.bytes=PyMem_Malloc((size_t)slots*8);
+    if(!graph.bytes)return PyErr_NoMemory();
+    memcpy(graph.bytes,bytes,(size_t)slots*8);
+    if(rpm_validate(&graph,handle,0)==0)result=rpm_build(&graph,handle);
+    rpm_clear(&graph);return result;
+}
 static PyObject *rploader_materialize_heap(PyObject *module,PyObject *args){
     PyObject *floats,*ints,*number,*shape,*result=NULL;
     RPMGraph graph={0};Py_buffer F={0},I={0};

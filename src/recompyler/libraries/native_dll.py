@@ -380,7 +380,8 @@ def _buffer_shim(kernels,stamp):
     for symbol,record in kernels.items():
         declarations.append(f'extern int64_t {symbol}(double*,int64_t,int64_t*,int64_t,int64_t*,int64_t,uint8_t*,int64_t);')
         digest=','.join(map(str,bytes.fromhex(record['source_digest'])))
-        rows.append('{sizeof(RecompylerBufferEntryV1),1,'+json.dumps(symbol)+',{'+digest+'},'+symbol+'}')
+        code=record['result_schema_code']
+        rows.append('{sizeof(RecompylerBufferEntryV1),1,'+json.dumps(symbol)+',{'+digest+'},'+symbol+','+str(len(code))+','+(json.dumps(code) if code else 'NULL')+'}')
     return '\n'+'\n'.join(declarations)+'\nstatic const RecompylerBufferEntryV1 buffer_entries[]={'+','.join(rows)+'};\n'+f'static const RecompylerBufferArtifactV1 buffer_manifest={{sizeof(RecompylerBufferArtifactV1),1,"{stamp}",{len(rows)},buffer_entries}};\n'+'__declspec(dllexport) const RecompylerBufferArtifactV1 *Recompyler_BufferKernelsV1(void){return &buffer_manifest;}\n'
 
 
@@ -450,6 +451,8 @@ def build_native_dll(entries, output, *, counted=False, buffer_kernels=()):
                 raise UnportableBody('invalid raw kernel symbol')
             if type(kernel.source_digest) is not str or re.fullmatch(r'[0-9a-f]{64}',kernel.source_digest) is None:
                 raise UnportableBody('invalid raw source digest')
+            if type(kernel.result_schema_code) is not str or len(kernel.result_schema_code)>32 or (kernel.result_schema_code and re.fullmatch(r'L+[fib]',kernel.result_schema_code) is None):
+                raise UnportableBody('invalid closed result schema')
             if kernel.symbol in kernel_reports:raise ValueError('duplicate raw kernel symbol')
             word=ir.IntType(64)
             prototype=ir.FunctionType(word,[ir.DoubleType().as_pointer(),word,word.as_pointer(),word,
@@ -464,7 +467,8 @@ def build_native_dll(entries, output, *, counted=False, buffer_kernels=()):
             optimize_module(native,machine)
             target=folder/f'buffer_{i}.obj';target.write_bytes(machine.emit_object(native));objects.append(str(target))
             kernel_reports[kernel.symbol]={'abi':'heap-buffers-v1','source_digest':kernel.source_digest,
-                                           'functions':kernel.function_count}
+                                           'functions':kernel.function_count,'result_schema_code':kernel.result_schema_code,
+                                           'representation':kernel.representation}
     shim=_shim(items,helpers,_rploader.build_stamp(),counted=counted,entry_helpers=entry_helpers,root_entries=root_entries)
     if kernel_reports:shim+=_buffer_shim(kernel_reports,_rploader.build_stamp())
     source=folder/'artifact.c';source.write_text(shim,encoding='utf-8')
