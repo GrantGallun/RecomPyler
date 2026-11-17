@@ -13,6 +13,9 @@ from .cfg_analysis import AnalysisBudget, AnalysisLimit
 UNBOUND='unbound-local'
 BINARY={0:'add',10:'sub',5:'mul',1:'and',7:'or',12:'xor',2:'floordiv',6:'mod',
         3:'lshift',9:'rshift'}
+# Exact ints are immutable: augmented slots reuse the same checked domains.
+# This pinned subset excludes power, true division, matmul and subscription.
+BINARY.update({13+code:name for code,name in tuple(BINARY.items())})
 LOADS={'frame.load','frame.borrow','frame.load_check','frame.load_load','frame.borrow_borrow'}
 NEUTRAL={'resume','nop','jump','null','exception_state'}
 # Dropping an arbitrary object can run its finalizer and mutate frame locals.
