@@ -168,7 +168,9 @@ def timing_quality(rows):
 def summary(rows,engines=ENGINES):
     observations=[sample[e] for row in rows for sample in row['samples'] for e in engines if sample.get(e,{}).get('status')=='ok']
     accounts=[row['time_account'] for row in observations if row.get('time_account')]
-    return dict(processes=len(observations),accounted_processes=len(accounts),missing_accounts=len(observations)-len(accounts),
+    return dict(instruction_accounts={row['name']:row['instruction_accounts'] for row in rows if 'instruction_accounts' in row},
+        instruction_accounts_unavailable=[row.get('name') for row in rows if 'instruction_accounts' not in row],
+        processes=len(observations),accounted_processes=len(accounts),missing_accounts=len(observations)-len(accounts),
         max_sum_error_fraction=max((row['sum_error_fraction'] for row in accounts),default=None),
         max_unexplained_fraction=max((row['unexplained_fraction'] for row in accounts),default=None),
         compile_calls_after_bootstrap=sorted({row.get('counters',{}).get('compile_calls_after_bootstrap') for row in observations},key=repr),
@@ -247,6 +249,7 @@ def main():
     p.add_argument('--pypy',type=Path);p.add_argument('--full-worker');p.add_argument('--full-cache',type=Path)
     p.add_argument('--warmup-seconds',type=float,default=5)
     p.add_argument('--verify-counter-budget',action='store_true');p.add_argument('--native-profiles',type=Path);p.add_argument('--redundancy',type=Path)
+    p.add_argument('--instruction-listings',type=Path,help='offline listing manifest; source fingerprint must match; no target execution')
     p.add_argument('--spy',type=Path,help='existing py-spy executable; adds native samples without installation')
     args=p.parse_args();root=workspace()
     lock=args.lock if args.lock is not None else root/'TIMING.lock'
@@ -262,11 +265,14 @@ def main():
         for option,value in (('--lock',lock),('--ledger',ledger),('--library-cache',args.library_cache),('--full-worker',args.full_worker),('--full-cache',args.full_cache)):
             if value is not None:forwarded += [option,str(value)]
         if args.run_name!='wave21-libs':forwarded += ['--run-name',args.run_name]
+        if args.instruction_listings:forwarded += ['--instruction-listings',str(args.instruction_listings)]
         if args.native_profiles:forwarded += ['--profiles',str(args.native_profiles)]
         return scoreboard_main(forwarded)
     if args.full_worker or args.full_cache:p.error('these options require cpu_scoreboard')
     ensure_counter();root=workspace();folder=args.output.parent.resolve();folder.mkdir(parents=True,exist_ok=True)
     rows=[];source=source_fingerprint()
+    from .instruction_account import load_instruction_accounts
+    instructions=load_instruction_accounts(args.instruction_listings,source,args.only) if args.instruction_listings else {}
     engines=(*ENGINES,'pypy') if args.pypy is not None else ENGINES
     for name in args.only:
         if name not in manifest(args.split):p.error('program outside selected split')
@@ -274,6 +280,7 @@ def main():
             folder=folder,lock=lock,ledger=ledger,tier=args.tier,pypy=args.pypy,run_name=args.run_name,
             worker_arguments=('--component-compiler',args.component_compiler) if args.component_compiler else ())
         if source_fingerprint()!=source:raise ValueError('source changed during account cohort')
+        if name in instructions:row['instruction_accounts']=instructions[name]
         rows.append(row)
         report=dict(run_name=args.run_name,lock=str(lock.resolve()),ledger=str(ledger.resolve()),source_sha256=source,split=args.split,only=args.only,rows=rows,
             headline=headline(rows,args.only),account_summary=summary(rows,engines=engines),caveats=['same-run exact process stamps and native audit/import counters; no blanket cProfile run',
