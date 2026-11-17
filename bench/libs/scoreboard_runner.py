@@ -173,6 +173,8 @@ def render(report):
     for row in report['summary']['opportunities']:
         gap=f"{row['gap_to_c']:.3f}" if row['gap_to_c'] is not None else '—';score=f"{row['gap_times_share']:.3f}" if row['gap_times_share'] is not None else '—'
         lines.append(f"| {row['rank']} | {row['name']} | {gap} | {row['time_share']:.1%} | {score} |")
+    from .account import resource_lines
+    lines+=resource_lines(report['summary']['account_summary'].get('resource_checks',{}))
     instruction_accounts=report['summary']['account_summary'].get('instruction_accounts',{})
     lines += ['', 'Instruction accounts (offline):',
         'Static listed instruction counts and loop call sites are an upper bound; fall-through CFG calls are not measured branch hotness. No complete hot-function inventory or live body linkage is inferred.',

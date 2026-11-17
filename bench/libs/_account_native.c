@@ -5,6 +5,8 @@
 #include <string.h>
 #ifdef _WIN32
 #include <windows.h>
+#include <psapi.h>
+#include <tlhelp32.h>
 #endif
 static uint64_t compile_calls, compile_source_calls, audit_events, import_events;
 static int started;
@@ -60,6 +62,53 @@ static PyObject *snapshot(PyObject *self,PyObject *ignored){
         "import_events_after_bootstrap",import_events,"modules_imported_ours",new_ours,
         "modules_imported_stock",new_stock,"modules_total_ours",ours,"modules_total_stock",stock);
 }
+/* One observation of this process only; never starts the audit hook. */
+static int resource_value(PyObject *row,const char *key,unsigned long long value){
+    PyObject *number=PyLong_FromUnsignedLongLong(value);if(!number)return -1;
+    int result=PyDict_SetItemString(row,key,number);Py_DECREF(number);return result;
+}
+static PyObject *exit_resources(PyObject *self,PyObject *ignored){
+    (void)self;(void)ignored;
+    PyObject *row=Py_BuildValue("{ss,ss,sO,sO,sO,sO,sO,sO}",
+        "status","unavailable","scope","process exit snapshot before JSON/teardown; cumulative faults, current private/threads/modules",
+        "private_bytes",Py_None,"page_faults",Py_None,"os_threads",Py_None,"os_modules",Py_None,
+        "working_set_bytes",Py_None,"peak_working_set_bytes",Py_None);
+    if(!row)return NULL;
+    PyObject *modules=PySys_GetObject("modules");
+    if(!modules || !PyDict_CheckExact(modules)){Py_DECREF(row);PyErr_SetString(PyExc_RuntimeError,"exact sys.modules required");return NULL;}
+    if(resource_value(row,"python_modules",(unsigned long long)PyDict_Size(modules))<0)goto error;
+#ifdef _WIN32
+    int memory_ok=0,threads_ok=0,modules_ok=0;
+    PROCESS_MEMORY_COUNTERS_EX memory={0};memory.cb=sizeof(memory);
+    if(K32GetProcessMemoryInfo(GetCurrentProcess(),(PROCESS_MEMORY_COUNTERS*)&memory,sizeof(memory))){
+        memory_ok=1;
+        if(resource_value(row,"private_bytes",memory.PrivateUsage)<0 ||
+           resource_value(row,"page_faults",memory.PageFaultCount)<0 ||
+           resource_value(row,"working_set_bytes",memory.WorkingSetSize)<0 ||
+           resource_value(row,"peak_working_set_bytes",memory.PeakWorkingSetSize)<0)goto error;
+    }
+    HANDLE snapshot=CreateToolhelp32Snapshot(TH32CS_SNAPTHREAD,0);
+    if(snapshot!=INVALID_HANDLE_VALUE){
+        THREADENTRY32 entry={0};entry.dwSize=sizeof(entry);
+        unsigned long long count=0;DWORD pid=GetCurrentProcessId();
+        if(Thread32First(snapshot,&entry)){
+            do{if(entry.th32OwnerProcessID==pid)++count;entry.dwSize=sizeof(entry);}while(Thread32Next(snapshot,&entry));
+            threads_ok=GetLastError()==ERROR_NO_MORE_FILES && count>0;
+        }
+        CloseHandle(snapshot);
+        if(threads_ok && resource_value(row,"os_threads",count)<0)goto error;
+    }
+    DWORD needed=0;
+    if(K32EnumProcessModules(GetCurrentProcess(),NULL,0,&needed) && needed>0){
+        modules_ok=1;if(resource_value(row,"os_modules",needed/sizeof(HMODULE))<0)goto error;
+    }
+    PyObject *status=PyUnicode_FromString(memory_ok && threads_ok && modules_ok?"ok":"partial");
+    if(!status)goto error;
+    int result=PyDict_SetItemString(row,"status",status);Py_DECREF(status);if(result<0)goto error;
+#endif
+    return row;
+error:Py_DECREF(row);return NULL;
+}
 #ifdef _WIN32
 static double clock_seconds(void){LARGE_INTEGER value,frequency;QueryPerformanceCounter(&value);QueryPerformanceFrequency(&frequency);return (double)value.QuadPart/frequency.QuadPart;}
 static PyObject *budget(PyObject *self,PyObject *argument){
@@ -80,6 +129,7 @@ static PyObject *budget(PyObject *self,PyObject *argument){
 }
 #endif
 static PyMethodDef methods[]={
+    {"exit_resources",exit_resources,METH_NOARGS,NULL},
     {"start",start,METH_NOARGS,NULL},{"snapshot",snapshot,METH_NOARGS,NULL},
 #ifdef _WIN32
     {"budget",budget,METH_O,NULL},

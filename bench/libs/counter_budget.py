@@ -20,13 +20,14 @@ def probe(repetitions):
         for _ in range(repetitions):sys.audit(event,*args)
         return (perf_counter()-begin)/repetitions
     baseline={key:event_cost(*event) for key,event in events.items()}
-    from .program_worker import counter_snapshot
+    from .program_worker import counter_snapshot,exit_resources
     enabled={key:event_cost(*event) for key,event in events.items()}
-    begin=perf_counter();row=counter_snapshot();cold_snapshot=perf_counter()-begin
+    begin=perf_counter();row=counter_snapshot();exit_resources();cold_snapshot=perf_counter()-begin
     begin=perf_counter()
-    for _ in range(repetitions):row=counter_snapshot()
+    for _ in range(repetitions):
+        row=counter_snapshot();exit_resources()
     snapshot=(perf_counter()-begin)/repetitions
-    return dict(backend=row['backend'],event_baseline_seconds=baseline,event_enabled_seconds=enabled,
+    return dict(exit_resources_included=True,backend=row['backend'],event_baseline_seconds=baseline,event_enabled_seconds=enabled,
         event_tolls={key:max(0,enabled[key]-baseline[key]) for key in events},
         snapshot_seconds=snapshot,cold_snapshot_seconds=cold_snapshot,modules_total=row['modules_total_stock']+row['modules_total_ours'],
         loader=row['loader'] is not None,repetitions=repetitions)

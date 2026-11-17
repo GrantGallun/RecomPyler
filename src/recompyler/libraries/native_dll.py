@@ -375,14 +375,59 @@ def _certified_owner(function, compiled, code):
     raise UnportableBody('current source certificate required; use the candidate or lowered function')
 
 
+def _indexed_buffer_reports(kernels):
+    """Physical image slots have one deterministic order, independent of JSON."""
+    return {name:dict(kernels[name],slot_index=index) for index,name in enumerate(sorted(kernels))}
+
+
 def _buffer_shim(kernels,stamp):
     declarations=[];rows=[]
-    for symbol,record in kernels.items():
+    for symbol in sorted(kernels):
+        record=kernels[symbol]
         declarations.append(f'extern int64_t {symbol}(double*,int64_t,int64_t*,int64_t,int64_t*,int64_t,uint8_t*,int64_t);')
         digest=','.join(map(str,bytes.fromhex(record['source_digest'])))
         code=record['result_schema_code']
         rows.append('{sizeof(RecompylerBufferEntryV1),1,'+json.dumps(symbol)+',{'+digest+'},'+symbol+','+str(len(code))+','+(json.dumps(code) if code else 'NULL')+'}')
     return '\n'+'\n'.join(declarations)+'\nstatic const RecompylerBufferEntryV1 buffer_entries[]={'+','.join(rows)+'};\n'+f'static const RecompylerBufferArtifactV1 buffer_manifest={{sizeof(RecompylerBufferArtifactV1),1,"{stamp}",{len(rows)},buffer_entries}};\n'+'__declspec(dllexport) const RecompylerBufferArtifactV1 *Recompyler_BufferKernelsV1(void){return &buffer_manifest;}\n'
+
+
+def _prepare_buffer_kernel(kernel,machine):
+    """Canonical raw ABI validation and O3 preparation for DLLs and cached objects."""
+    from llvmlite import binding,ir
+    from recompyler.ir.heap_buffers import BufferKernel
+    from recompyler.ir.llvm_semantics import optimize_module
+    if type(kernel) is not BufferKernel:raise TypeError('canonical raw buffer kernel required')
+    if type(kernel.symbol) is not str or re.fullmatch(r'[A-Za-z_][A-Za-z_0-9]*',kernel.symbol) is None:
+        raise UnportableBody('invalid raw kernel symbol')
+    if type(kernel.source_digest) is not str or re.fullmatch(r'[0-9a-f]{64}',kernel.source_digest) is None:
+        raise UnportableBody('invalid raw source digest')
+    if type(kernel.result_schema_code) is not str or len(kernel.result_schema_code)>32 or (kernel.result_schema_code and re.fullmatch(r'L+[fib]',kernel.result_schema_code) is None):
+        raise UnportableBody('invalid closed result schema')
+    word=ir.IntType(64)
+    prototype=ir.FunctionType(word,[ir.DoubleType().as_pointer(),word,word.as_pointer(),word,
+                                    word.as_pointer(),word,ir.IntType(8).as_pointer(),word])
+    function=kernel.module.globals.get(kernel.symbol)
+    if not isinstance(function,ir.Function) or function.is_declaration or function.function_type!=prototype:
+        raise UnportableBody('raw kernel ABI mismatch')
+    native=binding.parse_assembly(str(kernel.module));native.verify()
+    function=native.get_function(kernel.symbol)
+    if function.is_declaration:raise UnportableBody('raw kernel body missing')
+    native.triple=binding.get_process_triple();native.data_layout=str(machine.target_data)
+    optimize_module(native,machine)
+    return native,{'abi':'heap-buffers-v1','source_digest':kernel.source_digest,
+                   'functions':kernel.function_count,'result_schema_code':kernel.result_schema_code,
+                   'representation':kernel.representation,'float_domain_proved':kernel.float_domain_proved}
+
+
+def _link_image(source,objects,folder,output,kernel_reports):
+    """Link the canonical stamped shim and explicit object subset offline."""
+    from setuptools._distutils.ccompiler import new_compiler
+    from setuptools._distutils.sysconfig import customize_compiler
+    import sysconfig
+    compiler=new_compiler();customize_compiler(compiler)
+    compiled=compiler.compile([str(source)],output_dir=str(folder/'obj'),include_dirs=[sysconfig.get_path('include'),str(Path(__file__).resolve().parents[1])],extra_postargs=['/O2'])
+    exports={'export_symbols':list(kernel_reports)} if kernel_reports else {}
+    compiler.link_shared_object(compiled+objects,str(output),libraries=['python314'],library_dirs=[str(Path(sys.base_prefix)/'libs')],extra_postargs=['/INCREMENTAL:NO'],**exports)
 
 
 def build_native_dll(entries, output, *, counted=False, buffer_kernels=()):
@@ -444,41 +489,16 @@ def build_native_dll(entries, output, *, counted=False, buffer_kernels=()):
         items.append((fn,owner,relocations,name,digest))
     kernel_reports={}
     if buffer_kernels:
-        from recompyler.ir.heap_buffers import BufferKernel
         for i,kernel in enumerate(buffer_kernels):
-            if type(kernel) is not BufferKernel:raise TypeError('canonical raw buffer kernel required')
-            if type(kernel.symbol) is not str or re.fullmatch(r'[A-Za-z_][A-Za-z_0-9]*',kernel.symbol) is None:
-                raise UnportableBody('invalid raw kernel symbol')
-            if type(kernel.source_digest) is not str or re.fullmatch(r'[0-9a-f]{64}',kernel.source_digest) is None:
-                raise UnportableBody('invalid raw source digest')
-            if type(kernel.result_schema_code) is not str or len(kernel.result_schema_code)>32 or (kernel.result_schema_code and re.fullmatch(r'L+[fib]',kernel.result_schema_code) is None):
-                raise UnportableBody('invalid closed result schema')
+            native,record=_prepare_buffer_kernel(kernel,machine)
             if kernel.symbol in kernel_reports:raise ValueError('duplicate raw kernel symbol')
-            word=ir.IntType(64)
-            prototype=ir.FunctionType(word,[ir.DoubleType().as_pointer(),word,word.as_pointer(),word,
-                                            word.as_pointer(),word,ir.IntType(8).as_pointer(),word])
-            function=kernel.module.globals.get(kernel.symbol)
-            if not isinstance(function,ir.Function) or function.is_declaration or function.function_type!=prototype:
-                raise UnportableBody('raw kernel ABI mismatch')
-            native=binding.parse_assembly(str(kernel.module));native.verify()
-            function=native.get_function(kernel.symbol)
-            if function.is_declaration:raise UnportableBody('raw kernel body missing')
-            native.triple=binding.get_process_triple();native.data_layout=str(machine.target_data)
-            optimize_module(native,machine)
             target=folder/f'buffer_{i}.obj';target.write_bytes(machine.emit_object(native));objects.append(str(target))
-            kernel_reports[kernel.symbol]={'abi':'heap-buffers-v1','source_digest':kernel.source_digest,
-                                           'functions':kernel.function_count,'result_schema_code':kernel.result_schema_code,
-                                           'representation':kernel.representation,'float_domain_proved':kernel.float_domain_proved}
+            kernel_reports[kernel.symbol]=record
+    kernel_reports=_indexed_buffer_reports(kernel_reports)
     shim=_shim(items,helpers,_rploader.build_stamp(),counted=counted,entry_helpers=entry_helpers,root_entries=root_entries)
     if kernel_reports:shim+=_buffer_shim(kernel_reports,_rploader.build_stamp())
     source=folder/'artifact.c';source.write_text(shim,encoding='utf-8')
-    from setuptools._distutils.ccompiler import new_compiler
-    from setuptools._distutils.sysconfig import customize_compiler
-    import sysconfig
-    compiler=new_compiler();customize_compiler(compiler)
-    compiled=compiler.compile([str(source)],output_dir=str(folder/'obj'),include_dirs=[sysconfig.get_path('include'),str(Path(__file__).resolve().parents[1])],extra_postargs=['/O2'])
-    exports={'export_symbols':list(kernel_reports)} if kernel_reports else {}
-    compiler.link_shared_object(compiled+objects,str(output),libraries=['python314'],library_dirs=[str(Path(sys.base_prefix)/'libs')],extra_postargs=['/INCREMENTAL:NO'],**exports)
+    _link_image(source,objects,folder,output,kernel_reports)
     for fn,owner,relocations,name,digest in items:
         if _rploader.code_digest(fn.__code__)!=digest:raise UnportableBody('source changed during DLL linking')
     report={'path':str(output),'entries':len(items),'backend':'llvm-O3-coff','counted':counted,'runtime_stamp':_rploader.build_stamp(),

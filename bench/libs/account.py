@@ -114,9 +114,10 @@ def observation_account(row, started, ended):
 
 
 def ensure_counter():
-    if os.environ.get('RECOMPYLER_BENCH_COUNTER_BACKEND','python')=='python':return 'python-audit'
+    if os.name!='nt' and os.environ.get('RECOMPYLER_BENCH_COUNTER_BACKEND','python')=='python':return 'python-audit'
     try:
         from . import _account_native
+        if not hasattr(_account_native,'exit_resources'):raise ImportError('resource helper requires local rebuild')
         return 'native-audit'
     except ImportError:
         command=[sys.executable,str(ROOT/'tools/build_bench_account.py')]
@@ -165,10 +166,50 @@ def timing_quality(rows):
         scope='selected cohorts only; output correctness is separate; discarded attempts do not qualify retained samples')
 
 
+RESOURCE_LIMITS=dict(private_bytes=2*1024*1024,page_faults=200,os_threads=0,python_modules=5)
+
+
+def resource_check(samples,*,stock='cpython_on',candidate='recompyler'):
+    """S121 paired exit deltas; independent of speed, exactness or admission."""
+    results=[];exceeded=False;unknown=not samples
+    for sample in samples:
+        baseline=sample.get(stock,{}) or {};subject=sample.get(candidate,{}) or {}
+        left=baseline.get('exit_resources') or {};right=subject.get('exit_resources') or {}
+        deltas={}
+        for key,limit in RESOURCE_LIMITS.items():
+            a,b=left.get(key),right.get(key)
+            known=(baseline.get('status')==subject.get('status')=='ok'
+                and type(a) is int and a>=0 and type(b) is int and b>=0)
+            deltas[key]=b-a if known else None
+            if not known:unknown=True
+            elif b-a>limit:exceeded=True
+        results.append(dict(stock=left,candidate=right,deltas=deltas))
+    return dict(status='exceeds-budget' if exceeded else 'unknown' if unknown else 'within-budget',
+        stock=stock,candidate=candidate,limits=dict(RESOURCE_LIMITS),samples=results,
+        scope='S121 paired process exit snapshots; +2 MiB private/+200 cumulative faults/+0 OS threads/+5 Python modules; not source admission or timing acceptance')
+
+
+def resource_lines(checks):
+    lines=['','S121 exit resource deltas against CPython JIT-on (maximum paired increase):','',
+        '| Program | Mode | Private bytes | Page faults | OS threads | Python modules | Resource budget |',
+        '|---|---|---:|---:|---:|---:|---|']
+    for name,modes in checks.items():
+        for mode,check in modes.items():
+            cells=[]
+            for key in RESOURCE_LIMITS:
+                values=[sample['deltas'][key] for sample in check['samples']]
+                cells.append(str(max(values)) if values and all(type(v) is int for v in values) else 'unknown')
+            lines.append('| '+' | '.join([name,mode,*cells,check['status']])+' |')
+    lines+=['','Exit snapshots precede JSON and interpreter teardown. Faults are cumulative; private bytes, threads and module counts are current. Python modules are sys.modules entries; separate OS module counts remain in each JSON observation. Unknown is not a pass. Resource budgets do not establish source admission or timing acceptance.']
+    return lines
+
+
 def summary(rows,engines=ENGINES):
     observations=[sample[e] for row in rows for sample in row['samples'] for e in engines if sample.get(e,{}).get('status')=='ok']
     accounts=[row['time_account'] for row in observations if row.get('time_account')]
-    return dict(instruction_accounts={row['name']:row['instruction_accounts'] for row in rows if 'instruction_accounts' in row},
+    return dict(resource_checks={row.get('name','unnamed-'+str(index)):{engine:resource_check(row['samples'],candidate=engine)
+            for engine in ('recompyler','us_default','us_full') if engine in engines} for index,row in enumerate(rows)},
+        instruction_accounts={row['name']:row['instruction_accounts'] for row in rows if 'instruction_accounts' in row},
         instruction_accounts_unavailable=[row.get('name') for row in rows if 'instruction_accounts' not in row],
         processes=len(observations),accounted_processes=len(accounts),missing_accounts=len(observations)-len(accounts),
         max_sum_error_fraction=max((row['sum_error_fraction'] for row in accounts),default=None),
@@ -195,7 +236,8 @@ def counter_cost_model(rows,probes):
             for engine in ENGINES:
                 observed=sample[engine];stamps=observed.get('phase_stamps',{});counters=observed.get('counters',{})
                 matching=[p for p in valid if p['backend']==counters.get('backend')
-                    and (counters.get('loader') is None or p.get('loader') is True)]
+                    and (counters.get('loader') is None or p.get('loader') is True)
+                    and ('exit_resources' not in observed or p.get('exit_resources_included') is True)]
                 counts=[counters.get(key) for key in ('audit_events_after_bootstrap','compile_calls_after_bootstrap','import_events_after_bootstrap','modules_total_stock','modules_total_ours')]
                 if not stamps or not matching or any(type(value) is not int or value<0 for value in counts):
                     unmodeled+=1;continue

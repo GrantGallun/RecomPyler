@@ -13,7 +13,7 @@ def lower(source, entry='run'):
     return lower_buffer_kernel(source, entry)
 
 
-def invoke(kernel, slots=4096, *, before_call=None):
+def invoke(kernel, slots=4096, *, before_call=None, separate_index_buffer=False):
     from recompyler import _rploader
     binding.initialize_native_target();binding.initialize_native_asmprinter()
     machine=binding.Target.from_default_triple().create_target_machine(opt=3)
@@ -25,6 +25,8 @@ def invoke(kernel, slots=4096, *, before_call=None):
     call=ctypes.PYFUNCTYPE(word,ctypes.POINTER(double),word,ctypes.POINTER(word),word,
                           ctypes.POINTER(word),word,ctypes.POINTER(byte),word)(engine.get_function_address(kernel.symbol))
     F,I,top,st=_rploader.heap_buffers(slots)
+    if separate_index_buffer:
+        _,I,_,_=_rploader.heap_buffers(slots)
     arrays=[(kind*len(view)).from_buffer(view) for kind,view in [(double,F),(word,I),(word,top),(byte,st)]]
     if before_call is not None:before_call()
     result=call(*[part for pair in zip(arrays,map(len,(F,I,top,st))) for part in pair])
@@ -66,6 +68,15 @@ def run(F, I, top, st):
 ''')
     result,F,I,top,st=invoke(bad,8)
     assert result==-1 and st[0]==1 and list(I)==[0]*8
+
+
+def test_public_raw_lowering_cannot_claim_fixed_matrix_capacity():
+    from recompyler.ir.heap_buffers import lower_buffer_kernel
+    source = 'def run(F, I, top, st):\n    F[100] = 1.0\n    return 0\n'
+    with pytest.raises(TypeError, match='fixed_matrix_capacity'):
+        lower_buffer_kernel(source, 'run', fixed_matrix_capacity=8)
+    handle,F,I,top,st = invoke(lower(source), 8)
+    assert handle == -1 and st[0] == 1 and not any(F)
 
 
 def test_short_circuit_does_not_read_invalid_right_operand():

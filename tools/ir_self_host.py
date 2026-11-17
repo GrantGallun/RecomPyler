@@ -247,6 +247,13 @@ class CandidateRefresh:
                 if not temporary: self.failed_seeds.add(function)
 
 
+def emit_progress(report, _print=print):
+    # Tests may temporarily replace builtins.print until fixture teardown.
+    _print('SELFHOST',report['partial_counts'],'native_entries',report['native_entries'],
+           'ir_executed',report['ir_executed'],'active',report['ir_active_now'],
+           'memory_mb',report['working_set_mb'],flush=True)
+
+
 class Results:
     def __init__(self, repo, activate=lambda: None, refresh=lambda: None, progress=lambda counts: None):
         self.repo = repo
@@ -376,9 +383,7 @@ def worker(args):
         report['ir_executed'] = sum(owner.calls.value > 0 for owner in counters.values())
         report['ir_active_now'] = sum(handle is not None and handle.active for handle in handles.values())
         publish(report)
-        print('SELFHOST',report['partial_counts'],'native_entries',report['native_entries'],
-              'ir_executed',report['ir_executed'],'active',report['ir_active_now'],
-              'memory_mb',report['working_set_mb'],flush=True)
+        emit_progress(report)
     results = Results(repo, activate=activate, refresh=refresh, progress=progress)
     arguments = ['-q', '--tb=short', '--basetemp='+str(repo/'.cache/evidence/temp'/args.label)]
     if not args.include_slow: arguments += ['-m', 'not slow']

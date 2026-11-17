@@ -349,6 +349,8 @@ static PyMethodDef methods[]={
     {"approved_modules",rploader_approved_modules,METH_O,NULL},
     {"_load_deopt_native",load_deopt_native,METH_NOARGS,NULL},
     {"heap_buffers",rploader_heap_buffers,METH_O,NULL},
+    {"open_heap_image",rploader_open_heap_image,METH_O,"Open one stamped raw heap image; no source admission."},
+    {"bind_heap_kernel",rploader_bind_heap_kernel,METH_VARARGS,"Bind one validated raw slot from an existing image."},
     {"load_heap_kernel",rploader_load_heap_kernel,METH_VARARGS,NULL},
     {"materialize_heap",rploader_materialize_heap,METH_VARARGS,
      "Snapshot paired native arenas into a closed numeric/list result graph. Raw conversion only; no source admission."},

@@ -1,5 +1,6 @@
 """Fixed matrix representation proofs; explicit raw backend only."""
 import ast
+import re
 import struct
 import pytest
 from test_ir_heap_buffers import invoke
@@ -105,7 +106,38 @@ def test_fixed_matrix_retains_invalid_index_exit():
     assert kernel.representation=='fixed-float-matrix-v1'
     handle,F,I,top,st=invoke(kernel)
     assert handle==-1 and st[0]==1
+    assert 'raw.boolean.next' in str(kernel.module)
     with pytest.raises(IndexError):bad_column()
+
+
+def loop_indexed_matrix():
+    rows=[[i*0.25,-0.0,0.5] for i in range(4)]
+    for i,a in enumerate(rows):
+        for j in range(3):
+            a[-(j+1)] += rows[i][j]
+        for j in range(-1,2):
+            a[j] *= 0.125
+    return rows
+
+
+def test_fixed_matrix_checks_physical_capacity_once_for_loop_accesses():
+    from recompyler import _rploader
+    from recompyler.ir.heap_buffers import lower_heap_program
+    kernel=lower_heap_program(program(loop_indexed_matrix))
+    assert kernel.representation=='fixed-float-matrix-v1'
+    ir = str(kernel.module)
+    assert not re.search(r'extractvalue \{double\*, i64\} [^\n]+, 1', ir)
+    assert len(re.findall(r'extractvalue \{i64\*, i64\} [^\n]+, 1', ir)) == 1  # top, not I
+    assert len(re.findall(r'^matrix\.arena\.ready:', ir, re.M)) == 1
+    assert 'raw.boolean.next' in ir  # Python's per-row/per-column bounds still apply.
+    capacity = 3 + 4 + 4 * (3 + 3)
+    handle,F,I,top,st=invoke(kernel,capacity)
+    assert st[0]==0
+    assert bits(_rploader.materialize_heap(F,I,handle,('list',('list','f'))))==bits(loop_indexed_matrix())
+    handle,F,I,top,st=invoke(kernel,capacity-1)
+    assert handle==-1 and st[0]==2 and list(I)==[0]*len(I)
+    handle,F,I,top,st=invoke(kernel,capacity,separate_index_buffer=True)
+    assert handle==-1 and st[0]==0 and not any(F) and not any(I)
 
 
 def test_nbody_uses_fixed_matrix_shape_without_names_or_helper_calls():
@@ -169,6 +201,10 @@ def test_nbody_native_body_has_no_helper_calls_or_fused_arithmetic():
     # The public ABI wrapper may call the private native body. No helper/runtime
     # call is allowed anywhere in that body, including cold branches.
     assert not re.search(r'^\s*call\w*\s',body,re.M)
+    from bench.libs.instruction_account import analyze_assembly,check_budget
+    account=analyze_assembly(assembly,names[0])
+    assert any(row['inner'] and row['totals']['fp_div'] for row in account['loops'])
+    assert check_budget(account,max_loop_calls=0,max_inner_instructions=34)['passed'],account
     assert not re.search(r'^\s*\w*(?:fmadd|fmsub|fnmadd)\w*\b',assembly,re.M)
     assert not re.search(r'^\s*i?div[qwl]?\b',assembly,re.M)
 
