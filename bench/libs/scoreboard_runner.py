@@ -15,7 +15,7 @@ from statistics import median
 import subprocess
 import sys
 from time import perf_counter
-from .cpu_scoreboard import parse_checks,checks_digest,rank_opportunities
+from .cpu_scoreboard import parse_checks,checks_digest,rank_opportunities,typed_cython_reference
 from .cpu_c_fixtures import PORTS,REPETITIONS,PARAMETERS,c_root
 from .shared_harness import ROOT,environment,observe,interval,source_fingerprint,cache_fingerprint,bytecode_fairness
 
@@ -50,6 +50,7 @@ def ratio_headline(groups,expected):
 
 
 def summarize(rows,expected,*,source=None,profiles=()):
+    from .account import timing_quality,buffer_kernel_calls
     reports=[];ratios={mode:{opponent:[] for opponent in ('pypy_warm','c','cpython_off','cpython_on')} for mode in ('default','full')}
     identities=set();count_known=True
     for row in rows:
@@ -68,6 +69,7 @@ def summarize(rows,expected,*,source=None,profiles=()):
             values=[sample[engine] for sample in samples]
             good=all(value.get('status')=='ok' and value.get('digest')==reference for value in values)
             columns[engine]=dict(status='ok',**interval(value['seconds'] for value in values)) if good else dict(status='unavailable',reasons=sorted(set(('different-output' if value.get('status')=='ok' and value.get('digest')!=reference else value.get('reason',value.get('status','missing'))) for value in values)))
+        columns['cython_typed']=typed_cython_reference(row['name'])
         for sample in samples:
             for engine in ('cpython_off','cpython_on','us_default'):
                 if sample[engine].get('status')!='ok' or sample[engine].get('digest')!=reference:raise ValueError('stock/default output mismatch or unavailable')
@@ -82,14 +84,14 @@ def summarize(rows,expected,*,source=None,profiles=()):
                 values=[sample[engine]['seconds']/sample[opponent]['seconds'] for sample in samples] if columns[engine]['status']=='ok' and columns[opponent]['status']=='ok' else []
                 mode_reports[mode]['us_over_'+opponent]=interval(values) if values else None
                 if values:ratios[mode][opponent].append(values)
-            # Only default's install count proves no native entries. Full
-            # prepared candidates report default0 and require their own map.
-            if mode=='default' and columns[engine]['status']=='ok' and all(sample[engine].get('installed')==0 for sample in samples):
+            # Default0 excludes source entries, not raw buffer kernels. Full
+            # prepared candidates likewise require their own native map.
+            if mode=='default' and columns[engine]['status']=='ok' and all(sample[engine].get('installed')==0 and not buffer_kernel_calls(sample[engine].get('counters')) for sample in samples):
                 native[mode]=dict(fraction=0,source='no product functions installed',ranges_complete=True)
             else:native[mode]=matched.get(engine,matched.get('recompyler') if mode=='default' else None) or dict(fraction=None,source='native profile unavailable')
-        reports.append(dict(name=row['name'],digest=reference,columns=columns,comparisons=mode_reports,native_share=native,bytecode_fairness=fairness,
+        reports.append(dict(name=row['name'],digest=reference,columns=columns,comparisons=mode_reports,native_share=native,bytecode_fairness=fairness,timing_quality=timing_quality([row]),
             ceilings={engine:matched.get(engine,dict(status='unavailable',reason='plain CPython native profile unavailable')) for engine in ('cpython_off','cpython_on')}))
-    headline={'installed_default':len(identities) if count_known else None}
+    headline={'installed_default':len(identities) if count_known else None,'timing_quality':timing_quality(rows)}
     for mode in ratios:
         headline[mode]={'us_over_'+opponent:ratio_headline(groups,sum(name in PORTS for name in expected) if opponent=='c' else len(expected)) for opponent,groups in ratios[mode].items()}
     ranked=[]
@@ -152,9 +154,10 @@ def diagnostics(name,case,*,tier,lock,ledger,run_name='wave21-libs',**options):
 
 def render(report):
     lines=['# S107 CPU scoreboard','',report['summary']['ratio_direction']+'. '+report['summary']['warm_scope']+'.',
+        '',report['summary']['headline']['timing_quality']['line'],
         '',report['summary']['account_summary']['line'],
         'Uninstrumented C/full-worker intervals remain unexplained and request native sampling. Warm PyPy also carries a separate resident-work account.',
-        '', '| Program | CP off ms | CP on ms | PyPy cold ms | PyPy warm ms | C ms | Us default ms | Us full ms | Us/PyPy warm | Us/C | Native share |','|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|']
+        '', '| Program | CP off ms | CP on ms | PyPy cold ms | PyPy warm ms | C ms | Typed Cython ms | Us default ms | Us full ms | Us/PyPy warm | Us/C | Native share | Timing quality |','|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---|']
     for row in report['summary']['rows']:
         def cell(engine):
             data=row['columns'][engine]
@@ -164,11 +167,23 @@ def render(report):
             value=comparison[name]
             return f"{value['median']:.3f}" if value else '—'
         share=row['native_share']['default']['fraction']
-        lines.append('| '+' | '.join([row['name'],*(cell(engine) for engine in ENGINES[:-2]),cell('us_default'),cell('us_full'),ratio('us_over_pypy_warm'),ratio('us_over_c'),f'{share:.1%}' if share is not None else '—'])+' |')
+        lines.append('| '+' | '.join([row['name'],*(cell(engine) for engine in ENGINES[:-2]),cell('cython_typed'),cell('us_default'),cell('us_full'),ratio('us_over_pypy_warm'),ratio('us_over_c'),f'{share:.1%}' if share is not None else '—',row['timing_quality']['status']])+' |')
+    lines+=['','Typed Cython reference availability:']
+    lines += [row['name']+': '+'; '.join(row['columns']['cython_typed'].get('reasons',[]))+'.' for row in report['summary']['rows']]
     lines+=['','C-matched preset: unchanged existing C and Python DRIVERS, matching fixed repetitions and exact emitted numeric checks. Earlier CPU/CPU-long/64-call sets remain separate. Dash means unavailable, never a substituted baseline. Full mode requires an explicit cache-only worker and runtime compilation count0. JSON includes fresh-process bootstrap intervals, both ceiling scopes, unavailable reasons and native-map completeness. Unknown native samples remain unknown.','', '| Rank | Program | Gap to C | Us time share | Gap x share |','|---|---|---:|---:|---:|']
     for row in report['summary']['opportunities']:
         gap=f"{row['gap_to_c']:.3f}" if row['gap_to_c'] is not None else '—';score=f"{row['gap_times_share']:.3f}" if row['gap_times_share'] is not None else '—'
         lines.append(f"| {row['rank']} | {row['name']} | {gap} | {row['time_share']:.1%} | {score} |")
+    instruction_accounts=report['summary']['account_summary'].get('instruction_accounts',{})
+    lines += ['', 'Instruction accounts (offline):',
+        'Static listed instruction counts and loop call sites are an upper bound; fall-through CFG calls are not measured branch hotness. No complete hot-function inventory or live body linkage is inferred.',
+        '', '| Program | Function | Listed instructions | Static calls | Inner fall-through calls |', '|---|---|---:|---:|---|']
+    for name,accounts in instruction_accounts.items():
+        for item in accounts:
+            calls=[row['fallthrough_calls'] for row in item['loops'] if row['inner']]
+            shown=', '.join('unknown' if value is None else str(value) for value in calls) or 'no loops'
+            lines.append(f"| {name} | {item['function']} | {item['instructions']} | {item['totals']['call']} | {shown} |")
+    if not instruction_accounts:lines.append('Unavailable: no source-matched saved listings supplied.')
     return '\n'.join(lines)+'\n'
 
 
@@ -183,6 +198,7 @@ def main(argv=None):
     parser.add_argument('--library-cache',type=Path);parser.add_argument('--full-worker');parser.add_argument('--full-cache',type=Path);parser.add_argument('--warmup-seconds',type=float,default=5)
     workspace=next((parent for parent in ROOT.parents if (parent/'CLAUDE-STEERING.md').is_file()),ROOT.parent)
     parser.add_argument('--lock',type=Path,default=workspace/'TIMING.lock');parser.add_argument('--ledger',type=Path,default=workspace/'WAVE21-LIBS-PLAN.md')
+    parser.add_argument('--instruction-listings',type=Path,help='offline source-matched assembly inventory')
     parser.add_argument('--profiles',type=Path,nargs='*',default=[]);parser.add_argument('--resume',action='store_true')
     parser.add_argument('--tier',choices=('inner','result'),default='result')
     parser.add_argument('--run-name',default='wave21-libs')
@@ -210,6 +226,9 @@ def main(argv=None):
     config['full_cache_sha256']=full_fingerprint()
     config['port_parameters']={name:dict(PARAMETERS[name],repetitions=REPETITIONS[name]) for name in PORTS}
     profiles=[row for path in args.profiles for row in json.loads(path.read_text())];rows=[]
+    from .instruction_account import load_instruction_accounts
+    instructions=load_instruction_accounts(args.instruction_listings,source,names) if args.instruction_listings else {}
+    if args.instruction_listings:config['instruction_listings']=instructions
     if args.resume and output.exists():
         old=json.loads(output.read_text())
         old_config=dict(old['config']);old_config.setdefault('run_name','wave21-libs')
@@ -218,6 +237,8 @@ def main(argv=None):
     def check():
         if source_fingerprint(args.full_worker)!=source or fixture_identity('cpu_scoreboard')!=fixtures or cache_fingerprint(cache)!=cache_sha or full_fingerprint()!=config['full_cache_sha256']:raise ValueError('source/fixture/cache changed during scoreboard')
     def publish():
+        for row in rows:
+            if row['name'] in instructions:row['instruction_accounts']=instructions[row['name']]
         report=dict(run_name=args.run_name,lock=str(args.lock.resolve()),ledger=str(args.ledger.resolve()),head=subprocess.check_output(['git','rev-parse','HEAD'],cwd=ROOT,text=True).strip(),schema=1,label='S107 pyc-fixed C-matched CPU scoreboard',source_sha256=source,split='cpu_scoreboard',config=config,rows=rows,summary=summarize(rows,list(cases),source=source,profiles=profiles))
         output.write_text(json.dumps(report,indent=2));output.with_suffix('.md').write_text(render(report),encoding='utf-8')
         return report

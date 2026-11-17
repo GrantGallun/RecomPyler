@@ -31,6 +31,13 @@ def import_costs(text):
     return dict(ours_self_seconds=ours/1e6 if matched else None,stock_self_seconds=stock/1e6 if matched else None,scope='separate -X importtime diagnostic; excluded from whole-process ratio samples')
 
 
+def buffer_kernel_calls(counters):
+    """Actual process-total raw body entries, separate from source crossings."""
+    loader=(counters or {}).get('loader') or {}
+    value=loader.get('buffer_kernel_calls')
+    return value if type(value) is int and value>=0 else None
+
+
 def stamp_account(stamps,*,installed,counters=None):
     """Disjoint same-clock process boundaries, including parent launch and wait."""
     order=('parent_started','worker_entered','counter_ready','main_entered','enable_begin','enable_end',
@@ -57,7 +64,7 @@ def stamp_account(stamps,*,installed,counters=None):
     result['boxing_and_allocation']=None
     result['interpreted_work']=None
     result['compile']=0.0 if counters and type(counters.get('compile_calls_after_bootstrap')) is int and counters['compile_calls_after_bootstrap']==0 else None
-    if installed or counters is not None and counters.get('boundary_crossings') is None:
+    if installed or counters is not None and counters.get('boundary_crossings') is None or buffer_kernel_calls(counters):
         result['boundary_crossings']=result['guards_and_deopts']=result['boxing_and_allocation']=result['native_work']=None
     if 'compile_begin__compile_end' in parts:
         result['compile']=parts['compile_begin__compile_end']
@@ -139,14 +146,37 @@ def run_accounts(name,split,*,pairs,cache_state,library_cache,folder,lock,ledger
     return dict(**normal,diagnostics=diagnostics,tier=tier)
 
 
+def timing_quality(rows):
+    """Qualify selected cohorts only; missing load records never prove quiet."""
+    fields=('concurrent_tests_before','concurrent_tests_after','concurrent_tests_observed')
+    flagged=[];unknown=[]
+    for row in rows:
+        if any(row.get(field) for field in fields):flagged.append(row['name'])
+        elif not all(type(row.get(field)) is list for field in fields):unknown.append(row['name'])
+    status='load-flagged' if flagged else 'unknown' if unknown or not rows else 'quiet'
+    line={
+        'load-flagged':'LOAD-FLAGGED: selected cohorts observed correctness load; ratios are provisional, no acceptance claim.',
+        'unknown':'UNKNOWN: selected-cohort load records are incomplete; quiet timing is not established.',
+        'quiet':'No correctness processes observed at selected cohort boundaries or by the load watch.',
+    }[status]
+    if flagged:line+=' Flagged: '+', '.join(flagged)+'.'
+    if unknown:line+=' Unknown: '+', '.join(unknown)+'.'
+    return dict(status=status,flagged_workloads=flagged,unknown_workloads=unknown,line=line,
+        scope='selected cohorts only; output correctness is separate; discarded attempts do not qualify retained samples')
+
+
 def summary(rows,engines=ENGINES):
     observations=[sample[e] for row in rows for sample in row['samples'] for e in engines if sample.get(e,{}).get('status')=='ok']
     accounts=[row['time_account'] for row in observations if row.get('time_account')]
-    return dict(processes=len(observations),accounted_processes=len(accounts),missing_accounts=len(observations)-len(accounts),
+    return dict(instruction_accounts={row['name']:row['instruction_accounts'] for row in rows if 'instruction_accounts' in row},
+        instruction_accounts_unavailable=[row.get('name') for row in rows if 'instruction_accounts' not in row],
+        processes=len(observations),accounted_processes=len(accounts),missing_accounts=len(observations)-len(accounts),
         max_sum_error_fraction=max((row['sum_error_fraction'] for row in accounts),default=None),
         max_unexplained_fraction=max((row['unexplained_fraction'] for row in accounts),default=None),
         compile_calls_after_bootstrap=sorted({row.get('counters',{}).get('compile_calls_after_bootstrap') for row in observations},key=repr),
         compile_source_calls_after_bootstrap=sorted({row.get('counters',{}).get('compile_source_calls_after_bootstrap') for row in observations},key=repr),
+        buffer_kernel_calls=sorted({buffer_kernel_calls(row.get('counters')) for row in observations},key=repr),
+        buffer_kernel_calls_scope='exact loader process totals including status exits; not source entries or native time',
         missing_native_counters=any(row.get('counters',{}).get('boundary_crossings') is None for row in observations),
         line='accounts %d/%d; max unexplained %s; unknown counters stay null'%(len(accounts),len(observations),
             format(max((row['unexplained_fraction'] for row in accounts),default=0),'.2%')))
@@ -219,6 +249,7 @@ def main():
     p.add_argument('--pypy',type=Path);p.add_argument('--full-worker');p.add_argument('--full-cache',type=Path)
     p.add_argument('--warmup-seconds',type=float,default=5)
     p.add_argument('--verify-counter-budget',action='store_true');p.add_argument('--native-profiles',type=Path);p.add_argument('--redundancy',type=Path)
+    p.add_argument('--instruction-listings',type=Path,help='offline listing manifest; source fingerprint must match; no target execution')
     p.add_argument('--spy',type=Path,help='existing py-spy executable; adds native samples without installation')
     args=p.parse_args();root=workspace()
     lock=args.lock if args.lock is not None else root/'TIMING.lock'
@@ -233,11 +264,14 @@ def main():
         forwarded=['--pypy',str(args.pypy),'--output',str(args.output),'--only',*args.only,'--pairs',str(args.pairs),'--tier',args.tier,'--warmup-seconds',str(args.warmup_seconds)]
         for option,value in (('--run-name',args.run_name),('--lock',lock),('--ledger',ledger),('--library-cache',args.library_cache),('--full-worker',args.full_worker),('--full-cache',args.full_cache)):
             if value is not None:forwarded += [option,str(value)]
+        if args.instruction_listings:forwarded += ['--instruction-listings',str(args.instruction_listings)]
         if args.native_profiles:forwarded += ['--profiles',str(args.native_profiles)]
         return scoreboard_main(forwarded)
     if args.full_worker or args.full_cache:p.error('these options require cpu_scoreboard')
     ensure_counter();root=workspace();folder=args.output.parent.resolve();folder.mkdir(parents=True,exist_ok=True)
     rows=[];source=source_fingerprint()
+    from .instruction_account import load_instruction_accounts
+    instructions=load_instruction_accounts(args.instruction_listings,source,args.only) if args.instruction_listings else {}
     engines=(*ENGINES,'pypy') if args.pypy is not None else ENGINES
     for name in args.only:
         if name not in manifest(args.split):p.error('program outside selected split')
@@ -245,6 +279,7 @@ def main():
             folder=folder,lock=lock,ledger=ledger,tier=args.tier,pypy=args.pypy,run_name=args.run_name,
             worker_arguments=('--component-compiler',args.component_compiler) if args.component_compiler else ())
         if source_fingerprint()!=source:raise ValueError('source changed during account cohort')
+        if name in instructions:row['instruction_accounts']=instructions[name]
         rows.append(row)
         report=dict(run_name=args.run_name,lock=str(lock.resolve()),ledger=str(ledger.resolve()),source_sha256=source,split=args.split,only=args.only,rows=rows,
             headline=headline(rows,args.only),account_summary=summary(rows,engines=engines),caveats=['same-run exact process stamps and native audit/import counters; no blanket cProfile run',
@@ -280,7 +315,7 @@ def main():
         if args.tier=='result' and needs_samples and not args.spy:
             report['native_sampling_deviation']='unexplained time exceeds 5%; pass existing --spy executable; no download attempted'
         args.output.write_text(json.dumps(report,indent=2),encoding='utf-8')
-        report['timing_quality']='correctness load present; no acceptance claim' if any(r.get('concurrent_tests_before') or r.get('concurrent_tests_after') for r in rows) else 'no correctness processes observed at cohort boundaries'
+        report['timing_quality']=timing_quality(rows)['line']
         args.output.write_text(json.dumps(report,indent=2),encoding='utf-8')
         print(name,report['account_summary']['line'],flush=True)
     if args.verify_counter_budget:
