@@ -190,7 +190,7 @@ static PyTypeObject VectorHandleType={
 };
 static PyObject *install_vectorcall_common(PyObject *module,PyObject *args,int callback_free) {
     PyObject *function,*address,*owner,*expected_code=Py_None,*cold_address=Py_None;
-    if(!PyArg_ParseTuple(args,callback_free?"OOOO|O:_install_callback_free_entry":"OOO:install_vectorcall_entry",&function,&address,&owner,&expected_code,&cold_address))return NULL;
+    if(!PyArg_ParseTuple(args,callback_free?"OOOO|O:_install_callback_free_entry":"OOO|O:install_vectorcall_entry",&function,&address,&owner,&expected_code,&cold_address))return NULL;
     if(!PyFunction_Check(function)){PyErr_SetString(PyExc_TypeError,"original Python function required");return NULL;}
     if(PyInterpreterState_GetID(PyInterpreterState_Get())!=0) {
         PyErr_SetString(PyExc_RuntimeError,"vectorcall entry requires main interpreter");return NULL;
@@ -200,7 +200,7 @@ static PyObject *install_vectorcall_common(PyObject *module,PyObject *args,int c
     VectorBody cold_body=cold_address==Py_None?NULL:(VectorBody)PyLong_AsVoidPtr(cold_address);
     if(PyErr_Occurred())return NULL;
     PyFunctionObject *fn=(PyFunctionObject *)function;
-    if(callback_free && (!PyCode_Check(expected_code) || fn->func_code!=expected_code)) {
+    if((callback_free || expected_code!=Py_None) && (!PyCode_Check(expected_code) || fn->func_code!=expected_code)) {
         PyErr_SetString(CompilationChangedError,"frameless source changed before installation");return NULL;
     }
     if(fn->vectorcall!=standard_vectorcall) {
@@ -231,7 +231,7 @@ static PyObject *install_vectorcall_common(PyObject *module,PyObject *args,int c
         if(old->function==function)old->valid=0;
     self->next=vector_handles[bucket];vector_handles[bucket]=self;
     PyObject_GC_Track(self);
-    if(!source_changed && (!callback_free || fn->func_code==expected_code) && vector_audit_registered && vector_observers_ready(PyThreadState_Get(),(PyCodeObject *)fn->func_code))
+    if(!source_changed && ((!callback_free && expected_code==Py_None) || fn->func_code==expected_code) && vector_audit_registered && vector_observers_ready(PyThreadState_Get(),(PyCodeObject *)fn->func_code))
         PyFunction_SetVectorcall(fn,callback_free?(vectorcallfunc)body:vector_dispatch);
     else self->valid=0;
     return (PyObject *)self;
