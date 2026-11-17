@@ -23,18 +23,19 @@ class CountSummary:
 
     def __post_init__(self):
         if (any(type(n) is not int for n in (self.net, self.low, self.high))
-                or not self.low <= min(0, self.net) <= max(0, self.net) <= self.high):
+                or self.low>0 or self.high<0 or not self.low<=self.net<=self.high):
             raise ValueError('invalid count prefix summary')
 
     @classmethod
     def step(cls, delta):
         if type(delta) is not int or delta not in (-1, 1):
             raise ValueError('canonical unit count delta required')
-        return cls(delta, min(0, delta), max(0, delta))
+        return cls(delta, delta if delta<0 else 0, delta if delta>0 else 0)
 
     def then(self, other):
-        return CountSummary(self.net + other.net, min(self.low, self.net + other.low),
-                            max(self.high, self.net + other.high))
+        low,high=self.net+other.low,self.net+other.high
+        return CountSummary(self.net+other.net, self.low if self.low<low else low,
+                            self.high if self.high>high else high)
 
 
 @dataclass(frozen=True)
@@ -70,6 +71,12 @@ class CountWindowPlan:
     def __getitem__(self, index):return self.windows[index]
 
 
+def _totals(bounds):
+    low=high=0
+    for lower,upper in bounds:low+=lower;high+=upper
+    return low,high
+
+
 def _digest(payload):
     return sha256(marshal.dumps(payload)).hexdigest()
 
@@ -92,13 +99,15 @@ def plan_refcount_windows(graph, effects=None, *, max_words=8, work_limit=None):
         for block, body in graph.blocks.items():
             events, summaries = [], {}
             budget.charge(len(body.operations))
-            terminator = max(n for n, op in enumerate(body.operations) if op.name != 'exception_state')
+            terminator=-1
+            for n,op in enumerate(body.operations):
+                if op.name!='exception_state':terminator=n
             def flush(index):
                 if events:
                     budget.charge(len(events) + len(summaries))
+                    low,high=_totals((s.low,s.high) for s in summaries.values())
                     windows.append(CountWindow(digest, block, tuple(events), (block, index),
-                                   tuple(summaries.items()), sum(s.low for s in summaries.values()),
-                                   sum(s.high for s in summaries.values())))
+                                   tuple(summaries.items()), low, high))
                     events.clear();summaries.clear()
             for index, op in enumerate(body.operations):
                 budget.charge(1 + len(op.arguments))
@@ -146,7 +155,7 @@ class CountWindowProof:
 def _prove_envelope(bounds, immortal_at, timeout_ms):
     try:import z3
     except ImportError:return None
-    low, high = sum(a for a, b in bounds), sum(b for a, b in bounds)
+    low,high=_totals(bounds)
     start = z3.Int('rc_start')
     solver = z3.Solver();solver.set(timeout=timeout_ms)
     solver.add(start >= 1 - low, start <= immortal_at - 1 - high)
@@ -179,7 +188,7 @@ def prove_count_window(window, *, immortal_at, timeout_ms=1000):
     for _, _, value, delta in window.events:
         try:summaries[value] = summaries.get(value, CountSummary()).then(CountSummary.step(delta))
         except (ValueError, TypeError):return None
-    low, high = sum(s.low for s in summaries.values()), sum(s.high for s in summaries.values())
+    low,high=_totals((s.low,s.high) for s in summaries.values())
     if (tuple(summaries.items()) != window.summaries or (low, high) != (window.low, window.high)):
         return None
     version = _prove_envelope(tuple((s.low, s.high) for s in summaries.values()), immortal_at, timeout_ms)

@@ -153,3 +153,20 @@ def test_unknown_solver_result_declines_the_window(monkeypatch):
     windows._prove_envelope.cache_clear()
     assert prove_count_window(window, immortal_at=31, timeout_ms=2) is None
     windows._prove_envelope.cache_clear()
+
+
+@pytest.mark.parametrize('name,delta', [('min', -1), ('max', 1)])
+def test_rebound_builtin_cannot_shrink_count_guard_envelope(name, delta):
+    import builtins
+    graph, effects = window_graph([(0, delta)])
+    original = getattr(builtins, name)
+    try:
+        setattr(builtins, name, lambda *args, **kwargs: 0)
+        summary = CountSummary.step(delta)
+        window, = plan_refcount_windows(graph, effects)
+        proof = prove_count_window(window, immortal_at=16)
+    finally:
+        setattr(builtins, name, original)
+    assert proof is not None
+    assert (proof.count_low, proof.count_high) == ((2, 15) if delta == -1 else (1, 14))
+    assert (summary.low, summary.high) == ((-1, 0) if delta == -1 else (0, 1))
