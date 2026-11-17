@@ -5946,6 +5946,7 @@ class _Gen(_ContainerGen):
         if known in _MATH_EXTRA and target is _MATH_EXTRA[known]:
             return self.math_extra(known, node)
         if type(target).__module__ == "numpy" or getattr(target, "__module__", None) == "numpy":
+            self.program.numpy_used = True
             found = self.np_call(target, node)
             if found is not None:
                 return found
@@ -8429,6 +8430,37 @@ def _buffer_signature(signature):
     return signature.return_type(*buffers, *signature.args[4:])
 
 
+def _buffer_stamp_compatible(program):
+    """Conservative standalone subset whose runtime has no NumPy ABI dependency.
+
+    This is a build-only dependency check, not a representation proof. Unknown
+    kinds, object layouts and NumPy operations retain the legacy ABI key.
+    """
+    if (type(program) is not _Program or program.numeric_policy is not None
+            or getattr(program, "numpy_used", False)
+            or getattr(program, "arrays_used", False)
+            or getattr(program, "rng_used", False) or program.fields
+            or vars(program).get("str_constants")):
+        return False
+    seen = set()
+    def plain(kind):
+        if type(kind) is str:
+            return kind in (INT, FLOAT, BOOL, NONE, MIXED, BOTTOM)
+        if type(kind) is ListT:
+            root = _find(kind.cell)
+            if id(root) in seen:
+                return True
+            seen.add(id(root))
+            return plain(root.elem)
+        if type(kind) is TupT:
+            return all(plain(item) for item in kind.items)
+        if type(kind) is OptT:
+            return plain(kind.base)
+        return type(kind) is RangeT
+    return (all(plain(kind) for info in program.order for kind in (*info.vars.values(), info.ret))
+            and all(plain(kind) for _, _, kind in program.global_objects))
+
+
 def build_regions(entries, folder, *, plan_factory=None, buffer_abi=False):
     """Compile the regions the profiler verified into one extension module, so a
     later run uses them without importing Numba.
@@ -8438,8 +8470,8 @@ def build_regions(entries, folder, *, plan_factory=None, buffer_abi=False):
     Returns the plan section, or None if nothing was built.
 
     ``buffer_abi`` builds the same bodies with native memoryview inputs and no
-    NumPy module initializer. This is an offline export option; the legacy
-    prepared Python runtime still has its own NumPy dependencies.
+    NumPy module initializer. Pure numeric/list exports use the package's
+    offline runtime stamp; other kinds retain their legacy ABI validation.
     """
     if type(buffer_abi) is not bool:
         raise TypeError("buffer_abi must be a bool")
@@ -8534,7 +8566,9 @@ def build_regions(entries, folder, *, plan_factory=None, buffer_abi=False):
     snapshot = (plan_factory(section) if plan_factory is not None else
                 dict(mode='standalone', functions=[], plan=dict(aot_regions=section)))
     key = pc.plan_key(snapshot)
-    build_key = dict(compiler=pc.compiler_key(), runtime=pc.runtime_key())
+    build_key = (pc.native_buffer_key() if buffer_abi and pending
+                 and all(_buffer_stamp_compatible(program) for program, _, _, _ in pending)
+                 else dict(compiler=pc.compiler_key(), runtime=pc.runtime_key()))
     cores, signatures, diagnostics = [], {}, []
     for program, seed, export, variant in pending:
         row = next((r for r in planned if r['qualname'] == program.entry_fn.__qualname__

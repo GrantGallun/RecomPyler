@@ -178,23 +178,21 @@ def test_region_selects_native_buffers_for_buffer_program():
     assert all(type(value) is memoryview for value in region.arrays(program))
 
 
-def test_prepared_region_uses_no_numpy_after_index_validation(artifact, monkeypatch):
+def test_prepared_buffer_index_and_region_use_no_numpy(artifact, monkeypatch):
     import builtins
     from recompyler import heap, _prepared as pc
 
     _, section, _, bits, function = artifact
     snapshot = dict(mode="standalone", functions=[], plan=dict(aot_regions=section))
-    index = pc.open_index(section, section["functions"][0], plan_snapshot=snapshot)
-    assert index is not None, pc.last_miss()
-    programs = index.bind(function)
-    assert programs and all(p.buffer_abi == "memoryview-v1" for p in programs)
-    # This covers Region only. The legacy index's runtime-key check still uses
-    # NumPy; removing that check is a separate loader/identity capability.
     old_import = builtins.__import__
     def guarded_import(name, *args, **kwargs):
         assert name.split(".")[0] not in {"numpy", "numba", "llvmlite"}, name
         return old_import(name, *args, **kwargs)
     monkeypatch.setattr(builtins, "__import__", guarded_import)
+    index = pc.open_index(section, section["functions"][0], plan_snapshot=snapshot)
+    assert index is not None, pc.last_miss()
+    programs = index.bind(function)
+    assert programs and all(p.buffer_abi == "memoryview-v1" for p in programs)
     region = heap.lift_region(function, index.exports, prepared=index, prepared_only=True)
     region.slots = 8  # Exercise normal exhaustion/growth and retry too.
     for _ in range(3):
@@ -257,3 +255,119 @@ def test_buffer_region_preserves_aliases_growth_and_failure(mutable_artifact, mo
         region(left, right, 1)
     assert left == [1.0] and right == []
     assert region.fallback_calls == 1
+
+
+def test_python_buffer_index_uses_stamp_without_legacy_key_rebuild(artifact, monkeypatch):
+    from recompyler import _prepared as pc, _rploader
+    _, section, _, _, function = artifact
+    assert section["prepared"]["build_key"] == {"native_buffer_stamp": _rploader.build_stamp()}
+    def forbidden():
+        raise AssertionError("legacy compatibility key rebuilt on buffer path")
+    monkeypatch.setattr(pc, "compiler_key", forbidden)
+    monkeypatch.setattr(pc, "runtime_key", forbidden)
+    snapshot = dict(mode="standalone", functions=[], plan=dict(aot_regions=section))
+    index = pc.open_index(section, section["functions"][0], plan_snapshot=snapshot)
+    assert index is not None and index.bind(function), pc.last_miss()
+
+
+def test_buffer_index_stamp_mismatch_installs_nothing(artifact, monkeypatch):
+    from recompyler import _prepared as pc
+    _, section, _, _, _ = artifact
+    monkeypatch.setattr(pc, "native_buffer_key", lambda: {"native_buffer_stamp": "0" * 64})
+    snapshot = dict(mode="standalone", functions=[], plan=dict(aot_regions=section))
+    assert pc.open_index(section, section["functions"][0], plan_snapshot=snapshot) is None
+    assert pc.last_miss()["reason"] == "runtime"
+
+
+def _numpy_discard(value):
+    _buffer_np.sqrt(value)
+    return value
+
+
+def test_discarded_numpy_operation_retains_numpy_abi_key(monkeypatch, tmp_path):
+    import numpy as np
+    from recompyler import heap
+    monkeypatch.setitem(globals(), "_buffer_np", np)
+    region = heap.lift_region(_numpy_discard)
+    assert region(4.0) == 4.0 and region.compiled_calls == 1, region.problem
+    assert region.latest.numpy_used is True
+    assert not heap._buffer_stamp_compatible(region.latest)
+
+
+
+def test_fresh_buffer_prepared_runtime_needs_no_numpy_compiler_or_metadata(artifact):
+    folder, section, _, bits, _ = artifact
+    section_file = folder / "region-section.json"
+    section_file.write_text(json.dumps(section))
+    script = textwrap.dedent("""
+        import json, pathlib, struct, sys
+        sys.path[:0] = sys.argv[1:3]
+        from bench.libs.programs import manifest
+        function = manifest('train')['nbody'].prepare()
+        section = json.loads(pathlib.Path(sys.argv[3]).read_text())
+        expected = json.loads(sys.argv[4])
+        forbidden = {'numpy', 'numba', 'llvmlite', 'importlib.metadata'}
+        class Forbidden:
+            def find_spec(self, name, path=None, target=None):
+                if name in forbidden or name.split('.')[0] in forbidden:
+                    raise AssertionError('forbidden prepared runtime import: ' + name)
+        sys.meta_path.insert(0, Forbidden())
+        startup_compiles, compiles = [], []
+        runtime_ready = False
+        def audit(event, args):
+            if event == 'compile':
+                if not runtime_ready:
+                    startup_compiles.append((str(args[1]), sys._getframe(1).f_code.co_filename))
+                else:
+                    compiles.append(str(args[1]))
+                    raise AssertionError('index/load/work compilation: ' + str(args[1]))
+        sys.addaudithook(audit)
+        from recompyler import heap, _prepared as pc
+        runtime_ready = True
+        # Interim limitation, not S106a acceptance: heap's analysis imports
+        # generate stdlib dataclass/namedtuple methods despite prebuilt bytecode.
+        generators = {sys.modules['dataclasses'].__file__, sys.modules['collections'].__file__}
+        assert all(name == '<string>' and caller in generators
+                   for name, caller in startup_compiles), startup_compiles
+        snapshot = dict(mode='standalone', functions=[], plan=dict(aot_regions=section))
+        index = pc.open_index(section, section['functions'][0], plan_snapshot=snapshot)
+        assert index is not None, pc.last_miss()
+        region = heap.lift_region(function, index.exports, prepared=index, prepared_only=True)
+        for _ in range(3):
+            rows = region()
+            assert [[struct.pack('=d', v).hex() for v in row] for row in rows] == expected
+        assert region.aot_calls == region.compiled_calls == 3 and region.fallback_calls == 0, (
+            region.aot_calls, region.compiled_calls, region.fallback_calls, region.problem, index.reasons)
+        assert not forbidden.intersection(sys.modules)
+        assert not compiles
+        print(json.dumps(dict(native_completions=region.aot_calls,
+                              compile_calls=len(compiles), startup_compile_calls=len(startup_compiles),
+                              forbidden_imports=[])))
+    """)
+    options = {"creationflags": subprocess.BELOW_NORMAL_PRIORITY_CLASS} if os.name == "nt" else {}
+    child = subprocess.run(
+        [sys.executable, "-I", "-c", script, str(ROOT / "src"), str(ROOT),
+         str(section_file), json.dumps(bits)], capture_output=True, text=True, timeout=45, **options)
+    assert child.returncode == 0, child.stdout + child.stderr
+    (folder / "fresh-runtime-counters.json").write_text(child.stdout)
+    observed = json.loads(child.stdout)
+    observed.pop("startup_compile_calls")  # Kept in child diagnostics; not hidden in load/work count.
+    assert observed == dict(native_completions=3, compile_calls=0, forbidden_imports=[])
+
+
+def _buffer_identity(value):
+    return value
+
+
+@pytest.mark.parametrize("kind", ["scalar", "ndarray", "tuple", "list", "array"])
+def test_numpy_or_unclassified_boundary_kinds_keep_legacy_keys(kind):
+    import array
+    import numpy as np
+    from recompyler import heap
+    values = dict(scalar=np.float64(4.0), ndarray=np.array([4.0]),
+                  tuple=(np.float64(4.0),), list=[np.float64(4.0)], array=array.array("d", [4.0]))
+    value = values[kind]
+    region = heap.lift_region(_buffer_identity)
+    region(value)
+    assert region.compiled_calls == 1, region.problem
+    assert not heap._buffer_stamp_compatible(region.latest)

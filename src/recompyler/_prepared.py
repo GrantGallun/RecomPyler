@@ -19,7 +19,7 @@ from types import (BuiltinFunctionType, CellType, CodeType, FunctionType,
                    ClassMethodDescriptorType)
 
 from ._prepared_keys import (SCHEMA, PreparedMiss, canonical, compiler_key, digest,
-                             file_key, function_key, literal_key, plan_key,
+                             file_key, function_key, literal_key, native_buffer_key, plan_key,
                              runtime_key, unliteral)
 
 
@@ -960,8 +960,13 @@ def open_index(section, function_row, *, plan_snapshot, module=None):
         if digest(payload)!=data['bundle_seal']:
             miss('seal', 'bundle hash'); return None
         for c in data['cores']: validate_core(c)
-        build=dict(compiler=compiler_key(),runtime=runtime_key())
-        if build['runtime']!=data['build_key']['runtime']: miss('runtime'); return None
+        if (data['manifest'].get('buffer_abi') == 'memoryview-v1'
+                and set(data['build_key']) == {'native_buffer_stamp'}):
+            build = native_buffer_key()
+            if build != data['build_key']: miss('runtime'); return None
+        else:
+            build=dict(compiler=compiler_key(),runtime=runtime_key())
+            if build['runtime']!=data['build_key']['runtime']: miss('runtime'); return None
         old=sys.modules.get(section['module'])
         if old is not None:
             if type(old) is not ModuleType or vars(old).get('__file__')!=str(path): raise PreparedArtifactMismatch('module collision')
