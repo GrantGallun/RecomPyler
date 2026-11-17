@@ -6,7 +6,7 @@ backedges tail-transfer to a C-owned cold thunk using the existing deopt maps.
 The hot path allocates no frame and runs no callback or argument retirement.
 """
 import ctypes
-import dis
+from . import bytecode as dis
 import inspect
 from types import FunctionType
 from dataclasses import dataclass, replace

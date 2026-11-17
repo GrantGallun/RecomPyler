@@ -5,7 +5,7 @@ functions, binding and observable frames remain CPython's original objects.
 """
 import ctypes
 from dataclasses import dataclass
-import dis
+from . import bytecode as dis
 import inspect
 from types import FunctionType
 import weakref

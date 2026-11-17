@@ -5,7 +5,7 @@ arbitrary arguments. Entry ownership, observer/resume and milestone gates must
 pass before a public compile_function may expose a body for general use.
 """
 import builtins
-import dis
+from . import bytecode as dis
 import inspect
 import types
 from llvmlite import ir,binding
