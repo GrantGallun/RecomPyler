@@ -32,6 +32,7 @@ def test_only_quiet_trial_and_default_cohorts_publish_receipts(tmp_path, monkeyp
         for row in sample.values():
             row['counters']['compile_source_calls_after_bootstrap'] = 0
             row['time_account']['sum_error_fraction'] = 0
+            row['exit_resources'] = dict(private_bytes=10485760, page_faults=1000, os_threads=1, python_modules=100)
     monkeypatch.setattr(admit, 'observe', lambda *args, **kwargs: dict(
         status='ok', digest='d' * 64, native_entries={members[0]['identity']: 64}))
     def run_accounts(*args, **kwargs):

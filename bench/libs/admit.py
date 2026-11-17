@@ -118,7 +118,7 @@ def measure_program(name,split,cache_dir,spec,*,pairs=3,lock=None,ledger=None,ca
     if pairs<3:raise ValueError('three fresh pairs required')
     if cache_state not in ('cold','warm'):raise ValueError('cold or warm trial cache required')
     if tier not in ('inner','result'):raise ValueError('inner or result account tier required')
-    from .account import run_accounts, summary, timing_quality
+    from .account import run_accounts, summary, timing_quality, resource_check
     from .timing_runner import test_processes
     cache=DecisionCache(cache_dir);folder=cache.directory.resolve();folder.mkdir(parents=True,exist_ok=True)
     context=benchmark_context(name,split);repeats=manifest(split)[name].repeats
@@ -141,6 +141,7 @@ def measure_program(name,split,cache_dir,spec,*,pairs=3,lock=None,ledger=None,ca
             pypy=pypy,tier=tier,run_name=run_name,worker_arguments=['--program-context',context,'--admission-spec',str(trial_path)])
         samples=accounted['samples']
         quality=timing_quality([accounted])
+        resources=resource_check(samples)
         # The canonical account cohort primes bytecode before any worker runs.
         # Diagnostic counter-DLL execution follows in its own protected cohort.
         with timing_lock(lock,ledger,purpose='S108 native proof '+name+' subset '+key,expected=120,run_name=run_name):
@@ -151,8 +152,8 @@ def measure_program(name,split,cache_dir,spec,*,pairs=3,lock=None,ledger=None,ca
             result=verdict(members,samples,hits,spec['artifact'],prediction=prediction_for(members))
             if not validate_samples(samples) or native.get('digest')!=samples[0]['cpython_off'].get('digest'):result['accepted']=False
         except ValueError as error:result=dict(accepted=False,reason=str(error))
-        result['accepted']=bool(result['accepted'] and quality['status']=='quiet')
-        result.update(timing_quality=quality,members=members,observations=samples,native_entries=hits,proof=native,cache_state=cache_state,
+        result['accepted']=bool(result['accepted'] and quality['status']=='quiet' and resources['status']=='within-budget')
+        result.update(timing_quality=quality,resource_check=resources,members=members,observations=samples,native_entries=hits,proof=native,cache_state=cache_state,
             bytecode=accounted.get('bytecode'),account_diagnostics=accounted.get('diagnostics',{}),
             account_summary=summary([dict(samples=samples)],engines=('cpython_off','cpython_on','recompyler','pypy') if pypy else ('cpython_off','cpython_on','recompyler')),
             concurrent_tests_before=before,concurrent_tests_after=test_processes(),
@@ -182,8 +183,9 @@ def measure_program(name,split,cache_dir,spec,*,pairs=3,lock=None,ledger=None,ca
         try:accepted=verdict(members,samples,result['native_entries'],spec['artifact'],prediction=prediction_for(members))['accepted']
         except ValueError:accepted=False
         quality=timing_quality([final])
-        accepted=accepted and validate_samples(samples) and quality['status']=='quiet'
-        report.update(default_timing_quality=quality,default_cache_state='warm',default_observations=samples,account_diagnostics=final.get('diagnostics',{}),
+        resources=resource_check(samples)
+        accepted=accepted and validate_samples(samples) and quality['status']=='quiet' and resources['status']=='within-budget'
+        report.update(default_timing_quality=quality,default_resource_check=resources,default_cache_state='warm',default_observations=samples,account_diagnostics=final.get('diagnostics',{}),
             account_summary=summary([dict(samples=samples)],engines=('cpython_off','cpython_on','recompyler','pypy') if pypy else ('cpython_off','cpython_on','recompyler')))
         if accepted:
             cache.record_program(context,members=members,observations=samples,native_entries=result['native_entries'],artifact=spec['artifact'],prediction=prediction_for(members))
