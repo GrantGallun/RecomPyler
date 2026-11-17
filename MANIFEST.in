@@ -1,0 +1,3 @@
+# Native sources are needed even when the machine creating the sdist skips an extension.
+recursive-include src/recompyler *.c *.h
+include src/recompyler/LICENSE.numba-passthru
