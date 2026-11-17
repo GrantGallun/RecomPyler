@@ -1,7 +1,8 @@
-"""Optional signed-62 integer arithmetic for the canonical LLVM lowerer.
+"""Optional signed-62 integer and strict float arithmetic for the LLVM lowerer.
 
 The single numeric_ops protocol borrows object operands and returns an owned
-object. Tags exist only in SSA. The canonical lowerer owns original-PC error,
+object. Optional binary_opargs opts into more canonical operations; omitted
+providers retain ADD/SUB/MUL. Tags exist only in SSA. The lowerer owns original-PC error,
 stack and retirement policy. Wave17 can extend this protocol for float/regions.
 Layout source: CPython 3.14.4 Include/cpython/longintrepr.h. No borrowed code.
 """
@@ -138,10 +139,14 @@ class FloatOps(TaggedIntOps):
     Box at this same operation boundary. Nonfinite/mixed/subclass operands take
     the canonical original operation once; inspect exponent bits without an FP
     comparison so the guard cannot alter floating-point exception flags.
-    LLVM arithmetic has no fast-math/contraction/reassociation permissions.
+    Division additionally sends zero/subnormal divisors to CPython under the
+    caller's floating-point mode. LLVM has no fast-math/contraction/reassociation.
     """
+    # Additive opt-in: providers without this capability retain ADD/SUB/MUL.
+    binary_opargs = (0, 10, 5, 11)
+
     def emit_binary(self, builder, oparg, left, right, generic):
-        if oparg not in (0, 10, 5):
+        if oparg not in self.binary_opargs:
             return super().emit_binary(builder, oparg, left, right, generic)
         word = ir.IntType(64)
         double = ir.DoubleType()
@@ -168,9 +173,17 @@ class FloatOps(TaggedIntOps):
         is_finite = builder.and_(
             builder.icmp_unsigned('!=', builder.and_(builder.bitcast(a, word), exponent), exponent),
             builder.icmp_unsigned('!=', builder.and_(builder.bitcast(b, word), exponent), exponent))
+        if oparg == 11:
+            # Zero and subnormal divisors use CPython's comparison under the
+            # caller's FP mode (DAZ may make a subnormal compare equal to zero).
+            # LLVM can fold an ordinary fcmp into a mode-independent fpclass;
+            # keep this classification in bits and admit only normal divisors.
+            normal_divisor = builder.icmp_unsigned('!=', builder.and_(
+                builder.bitcast(b, word), exponent), number(0))
+            is_finite = builder.and_(is_finite, normal_divisor)
         builder.cbranch(is_finite, finite, miss)
         builder.position_at_end(finite)
-        value = {0: builder.fadd, 10: builder.fsub, 5: builder.fmul}[oparg](a, b)
+        value = {0: builder.fadd, 10: builder.fsub, 5: builder.fmul, 11: builder.fdiv}[oparg](a, b)
         box = self.symbols.declare(builder.module, 'PyFloat_FromDouble', pointer, [double])
         fast = builder.call(box, [value])
         fast_end = builder.block

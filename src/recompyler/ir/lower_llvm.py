@@ -165,6 +165,10 @@ def lower(graph,*,structure_calls=None,readonly_loops=False,frame_entry=False,en
     if numeric_ops is not None and (not builtins.callable(getattr(numeric_ops, 'emit_binary', None))
                                     or not isinstance(getattr(numeric_ops, 'keepalive', None), tuple)):
         raise TypeError('numeric_ops requires emit_binary and a keepalive tuple')
+    numeric_opargs = getattr(numeric_ops, 'binary_opargs', (0, 10, 5))
+    if numeric_ops is not None and (type(numeric_opargs) is not tuple or any(
+            type(arg) is not int or arg not in (0, 10, 5, 11) for arg in numeric_opargs)):
+        raise TypeError('numeric_ops binary_opargs requires a tuple of supported binary operations')
     compile_options=tuple(sorted(dict(frame_entry=bool(frame_entry),readonly_loops=bool(readonly_loops),
         owned_readonly_loops=bool(owned_readonly_loops),inline_returns=bool(inline_returns),
         refcounts=bool(refcounts),builtin_calls=bool(builtin_calls),constant_words=bool(constant_words),
@@ -1051,7 +1055,7 @@ def lower(graph,*,structure_calls=None,readonly_loops=False,frame_entry=False,en
                                 resume_at(pc,before,nonfinite)
                         return call(BINARY[arg],p,arguments)
                     result=(numeric_ops.emit_binary(builder,arg,arguments[0],arguments[1],generic_binary)
-                            if numeric_ops is not None and arg in (0,10,5) else generic_binary())
+                            if numeric_ops is not None and arg in numeric_opargs else generic_binary())
                 fail_if(builder.icmp_unsigned('==',result,null_pointer),before,pc)
                 value=helper('word_from_owned',word,[result])
                 sync(prefix+[value,operands[1]]);close(operands[0])
