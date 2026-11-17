@@ -46,7 +46,8 @@ def test_native_package_embeds_incremental_initializer_and_restores_failed_alias
     shutil.copy2(ROOT/'setup.py',tmp_path/'setup.py')
     package=tmp_path/'src/recompyler';package.mkdir(parents=True)
     for name in ('_rploader.c','native_package.c','native_artifact.h','native_fingerprint.h',
-                 'native_arena.h','native_index.h','native_filter.h'):
+                 'native_arena.h','native_materialize.h','native_buffer_slots.h',
+                 'native_index.h','native_filter.h'):
         shutil.copy2(ROOT/'src/recompyler'/name,package/name)
     initializer=package/'__init__.py'
     template="""from . import _rploader
