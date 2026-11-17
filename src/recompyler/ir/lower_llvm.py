@@ -5,13 +5,13 @@ arbitrary arguments. Entry ownership, observer/resume and milestone gates must
 pass before a public compile_function may expose a body for general use.
 """
 import builtins
-import dis
+from . import bytecode as dis
 import inspect
 import types
 from llvmlite import ir,binding
 from .builder import UnsupportedBytecode
 from .verifier import verify
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from .semantics import contract
 from .symbols import CPythonSymbols
 from .. import _source_frames_native as provider
@@ -33,6 +33,25 @@ BINARY={8:'PyNumber_Power',21:'PyNumber_InPlacePower',0:'PyNumber_Add',1:'PyNumb
 
 
 @dataclass(frozen=True)
+class EmissionCertificate:
+    """Offline source/module binding; weak references never extend source life."""
+    code: object
+    module: object
+    text_digest: bytes
+
+    @classmethod
+    def capture(cls, code, module):
+        from weakref import ref
+        import hashlib
+        return cls(ref(code),ref(module),hashlib.sha256(str(module).encode()).digest())
+
+    def matches(self, code, module, *, text=None):
+        import hashlib
+        return (self.code() is code and self.module() is module and
+                self.text_digest==hashlib.sha256((str(module) if text is None else text).encode()).digest())
+
+
+@dataclass(frozen=True)
 class ExecutionOwner:
     """Executable resources only; installed original functions own source life."""
     module: object
@@ -47,6 +66,7 @@ class ExecutionOwner:
     cold_plans: tuple = ()
     optimization_level: int = 3
     compile_options: tuple = ()
+    emission_certificate: EmissionCertificate | None = None
 
     @property
     def keepalive(self):
@@ -68,6 +88,10 @@ class LoweredFunction:
     refcount_stats: dict | None = None
     optimization_level: int = 3
     compile_options: tuple = ()
+    emission_certificate: EmissionCertificate = field(init=False,repr=False)
+
+    def __post_init__(self):
+        self.emission_certificate=EmissionCertificate.capture(self.graph.code,self.module)
 
     @property
     def keepalive(self):
@@ -78,7 +102,8 @@ class LoweredFunction:
         return ExecutionOwner(self.module,self.native_module,self.engine,
                               self.body_address,self.execution_providers,
                               self.abi,self.entry_offset,optimization_level=self.optimization_level,
-                              compile_options=self.compile_options)
+                              compile_options=self.compile_options,
+                              emission_certificate=self.emission_certificate)
 
 
 
@@ -140,6 +165,10 @@ def lower(graph,*,structure_calls=None,readonly_loops=False,frame_entry=False,en
     if numeric_ops is not None and (not builtins.callable(getattr(numeric_ops, 'emit_binary', None))
                                     or not isinstance(getattr(numeric_ops, 'keepalive', None), tuple)):
         raise TypeError('numeric_ops requires emit_binary and a keepalive tuple')
+    numeric_opargs = getattr(numeric_ops, 'binary_opargs', (0, 10, 5))
+    if numeric_ops is not None and (type(numeric_opargs) is not tuple or any(
+            type(arg) is not int or arg not in (0, 10, 5, 11) for arg in numeric_opargs)):
+        raise TypeError('numeric_ops binary_opargs requires a tuple of supported binary operations')
     compile_options=tuple(sorted(dict(frame_entry=bool(frame_entry),readonly_loops=bool(readonly_loops),
         owned_readonly_loops=bool(owned_readonly_loops),inline_returns=bool(inline_returns),
         refcounts=bool(refcounts),builtin_calls=bool(builtin_calls),constant_words=bool(constant_words),
@@ -177,7 +206,7 @@ def lower(graph,*,structure_calls=None,readonly_loops=False,frame_entry=False,en
     if native_calls:
         from .native_calls import NativeCandidate
         valid_sites={op.offset for block in graph.blocks.values() for op in block.operations if op.name in ('call','call_kw')}
-        if any(type(candidate) is not NativeCandidate or offset not in valid_sites for offset,candidate in native_calls.items()):
+        if any(type(candidate) is not NativeCandidate or candidate.code is None or offset not in valid_sites for offset,candidate in native_calls.items()):
             raise UnsupportedBytecode('native children require original call sites and prepared candidates')
     library_calls=dict(library_calls or {})
     if library_calls:
@@ -716,7 +745,7 @@ def lower(graph,*,structure_calls=None,readonly_loops=False,frame_entry=False,en
                         return helper('call_library_owned',p,arguments+[
                             integer(library.dispatcher_address).inttoptr(p),
                             integer(library.context_address).inttoptr(p)])
-                    return helper('call_native_owned',p,arguments+[pointer(candidate.code),integer(candidate.body_address).inttoptr(p),integer(candidate.entry_offset),pointer(candidate)])
+                    return helper('call_frameless_owned' if candidate.abi=='callback-free-vectorcall' else 'call_native_owned',p,arguments+[pointer(candidate._source),integer(candidate.body_address).inttoptr(p),integer(candidate.entry_offset),pointer(candidate)])
                 def canonical_call():
                     if pc not in builtin_type_sites:return generic_call()
                     from .builtin_calls import emit_type
@@ -1026,7 +1055,7 @@ def lower(graph,*,structure_calls=None,readonly_loops=False,frame_entry=False,en
                                 resume_at(pc,before,nonfinite)
                         return call(BINARY[arg],p,arguments)
                     result=(numeric_ops.emit_binary(builder,arg,arguments[0],arguments[1],generic_binary)
-                            if numeric_ops is not None and arg in (0,10,5) else generic_binary())
+                            if numeric_ops is not None and arg in numeric_opargs else generic_binary())
                 fail_if(builder.icmp_unsigned('==',result,null_pointer),before,pc)
                 value=helper('word_from_owned',word,[result])
                 sync(prefix+[value,operands[1]]);close(operands[0])

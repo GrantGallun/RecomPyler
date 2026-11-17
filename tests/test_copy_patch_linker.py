@@ -121,3 +121,16 @@ def test_prepared_layout_computes_allocation_before_single_patch_pass():
     assert layout.size==16
     assert layout.link(base=0x1000)==link([operation],base=0x1000)
     assert layout.link(base=0x8000).body!=layout.link(base=0x1000).body
+
+
+def test_static_records_support_explicit_immutable_replacement():
+    import copy
+    from recompyler.copy_patch import Hole
+    from recompyler.copy_patch_tier import Step
+    for original,field,value in ((Hole('code',0,'abs64','name'),'addend',9),
+                                  (Step('arg',1,2),'target',10)):
+        changed=copy.replace(original,**{field:value})
+        assert type(changed) is type(original) and getattr(changed,field)==value
+        assert getattr(original,field)!=value and changed!=original
+        with pytest.raises(AttributeError):setattr(changed,field,0)
+        with pytest.raises(TypeError):copy.replace(original,missing=1)

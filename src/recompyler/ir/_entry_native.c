@@ -198,6 +198,52 @@ struct FrameHandle {
 static FrameHandle *frame_handles[FRAME_BUCKETS];
 /* Managed entries own executable memory, never a source function/code owner. */
 static FrameHandle *managed_frames=NULL;
+/* These stack records extend the EXISTING dispatch pin, never source ownership
+ * or entry registration. A callback may clear the handle's keepalive in place. */
+typedef struct FrameActivation {
+    _PyInterpreterFrame *frame;
+    PyThreadState *thread;
+    FrameHandle *handle;
+    PyObject *owner;
+    FrameBody saved;
+    struct FrameActivation *previous;
+} FrameActivation;
+#if defined(_MSC_VER)
+static __declspec(thread) FrameActivation *frame_activation=NULL;
+#else
+static _Thread_local FrameActivation *frame_activation=NULL;
+#endif
+static FrameActivation *artifact_activation(_PyInterpreterFrame *frame) {
+    PyThreadState *thread=PyThreadState_Get();
+    for(FrameActivation *a=frame_activation;a;a=a->previous)
+        if(a->frame==frame && a->thread==thread)return a;
+    return NULL;
+}
+static PyObject *artifact_frame_owner(_PyInterpreterFrame *frame) {
+    FrameActivation *a=artifact_activation(frame);
+    return a ? a->owner : NULL; /* Borrowed; the existing dispatch pin owns it. */
+}
+/* ENTRY-ONLY fallback, before any source effect. Calling the saved canonical
+ * trace avoids re-entering our own ENTER_EXECUTOR at the first RESUME. */
+static _Py_CODEUNIT *artifact_frame_decline(_PyInterpreterFrame *frame,_PyStackRef *stack,PyThreadState *thread) {
+    FrameActivation *a=artifact_activation(frame);
+    if(!a || a->thread!=thread || !a->saved || !a->handle->valid || !a->handle->executor) {
+        PyErr_SetString(PyExc_RuntimeError,"native frame decline requires its unchanged entry activation");return NULL;
+    }
+    PyObject *executor=Py_NewRef(a->handle->executor);
+    frame->stackpointer=stack;
+    thread->current_executor=(_PyExecutorObject*)executor;
+    _Py_CODEUNIT *next=a->saved(frame,stack,thread);
+    if(thread->current_executor==(_PyExecutorObject*)executor)thread->current_executor=NULL;
+    Py_DECREF(executor);
+    return next;
+}
+static PyObject *artifact_entry_addresses(PyObject *module,PyObject *unused) {
+    return Py_BuildValue("{s:K,s:K}",
+        "frame_owner",(unsigned long long)(uintptr_t)artifact_frame_owner,
+        "frame_decline",(unsigned long long)(uintptr_t)artifact_frame_decline);
+}
+
 typedef struct FrameMutation {
     PyObject *function;
     struct FrameMutation *next;
@@ -285,7 +331,10 @@ static _Py_CODEUNIT *frame_dispatch(_PyInterpreterFrame *frame,_PyStackRef *stac
          * the original marker and follows CPython's own handoff protocol. */
         thread->current_executor=NULL;
     }
+    FrameActivation activation={frame,thread,self,pin,saved,frame_activation};
+    if(valid)frame_activation=&activation;
     _Py_CODEUNIT *next=(valid?body:saved)(frame,stack,thread);
+    if(valid)frame_activation=activation.previous;
     if(!next && !PyErr_Occurred())PyErr_SetString(PyExc_SystemError,"frame body returned NULL without an exception");
     Py_XDECREF(pin);Py_DECREF(self);
     return next;
@@ -697,7 +746,38 @@ static PyObject *compilation_handle(PyObject *module,PyObject *function) {
     if(!self)Py_RETURN_NONE;
     return Py_NewRef((PyObject *)self);
 }
+/* Offline-only offsets for source-rooted DLL leaves. No runtime lookup. */
+static PyObject *artifact_layout(PyObject *module,PyObject *unused){
+    return Py_BuildValue("{s:n,s:n,s:n,s:n}",
+        "function_code",(Py_ssize_t)offsetof(PyFunctionObject,func_code),
+        "code_constants",(Py_ssize_t)offsetof(PyCodeObject,co_consts),
+        "code_names",(Py_ssize_t)offsetof(PyCodeObject,co_names),
+        "tuple_items",(Py_ssize_t)offsetof(PyTupleObject,ob_item));
+}
+/* A fixed runtime fact, resolved only when the T1 integer feature is used.
+ * Validate every immortal object before exposing an array base to stencils. */
+static PyObject *cached_integer_addresses(PyObject *module,PyObject *unused) {
+    uintptr_t base=0;
+    for (int number=-5;number<=256;number++) {
+        PyObject *value=PyLong_FromLong(number);
+        if (!value) return NULL;
+        uintptr_t address=(uintptr_t)value;
+        if (number==-5) base=address;
+        int valid=PyLong_CheckExact(value) && _Py_IsImmortal(value) &&
+            address==base+(uintptr_t)(number+5)*sizeof(PyLongObject);
+        Py_DECREF(value);
+        if (!valid) {
+            PyErr_SetString(PyExc_RuntimeError,"canonical immortal integer cache unavailable");return NULL;
+        }
+    }
+    return Py_BuildValue("{s:K,s:n,s:i,s:i}","base",(unsigned long long)base,
+        "stride",(Py_ssize_t)sizeof(PyLongObject),"minimum",-5,"maximum",256);
+}
+
 static PyMethodDef methods[]={
+    {"_artifact_layout",artifact_layout,METH_NOARGS,NULL},
+    {"_cached_integer_addresses",cached_integer_addresses,METH_NOARGS,NULL},
+    {"_artifact_entry_addresses",artifact_entry_addresses,METH_NOARGS,NULL},
     {"install_vectorcall_entry",install_vectorcall,METH_VARARGS,NULL},
     {"_install_callback_free_entry",install_callback_free,METH_VARARGS,NULL},
     {"_callback_free_addresses",callback_free_addresses,METH_NOARGS,NULL},

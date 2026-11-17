@@ -26,7 +26,8 @@ import re
 from .ruleproof import Rule, ProofFailure, prove
 
 OPERATORS={'int_add':ast.Add,'int_sub':ast.Sub,'int_mul':ast.Mult,
-           'int_and':ast.BitAnd,'int_or':ast.BitOr,'int_xor':ast.BitXor}
+           'int_and':ast.BitAnd,'int_or':ast.BitOr,'int_xor':ast.BitXor,
+           'int_lshift':ast.LShift,'int_rshift':ast.RShift}
 HEADER=re.compile(r'^([a-zA-Z_][a-zA-Z_0-9]*):[ \t]*(.+)$')
 
 

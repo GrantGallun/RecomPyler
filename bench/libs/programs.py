@@ -86,10 +86,13 @@ def _held_graph():
     return run
 
 
-SPLITS=('train','heldout','libraries','cpu','cpu_long')
+SPLITS=('train','heldout','libraries','cpu','cpu_long','cpu_scoreboard')
 
 
 def manifest(split='train'):
+    if split=='cpu_scoreboard':
+        from .cpu_c_fixtures import workloads as scoreboard_workloads
+        return scoreboard_workloads()
     if split=='libraries':return workloads()
     if split in ('cpu','cpu_long'):
         from .cpu_programs import cpu_workloads

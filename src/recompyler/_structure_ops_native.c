@@ -7,14 +7,10 @@
 #define Py_BUILD_CORE
 #include "internal/pycore_dict.h"
 #include "internal/pycore_interp_structs.h"
+#include "internal/pycore_typeobject.h"
 #undef Py_BUILD_CORE
 
-typedef struct {
-    PyObject *name;
-    unsigned int version;
-    Py_ssize_t index;
-    unsigned long long hits;
-} AttrCache;
+#include "structure_cache.h"
 
 typedef struct {
     int64_t interp_id;
@@ -104,10 +100,30 @@ static PyObject *new_cache(PyObject *self,PyObject *unused) {
 static AttrCache *as_cache(PyObject *object) {
     return PyCapsule_GetPointer(object,"recompyler.attribute-cache");
 }
+/* _PyType_LookupRef can compare a hostile resident key in a GENERAL type
+ * dictionary. Certify the key domain BEFORE populating metadata shared with borrowed clients. */
+static int cache_namespace_safe(PyTypeObject *type) {
+    PyObject *mro=type->tp_mro;
+    if (!mro || !PyTuple_CheckExact(mro)) return 0;
+    for (Py_ssize_t i=0;i<PyTuple_GET_SIZE(mro);i++) {
+        PyObject *base=PyTuple_GET_ITEM(mro,i);
+        if (!PyType_Check(base)) return 0;
+        PyObject *dictionary=_PyType_GetDict((PyTypeObject *)base);
+        if (!dictionary || !PyDict_CheckExact(dictionary)) return 0;
+        if (((PyDictObject *)dictionary)->ma_keys->dk_kind==DICT_KEYS_GENERAL) {
+            Py_ssize_t position=0;PyObject *key,*value;
+            while (PyDict_Next(dictionary,&position,&key,&value))
+                if (!PyUnicode_CheckExact(key)) return 0;
+        }
+    }
+    return 1;
+}
 static int specialize(PyObject *owner,PyObject *name,AttrCache *cache) {
     cache->version=0;cache->index=-1;
-    Py_XSETREF(cache->name,Py_NewRef(name));
     PyTypeObject *type=Py_TYPE(owner);
+    if (!PyUnicode_CheckExact(name) || type->tp_getattro!=PyObject_GenericGetAttr ||
+            !cache_namespace_safe(type)) return 0;
+    Py_XSETREF(cache->name,Py_NewRef(name));
     if (!type->tp_version_tag) PyUnstable_Type_AssignVersionTag(type);
     cache->version=type->tp_version_tag;
     if (!PyUnicode_CheckExact(name) || type->tp_getattro!=PyObject_GenericGetAttr) return 0;

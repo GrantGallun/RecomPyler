@@ -156,7 +156,7 @@ def test_receipt_without_artifact_never_calls_the_compiler(tmp_path, monkeypatch
     session.process_module(module)
     assert calls == [], 'application import compiled a body on the critical path'
     assert session.report['prepared'] == session.report['installed'] == 0
-    assert session.report['declined']
+    assert session.report['eligible']==0
 
 
 def test_cold_session_does_not_initialize_the_compiler_identity(tmp_path, monkeypatch):
@@ -203,7 +203,7 @@ def test_artifact_without_manifest_provenance_is_not_loaded(tmp_path,monkeypatch
     try:
         session.process_module(module)
         assert calls==[], 'object SHA alone authorized artifact loading'
-        assert session.report['installed']==0 and session.report['declined']
+        assert session.report['installed']==session.report['eligible']==0
     finally:session.close()
 
 

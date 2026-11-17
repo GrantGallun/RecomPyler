@@ -10,7 +10,7 @@ from .builder import build, UnsupportedBytecode
 from .lower_llvm import lower
 from weakref import WeakKeyDictionary
 import math
-import dis
+from . import bytecode as dis
 import inspect
 
 # Numeric measurements only: no value can hold its weak function key alive.

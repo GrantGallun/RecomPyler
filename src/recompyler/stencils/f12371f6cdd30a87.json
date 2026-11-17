@@ -1,11 +1,24 @@
 {
   "compiler": "clang version 19.1.7",
-  "digest": "28f17f2723050cbeb74fedde921e38233f9450c886dc6d0d9660158365a709e1",
+  "digest": "e34a00297fd742c539302e394e61353f8197baf971bc0801bc15d829238d97a3",
+  "global_layout": [
+    32,
+    0,
+    8,
+    12,
+    16,
+    24
+  ],
+  "integer_layout": [
+    32,
+    -5,
+    256
+  ],
   "platform": "win32",
   "pointer_bits": 64,
   "runtime": "3.14.4 (heads/rp/main-dirty:57d676b, Nov 16 2026, 15:41:14) [MSC v.1944 64 bit (AMD64)]",
   "schema": 1,
-  "source_sha256": "4f45c4ba6231543ffb263cce7450518f6d8ac1f1133cacc14e18c5e9088d266e",
+  "source_sha256": "96fafc9a2b7024a2fb95df694e000fb7348bc8c8ca4914f4dfc46dd861a9ceba",
   "stencils": {
     "arg": {
       "code": "4d89c8488b05000000004c8b0cc2",
@@ -27,6 +40,407 @@
         }
       ]
     },
+    "attr": {
+      "code": "488b05000000004c8b104c3b1500000000740748ff2500000000448b58084585db74f04d8b510845399a8001000075e3488b40104885c078da4d8b522043807c11030074ce4d01ca450fb61a4c39d873c2498379e80075bb498b44c2084885c074b14989c148ff2500000000905657534883ec204c89c34889d64889cf488b15000000004c8b05000000004c89c9ff15000000004885c0741a4889f94889f24989d84989c14883c4205b5f5e48ff2500000000488b47304c6340344889f94889f24531c94883c4205b5f5e48ff2500000000",
+      "data": "000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000",
+      "holes": [
+        {
+          "addend": 0,
+          "kind": "rel32",
+          "offset": 3,
+          "section": "code",
+          "source": "$data"
+        },
+        {
+          "addend": 8,
+          "kind": "rel32",
+          "offset": 13,
+          "section": "code",
+          "source": "$data"
+        },
+        {
+          "addend": 16,
+          "kind": "rel32",
+          "offset": 22,
+          "section": "code",
+          "source": "$data"
+        },
+        {
+          "addend": 24,
+          "kind": "rel32",
+          "offset": 104,
+          "section": "code",
+          "source": "$data"
+        },
+        {
+          "addend": 8,
+          "kind": "rel32",
+          "offset": 128,
+          "section": "code",
+          "source": "$data"
+        },
+        {
+          "addend": 0,
+          "kind": "rel32",
+          "offset": 135,
+          "section": "code",
+          "source": "$data"
+        },
+        {
+          "addend": 32,
+          "kind": "rel32",
+          "offset": 144,
+          "section": "code",
+          "source": "$data"
+        },
+        {
+          "addend": 24,
+          "kind": "rel32",
+          "offset": 175,
+          "section": "code",
+          "source": "$data"
+        },
+        {
+          "addend": 40,
+          "kind": "rel32",
+          "offset": 206,
+          "section": "code",
+          "source": "$data"
+        },
+        {
+          "addend": 0,
+          "kind": "abs64",
+          "offset": 0,
+          "section": "data",
+          "source": "operand1"
+        },
+        {
+          "addend": 0,
+          "kind": "abs64",
+          "offset": 8,
+          "section": "data",
+          "source": "operand0"
+        },
+        {
+          "addend": 109,
+          "kind": "abs64",
+          "offset": 16,
+          "section": "data",
+          "source": "$code"
+        },
+        {
+          "addend": 0,
+          "kind": "abs64",
+          "offset": 24,
+          "section": "data",
+          "source": "$next"
+        },
+        {
+          "addend": 0,
+          "kind": "abs64",
+          "offset": 32,
+          "section": "data",
+          "source": "external:rc_structure_try_load_attr"
+        },
+        {
+          "addend": 0,
+          "kind": "abs64",
+          "offset": 40,
+          "section": "data",
+          "source": "external:rc_ir_saved_vectorcall"
+        }
+      ]
+    },
+    "cached_add": {
+      "code": "56498b4008483b0500000000755d498b4108483b050000000075504d8b50104983fa0f7746498b41104883f80f773c4183e20341bb01000000be010000004c29d6458b40184c0fafc683e0034929c3418b4118490fafc34e8d0c004981c1fffeffff4981f9fafeffff7313488b41304c6340344531c95e48ff25000000004c01c048c1e0054c8b05000000004e8d0c004981c1a00000004531c05e",
+      "data": "0000000000000000000000000000000000000000000000000000000000000000",
+      "holes": [
+        {
+          "addend": 8,
+          "kind": "rel32",
+          "offset": 8,
+          "section": "code",
+          "source": "$data"
+        },
+        {
+          "addend": 8,
+          "kind": "rel32",
+          "offset": 21,
+          "section": "code",
+          "source": "$data"
+        },
+        {
+          "addend": 16,
+          "kind": "rel32",
+          "offset": 122,
+          "section": "code",
+          "source": "$data"
+        },
+        {
+          "addend": 24,
+          "kind": "rel32",
+          "offset": 136,
+          "section": "code",
+          "source": "$data"
+        },
+        {
+          "addend": 0,
+          "kind": "abs64",
+          "offset": 8,
+          "section": "data",
+          "source": "external:PyLong_Type"
+        },
+        {
+          "addend": 0,
+          "kind": "abs64",
+          "offset": 16,
+          "section": "data",
+          "source": "external:rc_ir_saved_vectorcall"
+        },
+        {
+          "addend": 0,
+          "kind": "abs64",
+          "offset": 24,
+          "section": "data",
+          "source": "external:rc_cached_integer_base"
+        }
+      ]
+    },
+    "cached_mul": {
+      "code": "56498b4008483b0500000000755d498b4108483b050000000075504d8b50104983fa0f7746498b41104883f80f773c4183e20341bb01000000be010000004c29d6458b401883e0034929c34c0fafde418b4118490fafc0490fafc34c8d80fffeffff4981f8fafeffff7313488b41304c6340344531c95e48ff250000000048c1e0054c8b05000000004e8d0c004981c1a00000004531c05e",
+      "data": "0000000000000000000000000000000000000000000000000000000000000000",
+      "holes": [
+        {
+          "addend": 8,
+          "kind": "rel32",
+          "offset": 8,
+          "section": "code",
+          "source": "$data"
+        },
+        {
+          "addend": 8,
+          "kind": "rel32",
+          "offset": 21,
+          "section": "code",
+          "source": "$data"
+        },
+        {
+          "addend": 16,
+          "kind": "rel32",
+          "offset": 122,
+          "section": "code",
+          "source": "$data"
+        },
+        {
+          "addend": 24,
+          "kind": "rel32",
+          "offset": 133,
+          "section": "code",
+          "source": "$data"
+        },
+        {
+          "addend": 0,
+          "kind": "abs64",
+          "offset": 8,
+          "section": "data",
+          "source": "external:PyLong_Type"
+        },
+        {
+          "addend": 0,
+          "kind": "abs64",
+          "offset": 16,
+          "section": "data",
+          "source": "external:rc_ir_saved_vectorcall"
+        },
+        {
+          "addend": 0,
+          "kind": "abs64",
+          "offset": 24,
+          "section": "data",
+          "source": "external:rc_cached_integer_base"
+        }
+      ]
+    },
+    "cached_sub": {
+      "code": "498b4008483b05000000007556498b4108483b050000000075494d8b50104983fa0f773f498b41104883f80f77354183e20341bb010000004d29d3458b40184d0fafc383e00348ffc8458b49184c0fafc84b8d04014805fffeffff483dfafeffff7312488b41304c6340344531c948ff25000000004d01c149c1e105488b05000000004901c14981c1a00000004531c0",
+      "data": "0000000000000000000000000000000000000000000000000000000000000000",
+      "holes": [
+        {
+          "addend": 8,
+          "kind": "rel32",
+          "offset": 7,
+          "section": "code",
+          "source": "$data"
+        },
+        {
+          "addend": 8,
+          "kind": "rel32",
+          "offset": 20,
+          "section": "code",
+          "source": "$data"
+        },
+        {
+          "addend": 16,
+          "kind": "rel32",
+          "offset": 113,
+          "section": "code",
+          "source": "$data"
+        },
+        {
+          "addend": 24,
+          "kind": "rel32",
+          "offset": 127,
+          "section": "code",
+          "source": "$data"
+        },
+        {
+          "addend": 0,
+          "kind": "abs64",
+          "offset": 8,
+          "section": "data",
+          "source": "external:PyLong_Type"
+        },
+        {
+          "addend": 0,
+          "kind": "abs64",
+          "offset": 16,
+          "section": "data",
+          "source": "external:rc_ir_saved_vectorcall"
+        },
+        {
+          "addend": 0,
+          "kind": "abs64",
+          "offset": 24,
+          "section": "data",
+          "source": "external:rc_cached_integer_base"
+        }
+      ]
+    },
+    "compare": {
+      "code": "56498b4008483b05000000007521498b4108483b05000000007514498b40104883f80f770a4d8b51104983fa0f7613488b41304c6340344531c95e48ff250000000083e00341bb01000000be010000004829c6418b4018480fafc64183e2034d29d3458b41184d0fafc34c8b0d000000004983f90477394c8d15000000004f630c8a4d01d141ffe14c39c00f9cc0eb264c39c00f9fc0eb1e4c39c00f94c0eb164c39c00f95c0eb0e4c39c00f9ec0eb064c39c00f9dc084c074094c8b0d00000000eb074c8b0d000000004531c05e",
+      "data": "8c000000b0000000a4000000b0000000a40000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000",
+      "holes": [
+        {
+          "addend": 24,
+          "kind": "rel32",
+          "offset": 8,
+          "section": "code",
+          "source": "$data"
+        },
+        {
+          "addend": 24,
+          "kind": "rel32",
+          "offset": 21,
+          "section": "code",
+          "source": "$data"
+        },
+        {
+          "addend": 32,
+          "kind": "rel32",
+          "offset": 62,
+          "section": "code",
+          "source": "$data"
+        },
+        {
+          "addend": 40,
+          "kind": "rel32",
+          "offset": 109,
+          "section": "code",
+          "source": "$data"
+        },
+        {
+          "addend": 0,
+          "kind": "rel32",
+          "offset": 122,
+          "section": "code",
+          "source": "$data"
+        },
+        {
+          "addend": 48,
+          "kind": "rel32",
+          "offset": 189,
+          "section": "code",
+          "source": "$data"
+        },
+        {
+          "addend": 56,
+          "kind": "rel32",
+          "offset": 198,
+          "section": "code",
+          "source": "$data"
+        },
+        {
+          "addend": 140,
+          "kind": "rel32",
+          "offset": 0,
+          "section": "data",
+          "source": "$code"
+        },
+        {
+          "addend": 176,
+          "kind": "rel32",
+          "offset": 4,
+          "section": "data",
+          "source": "$code"
+        },
+        {
+          "addend": 164,
+          "kind": "rel32",
+          "offset": 8,
+          "section": "data",
+          "source": "$code"
+        },
+        {
+          "addend": 176,
+          "kind": "rel32",
+          "offset": 12,
+          "section": "data",
+          "source": "$code"
+        },
+        {
+          "addend": 164,
+          "kind": "rel32",
+          "offset": 16,
+          "section": "data",
+          "source": "$code"
+        },
+        {
+          "addend": 0,
+          "kind": "abs64",
+          "offset": 24,
+          "section": "data",
+          "source": "external:PyLong_Type"
+        },
+        {
+          "addend": 0,
+          "kind": "abs64",
+          "offset": 32,
+          "section": "data",
+          "source": "external:rc_ir_saved_vectorcall"
+        },
+        {
+          "addend": 0,
+          "kind": "abs64",
+          "offset": 40,
+          "section": "data",
+          "source": "operand0"
+        },
+        {
+          "addend": 0,
+          "kind": "abs64",
+          "offset": 48,
+          "section": "data",
+          "source": "external:_Py_TrueStruct"
+        },
+        {
+          "addend": 0,
+          "kind": "abs64",
+          "offset": 56,
+          "section": "data",
+          "source": "external:_Py_FalseStruct"
+        }
+      ]
+    },
     "const": {
       "code": "4d89c8488b4130488b40184c8b0d000000004e8b4cc820",
       "data": "00000000000000000000000000000000",
@@ -35,6 +449,26 @@
           "addend": 8,
           "kind": "rel32",
           "offset": 14,
+          "section": "code",
+          "source": "$data"
+        },
+        {
+          "addend": 0,
+          "kind": "abs64",
+          "offset": 8,
+          "section": "data",
+          "source": "operand0"
+        }
+      ]
+    },
+    "counted_return": {
+      "code": "488b050000000048ff004c89c8418b0981f9ffffffbf7704ffc18908c3",
+      "data": "00000000000000000000000000000000",
+      "holes": [
+        {
+          "addend": 8,
+          "kind": "rel32",
+          "offset": 3,
           "section": "code",
           "source": "$data"
         },
@@ -109,10 +543,864 @@
         }
       ]
     },
+    "entry_arg": {
+      "code": "41565657534883ec2848b8ffffffffffffff7f4c21c0483305000000004c09c875404889d64c89cb4889cf4d89c6ff15000000004d89f04889f94989d94889f285c0741e488b05000000004c8b0cc24531c04883c4285b5f5e415e48ff25000000004883c4285b5f5e415e48ff2500000000",
+      "data": "000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000",
+      "holes": [
+        {
+          "addend": 8,
+          "kind": "rel32",
+          "offset": 25,
+          "section": "code",
+          "source": "$data"
+        },
+        {
+          "addend": 16,
+          "kind": "rel32",
+          "offset": 48,
+          "section": "code",
+          "source": "$data"
+        },
+        {
+          "addend": 24,
+          "kind": "rel32",
+          "offset": 71,
+          "section": "code",
+          "source": "$data"
+        },
+        {
+          "addend": 32,
+          "kind": "rel32",
+          "offset": 94,
+          "section": "code",
+          "source": "$data"
+        },
+        {
+          "addend": 40,
+          "kind": "rel32",
+          "offset": 110,
+          "section": "code",
+          "source": "$data"
+        },
+        {
+          "addend": 0,
+          "kind": "abs64",
+          "offset": 8,
+          "section": "data",
+          "source": "operand0"
+        },
+        {
+          "addend": 0,
+          "kind": "abs64",
+          "offset": 16,
+          "section": "data",
+          "source": "external:rc_ir_callback_free_guard"
+        },
+        {
+          "addend": 0,
+          "kind": "abs64",
+          "offset": 24,
+          "section": "data",
+          "source": "operand1"
+        },
+        {
+          "addend": 0,
+          "kind": "abs64",
+          "offset": 32,
+          "section": "data",
+          "source": "$next"
+        },
+        {
+          "addend": 0,
+          "kind": "abs64",
+          "offset": 40,
+          "section": "data",
+          "source": "external:rc_ir_saved_vectorcall"
+        }
+      ]
+    },
+    "global": {
+      "code": "56574c8b1500000000498b02483b050000000074095f5e48ff2500000000418b420885c074ef4c8b5910498b7308483b350000000075de49837b280075d74d8b5b2041807b0a0175cc4139430c75c641837a1800742d488b41184c8b58084c3b1d0000000075ae488378280075a74c8b582041807b0a01759c418b430c413b420c7592410fb64309bf010000004889ce89c148d3e74889f14c01df498b421048c1e004488b4438284885c00f8464ffffff4989c15f5e48ff2500000000905657534883ec204c89c34889d64889cf488b15000000004c8b0500000000ff15000000004885c0741a4889f94889f24989d84989c14883c4205b5f5e48ff2500000000488b47304c6340344889f94889f24531c94883c4205b5f5e48ff2500000000",
+      "data": "0000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000",
+      "holes": [
+        {
+          "addend": 0,
+          "kind": "rel32",
+          "offset": 5,
+          "section": "code",
+          "source": "$data"
+        },
+        {
+          "addend": 8,
+          "kind": "rel32",
+          "offset": 15,
+          "section": "code",
+          "source": "$data"
+        },
+        {
+          "addend": 16,
+          "kind": "rel32",
+          "offset": 26,
+          "section": "code",
+          "source": "$data"
+        },
+        {
+          "addend": 24,
+          "kind": "rel32",
+          "offset": 49,
+          "section": "code",
+          "source": "$data"
+        },
+        {
+          "addend": 24,
+          "kind": "rel32",
+          "offset": 97,
+          "section": "code",
+          "source": "$data"
+        },
+        {
+          "addend": 32,
+          "kind": "rel32",
+          "offset": 185,
+          "section": "code",
+          "source": "$data"
+        },
+        {
+          "addend": 8,
+          "kind": "rel32",
+          "offset": 209,
+          "section": "code",
+          "source": "$data"
+        },
+        {
+          "addend": 0,
+          "kind": "rel32",
+          "offset": 216,
+          "section": "code",
+          "source": "$data"
+        },
+        {
+          "addend": 40,
+          "kind": "rel32",
+          "offset": 222,
+          "section": "code",
+          "source": "$data"
+        },
+        {
+          "addend": 32,
+          "kind": "rel32",
+          "offset": 253,
+          "section": "code",
+          "source": "$data"
+        },
+        {
+          "addend": 48,
+          "kind": "rel32",
+          "offset": 284,
+          "section": "code",
+          "source": "$data"
+        },
+        {
+          "addend": 0,
+          "kind": "abs64",
+          "offset": 0,
+          "section": "data",
+          "source": "operand1"
+        },
+        {
+          "addend": 0,
+          "kind": "abs64",
+          "offset": 8,
+          "section": "data",
+          "source": "operand0"
+        },
+        {
+          "addend": 190,
+          "kind": "abs64",
+          "offset": 16,
+          "section": "data",
+          "source": "$code"
+        },
+        {
+          "addend": 0,
+          "kind": "abs64",
+          "offset": 24,
+          "section": "data",
+          "source": "external:PyDict_Type"
+        },
+        {
+          "addend": 0,
+          "kind": "abs64",
+          "offset": 32,
+          "section": "data",
+          "source": "$next"
+        },
+        {
+          "addend": 0,
+          "kind": "abs64",
+          "offset": 40,
+          "section": "data",
+          "source": "external:rc_preload_try_global"
+        },
+        {
+          "addend": 0,
+          "kind": "abs64",
+          "offset": 48,
+          "section": "data",
+          "source": "external:rc_ir_saved_vectorcall"
+        }
+      ]
+    },
+    "index": {
+      "code": "498b4108483b05000000000f8584000000498b41104883f80f777a83e00341ba010000004929c2418b4118490fafc24d8b48084c3b0d0000000074314c3b0d0000000075504d8b50104989c149c1f93f4d21d14901c14d39d1733a4f8d0cc84983c1204d8b0948ff25000000004d8b50104989c149c1f93f4d21d14901c14d39d1731249c1e1034d0348184d8b0948ff2500000000488b41304c6340344531c948ff2500000000",
+      "data": "000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000",
+      "holes": [
+        {
+          "addend": 8,
+          "kind": "rel32",
+          "offset": 7,
+          "section": "code",
+          "source": "$data"
+        },
+        {
+          "addend": 16,
+          "kind": "rel32",
+          "offset": 54,
+          "section": "code",
+          "source": "$data"
+        },
+        {
+          "addend": 24,
+          "kind": "rel32",
+          "offset": 63,
+          "section": "code",
+          "source": "$data"
+        },
+        {
+          "addend": 32,
+          "kind": "rel32",
+          "offset": 105,
+          "section": "code",
+          "source": "$data"
+        },
+        {
+          "addend": 32,
+          "kind": "rel32",
+          "offset": 145,
+          "section": "code",
+          "source": "$data"
+        },
+        {
+          "addend": 40,
+          "kind": "rel32",
+          "offset": 163,
+          "section": "code",
+          "source": "$data"
+        },
+        {
+          "addend": 0,
+          "kind": "abs64",
+          "offset": 8,
+          "section": "data",
+          "source": "external:PyLong_Type"
+        },
+        {
+          "addend": 0,
+          "kind": "abs64",
+          "offset": 16,
+          "section": "data",
+          "source": "external:PyList_Type"
+        },
+        {
+          "addend": 0,
+          "kind": "abs64",
+          "offset": 24,
+          "section": "data",
+          "source": "external:PyTuple_Type"
+        },
+        {
+          "addend": 0,
+          "kind": "abs64",
+          "offset": 32,
+          "section": "data",
+          "source": "$next"
+        },
+        {
+          "addend": 0,
+          "kind": "abs64",
+          "offset": 40,
+          "section": "data",
+          "source": "external:rc_ir_saved_vectorcall"
+        }
+      ]
+    },
+    "index_const": {
+      "code": "498b4108483b05000000007436483b0500000000755a4d8b51104c8b1d000000004b8d041a4d85db490f49c34c39d0733f498d04c14883c0204c8b0848ff25000000004d8b51104c8b1d000000004b8d041a4d85db490f49c34c39d0731248c1e003490341184c8b0848ff2500000000488b41304c6340344531c948ff2500000000",
+      "data": "000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000",
+      "holes": [
+        {
+          "addend": 8,
+          "kind": "rel32",
+          "offset": 7,
+          "section": "code",
+          "source": "$data"
+        },
+        {
+          "addend": 16,
+          "kind": "rel32",
+          "offset": 16,
+          "section": "code",
+          "source": "$data"
+        },
+        {
+          "addend": 24,
+          "kind": "rel32",
+          "offset": 29,
+          "section": "code",
+          "source": "$data"
+        },
+        {
+          "addend": 32,
+          "kind": "rel32",
+          "offset": 63,
+          "section": "code",
+          "source": "$data"
+        },
+        {
+          "addend": 24,
+          "kind": "rel32",
+          "offset": 74,
+          "section": "code",
+          "source": "$data"
+        },
+        {
+          "addend": 32,
+          "kind": "rel32",
+          "offset": 108,
+          "section": "code",
+          "source": "$data"
+        },
+        {
+          "addend": 40,
+          "kind": "rel32",
+          "offset": 126,
+          "section": "code",
+          "source": "$data"
+        },
+        {
+          "addend": 0,
+          "kind": "abs64",
+          "offset": 8,
+          "section": "data",
+          "source": "external:PyList_Type"
+        },
+        {
+          "addend": 0,
+          "kind": "abs64",
+          "offset": 16,
+          "section": "data",
+          "source": "external:PyTuple_Type"
+        },
+        {
+          "addend": 0,
+          "kind": "abs64",
+          "offset": 24,
+          "section": "data",
+          "source": "operand0"
+        },
+        {
+          "addend": 0,
+          "kind": "abs64",
+          "offset": 32,
+          "section": "data",
+          "source": "$next"
+        },
+        {
+          "addend": 0,
+          "kind": "abs64",
+          "offset": 40,
+          "section": "data",
+          "source": "external:rc_ir_saved_vectorcall"
+        }
+      ]
+    },
+    "is": {
+      "code": "31c04d39c80f94c04c8b05000000004439c075114c8b0d000000004531c048ff25000000004c8b0d000000004531c0",
+      "data": "00000000000000000000000000000000000000000000000000000000000000000000000000000000",
+      "holes": [
+        {
+          "addend": 8,
+          "kind": "rel32",
+          "offset": 11,
+          "section": "code",
+          "source": "$data"
+        },
+        {
+          "addend": 16,
+          "kind": "rel32",
+          "offset": 23,
+          "section": "code",
+          "source": "$data"
+        },
+        {
+          "addend": 24,
+          "kind": "rel32",
+          "offset": 33,
+          "section": "code",
+          "source": "$data"
+        },
+        {
+          "addend": 32,
+          "kind": "rel32",
+          "offset": 40,
+          "section": "code",
+          "source": "$data"
+        },
+        {
+          "addend": 0,
+          "kind": "abs64",
+          "offset": 8,
+          "section": "data",
+          "source": "operand0"
+        },
+        {
+          "addend": 0,
+          "kind": "abs64",
+          "offset": 16,
+          "section": "data",
+          "source": "external:_Py_FalseStruct"
+        },
+        {
+          "addend": 0,
+          "kind": "abs64",
+          "offset": 24,
+          "section": "data",
+          "source": "$next"
+        },
+        {
+          "addend": 0,
+          "kind": "abs64",
+          "offset": 32,
+          "section": "data",
+          "source": "external:_Py_TrueStruct"
+        }
+      ]
+    },
+    "jump": {
+      "code": "48ff2500000000",
+      "data": "00000000000000000000000000000000",
+      "holes": [
+        {
+          "addend": 8,
+          "kind": "rel32",
+          "offset": 3,
+          "section": "code",
+          "source": "$data"
+        },
+        {
+          "addend": 0,
+          "kind": "abs64",
+          "offset": 8,
+          "section": "data",
+          "source": "operand0"
+        }
+      ]
+    },
+    "jump_false": {
+      "code": "4c3b0d000000000f95c04c3b0d00000000410f95c04484c07412488b41304c6340344531c948ff25000000004531c04c3b0d00000000740a4531c948ff25000000004531c948ff2500000000",
+      "data": "000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000",
+      "holes": [
+        {
+          "addend": 8,
+          "kind": "rel32",
+          "offset": 3,
+          "section": "code",
+          "source": "$data"
+        },
+        {
+          "addend": 16,
+          "kind": "rel32",
+          "offset": 13,
+          "section": "code",
+          "source": "$data"
+        },
+        {
+          "addend": 24,
+          "kind": "rel32",
+          "offset": 40,
+          "section": "code",
+          "source": "$data"
+        },
+        {
+          "addend": 16,
+          "kind": "rel32",
+          "offset": 50,
+          "section": "code",
+          "source": "$data"
+        },
+        {
+          "addend": 32,
+          "kind": "rel32",
+          "offset": 62,
+          "section": "code",
+          "source": "$data"
+        },
+        {
+          "addend": 40,
+          "kind": "rel32",
+          "offset": 72,
+          "section": "code",
+          "source": "$data"
+        },
+        {
+          "addend": 0,
+          "kind": "abs64",
+          "offset": 8,
+          "section": "data",
+          "source": "external:_Py_TrueStruct"
+        },
+        {
+          "addend": 0,
+          "kind": "abs64",
+          "offset": 16,
+          "section": "data",
+          "source": "external:_Py_FalseStruct"
+        },
+        {
+          "addend": 0,
+          "kind": "abs64",
+          "offset": 24,
+          "section": "data",
+          "source": "external:rc_ir_saved_vectorcall"
+        },
+        {
+          "addend": 0,
+          "kind": "abs64",
+          "offset": 32,
+          "section": "data",
+          "source": "$next"
+        },
+        {
+          "addend": 0,
+          "kind": "abs64",
+          "offset": 40,
+          "section": "data",
+          "source": "operand0"
+        }
+      ]
+    },
+    "jump_none": {
+      "code": "4531c04c3b0d00000000740a4531c948ff25000000004531c948ff2500000000",
+      "data": "0000000000000000000000000000000000000000000000000000000000000000",
+      "holes": [
+        {
+          "addend": 8,
+          "kind": "rel32",
+          "offset": 6,
+          "section": "code",
+          "source": "$data"
+        },
+        {
+          "addend": 16,
+          "kind": "rel32",
+          "offset": 18,
+          "section": "code",
+          "source": "$data"
+        },
+        {
+          "addend": 24,
+          "kind": "rel32",
+          "offset": 28,
+          "section": "code",
+          "source": "$data"
+        },
+        {
+          "addend": 0,
+          "kind": "abs64",
+          "offset": 8,
+          "section": "data",
+          "source": "external:_Py_NoneStruct"
+        },
+        {
+          "addend": 0,
+          "kind": "abs64",
+          "offset": 16,
+          "section": "data",
+          "source": "$next"
+        },
+        {
+          "addend": 0,
+          "kind": "abs64",
+          "offset": 24,
+          "section": "data",
+          "source": "operand0"
+        }
+      ]
+    },
+    "jump_not_none": {
+      "code": "4531c04c3b0d00000000740a4531c948ff25000000004531c9",
+      "data": "000000000000000000000000000000000000000000000000",
+      "holes": [
+        {
+          "addend": 8,
+          "kind": "rel32",
+          "offset": 6,
+          "section": "code",
+          "source": "$data"
+        },
+        {
+          "addend": 16,
+          "kind": "rel32",
+          "offset": 18,
+          "section": "code",
+          "source": "$data"
+        },
+        {
+          "addend": 0,
+          "kind": "abs64",
+          "offset": 8,
+          "section": "data",
+          "source": "external:_Py_NoneStruct"
+        },
+        {
+          "addend": 0,
+          "kind": "abs64",
+          "offset": 16,
+          "section": "data",
+          "source": "operand0"
+        }
+      ]
+    },
+    "jump_true": {
+      "code": "4c3b0d000000000f95c04c3b0d00000000410f95c04484c07412488b41304c6340344531c948ff25000000004531c04c3b0d00000000740a4531c948ff25000000004531c948ff2500000000",
+      "data": "000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000",
+      "holes": [
+        {
+          "addend": 8,
+          "kind": "rel32",
+          "offset": 3,
+          "section": "code",
+          "source": "$data"
+        },
+        {
+          "addend": 16,
+          "kind": "rel32",
+          "offset": 13,
+          "section": "code",
+          "source": "$data"
+        },
+        {
+          "addend": 24,
+          "kind": "rel32",
+          "offset": 40,
+          "section": "code",
+          "source": "$data"
+        },
+        {
+          "addend": 8,
+          "kind": "rel32",
+          "offset": 50,
+          "section": "code",
+          "source": "$data"
+        },
+        {
+          "addend": 32,
+          "kind": "rel32",
+          "offset": 62,
+          "section": "code",
+          "source": "$data"
+        },
+        {
+          "addend": 40,
+          "kind": "rel32",
+          "offset": 72,
+          "section": "code",
+          "source": "$data"
+        },
+        {
+          "addend": 0,
+          "kind": "abs64",
+          "offset": 8,
+          "section": "data",
+          "source": "external:_Py_TrueStruct"
+        },
+        {
+          "addend": 0,
+          "kind": "abs64",
+          "offset": 16,
+          "section": "data",
+          "source": "external:_Py_FalseStruct"
+        },
+        {
+          "addend": 0,
+          "kind": "abs64",
+          "offset": 24,
+          "section": "data",
+          "source": "external:rc_ir_saved_vectorcall"
+        },
+        {
+          "addend": 0,
+          "kind": "abs64",
+          "offset": 32,
+          "section": "data",
+          "source": "$next"
+        },
+        {
+          "addend": 0,
+          "kind": "abs64",
+          "offset": 40,
+          "section": "data",
+          "source": "operand0"
+        }
+      ]
+    },
+    "pass": {
+      "code": "90",
+      "data": "0000000000000000",
+      "holes": []
+    },
     "return": {
       "code": "4c89c8418b0981f9ffffffbf7704ffc18908c3",
       "data": "00000000",
       "holes": []
+    },
+    "small_int": {
+      "code": "4d89c8488b050000000048c1e0054c8b0d000000004901c14981c1a0000000",
+      "data": "000000000000000000000000000000000000000000000000",
+      "holes": [
+        {
+          "addend": 8,
+          "kind": "rel32",
+          "offset": 6,
+          "section": "code",
+          "source": "$data"
+        },
+        {
+          "addend": 16,
+          "kind": "rel32",
+          "offset": 17,
+          "section": "code",
+          "source": "$data"
+        },
+        {
+          "addend": 0,
+          "kind": "abs64",
+          "offset": 8,
+          "section": "data",
+          "source": "operand0"
+        },
+        {
+          "addend": 0,
+          "kind": "abs64",
+          "offset": 16,
+          "section": "data",
+          "source": "external:rc_cached_integer_base"
+        }
+      ]
+    },
+    "truth": {
+      "code": "4c8b05000000004d39c1743d488b05000000004939c1410f94c24c3b0d00000000410f94c34508d37522498b4108483b05000000007422488b41304c6340344531c948ff25000000004c89c04531c04989c148ff25000000004d8b51104c89c04983fa0f77e64183e20341837918004c8b05000000004c89c07407488b05000000004183fa01490f44c0ebc0",
+      "data": "0000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000",
+      "holes": [
+        {
+          "addend": 8,
+          "kind": "rel32",
+          "offset": 3,
+          "section": "code",
+          "source": "$data"
+        },
+        {
+          "addend": 16,
+          "kind": "rel32",
+          "offset": 15,
+          "section": "code",
+          "source": "$data"
+        },
+        {
+          "addend": 24,
+          "kind": "rel32",
+          "offset": 29,
+          "section": "code",
+          "source": "$data"
+        },
+        {
+          "addend": 32,
+          "kind": "rel32",
+          "offset": 49,
+          "section": "code",
+          "source": "$data"
+        },
+        {
+          "addend": 40,
+          "kind": "rel32",
+          "offset": 69,
+          "section": "code",
+          "source": "$data"
+        },
+        {
+          "addend": 48,
+          "kind": "rel32",
+          "offset": 85,
+          "section": "code",
+          "source": "$data"
+        },
+        {
+          "addend": 16,
+          "kind": "rel32",
+          "offset": 114,
+          "section": "code",
+          "source": "$data"
+        },
+        {
+          "addend": 8,
+          "kind": "rel32",
+          "offset": 126,
+          "section": "code",
+          "source": "$data"
+        },
+        {
+          "addend": 0,
+          "kind": "abs64",
+          "offset": 8,
+          "section": "data",
+          "source": "external:_Py_TrueStruct"
+        },
+        {
+          "addend": 0,
+          "kind": "abs64",
+          "offset": 16,
+          "section": "data",
+          "source": "external:_Py_FalseStruct"
+        },
+        {
+          "addend": 0,
+          "kind": "abs64",
+          "offset": 24,
+          "section": "data",
+          "source": "external:_Py_NoneStruct"
+        },
+        {
+          "addend": 0,
+          "kind": "abs64",
+          "offset": 32,
+          "section": "data",
+          "source": "external:PyLong_Type"
+        },
+        {
+          "addend": 0,
+          "kind": "abs64",
+          "offset": 40,
+          "section": "data",
+          "source": "external:rc_ir_saved_vectorcall"
+        },
+        {
+          "addend": 0,
+          "kind": "abs64",
+          "offset": 48,
+          "section": "data",
+          "source": "$next"
+        }
+      ]
     }
   }
 }

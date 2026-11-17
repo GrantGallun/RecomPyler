@@ -284,3 +284,44 @@ def test_native_package_dll_is_identified_without_inventing_internal_symbols():
     assert classify([{'name':'0x1234','file':dll}],[])==('c_extensions',None)
     assert classify([{'name':'0x1234','file':'C:/Windows/System32/VCRUNTIME140.dll'}],[])==('unknown',None)
     assert classify([{'name':'0x1234','file':dll}],[dict(start=0x1234,size=1,function='body')])==('compiled_body','body')
+
+
+@pytest.mark.parametrize('counts',[(16,0,0),(0,11,0),(0,0,2),(0,None,0),(0,True,0),(0,-1,0)])
+def test_asymmetric_or_partial_source_compile_counters_invalidate_receipts(counts):
+    from bench.libs.shared_harness import validate_samples,headline
+    sample={engine:dict(status='ok',digest='exact',seconds=1,installed=0,
+        counters={'compile_source_calls_after_bootstrap':count})
+        for engine,count in zip(('cpython_off','cpython_on','recompyler'),counts)}
+    samples=[sample]*3
+    assert validate_samples(samples) is False
+    assert headline([dict(name='fixture',status='ok',samples=samples)],['fixture'])['status']=='incomplete'
+
+
+def test_matching_application_source_compiles_do_not_imply_delivery_compilation():
+    from bench.libs.shared_harness import validate_samples,bytecode_fairness
+    sample={engine:dict(status='ok',digest='exact',seconds=1,installed=0,
+        counters={'compile_source_calls_after_bootstrap':2})
+        for engine in ('cpython_off','cpython_on','recompyler')}
+    sample['pypy']=dict(status='ok',digest='exact',seconds=1,installed=0,counters={'compile_source_calls_after_bootstrap':0})
+    assert validate_samples([sample]) is True
+    assert bytecode_fairness([sample])['status']=='symmetric'
+
+
+def test_source_compile_change_between_pairs_is_not_a_primed_cohort():
+    from bench.libs.shared_harness import validate_samples
+    samples=[]
+    for count in (16,0,0):
+        samples.append({engine:dict(status='ok',digest='exact',seconds=1,installed=0,
+            counters={'compile_source_calls_after_bootstrap':count})
+            for engine in ('cpython_off','cpython_on','recompyler')})
+    assert validate_samples(samples) is False
+
+
+@pytest.mark.parametrize('invalid',[None,[0],'invalid'])
+def test_malformed_counter_container_declines_without_crashing(invalid):
+    from bench.libs.shared_harness import validate_samples
+    sample={engine:dict(status='ok',digest='exact',seconds=1,installed=0,
+        counters={'compile_source_calls_after_bootstrap':0})
+        for engine in ('cpython_off','cpython_on','recompyler')}
+    sample['cpython_off']['counters']=invalid
+    assert validate_samples([sample]) is False

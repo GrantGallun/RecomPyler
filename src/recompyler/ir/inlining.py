@@ -26,7 +26,7 @@ SOFTWARE.
 """
 from dataclasses import dataclass
 from types import CodeType
-import dis
+from . import bytecode as dis
 import inspect
 
 

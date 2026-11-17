@@ -36,3 +36,26 @@ def test_budget_exhaustion_is_reported_as_watcher_opportunity(monkeypatch):
     offset=next(op.offset for b in graph.blocks.values() for op in b.operations if op.name=='binary')
     row=proof_checks.CheckObservation(proof_checks.graph_digest(graph),offset,'int64_overflow',0,100,0)
     assert proof_checks.decide_checks(graph,[row])[0].action=='watcher'
+
+
+def test_refcount_scaling_cases_have_bounded_work_and_alias_certificates():
+    from recompyler.ir.refcount_windows import plan_refcount_windows, prove_count_window
+    work = []
+    for size in (16, 32, 64, 128, 256):
+        _, graph, effects = make_case(size, 'raw_refcounts')
+        plan = plan_refcount_windows(graph, effects)
+        assert not plan.limited and len(plan) == 1
+        assert len(plan[0].events) == 2 * size
+        assert len(plan[0].summaries) <= 8
+        assert prove_count_window(plan[0], immortal_at=1 << 32) is not None
+        work.append(plan.work)
+    assert work[-1] < 16 * work[0]
+
+
+@pytest.mark.parametrize('operation', ['floordiv', 'mod'])
+def test_division_scaling_fixtures_run_the_verified_word_consumers(operation):
+    from recompyler.ir.raw_passes import optimize_raw_words
+    _, graph, effects = make_case(8, 'raw_words', word_operator=operation)
+    transformed = optimize_raw_words(graph, effects)
+    expected = 'nop' if operation == 'floordiv' else 'constant'
+    assert sum(op.name == expected for op in transformed.blocks[0].operations) == (8 if expected == 'nop' else 9)

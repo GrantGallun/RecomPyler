@@ -41,7 +41,7 @@ def install_frame_entry(original_function,body_address,keepalive,*,seed_argument
         raise RuntimeError('frame entry requires process-enabled CPython JIT')
     from .. import _source_frames_native
     from . import _entry_native
-    import dis
+    from . import bytecode as dis
     addresses=_source_frames_native.addresses()
     branches=tuple(op.offset for op in dis.get_instructions(original_function)
                    if op.opname in ('POP_JUMP_IF_NONE','POP_JUMP_IF_NOT_NONE',

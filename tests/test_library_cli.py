@@ -73,7 +73,7 @@ def test_runner_preserves_a_callers_existing_library_session(tmp_path):
     try:
         assert run_script(app)['exit_code'] is None
         assert not session.closed
-        assert session.finder in sys.meta_path
+        assert session.finder not in sys.meta_path  # no approved program means no hook
     finally: disable()
 
 

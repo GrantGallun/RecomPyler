@@ -56,3 +56,27 @@ def test_link_failure_releases_allocated_memory_once(monkeypatch):
         native_image.ExecutableImage(layout,{})
     gc.collect()
     assert len(allocations)==1 and allocations==freed
+
+@pytest.mark.slow
+def test_precompiled_linker_and_owner_import_without_compiling_python_source(tmp_path):
+    import os,subprocess,textwrap
+    environment=dict(os.environ,PYTHONPYCACHEPREFIX=str(tmp_path/'pycache'))
+    environment.pop('PYTHONDONTWRITEBYTECODE',None)
+    # Build-time warm-up creates private pycs; no installed source is modified.
+    subprocess.run([sys.executable,'-c','import recompyler.copy_patch,recompyler.native_image; import ctypes'],env=environment,check=True)
+    program=r'''
+        import sys
+        events=[]
+        def audit(event,args):
+            if event=='compile':events.append(args[1])
+        sys.addaudithook(audit)
+        from recompyler.copy_patch import Stencil,Operation,prepare
+        from recompyler.native_image import ExecutableImage
+        image=ExecutableImage(prepare([Operation(Stencil(b'\xc3'),{})]))
+        assert image.address
+        assert events==[],events
+        assert not any(name in sys.modules for name in (
+            'recompyler.heap','recompyler.lift','numpy','llvmlite',
+            'recompyler._pycc','recompyler.ir.compiler'))
+    '''
+    subprocess.run([sys.executable,'-c',textwrap.dedent(program)],env=environment,check=True)

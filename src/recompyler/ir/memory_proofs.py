@@ -91,11 +91,24 @@ def _edge_transfer(graph,edge,definitions,dominators):
     return transfer
 
 
+def _unique_source_pcs(graph,budget):
+    # Public raw plans and allocation origins identify operations by source PC.
+    # Check the whole CFG before evaluating any backend effect provider.
+    seen=set()
+    for block in graph.blocks.values():
+        budget.charge(len(block.operations))
+        for op in block.operations:
+            if op.offset in seen:return False
+            seen.add(op.offset)
+    return True
+
+
 def plan_memory(graph,effects=None,*,work_limit=None):
     """O(N+E) bounded availability; exhaustion authorizes no replacements.
 
-    Fixed-width rules add at most six bounded, process-cached Z3 queries.
+    Fixed-width rules add at most ten cached proofs, two bounded Z3 queries each.
     Effects supplied by the backend must have O(1) lookup cost.
+    Duplicate source PCs return an empty plan before any effect lookup.
     """
     verify(graph)
     budget=AnalysisBudget(graph,work_limit)
@@ -112,7 +125,12 @@ def _plan_memory(graph,effects,budget):
     A distinct SSA owner never proves non-aliasing: any write invalidates its
     entire region. Exceptional/resume edges discard all available expressions.
     Missing, raising, observing or finalizing operations are full barriers.
+    Pure shifts additionally require backend count-in-word and signed-result
+    witnesses; a proof here never grants hardware count masking or overflow.
     """
+    if not _unique_source_pcs(graph,budget):
+        return MemoryPlan(MappingProxyType({}),MappingProxyType({}),(),0,
+                          graph_digest(graph),work=budget.used)
     effects={} if effects is None else effects
     definitions,dominators=_dominance(graph)
     values={v.id:v for block in graph.blocks.values() for v in block.parameters}
@@ -123,7 +141,8 @@ def _plan_memory(graph,effects,budget):
     queue=deque([graph.entry]);queued={graph.entry}
     records={};digests=set();iterations=0
     expressions={'add':'x + y','sub':'x - y','mul':'x * y',
-                 'and':'x & y','or':'x | y','xor':'x ^ y'}
+                 'and':'x & y','or':'x | y','xor':'x ^ y','floordiv':'x // y','mod':'x % y',
+                 'lshift':'x << y','rshift':'x >> y'}
     while queue:
         block_id=queue.popleft();queued.remove(block_id)
         iterations+=1;budget.iterations=iterations;budget.charge()

@@ -4,36 +4,93 @@ Templates are built once. Linking copies code/data, then resolves every hole in
 one pass. Symbols remain names until linking so cached plans contain no process
 addresses. Native allocation, entry installation and source semantics are separate.
 """
-from dataclasses import dataclass
+from reprlib import recursive_repr
 from types import MappingProxyType
 import struct
 
 
-@dataclass(frozen=True, slots=True)
-class Target:
+class _Record:
+    """Static immutable record: importing it generates no Python source."""
+    __slots__ = ()
+    _fields = ()
+
+    def __setattr__(self, name, value):
+        raise AttributeError("cannot assign to field " + repr(name))
+
+    def __delattr__(self, name):
+        raise AttributeError("cannot delete field " + repr(name))
+
+    @recursive_repr()
+    def __repr__(self):
+        fields = ', '.join(name + '=' + repr(getattr(self, name)) for name in self._fields)
+        return type(self).__qualname__ + '(' + fields + ')'
+
+    def __eq__(self, other):
+        if type(self) is not type(other): return NotImplemented
+        return all(getattr(self, name) == getattr(other, name) for name in self._fields)
+
+    def __hash__(self):
+        return hash(tuple(getattr(self, name) for name in self._fields))
+
+    def __replace__(self, /, **changes):
+        unknown = changes.keys() - self._fields
+        if unknown: raise TypeError('unknown record fields: ' + ', '.join(sorted(unknown)))
+        return type(self)(**{name: changes.get(name, getattr(self, name)) for name in self._fields})
+
+    def __getstate__(self):
+        return [getattr(self, name) for name in self._fields]
+
+    def __setstate__(self, state):
+        for name, value in zip(self._fields, state): object.__setattr__(self, name, value)
+
+
+class Target(_Record):
+    __slots__ = ('label',)
+    _fields = __slots__
+    __match_args__ = _fields
     label: int | str
+
+    def __init__(self, label):
+        object.__setattr__(self, 'label', label)
+        self.__post_init__()
 
     def __post_init__(self):
         if type(self.label) not in (int, str):
             raise TypeError('label must be an exact int or str')
 
 
-@dataclass(frozen=True, slots=True)
-class Symbol:
+class Symbol(_Record):
+    __slots__ = ('name',)
+    _fields = __slots__
+    __match_args__ = _fields
     name: str
+
+    def __init__(self, name):
+        object.__setattr__(self, 'name', name)
+        self.__post_init__()
 
     def __post_init__(self):
         if type(self.name) is not str or not self.name:
             raise TypeError('symbol name required')
 
 
-@dataclass(frozen=True, slots=True)
-class Hole:
+class Hole(_Record):
+    __slots__ = ('section', 'offset', 'kind', 'source', 'addend')
+    _fields = __slots__
+    __match_args__ = _fields
     section: str
     offset: int
     kind: str
     source: str
-    addend: int = 0
+    addend: int
+
+    def __init__(self, section, offset, kind, source, addend=0):
+        object.__setattr__(self, 'section', section)
+        object.__setattr__(self, 'offset', offset)
+        object.__setattr__(self, 'kind', kind)
+        object.__setattr__(self, 'source', source)
+        object.__setattr__(self, 'addend', addend)
+        self.__post_init__()
 
     def __post_init__(self):
         if type(self.section) is not str or type(self.kind) is not str:
@@ -52,11 +109,19 @@ class Hole:
         return 8 if self.kind == 'abs64' else 4
 
 
-@dataclass(frozen=True, slots=True)
-class Stencil:
+class Stencil(_Record):
+    __slots__ = ('code', 'data', 'holes')
+    _fields = __slots__
+    __match_args__ = _fields
     code: bytes
-    data: bytes = b''
-    holes: tuple[Hole, ...] = ()
+    data: bytes
+    holes: tuple[Hole, ...]
+
+    def __init__(self, code, data=b'', holes=()):
+        object.__setattr__(self, 'code', code)
+        object.__setattr__(self, 'data', data)
+        object.__setattr__(self, 'holes', holes)
+        self.__post_init__()
 
     def __post_init__(self):
         if type(self.code) is not bytes or not self.code or type(self.data) is not bytes:
@@ -75,11 +140,19 @@ class Stencil:
             used[hole.section] |= mask
 
 
-@dataclass(frozen=True, slots=True)
-class Operation:
+class Operation(_Record):
+    __slots__ = ('stencil', 'bindings', 'label')
+    _fields = __slots__
+    __match_args__ = _fields
     stencil: Stencil
     bindings: dict
-    label: int | str | None = None
+    label: int | str | None
+
+    def __init__(self, stencil, bindings, label=None):
+        object.__setattr__(self, 'stencil', stencil)
+        object.__setattr__(self, 'bindings', bindings)
+        object.__setattr__(self, 'label', label)
+        self.__post_init__()
 
     def __post_init__(self):
         if type(self.stencil) is not Stencil or type(self.bindings) is not dict:
@@ -96,8 +169,10 @@ class Operation:
         object.__setattr__(self, 'bindings', MappingProxyType(snapshot))
 
 
-@dataclass(frozen=True, slots=True)
-class Image:
+class Image(_Record):
+    __slots__ = ('body', 'code_size', 'data_offsets', 'labels', 'operations', 'patches', 'copied_bytes')
+    _fields = __slots__
+    __match_args__ = _fields
     body: bytes
     code_size: int
     data_offsets: tuple[int, ...]
@@ -106,15 +181,34 @@ class Image:
     patches: int
     copied_bytes: int
 
+    def __init__(self, body, code_size, data_offsets, labels, operations, patches, copied_bytes):
+        object.__setattr__(self, 'body', body)
+        object.__setattr__(self, 'code_size', code_size)
+        object.__setattr__(self, 'data_offsets', data_offsets)
+        object.__setattr__(self, 'labels', labels)
+        object.__setattr__(self, 'operations', operations)
+        object.__setattr__(self, 'patches', patches)
+        object.__setattr__(self, 'copied_bytes', copied_bytes)
 
-@dataclass(frozen=True, slots=True)
-class Layout:
+
+class Layout(_Record):
+    __slots__ = ('operations', 'offsets', 'data_offsets', 'relative_labels', 'code_size', 'size')
+    _fields = __slots__
+    __match_args__ = _fields
     operations: tuple[Operation, ...]
     offsets: tuple[int, ...]
     data_offsets: tuple[int, ...]
     relative_labels: dict
     code_size: int
     size: int
+
+    def __init__(self, operations, offsets, data_offsets, relative_labels, code_size, size):
+        object.__setattr__(self, 'operations', operations)
+        object.__setattr__(self, 'offsets', offsets)
+        object.__setattr__(self, 'data_offsets', data_offsets)
+        object.__setattr__(self, 'relative_labels', relative_labels)
+        object.__setattr__(self, 'code_size', code_size)
+        object.__setattr__(self, 'size', size)
 
     def link(self, *, base, symbols=None):
         return _link(self, base=base, symbols=symbols)

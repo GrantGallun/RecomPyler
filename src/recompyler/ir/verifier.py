@@ -2,7 +2,7 @@
 
 Exception sources are indexed once; no per-edge operation/predecessor scans.
 """
-import dis
+from . import bytecode as dis
 from .semantics import UnsupportedBytecode
 from .cfg_analysis import dominator_tree
 

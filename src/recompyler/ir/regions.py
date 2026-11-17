@@ -4,7 +4,7 @@ Planning is not admission or installation. Every cross-region word remains a
 CPython stackref, including its ownership tag, until a separate proof says so.
 """
 from dataclasses import dataclass
-import dis
+from . import bytecode as dis
 import inspect
 import heapq
 from .builder import build,UnsupportedBytecode
