@@ -4,6 +4,7 @@ _worker_entered=perf_counter()
 import sys
 import os
 _counter=None
+_resource_counter=False  # lazy neutral collector; the Python audit path stays lightweight
 _compile_calls=_compile_source_calls=_audit_events=_import_events=0
 _counter_backend=os.environ.get('RECOMPYLER_BENCH_COUNTER_BACKEND','python')
 if _counter_backend not in ('native','python'):raise ValueError('native or python counter backend required')
@@ -30,6 +31,22 @@ import sys
 from time import perf_counter
 from bench.libs.programs import manifest,SPLITS
 from bench.libs.workloads import output_digest
+
+
+def exit_resources():
+    """Neutral native helper, or explicit unavailable OS counts on this runtime."""
+    global _resource_counter
+    if _resource_counter is False:
+        try:
+            from bench.libs import _account_native as _resource_counter
+        except ImportError:
+            _resource_counter=None
+    snapshot=getattr(_resource_counter,'exit_resources',None)
+    if snapshot is not None:return snapshot()
+    return dict(status='unavailable',reason='neutral native resource helper unavailable for this runtime',
+        private_bytes=None,page_faults=None,os_threads=None,os_modules=None,python_modules=len(sys.modules),
+        working_set_bytes=None,peak_working_set_bytes=None,
+        scope='process exit snapshot before JSON/teardown')
 
 
 def installation_snapshot(session):
@@ -197,8 +214,6 @@ def main():
             row['component']=component_candidate.snapshot()
             if not row['component']['active_after_work']:raise ValueError('component native entry invalidated during work')
         if not args.no_counters:
-            row['counters']=counter_snapshot(session,installed,candidate=component_candidate is not None)
-            if component_candidate is not None:row['counters']['native_attachments']=1
             row['counter_caveats']=['audit starts at neutral helper bootstrap; interpreter bootstrap compilation is outside scope',
                 'allocation totals and active native event counters remain null without owner instrumentation']
     except ModuleNotFoundError as error:
@@ -207,6 +222,10 @@ def main():
         if component_candidate is not None:component_candidate.close()
         if session is not None: session.close()
     if row['status']=='ok':
+        if not args.no_counters:
+            row['exit_resources']=exit_resources()
+            row['counters']=counter_snapshot(session,installed,candidate=component_candidate is not None)
+            if component_candidate is not None:row['counters']['native_attachments']=1
         row['phase_stamps']=dict(worker_entered=_worker_entered,counter_ready=_counter_ready,main_entered=main_entered,
             enable_begin=enable_begin,enable_end=enable_end,prepare_begin=prepare_begin,prepare_end=prepare_end,
             install_begin=install_begin,install_end=install_end,work_begin=start,work_end=work_end,

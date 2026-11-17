@@ -1,7 +1,7 @@
 """One fresh resident PyPy process, warmup then a separately measured work batch."""
 from time import perf_counter
 _worker_entered=perf_counter()
-from .program_worker import counter_snapshot,_counter_ready
+from .program_worker import counter_snapshot,_counter_ready,exit_resources
 import argparse
 import json
 import sys
@@ -42,7 +42,9 @@ def main():
     import os
     result.update(pid=os.getpid(),python=sys.version)
     if result['status']=='ok':
-        result.update(installed=0,installed_ids=[],counters=counter_snapshot())
+        result.update(installed=0,installed_ids=[])
+        result['exit_resources']=exit_resources()
+        result['counters']=counter_snapshot()
         result['phase_stamps']=dict(worker_entered=_worker_entered,counter_ready=_counter_ready,main_entered=main_entered,
             enable_begin=enable_begin,enable_end=enable_end,prepare_begin=prepare_begin,prepare_end=prepare_end,
             install_begin=prepare_end,install_end=prepare_end,**result.pop('resident_phase_stamps'),worker_leaving=perf_counter())
