@@ -20,6 +20,21 @@ API_ATTRIBUTES={
     'Py_IsTrue': ('readnone','nounwind'),
     'Py_IsFalse': ('readnone','nounwind'),
 }
+# These implementations normalize all success/error exits in the pinned ABI:
+# Objects/typeobject.c PyType_IsSubtype; Objects/object.c Py_Is*;
+# Objects/dictobject.c PyDict_GetItemRef/PyDict_Contains; Objects/setobject.c
+# PySet_Contains. Do not infer this from an API's documented error sentinel:
+# PyObject_IsTrue/Not and generic protocols can pass through other slot values.
+API_RESULT_RANGES={
+    'PyType_IsSubtype': (0,2),
+    'Py_Is': (0,2),
+    'Py_IsNone': (0,2),
+    'Py_IsTrue': (0,2),
+    'Py_IsFalse': (0,2),
+    'PyDict_GetItemRef': (-1,2),
+    'PyDict_Contains': (-1,2),
+    'PySet_Contains': (-1,2),
+}
 IMMUTABLE_FIELDS=frozenset({'type.basicsize'})
 
 
@@ -34,6 +49,18 @@ def annotate_api(function):
             function.args[0].attributes.add('nonnull')
             function.return_value.attributes.add('nonnull')
     return function
+
+
+def annotate_call(instruction):
+    """Describe normalized C-int results without changing call memory effects."""
+    callee=instruction.callee
+    if not isinstance(callee,ir.Function) or not callee.is_declaration:return instruction
+    bounds=API_RESULT_RANGES.get(callee.name)
+    if bounds is not None and instruction.type==ir.IntType(32):
+        module=instruction.parent.function.module
+        instruction.set_metadata('range',module.add_metadata([
+            ir.Constant(instruction.type,value) for value in bounds]))
+    return instruction
 
 
 def annotate_access(instruction,semantic,*,nonnull=False,value_range=None,immutable=False):

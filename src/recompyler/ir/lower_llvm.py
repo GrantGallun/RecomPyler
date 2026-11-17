@@ -367,7 +367,7 @@ def lower(graph,*,structure_calls=None,readonly_loops=False,frame_entry=False,en
     def integer(value):return ir.Constant(word,value)
     def pointer(value):return integer(id(value)).inttoptr(p)
     def call(name,result,operands):
-        return builder.call(symbols.declare(module,name,result,[x.type for x in operands]),operands)
+        return symbols.call(builder,name,result,operands)
     def helper(name,result,operands):return call('rc_ir_frame_'+name,result,operands)
     def raw(value):return builder.inttoptr(builder.and_(value,integer((1<<64)-1-layout['tag_refcnt'])),p)
     if not frame_entry:
