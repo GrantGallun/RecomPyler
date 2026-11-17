@@ -13,6 +13,7 @@
 #include "native_artifact.h"
 #include "native_fingerprint.h"
 #include "native_arena.h"
+#include "native_index.h"
 #if PY_VERSION_HEX != 0x030e04f0 || defined(Py_GIL_DISABLED) || defined(Py_DEBUG) || defined(Py_TRACE_REFS)
 #error Native artifacts require release GIL-enabled CPython 3.14.4
 #endif
@@ -289,6 +290,7 @@ done:
  * module name or path. Existing weak-plan and native registry ABIs are reused. */
 static PyObject *load_deopt_native(PyObject *module,PyObject *unused){return canonical_native("_deopt_native");}
 static PyMethodDef methods[]={
+    {"approved_modules",rploader_approved_modules,METH_O,NULL},
     {"_load_deopt_native",load_deopt_native,METH_NOARGS,NULL},
     {"heap_buffers",rploader_heap_buffers,METH_O,NULL},
     {"build_stamp",build_stamp,METH_NOARGS,NULL},
