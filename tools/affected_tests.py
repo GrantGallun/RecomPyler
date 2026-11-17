@@ -104,6 +104,10 @@ def cache_environment(root,base=None,*,force=False):
     root=Path(root).resolve()
     env=dict(os.environ if base is None else base)
     env["PYTHONPATH"]=str(root/"src")
+    scratch=root/'.cache'/'tmp'
+    scratch.mkdir(parents=True,exist_ok=True)
+    for name in ('TEMP','TMP','TMPDIR'):
+        env[name]=str(scratch)
     for name,folder in [('RECOMPYLER_CACHE','rc'),('NUMBA_CACHE_DIR','numba')]:
         path=root/'.cache'/folder
         path.mkdir(parents=True,exist_ok=True)

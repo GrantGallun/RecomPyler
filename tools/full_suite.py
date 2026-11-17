@@ -24,11 +24,17 @@ def main(argv=None):
     root=Path(__file__).resolve().parents[1]
     evidence=root/'.cache/evidence';evidence.mkdir(parents=True,exist_ok=True)
     files=sorted((root/'tests').glob('test_*.py'))
+    # Native guard equivalence requires an audit-free interpreter. Harness
+    # imports may install Python audit hooks, which cannot be removed afterward.
+    audit_sensitive={'test_native_guards.py','test_native_guard_shapes.py','test_ir_frameless_entry.py'}
+    isolated=[path for path in files if path.name in audit_sensitive]
+    files=[path for path in files if path.name not in audit_sensitive]
     chunks=min(len(files),args.chunks or args.workers)
     shards=[[] for _ in range(chunks)];loads=[0]*chunks
     for path in sorted(files,key=lambda p:p.stat().st_size,reverse=True):
         index=loads.index(min(loads));shards[index].append(str(path.relative_to(root)))
         loads[index]+=path.stat().st_size
+    shards.extend([[str(path.relative_to(root))] for path in isolated])
     env=cache_environment(root,force=True)
     env['PYTHONPATH']=str(root/'src')
     start=time.monotonic()
