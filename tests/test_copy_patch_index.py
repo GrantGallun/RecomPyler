@@ -181,3 +181,19 @@ def test_dynamic_index_chain_borrows_roots_and_misses_in_original_frame():
         handle.close()
     '''
     subprocess.run([sys.executable,'-c',textwrap.dedent(program)],check=True)
+
+def test_compile_resolves_fixed_cpython_type_addresses_once(monkeypatch):
+    import ctypes
+    from recompyler import copy_patch_tier as tier
+    resolver=getattr(tier,'_python_address',None)
+    if resolver is not None:resolver.cache_clear()
+    original=ctypes.c_char;lookups=[]
+    class Character:
+        @staticmethod
+        def in_dll(library,name):lookups.append(name);return original.in_dll(library,name)
+    monkeypatch.setattr(ctypes,'c_char',Character)
+    def constant(root):return root[0]
+    def dynamic(root,index):return root[index]
+    owners=[tier.compile_function(function) for function in (constant,dynamic,constant,dynamic)]
+    assert lookups.count('PyList_Type')==1 and lookups.count('PyTuple_Type')==1 and lookups.count('PyLong_Type')==1,lookups
+    assert all(owner.plan.source() is not None for owner in owners)

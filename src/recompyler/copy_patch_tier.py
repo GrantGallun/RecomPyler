@@ -249,12 +249,10 @@ def compile_function(function, *, pack=None, counted=False):
         import ctypes
         counter = ctypes.c_uint64()
     if any(step.name == 'small_int' for step in plan.operations):
-        import ctypes
-        symbols['PyLong_FromLong'] = ctypes.cast(ctypes.pythonapi.PyLong_FromLong, ctypes.c_void_p).value
+        symbols['PyLong_FromLong'] = _python_address('PyLong_FromLong')
     if any(step.name in ('index_const', 'index') for step in plan.operations):
-        import ctypes
         for name in ('PyList_Type', 'PyTuple_Type') + (('PyLong_Type',) if any(step.name == 'index' for step in plan.operations) else ()):
-            symbols[name] = ctypes.addressof(ctypes.c_char.in_dll(ctypes.pythonapi, name))
+            symbols[name] = _python_address(name)
     resources = []; operations = []
     support = _structure_support() if any(step.name == 'attr' for step in plan.operations) else None
     if support is not None:
@@ -277,6 +275,16 @@ def compile_function(function, *, pack=None, counted=False):
         operations.append(Operation(stencil, bindings))
     executable = _Executable(prepare(operations), symbols)
     return Compilation(plan, executable, pack.digest, tuple(resources), counter)
+
+
+@lru_cache(maxsize=4)
+def _python_address(name):
+    import ctypes
+    if name == 'PyLong_FromLong':
+        return ctypes.cast(ctypes.pythonapi.PyLong_FromLong, ctypes.c_void_p).value
+    if name not in ('PyList_Type', 'PyTuple_Type', 'PyLong_Type'):
+        raise ValueError('unknown T1 interpreter symbol')
+    return ctypes.addressof(ctypes.c_char.in_dll(ctypes.pythonapi, name))
 
 
 @lru_cache(maxsize=1)
