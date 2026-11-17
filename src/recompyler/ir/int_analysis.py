@@ -70,6 +70,14 @@ def _analyze_intbounds(graph,budget):
     queue=deque([graph.entry])
     queued={graph.entry}
     records={}
+    # Transforms can attach multiple operations to one original PC. Public
+    # certificates name only that PC, so no one operation may supply its fact.
+    seen=set();ambiguous=set()
+    for block in graph.blocks.values():
+        budget.charge(len(block.operations))
+        for op in block.operations:
+            if op.offset in seen:ambiguous.add(op.offset)
+            seen.add(op.offset)
     iterations=0
     while queue:
         key=queue.popleft();queued.remove(key)
@@ -159,7 +167,8 @@ def _analyze_intbounds(graph,budget):
                 incoming[target]=merged
                 revisions[target]=revisions.get(target,0)+1
                 if target not in queued:queue.append(target);queued.add(target)
-    at={offset:fact for rows in records.values() for offset,fact in rows.items()}
+    at={offset:(IntegerFacts((),()) if offset in ambiguous else fact)
+        for rows in records.values() for offset,fact in rows.items()}
     return IntegerAnalysis(MappingProxyType(at),
                            MappingProxyType({k:MappingProxyType(v) for k,v in incoming.items()}),
                            iterations,work=budget.used)
