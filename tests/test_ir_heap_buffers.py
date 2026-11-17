@@ -46,7 +46,9 @@ def run(F, I, top, st):
     assert F[0]==-11.25 and st[0]==0
     assert kernel.function_count==2
     assert 'unused' not in str(kernel.module)
-    assert 'noalias' not in str(kernel.module)
+    scope=kernel.module.globals[kernel.symbol+'_checked']
+    assert 'noalias' not in scope.args[0].attributes and 'noalias' not in scope.args[2].attributes
+    assert 'noalias' in scope.args[4].attributes and 'noalias' in scope.args[6].attributes
     assert 'PyNumber' not in str(kernel.module)
 
 
@@ -104,7 +106,8 @@ def nbody_kernel():
     program=heap._Program(fn)
     program.compile(SourceOnly())
     assert program.ahead_of_time
-    return fn,lower(program.source,program.entry.name)
+    from recompyler.ir.heap_buffers import lower_heap_program
+    return fn,lower_heap_program(program)
 
 
 def test_canonical_nbody_own_ir_exact_bits_and_arena_growth_exit(nbody_kernel):
@@ -154,13 +157,10 @@ def test_nbody_raw_dll_runs_fresh_with_only_native_loader_buffers(nbody_dll,nbod
         before=_rploader.loader_snapshot()['buffer_kernel_calls']
         expected=json.loads(sys.argv[4])
         complete=0
-        for count in (8,1<<18,1<<18,1<<18):
-            F,I,top,st=_rploader.heap_buffers(count)
-            handle=call(F,I,top,st)
-            if count==8:
-                assert st[0]==2;continue
-            assert st[0]==0 and handle>=0
-            rows=_rploader.materialize_heap(F,I,handle,('list',('list','f')))
+        F,I,top,st=_rploader.heap_buffers(8)
+        assert call(F,I,top,st)==-1 and st[0]==2
+        for _ in range(3):
+            rows=call()
             assert type(rows) is list and all(type(row) is list for row in rows)
             assert all(type(value) is float for row in rows for value in row)
             actual=[[struct.pack('=d',v).hex() for v in row] for row in rows]
@@ -287,13 +287,13 @@ def test_own_ir_source_producer_never_imports_numpy_or_numba():
         sys.meta_path.insert(0,Block())
         from bench.libs.programs import manifest
         from recompyler import heap
-        from recompyler.ir.heap_buffers import lower_buffer_kernel
+        from recompyler.ir.heap_buffers import lower_heap_program
         class SourceOnly(dict):
             def __bool__(self):return True
             def get(self,*args):return True
         program=heap._Program(manifest('train')['nbody'].prepare())
         program.compile(SourceOnly())
-        result=lower_buffer_kernel(program.source,program.entry.name)
+        result=lower_heap_program(program)
         assert result.function_count==7
         assert not {'numpy','numba'}.intersection(sys.modules)
         print('own-ir-no-numba')
@@ -371,7 +371,7 @@ def test_raw_slot_declines_stale_or_malformed_descriptor(nbody_dll,nbody_kernel,
     else:
         at=data.find(digest);assert at>=16
         if field=='size':
-            assert int.from_bytes(data[at-16:at-12],'little')==56;data[at-16:at-12]=bytes(4)
+            assert int.from_bytes(data[at-16:at-12],'little')==72;data[at-16:at-12]=bytes(4)
         elif field=='version':
             assert int.from_bytes(data[at-12:at-8],'little')==1;data[at-12:at-8]=bytes(4)
         else:data[at+32:at+40]=bytes(8)
@@ -437,3 +437,152 @@ def test_raw_descriptor_export_refuses_mismatched_machine_signature(nbody_kernel
     with pytest.raises(UnportableBody,match='ABI'):
         build_native_dll({},tmp_path/'bad-abi.dll',buffer_kernels=(replace(kernel,module=module),))
     assert not (tmp_path/'bad-abi.dll').exists()
+
+
+def test_sealed_native_program_returns_exact_graph_and_reuses_private_backing(nbody_dll,nbody_kernel):
+    import gc
+    from recompyler import _rploader
+    fn,kernel=nbody_kernel;path,symbol=nbody_dll
+    assert kernel.result_schema_code=='LLf'
+    call=_rploader.load_heap_kernel(path,symbol,bytes.fromhex(kernel.source_digest))
+    expected=[[struct.pack('=d',v) for v in row] for row in fn()]
+    before=_rploader.loader_snapshot()
+    for _ in range(3):
+        rows=call()
+        assert all(type(row) is list for row in rows)
+        assert all(type(v) is float for row in rows for v in row)
+        assert [[struct.pack('=d',v) for v in row] for row in rows]==expected
+    after=_rploader.loader_snapshot()
+    assert after['buffer_kernel_calls']==before['buffer_kernel_calls']+3
+    assert after['arena_backing_allocations']==before['arena_backing_allocations']+1
+    assert after['arena_backing_bytes_live']==before['arena_backing_bytes_live']+8*(1<<16)
+    del call;gc.collect()
+    assert _rploader.loader_snapshot()['arena_backing_bytes_live']==before['arena_backing_bytes_live']
+
+
+def test_unsealed_raw_leaf_cannot_run_as_zero_argument_program(tmp_path):
+    from recompyler import _rploader
+    from recompyler.libraries.native_dll import build_native_dll
+    kernel=lower('def run(F,I,top,st):\n    return 0\n')
+    path=tmp_path/'leaf.dll';build_native_dll({},path,buffer_kernels=(kernel,))
+    call=_rploader.load_heap_kernel(path,kernel.symbol,bytes.fromhex(kernel.source_digest))
+    before=_rploader.loader_snapshot()
+    with pytest.raises(TypeError):call()
+    assert _rploader.loader_snapshot()==before
+
+def test_public_raw_kernel_refuses_overlapping_control_and_data_buffers(nbody_dll):
+    from recompyler import _rploader
+    path,symbol=nbody_dll
+    library=ctypes.PyDLL(str(path));call=getattr(library,symbol)
+    word=ctypes.c_int64;double=ctypes.c_double;byte=ctypes.c_uint8
+    call.argtypes=[ctypes.POINTER(double),word,ctypes.POINTER(word),word,ctypes.POINTER(word),word,ctypes.POINTER(byte),word];call.restype=word
+    for overlap in ('top','status'):
+        F,I,top,st=_rploader.heap_buffers(8)
+        f=(double*8).from_buffer(F);i=(word*8).from_buffer(I);t=(word*4).from_buffer(top);s=(byte*1).from_buffer(st)
+        if overlap=='top':t=i
+        else:s=ctypes.cast(f,ctypes.POINTER(byte))
+        assert call(f,8,i,8,t,4,s,1)==-1
+        assert list(I)==[0]*8 and list(top)==[0]*4 and st[0]==0
+
+
+@pytest.mark.parametrize('kind,after,prime',[(3,0,False),(1,0,True),(4,1,True),(5,1,True)])
+def test_native_program_allocation_failures_retry_without_losing_slot(fault_loader,nbody_dll,nbody_kernel,kind,after,prime):
+    import gc
+    path,symbol=nbody_dll;kernel=nbody_kernel[1]
+    call=fault_loader.load_heap_kernel(path,symbol,bytes.fromhex(kernel.source_digest))
+    if prime:assert len(call())==12
+    fault_loader.arm(kind,after)
+    with pytest.raises(MemoryError):call()
+    rows=call();assert len(rows)==12 and len(rows[0])==3
+    before=fault_loader.loader_snapshot()['arena_backing_bytes_live']
+    del call;gc.collect()
+    assert fault_loader.loader_snapshot()['arena_backing_bytes_live']==before-8*(1<<16)
+
+
+def test_native_program_gc_reentry_uses_snapshot_before_shared_scratch_changes(fault_loader,nbody_dll,nbody_kernel):
+    import gc
+    path,symbol=nbody_dll;kernel=nbody_kernel[1]
+    call=fault_loader.load_heap_kernel(path,symbol,bytes.fromhex(kernel.source_digest))
+    expected=[[struct.pack('=d',v) for v in row] for row in call()]
+    mode=ctypes.CDLL('ucrtbase')._controlfp_s
+    mode.argtypes=[ctypes.POINTER(ctypes.c_uint),ctypes.c_uint,ctypes.c_uint];mode.restype=ctypes.c_int
+    prior=ctypes.c_uint();current=ctypes.c_uint();assert mode(ctypes.byref(prior),0,0)==0
+    inner=[]
+    def callback(phase,info):
+        if phase=='start' and not inner:
+            inner.append(None)
+            try:
+                assert mode(ctypes.byref(current),0x100,0x300)==0
+                inner[0]=[[struct.pack('=d',v) for v in row] for row in call()]
+            finally:assert mode(ctypes.byref(current),prior.value,0x300)==0
+    gc.callbacks.append(callback)
+    try:
+        fault_loader.arm(6,1)
+        rows=call()
+        assert inner and inner[0]!=expected
+        assert [[struct.pack('=d',v) for v in row] for row in rows]==expected
+    finally:
+        gc.callbacks.remove(callback);fault_loader.arm(0,0)
+        assert mode(ctypes.byref(current),prior.value,0x300)==0
+
+
+@pytest.mark.parametrize('field',['length','pointer','kind'])
+def test_native_program_rejects_malformed_sealed_schema(nbody_dll,nbody_kernel,tmp_path,field):
+    from recompyler import _rploader
+    path,symbol=nbody_dll;kernel=nbody_kernel[1];digest=bytes.fromhex(kernel.source_digest)
+    data=bytearray(path.read_bytes());at=data.find(digest);assert at>=16
+    if field=='length':data[at+40:at+44]=(33).to_bytes(4,'little')
+    elif field=='pointer':data[at+48:at+56]=bytes(8)
+    else:
+        schema=data.find(b'LLf\x00');assert schema>=0;data[schema]=ord('X')
+    target=tmp_path/('schema-'+field+'.dll');target.write_bytes(data)
+    before=_rploader.loader_snapshot()
+    assert _rploader.load_heap_kernel(target,symbol,digest) is None
+    after=_rploader.loader_snapshot()
+    assert after['artifact_load_calls']==before['artifact_load_calls']+1
+    assert after['artifact_unload_calls']==before['artifact_unload_calls']+1
+    assert after['artifact_owners_live']==before['artifact_owners_live']
+
+def _large_float_list_program():
+    return [float(i) for i in range(70000)]
+
+
+def test_sealed_program_grows_once_then_reuses_the_larger_arena(tmp_path):
+    import gc
+    from recompyler import _rploader,heap
+    from recompyler.ir.heap_buffers import lower_heap_program
+    from recompyler.libraries.native_dll import build_native_dll
+    class SourceOnly(dict):
+        def __bool__(self):return True
+        def get(self,*args):return True
+    program=heap._Program(_large_float_list_program);program.compile(SourceOnly())
+    kernel=lower_heap_program(program)
+    assert kernel.result_schema_code=='Lf'
+    path=tmp_path/'large-list.dll';build_native_dll({},path,buffer_kernels=(kernel,))
+    call=_rploader.load_heap_kernel(path,kernel.symbol,bytes.fromhex(kernel.source_digest))
+    before=_rploader.loader_snapshot()
+    rows=call()
+    assert len(rows)==70000 and rows[0]==0.0 and rows[-1]==69999.0
+    assert all(type(value) is float for value in rows)
+    grown=_rploader.loader_snapshot()
+    assert grown['arena_backing_allocations']>before['arena_backing_allocations']+1
+    rows=call();assert len(rows)==70000 and rows[-1]==69999.0
+    reused=_rploader.loader_snapshot()
+    assert reused['arena_backing_allocations']==grown['arena_backing_allocations']
+    assert reused['buffer_kernel_calls']==grown['buffer_kernel_calls']+1
+    del call;gc.collect()
+    assert _rploader.loader_snapshot()['arena_backing_bytes_live']==before['arena_backing_bytes_live']
+
+
+def test_program_schema_is_derived_from_canonical_heap_types_not_external_json(nbody_kernel):
+    from dataclasses import replace
+    from recompyler.ir.heap_buffers import lower_buffer_kernel,UnsupportedBufferKernel,lower_heap_program
+    kernel=nbody_kernel[1]
+    plain=lower_buffer_kernel('def run(F,I,top,st):\n    return 0\n','run')
+    typed=lower_buffer_kernel('def run(F,I,top,st):\n    return 0\n','run',_result_schema_code='Lf')
+    assert plain.source_digest!=typed.source_digest
+    assert kernel.result_schema_code=='LLf'
+    with pytest.raises(TypeError):lower_heap_program(object())
+    for code in ('f','Lx','L'*32+'f'):
+        with pytest.raises(UnsupportedBufferKernel):
+            lower_buffer_kernel('def run(F,I,top,st):\n    return 0\n','run',_result_schema_code=code)
