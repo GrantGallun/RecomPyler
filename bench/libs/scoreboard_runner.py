@@ -101,7 +101,7 @@ def summarize(rows,expected,*,source=None,profiles=()):
         ratio_direction='runtime(us)/runtime(opponent); smaller is faster',warm_scope='resident work; excludes startup/warmup, separate cold column includes startup')
 
 
-def observation(name,engine,case,*,pypy,library_cache,full_worker=None,full_cache=None,bench_lock=None,warmup=5,importtime=False):
+def observation(name,engine,case,*,pypy,library_cache,full_worker=None,full_cache=None,bench_lock=None,warmup=5,importtime=False,run_name='wave21-libs'):
     from .account import observation_account
     if engine=='c':
         if name not in PORTS:return dict(status='unavailable',reason='no existing C port')
@@ -116,7 +116,10 @@ def observation(name,engine,case,*,pypy,library_cache,full_worker=None,full_cach
     if engine=='us_full' and full_worker is None:return dict(status='unavailable',reason='no cache-only full worker/artifact supplied')
     if engine=='pypy_warm':
         command=[str(pypy),'-m','bench.libs.pypy_warm_worker',name,'--split','cpu_scoreboard','--repeats',str(case.repeats),'--warmup-seconds',str(warmup)]
-        env=environment('pypy');env['RECOMPYLER_BENCH_LOAD_ONLY']='1';start=perf_counter()
+        env=environment('pypy');env['RECOMPYLER_BENCH_LOAD_ONLY']='1'
+        env.update(RECOMPYLER_BENCH_RUN_NAME=run_name,RECOMPYLER_TIMING_RUN=run_name,
+            RECOMPYLER_BENCH_LOCK=str(Path(bench_lock).resolve()) if bench_lock is not None else str(ROOT.parent/'TIMING.lock'))
+        start=perf_counter()
         result=subprocess.run(command,cwd=ROOT,env=env,capture_output=True,text=True,timeout=1200,creationflags=0x08004000 if os.name=='nt' else 0)
         ended=perf_counter();elapsed=ended-start
         if result.returncode:return dict(status='error',reason=result.stderr[-2000:])
@@ -126,13 +129,13 @@ def observation(name,engine,case,*,pypy,library_cache,full_worker=None,full_cach
         return row
     target='recompyler' if engine.startswith('us_') else 'pypy' if engine=='pypy_cold' else engine
     row=observe(name,target,executable=pypy if engine=='pypy_cold' else None,repeats=case.repeats,split='cpu_scoreboard',
-        worker_module=full_worker if engine=='us_full' else 'bench.libs.program_worker',cache_state='warm' if engine.startswith('us_') else 'existing',library_cache=library_cache if engine.startswith('us_') else None,prepared_cache=full_cache if engine=='us_full' else None,bench_lock=bench_lock,importtime=importtime)
+        worker_module=full_worker if engine=='us_full' else 'bench.libs.program_worker',cache_state='warm' if engine.startswith('us_') else 'existing',library_cache=library_cache if engine.startswith('us_') else None,prepared_cache=full_cache if engine=='us_full' else None,bench_lock=bench_lock,importtime=importtime,run_name=run_name)
     if engine=='us_full' and row.get('status')=='ok' and (row.get('runtime_native_compilations')!=0 or row.get('delivery_mode')!='full-cache'):
         return dict(status='unavailable',reason='full worker did not verify cache-only delivery contract',raw=row)
     return row
 
 
-def diagnostics(name,case,*,tier,lock,ledger,**options):
+def diagnostics(name,case,*,tier,lock,ledger,run_name='wave21-libs',**options):
     """One import observation per supported engine, never in ratio samples."""
     if tier=='inner':return {}
     from .account import import_costs
@@ -140,9 +143,9 @@ def diagnostics(name,case,*,tier,lock,ledger,**options):
     result={engine:dict(status='unavailable',reason='existing read-only native binary has no import instrumentation') for engine in ('c',)}
     result['pypy_warm']=dict(status='unavailable',reason='resident PyPy uses stamped startup/warmup/work phases; importtime unsupported')
     result['pypy_cold']=dict(status='unavailable',reason='PyPy importtime unsupported; audit/module-diff counters reported')
-    with timing_lock(lock,ledger,purpose='S111 scoreboard import diagnostics '+name,expected=120):
+    with timing_lock(lock,ledger,purpose='S111 scoreboard import diagnostics '+name,expected=120,run_name=run_name):
         for engine in ('cpython_off','cpython_on','us_default','us_full'):
-            row=observation(name,engine,case,bench_lock=lock,importtime=True,**options)
+            row=observation(name,engine,case,bench_lock=lock,importtime=True,run_name=run_name,**options)
             result[engine]=dict(observation=row,importtime=import_costs(row.get('importtime','')))
     return result
 
@@ -182,6 +185,7 @@ def main(argv=None):
     parser.add_argument('--lock',type=Path,default=workspace/'TIMING.lock');parser.add_argument('--ledger',type=Path,default=workspace/'WAVE21-LIBS-PLAN.md')
     parser.add_argument('--profiles',type=Path,nargs='*',default=[]);parser.add_argument('--resume',action='store_true')
     parser.add_argument('--tier',choices=('inner','result'),default='result')
+    parser.add_argument('--run-name',default='wave21-libs')
     args=parser.parse_args(argv)
     from .account import ensure_counter
     ensure_counter()
@@ -193,7 +197,7 @@ def main(argv=None):
     cases=manifest('cpu_scoreboard');names=args.only or list(cases)
     if not set(names)<=set(cases):parser.error('unknown CPU program')
     source=source_fingerprint(args.full_worker);fixtures=fixture_identity('cpu_scoreboard');cache_sha=cache_fingerprint(cache)
-    config=dict(counter_backend=os.environ.get('RECOMPYLER_BENCH_COUNTER_BACKEND','python'),tier=args.tier,pairs=args.pairs,pypy=str(args.pypy.resolve()),python=sys.executable,warmup=args.warmup_seconds,cache=str(cache),cache_sha256=cache_sha,full_worker=args.full_worker,fixture_sha256=fixtures,
+    config=dict(run_name=args.run_name,counter_backend=os.environ.get('RECOMPYLER_BENCH_COUNTER_BACKEND','python'),tier=args.tier,pairs=args.pairs,pypy=str(args.pypy.resolve()),python=sys.executable,warmup=args.warmup_seconds,cache=str(cache),cache_sha256=cache_sha,full_worker=args.full_worker,fixture_sha256=fixtures,
         bytecode='pyc-fixed checked-hash package precompile; load-only content-addressed fixture code; inherited disable unset')
     def full_fingerprint():
         import hashlib
@@ -208,30 +212,31 @@ def main(argv=None):
     profiles=[row for path in args.profiles for row in json.loads(path.read_text())];rows=[]
     if args.resume and output.exists():
         old=json.loads(output.read_text())
-        if old['source_sha256']!=source or old['config']!=config:raise ValueError('resume source/config differs')
+        old_config=dict(old['config']);old_config.setdefault('run_name','wave21-libs')
+        if old['source_sha256']!=source or old_config!=config:raise ValueError('resume source/config differs')
         rows=old['rows']
     def check():
         if source_fingerprint(args.full_worker)!=source or fixture_identity('cpu_scoreboard')!=fixtures or cache_fingerprint(cache)!=cache_sha or full_fingerprint()!=config['full_cache_sha256']:raise ValueError('source/fixture/cache changed during scoreboard')
     def publish():
-        report=dict(head=subprocess.check_output(['git','rev-parse','HEAD'],cwd=ROOT,text=True).strip(),schema=1,label='S107 pyc-fixed C-matched CPU scoreboard',source_sha256=source,split='cpu_scoreboard',config=config,rows=rows,summary=summarize(rows,list(cases),source=source,profiles=profiles))
+        report=dict(run_name=args.run_name,lock=str(args.lock.resolve()),ledger=str(args.ledger.resolve()),head=subprocess.check_output(['git','rev-parse','HEAD'],cwd=ROOT,text=True).strip(),schema=1,label='S107 pyc-fixed C-matched CPU scoreboard',source_sha256=source,split='cpu_scoreboard',config=config,rows=rows,summary=summarize(rows,list(cases),source=source,profiles=profiles))
         output.write_text(json.dumps(report,indent=2));output.with_suffix('.md').write_text(render(report),encoding='utf-8')
         return report
     for name in names:
         if any(row['name']==name for row in rows):continue
         check();case=cases[name];bytecode={str(executable):prepare(executable,split='cpu_scoreboard',names=[name]) for executable in (sys.executable,args.pypy)};attempts=[]
         for attempt in range(2):
-            with timing_lock(args.lock,args.ledger,purpose='S107 CPU scoreboard '+name+' attempt'+str(attempt+1),expected=600):
+            with timing_lock(args.lock,args.ledger,purpose='S107 CPU scoreboard '+name+' attempt'+str(attempt+1),expected=600,run_name=args.run_name):
                 from .cohort_load import LoadWatch
                 with LoadWatch() as load:
                     before=test_processes();samples=[]
                     for pair in range(args.pairs):
-                        samples.append({engine:observation(name,engine,case,pypy=args.pypy,library_cache=cache,full_worker=args.full_worker,full_cache=args.full_cache,bench_lock=args.lock,warmup=args.warmup_seconds) for engine in ENGINES[::1 if pair%2==0 else -1]})
+                        samples.append({engine:observation(name,engine,case,pypy=args.pypy,library_cache=cache,full_worker=args.full_worker,full_cache=args.full_cache,bench_lock=args.lock,warmup=args.warmup_seconds,run_name=args.run_name) for engine in ENGINES[::1 if pair%2==0 else -1]})
                     after=test_processes()
             attempts.append(dict(samples=samples,concurrent_tests_before=before,concurrent_tests_after=after,concurrent_tests_observed=load.observed))
             output.parent.mkdir(parents=True,exist_ok=True)
             output.with_name(output.stem+'-'+name+'-raw.json').write_text(json.dumps(dict(source_sha256=source,bytecode=bytecode,attempts=attempts),indent=2))
             if not (before or after or load.observed):break
-        details=diagnostics(name,case,tier=args.tier,lock=args.lock,ledger=args.ledger,pypy=args.pypy,library_cache=cache,full_worker=args.full_worker,full_cache=args.full_cache,warmup=args.warmup_seconds)
+        details=diagnostics(name,case,tier=args.tier,lock=args.lock,ledger=args.ledger,pypy=args.pypy,library_cache=cache,full_worker=args.full_worker,full_cache=args.full_cache,warmup=args.warmup_seconds,run_name=args.run_name)
         check();rows.append(dict(name=name,samples=samples,bytecode=bytecode,diagnostics=details,attempts=len(attempts),concurrent_tests_before=before,concurrent_tests_after=after,concurrent_tests_observed=load.observed))
         report=publish();print(name,json.dumps(report['summary']['headline']),flush=True)
     report=publish()

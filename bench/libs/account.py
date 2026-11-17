@@ -231,7 +231,7 @@ def main():
         if args.verify_counter_budget or args.spy or args.redundancy:p.error('scoreboard does not support these diagnostic options; use its generated sampling work items')
         from .scoreboard_runner import main as scoreboard_main
         forwarded=['--pypy',str(args.pypy),'--output',str(args.output),'--only',*args.only,'--pairs',str(args.pairs),'--tier',args.tier,'--warmup-seconds',str(args.warmup_seconds)]
-        for option,value in (('--lock',lock),('--ledger',ledger),('--library-cache',args.library_cache),('--full-worker',args.full_worker),('--full-cache',args.full_cache)):
+        for option,value in (('--run-name',args.run_name),('--lock',lock),('--ledger',ledger),('--library-cache',args.library_cache),('--full-worker',args.full_worker),('--full-cache',args.full_cache)):
             if value is not None:forwarded += [option,str(value)]
         if args.native_profiles:forwarded += ['--profiles',str(args.native_profiles)]
         return scoreboard_main(forwarded)
