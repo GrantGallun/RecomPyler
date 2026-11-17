@@ -1,11 +1,11 @@
 {
   "compiler": "clang version 19.1.7",
-  "digest": "93ab68787f9c3a97dd5b867dd3a04b7e9a8399b2af9a5f67dcc38f3a48168fe8",
+  "digest": "ec9b2cf79f2ee04f117b7b3c1dc3b1d42d8985b732899d02a3fda595e41e8156",
   "platform": "win32",
   "pointer_bits": 64,
   "runtime": "3.14.4 (heads/rp/main-dirty:57d676b, Nov 16 2026, 15:41:14) [MSC v.1944 64 bit (AMD64)]",
   "schema": 1,
-  "source_sha256": "5d2b24b847623da1a14dcd81927909de66b7e18f2d81a71e3ed8cc845963c9ae",
+  "source_sha256": "369d02cd5e51294b88a0bed26afa120e0964629b623a726c706bcf4971199903",
   "stencils": {
     "arg": {
       "code": "4d89c8488b05000000004c8b0cc2",
@@ -28,43 +28,78 @@
       ]
     },
     "attr": {
-      "code": "41565657534883ec284c89c34889d64889cf4c8b7130498b4620488b0d00000000488b54c8204c8b05000000004c89c9ff15000000004885c0741c4889f94889f24989d84989c14883c4285b5f5e415e48ff25000000004d6346344889f94889f24531c94883c4285b5f5e415e48ff2500000000",
+      "code": "488b05000000004c8b104c3b1500000000740748ff2500000000448b58084585db74f04d8b510845399a8001000075e3488b40104885c078da4d8b522043807c11030074ce4d01ca450fb61a4c39d873c2498379e80075bb498b44c2084885c074b14989c148ff2500000000905657534883ec204c89c34889d64889cf488b15000000004c8b05000000004c89c9ff15000000004885c0741a4889f94889f24989d84989c14883c4205b5f5e48ff2500000000488b47304c6340344889f94889f24531c94883c4205b5f5e48ff2500000000",
       "data": "000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000",
       "holes": [
         {
+          "addend": 0,
+          "kind": "rel32",
+          "offset": 3,
+          "section": "code",
+          "source": "$data"
+        },
+        {
           "addend": 8,
           "kind": "rel32",
-          "offset": 29,
+          "offset": 13,
           "section": "code",
           "source": "$data"
         },
         {
           "addend": 16,
           "kind": "rel32",
-          "offset": 41,
+          "offset": 22,
           "section": "code",
           "source": "$data"
         },
         {
           "addend": 24,
           "kind": "rel32",
-          "offset": 50,
+          "offset": 104,
+          "section": "code",
+          "source": "$data"
+        },
+        {
+          "addend": 8,
+          "kind": "rel32",
+          "offset": 128,
+          "section": "code",
+          "source": "$data"
+        },
+        {
+          "addend": 0,
+          "kind": "rel32",
+          "offset": 135,
           "section": "code",
           "source": "$data"
         },
         {
           "addend": 32,
           "kind": "rel32",
-          "offset": 83,
+          "offset": 144,
+          "section": "code",
+          "source": "$data"
+        },
+        {
+          "addend": 24,
+          "kind": "rel32",
+          "offset": 175,
           "section": "code",
           "source": "$data"
         },
         {
           "addend": 40,
           "kind": "rel32",
-          "offset": 112,
+          "offset": 206,
           "section": "code",
           "source": "$data"
+        },
+        {
+          "addend": 0,
+          "kind": "abs64",
+          "offset": 0,
+          "section": "data",
+          "source": "operand1"
         },
         {
           "addend": 0,
@@ -74,25 +109,25 @@
           "source": "operand0"
         },
         {
-          "addend": 0,
+          "addend": 109,
           "kind": "abs64",
           "offset": 16,
           "section": "data",
-          "source": "operand1"
+          "source": "$code"
         },
         {
           "addend": 0,
           "kind": "abs64",
           "offset": 24,
           "section": "data",
-          "source": "external:rc_structure_try_load_attr"
+          "source": "$next"
         },
         {
           "addend": 0,
           "kind": "abs64",
           "offset": 32,
           "section": "data",
-          "source": "$next"
+          "source": "external:rc_structure_try_load_attr"
         },
         {
           "addend": 0,

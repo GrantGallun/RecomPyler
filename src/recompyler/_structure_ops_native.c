@@ -10,12 +10,7 @@
 #include "internal/pycore_typeobject.h"
 #undef Py_BUILD_CORE
 
-typedef struct {
-    PyObject *name;
-    unsigned int version;
-    Py_ssize_t index;
-    unsigned long long hits;
-} AttrCache;
+#include "structure_cache.h"
 
 typedef struct {
     int64_t interp_id;

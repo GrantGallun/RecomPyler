@@ -211,3 +211,27 @@ def test_multiple_temporary_arguments_match_source_cleanup_order_and_frame():
         assert actual==expected and body.native_calls==1
     '''
     subprocess.run([sys.executable,'-c',textwrap.dedent(program)],check=True)
+
+@pytest.mark.slow
+def test_warm_inline_attribute_hit_does_not_dispatch_generic_helper():
+    import subprocess,sys,textwrap
+    program=r'''
+        import ctypes
+        from recompyler import copy_patch_tier as tier
+        from recompyler import _structure_ops_native as provider
+        class Node:pass
+        root=Node();root.value=object()
+        def read(root):return root.value
+        cache=provider.new_cache();assert provider.load(root,'value',cache) is root.value
+        calls=[]
+        callback_type=ctypes.PYFUNCTYPE(ctypes.c_void_p,ctypes.c_void_p,ctypes.c_void_p,ctypes.c_void_p)
+        @callback_type
+        def miss(*arguments):calls.append('helper');return None
+        library=ctypes.PyDLL(provider.__file__)
+        tier._structure_support=lambda:(provider,library,ctypes.cast(miss,ctypes.c_void_p).value)
+        provider.new_cache=lambda:cache
+        body=tier.compile_function(read,counted=True)
+        with body.install(read):assert read(root) is root.value
+        assert body.native_calls==1 and calls==[],(body.native_calls,calls)
+    '''
+    subprocess.run([sys.executable,'-c',textwrap.dedent(program)],check=True)

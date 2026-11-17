@@ -2,11 +2,20 @@
  * Runtime code only copies and patches these bytes. No LLVM runtime is used. */
 #include "Python.h"
 #include <stdint.h>
+#if defined(RP_ATTR)
+#define Py_BUILD_CORE
+#include "internal/pycore_dict.h"
+#include "internal/pycore_object.h"
+#include "../structure_cache.h"
+#undef Py_BUILD_CORE
+#endif
 PyAPI_FUNC(int) rc_ir_callback_free_guard(void);
 PyAPI_FUNC(PyObject *) rc_ir_saved_vectorcall(PyObject *, PyObject *const *, size_t, PyObject *);
 PyAPI_FUNC(PyObject *) _JIT_CONTINUE(PyObject *, PyObject *const *, size_t, PyObject *);
 PyAPI_DATA(uint64_t) _JIT_OPERAND0;
 PyAPI_DATA(const char) _JIT_OPERAND1;
+PyAPI_DATA(const char) _JIT_OPERAND2;
+typedef PyObject *(*RPEntry)(PyObject *, PyObject *const *, size_t, PyObject *);
 PyAPI_FUNC(PyObject *) rc_structure_try_load_attr(PyObject *, PyObject *, void *);
 
 PyObject *_JIT_ENTRY(PyObject *fn, PyObject *const *args, size_t aux, PyObject *top)
@@ -51,15 +60,22 @@ index_miss:;
     PyCodeObject *code = (PyCodeObject *)PyFunction_GET_CODE(fn);
     __attribute__((musttail)) return rc_ir_saved_vectorcall(fn, args, (size_t)code->co_argcount, NULL);
 #elif defined(RP_ATTR)
-    PyCodeObject *code = (PyCodeObject *)PyFunction_GET_CODE(fn);
-    PyObject *name = PyTuple_GET_ITEM(code->co_names, (size_t)&_JIT_OPERAND0);
+    PyObject *name = (PyObject *)&_JIT_OPERAND0;
+    PyObject *value = rc_structure_inline_hit(top, name, (AttrCache *)&_JIT_OPERAND1);
+    if (!value) {
+        __attribute__((musttail)) return ((RPEntry)&_JIT_OPERAND2)(fn, args, aux, top);
+    }
+    __attribute__((musttail)) return _JIT_CONTINUE(fn, args, aux, value);
+#elif defined(RP_ATTR_MISS)
+    PyObject *name = (PyObject *)&_JIT_OPERAND0;
     PyObject *value = rc_structure_try_load_attr(top, name, (void *)&_JIT_OPERAND1);
     if (!value) {
         /* Every preceding operation is a callback-free borrowed read. The
          * original source graph and positional binding remain unchanged. */
+        PyCodeObject *code = (PyCodeObject *)PyFunction_GET_CODE(fn);
         __attribute__((musttail)) return rc_ir_saved_vectorcall(fn, args, (size_t)code->co_argcount, NULL);
     }
-    __attribute__((musttail)) return _JIT_CONTINUE(fn, args, aux, value);
+    __attribute__((musttail)) return ((RPEntry)&_JIT_OPERAND2)(fn, args, aux, value);
 #elif defined(RP_COUNTED_RETURN)
     ++_JIT_OPERAND0;
     Py_INCREF(top);

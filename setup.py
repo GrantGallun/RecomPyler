@@ -12,7 +12,7 @@ extensions=[Extension("recompyler._flat_native", ["src/recompyler/_flat_native.c
             Extension("recompyler._monitor", ["src/recompyler/_monitor.c"], optional=True),
                    Extension("recompyler._heap", ["src/recompyler/_heap.c"], optional=True,
                              define_macros=[("RECOMPYLER_GUARD_BUILD_SIGNATURE", json.dumps(sys.version))]),
-                   Extension("recompyler._structure_ops_native", ["src/recompyler/_structure_ops_native.c"], optional=True),
+                   Extension("recompyler._structure_ops_native", ["src/recompyler/_structure_ops_native.c"], depends=["src/recompyler/structure_cache.h"], optional=True),
                    Extension("recompyler.ir._preload_native", ["src/recompyler/ir/_preload_native.c"], optional=True),
                    Extension("recompyler.ir._watchers_native", ["src/recompyler/ir/_watchers_native.c"], optional=True),
                    Extension("recompyler.ir._borrowed_native", ["src/recompyler/ir/_borrowed_native.c"], optional=True),

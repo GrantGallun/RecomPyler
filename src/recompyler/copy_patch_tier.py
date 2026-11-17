@@ -240,6 +240,8 @@ def compile_function(function, *, pack=None, counted=False):
     support = _structure_support() if any(step.name == 'attr' for step in plan.operations) else None
     if support is not None:
         provider, library, address = support
+        source_code = plan.source()
+        if source_code is None: raise Unsupported('source changed during compilation')
         resources.extend((provider, library))
         symbols['rc_structure_try_load_attr'] = address
     for step in plan.operations:
@@ -251,6 +253,7 @@ def compile_function(function, *, pack=None, counted=False):
             bindings['operand0'] = ctypes.addressof(counter)
         if step.name == 'attr':
             capsule = provider.new_cache(); resources.append(capsule)
+            bindings['operand0'] = id(source_code.co_names[step.operand])
             bindings['operand1'] = provider.address(capsule)
         operations.append(Operation(stencil, bindings))
     executable = _Executable(prepare(operations), symbols)
