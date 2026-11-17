@@ -43,6 +43,16 @@ class argparse_free:
         self.__dict__.update(values)
 
 
+def report_conflict(output, script, plan=None):
+    """Return the input label if the resolved report path would overwrite it."""
+    if output is not None:
+        for label, path in (("script", script), ("plan", plan)):
+            if path is not None and (output == path.resolve() or (
+                    output.exists() and path.exists() and output.samefile(path))):
+                return label
+    return None
+
+
 def run_main(args):
     from .runner import print_run, run_script
 
@@ -53,6 +63,8 @@ def run_main(args):
         return None
     if args.json:
         args.json = args.json.resolve()
+        if report_conflict(args.json, script, args.plan):
+            return None  # Let argparse report the input conflict.
     report = run_script(script, args.script_args, args.plan.resolve(), args.force)
     print_run(report)
     if args.json:
@@ -121,6 +133,10 @@ def main(argv=None):
     args = parser.parse_args(argv)
     if args.json:
         args.json = args.json.resolve()
+        if args.command in ("run", "map"):
+            conflict = report_conflict(args.json, args.script, args.plan)
+            if conflict:
+                parser.error(f"the report path must differ from the {conflict} path")
 
     compact = args.command == "profile" and args.format == "compact"
     if args.command == "run":
@@ -132,8 +148,6 @@ def main(argv=None):
         forwarded = args.script_args[1:] if args.script_args[:1] == ["--"] else args.script_args
         if args.plan is None:
             if args.force: parser.error('--force requires --plan')
-            if args.json and (args.json==script or args.json.exists() and args.json.samefile(script)):
-                parser.error('the report path must differ from the script path')
             from .libraries.cli import run_script as run_library_script, ensure_entry_backend
             if argv is None: ensure_entry_backend()
             report=run_library_script(script,forwarded,cache_dir=args.cache_dir,
@@ -178,7 +192,7 @@ def main(argv=None):
         script = args.script.resolve()
         if not script.is_file():
             parser.error(f"script does not exist: {script}")
-        if args.json and (args.json == script or (args.json.exists() and args.json.samefile(script))):
+        if report_conflict(args.json, script):
             parser.error("the report path must differ from the script path")
         forwarded = args.script_args
         if forwarded[:1] == ["--"]:
