@@ -13,9 +13,6 @@ from .cfg_analysis import AnalysisBudget, AnalysisLimit
 UNBOUND='unbound-local'
 BINARY={0:'add',10:'sub',5:'mul',1:'and',7:'or',12:'xor',2:'floordiv',6:'mod',
         3:'lshift',9:'rshift'}
-# Exact ints are immutable: augmented slots reuse the same checked domains.
-# This pinned subset excludes power, true division, matmul and subscription.
-BINARY.update({13+code:name for code,name in tuple(BINARY.items())})
 LOADS={'frame.load','frame.borrow','frame.load_check','frame.load_load','frame.borrow_borrow'}
 NEUTRAL={'resume','nop','jump','null','exception_state'}
 # Dropping an arbitrary object can run its finalizer and mutate frame locals.
@@ -131,13 +128,6 @@ def _analyze_intbounds(graph,budget):
                 operation=BINARY[arg]
                 no_overflow=operation not in ('add','sub','mul','floordiv','mod','lshift','rshift') or args[0].cannot_overflow(operation,args[1])
                 if no_overflow:results=(args[0].transfer(operation,args[1]),)
-            elif (name=='unary' and len(args)==1 and args[0] is not None
-                  and op.instruction.opname in ('UNARY_NEGATIVE','UNARY_INVERT')):
-                invert=op.instruction.opname=='UNARY_INVERT'
-                # neg_bound wraps words; Python negation must first exclude MIN.
-                no_overflow=invert or not args[0].contains(-(1<<63))
-                if no_overflow:
-                    results=(args[0].invert_bound() if invert else args[0].neg_bound(),)
             elif name=='branch':
                 # int truth / None identity cannot invoke arbitrary user code.
                 if op.instruction.opname not in ('POP_JUMP_IF_NONE','POP_JUMP_IF_NOT_NONE') and not all(a is not None for a in args):

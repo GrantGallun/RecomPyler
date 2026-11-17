@@ -28,15 +28,11 @@ from .ruleproof import Rule, ProofFailure, prove
 OPERATORS={'int_add':ast.Add,'int_sub':ast.Sub,'int_mul':ast.Mult,
            'int_and':ast.BitAnd,'int_or':ast.BitOr,'int_xor':ast.BitXor,
            'int_lshift':ast.LShift,'int_rshift':ast.RShift}
-UNARY_OPERATORS={'int_neg':ast.USub,'int_invert':ast.Invert}
 HEADER=re.compile(r'^([a-zA-Z_][a-zA-Z_0-9]*):[ \t]*(.+)$')
 
 
 class _Expressions(ast.NodeTransformer):
     def visit_Call(self,node):
-        if isinstance(node.func,ast.Name) and node.func.id in UNARY_OPERATORS:
-            if len(node.args)!=1 or node.keywords:raise ProofFailure('ruleopt operation needs one operand')
-            return ast.UnaryOp(UNARY_OPERATORS[node.func.id](),self.visit(node.args[0]))
         if not isinstance(node.func,ast.Name) or node.func.id not in OPERATORS:
             raise ProofFailure('unsupported ruleopt operation')
         if len(node.args)!=2 or node.keywords:raise ProofFailure('ruleopt operation needs two operands')
