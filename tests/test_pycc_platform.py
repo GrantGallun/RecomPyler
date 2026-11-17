@@ -68,8 +68,10 @@ class ToolchainPathTests(unittest.TestCase):
         with patch.object(platform, "external_compiler_works", return_value=True):
             toolchain = platform.Toolchain()
         original = toolchain._compiler.object_filenames
+        # Distutils import aliases can expose a different exception class.
+        failure_type = original.__func__.__globals__["UnknownFileError"]
         with tempfile.TemporaryDirectory(dir=ROOT) as folder:
-            with self.assertRaises(platform.setuptools.distutils.errors.UnknownFileError):
+            with self.assertRaises(failure_type):
                 toolchain.compile_objects([str(Path(folder) / "source.invalid")], folder)
         self.assertNotIn("object_filenames", toolchain._compiler.__dict__)
         self.assertEqual(toolchain._compiler.object_filenames, original)
