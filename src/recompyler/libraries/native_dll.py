@@ -208,15 +208,22 @@ def _certified_owner(function, compiled, code):
     if type(compiled) is FramelessCandidate:
         if not compiled.source_matches(function) or compiled.counted:
             raise UnportableBody('current uncounted frameless source certificate required')
-        return compiled.owner
+        owner=compiled.owner
+        if owner.emission_certificate is None or not owner.emission_certificate.matches(code,owner.module):
+            raise UnportableBody('emitted body source certificate mismatch')
+        return owner
     if type(compiled) is LoweredFunction:
         if compiled.graph.code is not code or compiled.graph.function is not function:
             raise UnportableBody('lowered body source certificate mismatch')
-        return compiled.execution_owner
+        owner=compiled.execution_owner
+        if owner.emission_certificate is None or not owner.emission_certificate.matches(code,owner.module):
+            raise UnportableBody('emitted body source certificate mismatch')
+        return owner
     if type(compiled) is ExecutionOwner:
         from recompyler.ir import _entry_native
         state=_entry_native._compilation_owner(function)
-        if state is not None and state[0] is code and state[1] is compiled:return compiled
+        if state is not None and state[0] is code and state[1] is compiled:
+            if compiled.emission_certificate is not None and compiled.emission_certificate.matches(code,compiled.module):return compiled
     raise UnportableBody('current source certificate required; use the candidate or lowered function')
 
 
@@ -244,7 +251,7 @@ def build_native_dll(entries, output, *, counted=False):
         if owner.optimization_level!=3:raise UnportableBody('canonical LLVM O3 owner required')
         if owner.cold_address or owner.cold_plans or owner.cold_state is not None:raise UnportableBody('cold maps need a native resource binder')
         digest=_rploader.code_digest(code)
-        text,relocations=_normalise(fn,owner)
+        text,relocations=_normalise(fn,owner,code=code)
         text=_context_ir(text,len(relocations),i,owner.abi,counted=counted)
         native=binding.parse_assembly(text);native.verify()
         owner_helper='rc_ir_artifact_frame_owner' if owner.abi=='frame' else 'rc_ir_callback_free_owner'

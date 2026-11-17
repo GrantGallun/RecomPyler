@@ -235,3 +235,24 @@ print('frame-numeric-linked-exact')
         env=dict(os.environ,PYTHON_JIT='1'))
     assert result.returncode==0,result.stdout+result.stderr
     assert 'frame-numeric-linked-exact' in result.stdout
+
+
+@pytest.mark.parametrize('kind',['frameless','frame','edited-ir'])
+def test_swapped_or_edited_emitted_body_cannot_reuse_another_source_certificate(tmp_path,kind):
+    from recompyler.libraries.native_dll import build_native_dll
+    from recompyler.libraries.artifacts import UnportableBody
+    def other(value):return None
+    if kind=='frameless':
+        compiled=prepare_frameless(identity)
+        compiled.owner=prepare_frameless(other).owner
+    else:
+        compiled=lower(build(identity),frame_entry=True)
+        foreign=lower(build(other),frame_entry=True)
+        if kind=='frame':compiled.module=foreign.module
+        else:
+            # Mutation in place must invalidate the emitted-module certificate,
+            # even though the graph and module identities still match.
+            compiled.module.name='changed-after-lowering'
+    with pytest.raises(UnportableBody,match='source|emitted'):
+        build_native_dll({'identity':(identity,compiled)},tmp_path/(kind+'.dll'))
+    assert not (tmp_path/(kind+'.dll')).exists()
