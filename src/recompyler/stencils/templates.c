@@ -27,6 +27,29 @@ PyObject *_JIT_ENTRY(PyObject *fn, PyObject *const *args, size_t aux, PyObject *
      * this helper allocates nothing, cannot fail or call application code. */
     PyObject *value = PyLong_FromLong((long)(size_t)&_JIT_OPERAND0);
     __attribute__((musttail)) return _JIT_CONTINUE(fn, args, aux, value);
+#elif defined(RP_INDEX_CONST)
+    /* No user protocol, allocation, or owned temporary on this borrowed path.
+     * The original arguments/constants still root every container in the chain. */
+    PyObject *value;
+    Py_ssize_t index = (Py_ssize_t)(uintptr_t)&_JIT_OPERAND0;
+    Py_ssize_t length;
+    if (PyList_CheckExact(top)) {
+        length = PyList_GET_SIZE(top);
+        if (index < 0) index += length;
+        if ((size_t)index >= (size_t)length) goto index_miss;
+        value = PyList_GET_ITEM(top, index);
+    }
+    else if (PyTuple_CheckExact(top)) {
+        length = PyTuple_GET_SIZE(top);
+        if (index < 0) index += length;
+        if ((size_t)index >= (size_t)length) goto index_miss;
+        value = PyTuple_GET_ITEM(top, index);
+    }
+    else goto index_miss;
+    __attribute__((musttail)) return _JIT_CONTINUE(fn, args, aux, value);
+index_miss:;
+    PyCodeObject *code = (PyCodeObject *)PyFunction_GET_CODE(fn);
+    __attribute__((musttail)) return rc_ir_saved_vectorcall(fn, args, (size_t)code->co_argcount, NULL);
 #elif defined(RP_ATTR)
     PyCodeObject *code = (PyCodeObject *)PyFunction_GET_CODE(fn);
     PyObject *name = PyTuple_GET_ITEM(code->co_names, (size_t)&_JIT_OPERAND0);
