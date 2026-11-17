@@ -468,7 +468,7 @@ def build_native_dll(entries, output, *, counted=False, buffer_kernels=()):
             target=folder/f'buffer_{i}.obj';target.write_bytes(machine.emit_object(native));objects.append(str(target))
             kernel_reports[kernel.symbol]={'abi':'heap-buffers-v1','source_digest':kernel.source_digest,
                                            'functions':kernel.function_count,'result_schema_code':kernel.result_schema_code,
-                                           'representation':kernel.representation}
+                                           'representation':kernel.representation,'float_domain_proved':kernel.float_domain_proved}
     shim=_shim(items,helpers,_rploader.build_stamp(),counted=counted,entry_helpers=entry_helpers,root_entries=root_entries)
     if kernel_reports:shim+=_buffer_shim(kernel_reports,_rploader.build_stamp())
     source=folder/'artifact.c';source.write_text(shim,encoding='utf-8')

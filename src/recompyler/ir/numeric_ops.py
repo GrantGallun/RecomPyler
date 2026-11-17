@@ -188,13 +188,15 @@ class FloatOps(TaggedIntOps):
         return field(_FloatHead.value.offset, ir.DoubleType())
 
 
-    def emit_unboxed_binary(self, builder, oparg, left, right, miss):
+    def emit_unboxed_binary(self, builder, oparg, left, right, miss, *, _domain_proved=False):
         """Emit the same strict binary64 lane for a certified native region.
 
         The caller proves exact-float origins and owns the source-PC snapshot.
         On miss it must materialize CURRENT operands/locals, never replay prior
         operations. This emitter creates no Python object, callback or frame.
         A later operation rechecks an overflowed nonfinite intermediate value.
+        The private proof flag requires finite operands and, for division, a
+        normal nonzero divisor at EVERY invocation. It changes no arithmetic.
         """
         if type(oparg) is not int or oparg not in (0, 10, 5, 11):
             raise ValueError('unsupported raw binary operation')
@@ -203,22 +205,24 @@ class FloatOps(TaggedIntOps):
             raise TypeError('raw float operands require binary64 SSA values')
         if not isinstance(miss, ir.Block) or miss.parent is not builder.function or miss is builder.block:
             raise ValueError('raw float miss block must be separate in the same function')
-        word = ir.IntType(64)
-        number = lambda value: ir.Constant(word, value)
-        exponent = number(0x7ff0000000000000)
-        left_exponent = builder.and_(builder.bitcast(left, word), exponent)
-        right_exponent = builder.and_(builder.bitcast(right, word), exponent)
-        is_finite = builder.and_(builder.icmp_unsigned('!=', left_exponent, exponent),
-                                 builder.icmp_unsigned('!=', right_exponent, exponent))
-        if oparg == 11:
-            # CPython compares under the caller's FP mode. LLVM may fold an
-            # ordinary fcmp into mode-independent fpclass, so zero/subnormal
-            # divisors go to CPython instead of admitting a DAZ zero divisor.
-            is_finite = builder.and_(is_finite,
-                builder.icmp_unsigned('!=', right_exponent, number(0)))
-        finite = builder.function.append_basic_block('numeric.float.finite')
-        builder.cbranch(is_finite, finite, miss)
-        builder.position_at_end(finite)
+        if type(_domain_proved) is not bool:raise TypeError('literal float-domain proof flag required')
+        if not _domain_proved:
+            word = ir.IntType(64)
+            number = lambda value: ir.Constant(word, value)
+            exponent = number(0x7ff0000000000000)
+            left_exponent = builder.and_(builder.bitcast(left, word), exponent)
+            right_exponent = builder.and_(builder.bitcast(right, word), exponent)
+            is_finite = builder.and_(builder.icmp_unsigned('!=', left_exponent, exponent),
+                                     builder.icmp_unsigned('!=', right_exponent, exponent))
+            if oparg == 11:
+                # CPython compares under the caller's FP mode. LLVM may fold an
+                # ordinary fcmp into mode-independent fpclass, so zero/subnormal
+                # divisors go to CPython instead of admitting a DAZ zero divisor.
+                is_finite = builder.and_(is_finite,
+                    builder.icmp_unsigned('!=', right_exponent, number(0)))
+            finite = builder.function.append_basic_block('numeric.float.finite')
+            builder.cbranch(is_finite, finite, miss)
+            builder.position_at_end(finite)
         # Ordinary LLVM FP operations assume round-to-nearest and an inert
         # environment even without fast-math. Keep constant-neutral operations
         # too: CPython executes them under the caller's rounding/denormal mode.
