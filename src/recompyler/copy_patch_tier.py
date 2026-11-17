@@ -14,7 +14,7 @@ import sys
 from types import FunctionType, MappingProxyType
 import weakref
 
-from .copy_patch import Hole, Stencil
+from .copy_patch import Hole, Stencil, Symbol
 
 
 class Unsupported(ValueError):
@@ -46,17 +46,24 @@ def classify(function):
     # Numeric opcodes belong to the exact 3.14 runtime to which packs are bound.
     if sys.version_info[:2] != (3, 14):
         raise Unsupported('CPython 3.14 required')
-    from opcode import opmap
+    from opcode import opmap, _inline_cache_entries
     resume, nop, extended = (opmap[n] for n in ('RESUME', 'NOP', 'EXTENDED_ARG'))
     loads = {opmap[n]: 'arg' for n in ('LOAD_FAST', 'LOAD_FAST_BORROW') if n in opmap}
     loads[opmap['LOAD_CONST']] = 'const'
-    ret = opmap['RETURN_VALUE']
+    loads[opmap['LOAD_SMALL_INT']] = 'small_int'
+    ret, attr, cache = (opmap[n] for n in ('RETURN_VALUE', 'LOAD_ATTR', 'CACHE'))
+    attr_caches = _inline_cache_entries['LOAD_ATTR']
     body = code.co_code
     operations = [Step('entry', code.co_argcount)]
     value_loaded = returned = started = False
-    argument = extra_words = 0
+    argument = extra_words = cache_remaining = logical_bytecodes = 0
     for position in range(0, len(body), 2):
         opcode, low = body[position], body[position+1]
+        if cache_remaining:
+            if opcode != cache or low: raise Unsupported('noncanonical inline cache')
+            cache_remaining -= 1
+            continue
+        logical_bytecodes += 1
         if returned:
             raise Unsupported('instructions after return')
         argument = (argument << 8) | low
@@ -72,19 +79,25 @@ def classify(function):
             pass
         elif opcode in loads and not value_loaded:
             name = loads[opcode]
-            bound = code.co_argcount if name == 'arg' else len(code.co_consts)
+            bound = code.co_argcount if name == 'arg' else 256 if name == 'small_int' else len(code.co_consts)
             if not 0 <= argument < bound: raise Unsupported('operand outside source')
             operations.append(Step(name, argument))
             value_loaded = True
+        elif opcode == attr and value_loaded:
+            index = argument >> 1
+            if argument & 1 or index >= len(code.co_names) or type(code.co_names[index]) is not str:
+                raise Unsupported('unproved attribute name or method')
+            operations.append(Step('attr', index))
+            cache_remaining = attr_caches
         elif opcode == ret and not argument and value_loaded:
             operations.append(Step('return'))
             returned = True
         else:
             raise Unsupported('unproved opcode or stack state')
         argument = extra_words = 0
-    if not returned or extra_words:
+    if not returned or extra_words or cache_remaining:
         raise Unsupported('complete return required')
-    return Plan(weakref.ref(code), tuple(operations), len(body)//2)
+    return Plan(weakref.ref(code), tuple(operations), logical_bytecodes)
 
 
 @dataclass(frozen=True, slots=True)
@@ -92,6 +105,8 @@ class Pack:
     path: Path
     digest: str
     stencils: dict
+    fixed_bindings: dict
+    operand_masks: dict
 
 
 def load_pack(path=None):
@@ -109,12 +124,26 @@ def load_pack(path=None):
     if hashlib.sha256(body).hexdigest() != digest:
         raise ValueError('stencil digest mismatch')
     stencils = {}
-    if set(document['stencils']) != {'entry', 'arg', 'const', 'return'}:
+    if set(document['stencils']) != {'entry', 'arg', 'const', 'small_int', 'attr', 'return', 'counted_return'}:
         raise ValueError('stencil operation set mismatch')
     for name, record in document['stencils'].items():
         stencils[name] = Stencil(bytes.fromhex(record['code']), bytes.fromhex(record['data']),
             tuple(Hole(**hole) for hole in record['holes']))
-    return Pack(path, digest, MappingProxyType(stencils))
+    fixed = {}; masks = {}
+    for name, stencil in stencils.items():
+        bindings = {}; mask = 0
+        for hole in stencil.holes:
+            source = hole.source
+            if source == 'operand0': mask |= 1
+            elif source == 'operand1': mask |= 2
+            elif source == 'zero': bindings[source] = 0
+            elif source.startswith('external:'):
+                bindings[source] = Symbol(source.removeprefix('external:'))
+            elif not source.startswith('$'):
+                raise ValueError('unknown stencil binding: ' + source)
+        fixed[name] = MappingProxyType(bindings); masks[name] = mask
+    return Pack(path, digest, MappingProxyType(stencils),
+                MappingProxyType(fixed), MappingProxyType(masks))
 
 from .native_image import ExecutableImage as _Executable
 
@@ -124,12 +153,32 @@ class Compilation:
     plan: Plan
     executable: _Executable
     stencil_digest: str
+    resources: tuple = ()
+    _counter: object = None
     recompyler_tier = 'T1'
     backend = 'copy-patch'
+    abi = 'callback-free-vectorcall'
+    cold_address = 0
 
     @property
     def address(self):
         return self.executable.address
+
+    @property
+    def body_address(self):
+        return self.address
+
+    @property
+    def counted(self):
+        return self._counter is not None
+
+    @property
+    def native_calls(self):
+        return self._counter.value if self._counter is not None else None
+
+    @property
+    def native_ranges(self):
+        return ((self.address, self.executable.image.code_size),)
 
     def install(self, function):
         from .ir import _entry_native
@@ -139,35 +188,65 @@ class Compilation:
         return _entry_native._install_callback_free_entry(function, self.address, self, expected_code)
 
 
-def compile_function(function, *, pack=None):
+def compile_function(function, *, pack=None, counted=False):
     """Compile a complete supported function, including classification and lift.
 
     This explicit experimental API never executes the function and never admits
     it to the default runtime policy. The canonical C entry owns all installation,
     invalidation and observer handling. No per-function optimizer is invoked.
     """
-    from .copy_patch import Operation, Symbol, prepare
+    from .copy_patch import Operation, prepare
     from .ir import _entry_native
+    if type(counted) is not bool: raise TypeError('counted must be a bool')
     plan = classify(function)
     if sys.platform != 'win32' or struct.calcsize('P') != 8:
         raise Unsupported('Windows x64 T1 pack required')
     pack = _default_pack() if pack is None else pack
     if type(pack) is not Pack: raise TypeError('validated stencil pack required')
-    addresses = _entry_native._callback_free_addresses()
+    addresses = _entry_addresses()
     symbols = {'rc_ir_callback_free_guard': addresses['guard'],
                'rc_ir_saved_vectorcall': addresses['saved']}
-    operations = []
+    counter = None
+    if counted:
+        import ctypes
+        counter = ctypes.c_uint64()
+    if any(step.name == 'small_int' for step in plan.operations):
+        import ctypes
+        symbols['PyLong_FromLong'] = ctypes.cast(ctypes.pythonapi.PyLong_FromLong, ctypes.c_void_p).value
+    resources = []; operations = []
+    support = _structure_support() if any(step.name == 'attr' for step in plan.operations) else None
+    if support is not None:
+        provider, library, address = support
+        resources.extend((provider, library))
+        symbols['rc_structure_try_load_attr'] = address
     for step in plan.operations:
-        stencil = pack.stencils[step.name]
-        bindings = {'operand0': step.operand, 'zero': 0}
-        for hole in stencil.holes:
-            if hole.source.startswith('external:'):
-                name = hole.source.removeprefix('external:')
-                if name not in symbols: raise Unsupported('unproved stencil helper: '+name)
-                bindings[hole.source] = Symbol(name)
+        name = 'counted_return' if counted and step.name == 'return' else step.name
+        stencil = pack.stencils[name]
+        bindings = pack.fixed_bindings[name].copy()
+        if pack.operand_masks[name] & 1: bindings['operand0'] = step.operand
+        if name == 'counted_return':
+            bindings['operand0'] = ctypes.addressof(counter)
+        if step.name == 'attr':
+            capsule = provider.new_cache(); resources.append(capsule)
+            bindings['operand1'] = provider.address(capsule)
         operations.append(Operation(stencil, bindings))
     executable = _Executable(prepare(operations), symbols)
-    return Compilation(plan, executable, pack.digest)
+    return Compilation(plan, executable, pack.digest, tuple(resources), counter)
+
+
+@lru_cache(maxsize=1)
+def _entry_addresses():
+    from .ir import _entry_native
+    return MappingProxyType(_entry_native._callback_free_addresses())
+
+
+@lru_cache(maxsize=1)
+def _structure_support():
+    import ctypes
+    from . import _structure_ops_native as provider
+    library = ctypes.PyDLL(provider.__file__)
+    address = ctypes.cast(library.rc_structure_try_load_attr, ctypes.c_void_p).value
+    return provider, library, address
 
 
 _default_pack = lru_cache(maxsize=1)(load_pack)

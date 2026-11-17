@@ -28,7 +28,7 @@ def make_case(size,family):
     """Real boxed CFGs and explicit backend-private raw work models."""
     from recompyler.ir.builder import build
     from recompyler.ir.ops import Block,FunctionIR,Operation,Value
-    from recompyler.ir.types import INT64
+    from recompyler.ir.types import INT64, PYOBJECT
     from recompyler.ir.memory_proofs import MemoryEffect,Location
     from recompyler.ir.virtual_proofs import RAW_RECORD,VirtualEffect
     if type(size) is not int or size<1:raise ValueError('positive input size required')
@@ -36,7 +36,7 @@ def make_case(size,family):
     namespace={};exec(compile('def scale_input(x):\n'+statement*size+'    return x\n','<proof-scaling-'+family+'>','exec'),namespace)
     fn=namespace['scale_input']
     if family in ('straight','branchy'):return fn,build(fn),{}
-    if family not in ('raw_words','raw_heap','raw_virtual'):raise ValueError('unknown family')
+    if family not in ('raw_words','raw_heap','raw_virtual','raw_refcounts'):raise ValueError('unknown family')
     instructions=list(dis.get_instructions(fn));operations=[];effects={};next_id=0
     def value(kind=INT64):
         nonlocal next_id
@@ -48,6 +48,19 @@ def make_case(size,family):
         if effect is not None:effects[result.offset]=effect
         return result
     seed=value();op('seed',results=(seed,))
+    if family=='raw_refcounts':
+        from recompyler.ir.refcount_windows import RefcountEffect
+        handles=[]
+        for _ in range(min(size,8)):
+            handle=value(PYOBJECT);handles.append(handle);op('seed',results=(handle,))
+        for index in range(size):
+            handle=handles[index%len(handles)]
+            for delta in (1,-1):
+                op('refdelta',(handle,),effect=RefcountEffect('counted',((handle.id,delta),)))
+        op('return',(handles[0],))
+        effects={(0,index):effects.get(operation.offset,RefcountEffect('inert'))
+                 for index,operation in enumerate(operations)}
+        return fn,FunctionIR(fn,fn.__code__,0,{0:Block(0,(),operations,[])}),effects
     if family=='raw_words':
         zero=value();op('constant',results=(zero,),attributes={'argval':0})
         current=seed
@@ -99,6 +112,8 @@ def sample(call,repeats):
 def main():
     parser=argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--source-root',type=Path,default=ROOT)
+    parser.add_argument('--families',nargs='+',choices=['straight','branchy','raw_words','raw_heap','raw_virtual','raw_refcounts'],
+                        default=['straight','branchy','raw_words','raw_heap','raw_virtual'])
     parser.add_argument('--sizes',nargs='+',type=int,default=[16,32,64,128,256])
     parser.add_argument('--repeats',type=int,default=3)
     parser.add_argument('--run-name',required=True);parser.add_argument('--ledger',type=Path,required=True)
@@ -118,7 +133,7 @@ def main():
     from recompyler.ir.raw_passes import optimize_raw_memory,optimize_raw_words,optimize_raw_virtuals
     from bench.libs.runner import timing_lock
     from bench.libs.timing_runner import test_processes
-    cases=[(family,n,make_case(n,family)) for family in ('straight','branchy','raw_words','raw_heap','raw_virtual') for n in sorted(set(args.sizes))]
+    cases=[(family,n,make_case(n,family)) for family in args.families for n in sorted(set(args.sizes))]
     source_hash=fingerprint(source);harness_hash=hashlib.sha256(Path(__file__).read_bytes()).hexdigest();before=test_processes();rows=[]
     with timing_lock(ROOT.parent/'TIMING.lock',args.ledger,purpose='S99 proof analysis scaling',expected=180,run_name=args.run_name):
         if fingerprint(source)!=source_hash:raise ValueError('analysis source changed before cohort')
@@ -128,7 +143,12 @@ def main():
                     'integer_annotation':lambda:annotate_integer_proofs(graph),'heap_plan':lambda:plan_memory(graph),'virtual_plan':lambda:plan_virtuals(graph)}
             elif family=='raw_words':phases={'word_consumer':lambda:optimize_raw_words(graph,effects)}
             elif family=='raw_heap':phases={'heap_consumer':lambda:optimize_raw_memory(graph,effects)}
-            else:phases={'virtual_consumer':lambda:optimize_raw_virtuals(graph,effects)}
+            elif family=='raw_virtual':phases={'virtual_consumer':lambda:optimize_raw_virtuals(graph,effects)}
+            else:
+                from recompyler.ir.refcount_windows import plan_refcount_windows,prove_count_window
+                plan=plan_refcount_windows(graph,effects)
+                phases={'count_window_plan':lambda:plan_refcount_windows(graph,effects),
+                        'count_window_proofs':lambda:tuple(prove_count_window(window,immortal_at=1<<32) for window in plan)}
             bytecodes=len(list(dis.get_instructions(function)))
             for phase,call in phases.items():
                 row=dict(family=family,size=size,bytecodes=bytecodes,phase=phase,**sample(call,args.repeats))
@@ -144,7 +164,7 @@ def main():
         summary.append(dict(family=family,phase=phase,exponent=None if limited else growth_exponent([(r['bytecodes'],r['median_ms']) for r in group]),
             limited=limited,largest_ms_per_bytecode=group[-1]['ms_per_bytecode']))
     report=dict(source_root=str(source),head=subprocess.check_output(['git','-C',str(source),'rev-parse','HEAD'],text=True).strip(),
-        dirty=bool(subprocess.check_output(['git','-C',str(source),'status','--porcelain','-uno'],text=True).strip()),source_sha256=source_hash,harness_sha256=harness_hash,
+        dirty=bool(subprocess.check_output(['git','-C',str(source),'status','--porcelain','--untracked-files=normal','--','src','tests','bench/proof_scaling.py'],text=True).strip()),source_sha256=source_hash,harness_sha256=harness_hash,
         python=sys.version,jit=bool(getattr(sys,'_jit',None) and sys._jit.is_enabled()),rows=rows,summary=summary,
         scope='analysis stages only; not complete T1/T2 compilation or runtime speed; one untimed warmup and cleanup outside each timed call',
         t1='unavailable here; copy-and-patch owner20',concurrent_tests_before=before,concurrent_tests_after=test_processes())

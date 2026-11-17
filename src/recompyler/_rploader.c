@@ -13,6 +13,8 @@
 #include "native_artifact.h"
 #include "native_fingerprint.h"
 #include "native_arena.h"
+#include "native_index.h"
+#include "native_filter.h"
 #if PY_VERSION_HEX != 0x030e04f0 || defined(Py_GIL_DISABLED) || defined(Py_DEBUG) || defined(Py_TRACE_REFS)
 #error Native artifacts require release GIL-enabled CPython 3.14.4
 #endif
@@ -43,7 +45,7 @@ static PyTypeObject ArtifactOwnerType={
 /* Resolve the canonical extension beside this binary. Importing ir/__init__.py
  * would import the compiler. Frozen importlib performs the normal dynamic load
  * under its per-module lock, without resolving a Python parent package. */
-static PyObject *entry_path(void){
+static PyObject *native_path(const char *shortname){
     HMODULE own=NULL;
     if(!GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS|GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
                           (LPCWSTR)(uintptr_t)PyInit__rploader,&own))return PyErr_SetFromWindowsErr(0);
@@ -53,15 +55,14 @@ static PyObject *entry_path(void){
     if(!slash){PyErr_SetString(PyExc_ImportError,"native loader package path unavailable");return NULL;}
     PyObject *directory=PyUnicode_FromWideChar(path,slash-path+1);
     if(!directory)return NULL;
-    PyObject *result=PyUnicode_FromFormat("%Uir\\_entry_native%s",directory,RECOMPYLER_EXTENSION_SUFFIX);
+    PyObject *result=PyUnicode_FromFormat("%Uir\\%s%s",directory,shortname,RECOMPYLER_EXTENSION_SUFFIX);
     Py_DECREF(directory);return result;
 }
-static PyObject *canonical_entry(void){
-    const char *fullname="recompyler.ir._entry_native";
+static PyObject *canonical_native(const char *shortname){
     PyObject *bootstrap=PyImport_ImportModule("_frozen_importlib");
     PyObject *external=bootstrap?PyImport_ImportModule("_frozen_importlib_external"):NULL;
     if(!external){Py_XDECREF(bootstrap);return NULL;}
-    PyObject *name=PyUnicode_FromString(fullname),*manager_type=PyObject_GetAttrString(bootstrap,"_ModuleLockManager");
+    PyObject *name=PyUnicode_FromFormat("recompyler.ir.%s",shortname),*manager_type=PyObject_GetAttrString(bootstrap,"_ModuleLockManager");
     PyObject *manager=name&&manager_type?PyObject_CallOneArg(manager_type,name):NULL;
     Py_XDECREF(manager_type);
     PyObject *entered=manager?PyObject_CallMethod(manager,"__enter__",NULL):NULL;
@@ -70,7 +71,7 @@ static PyObject *canonical_entry(void){
     Py_DECREF(entered);
     module=PyImport_GetModule(name);
     if(!module && !PyErr_Occurred()){
-        PyObject *path=entry_path(),*loader_type=PyObject_GetAttrString(external,"ExtensionFileLoader");
+        PyObject *path=native_path(shortname),*loader_type=PyObject_GetAttrString(external,"ExtensionFileLoader");
         PyObject *loader=path&&loader_type?PyObject_CallFunctionObjArgs(loader_type,name,path,NULL):NULL;
         PyObject *spec_type=loader?PyObject_GetAttrString(bootstrap,"ModuleSpec"):NULL;
         PyObject *spec=spec_type?PyObject_CallFunctionObjArgs(spec_type,name,loader,NULL):NULL;
@@ -88,9 +89,9 @@ static PyObject *canonical_entry(void){
     Py_XDECREF(exited);
     if(module){
         PyModuleDef *definition=PyModule_CheckExact(module)?PyModule_GetDef(module):NULL;
-        if(!definition || strcmp(definition->m_name,"_entry_native")){
+        if(!definition || strcmp(definition->m_name,shortname)){
             Py_CLEAR(module);
-            PyErr_SetString(PyExc_ImportError,"canonical native entry module required");
+            PyErr_SetString(PyExc_ImportError,"canonical native runtime module required");
         }
     }
 done:
@@ -229,7 +230,7 @@ static PyObject *attach(PyObject *module,PyObject *args){
     ArtifactOwner *owner=PyObject_GC_New(ArtifactOwner,&ArtifactOwnerType);
     if(!owner){FreeLibrary(image);Py_DECREF(expected);return NULL;}
     owner->image=image;owner->resources=NULL;PyObject_GC_Track(owner);
-    PyObject *native=canonical_entry(),*heap=NULL,*installer=NULL,*result=NULL,*prepared=NULL;
+    PyObject *native=canonical_native("_entry_native"),*heap=NULL,*installer=NULL,*result=NULL,*prepared=NULL;
     PyObject *address=PyLong_FromVoidPtr(entry->body);
     if(!address)goto done;
     if(!native){
@@ -286,7 +287,13 @@ done:
     Py_XDECREF(prepared);Py_XDECREF(address);Py_XDECREF(installer);Py_XDECREF(heap);
     Py_XDECREF(native);Py_DECREF(owner);Py_DECREF(expected);return result;
 }
+/* Only this fixed native module is exposed to factories; no caller-selected
+ * module name or path. Existing weak-plan and native registry ABIs are reused. */
+static PyObject *load_deopt_native(PyObject *module,PyObject *unused){return canonical_native("_deopt_native");}
 static PyMethodDef methods[]={
+    {"module_filter",rploader_module_filter,METH_VARARGS,NULL},
+    {"approved_modules",rploader_approved_modules,METH_O,NULL},
+    {"_load_deopt_native",load_deopt_native,METH_NOARGS,NULL},
     {"heap_buffers",rploader_heap_buffers,METH_O,NULL},
     {"build_stamp",build_stamp,METH_NOARGS,NULL},
     {"code_digest",code_digest,METH_O,NULL},
