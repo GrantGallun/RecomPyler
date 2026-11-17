@@ -128,6 +128,13 @@ def _analyze_intbounds(graph,budget):
                 operation=BINARY[arg]
                 no_overflow=operation not in ('add','sub','mul','floordiv','mod','lshift','rshift') or args[0].cannot_overflow(operation,args[1])
                 if no_overflow:results=(args[0].transfer(operation,args[1]),)
+            elif (name=='unary' and len(args)==1 and args[0] is not None
+                  and op.instruction.opname in ('UNARY_NEGATIVE','UNARY_INVERT')):
+                invert=op.instruction.opname=='UNARY_INVERT'
+                # neg_bound wraps words; Python negation must first exclude MIN.
+                no_overflow=invert or not args[0].contains(-(1<<63))
+                if no_overflow:
+                    results=(args[0].invert_bound() if invert else args[0].neg_bound(),)
             elif name=='branch':
                 # int truth / None identity cannot invoke arbitrary user code.
                 if op.instruction.opname not in ('POP_JUMP_IF_NONE','POP_JUMP_IF_NOT_NONE') and not all(a is not None for a in args):
