@@ -161,13 +161,150 @@ def test_nbody_native_body_has_no_helper_calls_or_fused_arithmetic():
     kernel=lower_heap_program(program(manifest('train')['nbody'].prepare()))
     binding.initialize_native_target();binding.initialize_native_asmprinter()
     machine=binding.Target.from_default_triple().create_target_machine(opt=3)
-    native=binding.parse_assembly(str(kernel.module));optimize_module(native,machine)
+    native=binding.parse_assembly(str(kernel.module));native.triple=binding.get_process_triple();native.data_layout=str(machine.target_data);optimize_module(native,machine)
     assembly=machine.emit_assembly(native)
     names=[function.name for function in native.functions if not function.is_declaration and function.name!=kernel.symbol]
     assert len(names)==1
-    body=assembly.split(names[0]+':',1)[1].split('.Lfunc_end',1)[0]
+    body=re.split(r'(?m)^\s*(?:\.Lfunc_end|\.seh_endproc)',assembly.split(names[0]+':',1)[1],maxsplit=1)[0]
     # The public ABI wrapper may call the private native body. No helper/runtime
     # call is allowed anywhere in that body, including cold branches.
     assert not re.search(r'^\s*call\w*\s',body,re.M)
     assert not re.search(r'^\s*\w*(?:fmadd|fmsub|fnmadd)\w*\b',assembly,re.M)
     assert not re.search(r'^\s*i?div[qwl]?\b',assembly,re.M)
+
+
+def overflow_matrix():
+    rows=[[1e308+i*0.0,0.0] for i in range(2)]
+    for a in rows:
+        a[0] *= 1e308
+    return rows
+
+
+def zero_divisor_matrix():
+    rows=[[i*0.25,0.0] for i in range(2)]
+    for a in rows:
+        a[0] /= a[1]
+    return rows
+
+
+def subnormal_divisor_matrix():
+    rows=[[i*0.25,5e-324] for i in range(2)]
+    for a in rows:
+        a[0] /= a[1]
+    return rows
+
+
+@pytest.mark.parametrize('fn',[overflow_matrix,zero_divisor_matrix,subnormal_divisor_matrix])
+def test_exceptional_float_domains_keep_runtime_checks(fn):
+    from recompyler.ir.heap_buffers import lower_heap_program
+    kernel=lower_heap_program(program(fn))
+    assert kernel.representation=='fixed-float-matrix-v1'
+    assert kernel.float_domain_proved is False
+    assert 'numeric.float.finite' in str(kernel.module)
+
+
+def test_nbody_float_domain_is_proved_before_redundant_guards_are_removed():
+    from bench.libs.programs import manifest
+    from recompyler.ir.heap_buffers import lower_heap_program
+    kernel=lower_heap_program(program(manifest('train')['nbody'].prepare()))
+    assert kernel.float_domain_proved is True
+    assert 'numeric.float.finite' not in str(kernel.module)
+    assert 'llvm.experimental.constrained.fdiv.f64' in str(kernel.module)
+    assert 'fast ' not in str(kernel.module)
+
+
+def test_proved_nbody_matches_results_and_fp_flags_in_all_modes():
+    import ctypes
+    from bench.libs.programs import manifest
+    from recompyler import _rploader
+    from recompyler.ir.heap_buffers import lower_heap_program
+    fn=manifest('train')['nbody'].prepare();kernel=lower_heap_program(program(fn))
+    assert kernel.float_domain_proved
+    runtime=ctypes.CDLL('ucrtbase');mode=runtime._controlfp_s
+    mode.argtypes=[ctypes.POINTER(ctypes.c_uint),ctypes.c_uint,ctypes.c_uint];mode.restype=ctypes.c_int
+    clear=runtime._clearfp;status=runtime._statusfp;clear.restype=status.restype=ctypes.c_uint
+    old=ctypes.c_uint();current=ctypes.c_uint();mask=0x03000300
+    assert mode(ctypes.byref(old),0,0)==0
+    try:
+        for rounding in (0,0x100,0x200,0x300):
+            for denormal in (0,0x01000000,0x02000000,0x03000000):
+                setting=rounding|denormal
+                def before_call():
+                    assert mode(ctypes.byref(current),setting,mask)==0
+                    clear()
+                handle,F,I,top,st=invoke(kernel,4096,before_call=before_call)
+                actual_flags=status();assert st[0]==0
+                actual=_rploader.materialize_heap(F,I,handle,('list',('list','f')))
+                clear();expected=fn();expected_flags=status()
+                assert actual_flags==expected_flags,(setting,actual_flags,expected_flags)
+                assert bits(actual)==bits(expected),setting
+                assert mode(ctypes.byref(current),old.value,mask)==0
+    finally:
+        assert mode(ctypes.byref(current),old.value,mask)==0
+        clear()
+
+
+def test_float_proof_is_bounded_and_does_not_reuse_stale_source_domains():
+    from types import SimpleNamespace
+    from recompyler.ir.fixed_lists import lower_fixed_float_matrix
+    source='''
+def run():
+    rows=[[i*0.25,0.0] for i in range(2)]
+    for step in range(2):
+        for a in rows:
+            a[0] += 1.0
+    return rows
+'''
+    node=ast.parse(source).body[0];p=SimpleNamespace(entry=SimpleNamespace(node=node))
+    first=lower_fixed_float_matrix(p);assert first.float_domain_proved
+    node.body[1].iter.args[0].value=1000000000000
+    other=lower_fixed_float_matrix(p)
+    assert not other.float_domain_proved and other.source_digest!=first.source_digest
+
+
+def test_dyadic_proof_encloses_hardware_results_in_all_modes():
+    import ctypes,operator
+    from fractions import Fraction
+    from recompyler.ir.fixed_float_domain import _Interval,_operation,_Unproved,_Q
+    runtime=ctypes.CDLL('ucrtbase');mode=runtime._controlfp_s
+    mode.argtypes=[ctypes.POINTER(ctypes.c_uint),ctypes.c_uint,ctypes.c_uint];mode.restype=ctypes.c_int
+    old=ctypes.c_uint();current=ctypes.c_uint();mask=0x03000300
+    assert mode(ctypes.byref(old),0,0)==0
+    pairs=[(0.1,0.2),(-3.5,0.125),(5e-324,0.5),(-5e-324,-0.25),(2.0**-1000,2.0**-100),
+           (2.0**500,2.0**400),(1.0,-1.0),(2.0**900,2.0**-900)]
+    operations=[(ast.Add(),operator.add),(ast.Sub(),operator.sub),(ast.Mult(),operator.mul),(ast.Div(),operator.truediv)]
+    accepted=0
+    try:
+        for a,b in pairs:
+            intervals=[]
+            for value in (a,b):
+                exact=Fraction.from_float(value)*_Q
+                intervals.append(_Interval(exact.numerator//exact.denominator,-((-exact.numerator)//exact.denominator)))
+            for op,calculate in operations:
+                try:enclosure=_operation(op,*intervals)
+                except _Unproved:continue
+                accepted+=1
+                for rounding in (0,0x100,0x200,0x300):
+                    for denormal in (0,0x01000000,0x02000000,0x03000000):
+                        assert mode(ctypes.byref(current),rounding|denormal,mask)==0
+                        actual=calculate(a,b)
+                        assert mode(ctypes.byref(current),old.value,mask)==0
+                        exact=Fraction.from_float(actual)*_Q
+                        assert enclosure.low<=exact<=enclosure.high,(op,a,b,rounding,denormal,actual,enclosure)
+        assert accepted>=20
+    finally:
+        assert mode(ctypes.byref(current),old.value,mask)==0
+        runtime._clearfp()
+
+
+def source_folded_float_expression():
+    rows=[[i*0.25,0.1+0.2] for i in range(2)]
+    return rows
+
+
+def test_source_constant_folding_requires_authoritative_bytecode_constants():
+    from recompyler.ir.heap_buffers import lower_heap_program,UnsupportedBufferKernel
+    # CPython has already folded 0.1+0.2 at definition time. Re-emitting it as
+    # dynamic constrained arithmetic would change bits under other FP modes.
+    with pytest.raises(UnsupportedBufferKernel,match='constant.fold'):
+        lower_heap_program(program(source_folded_float_expression))

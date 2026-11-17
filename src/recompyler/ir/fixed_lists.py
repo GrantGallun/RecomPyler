@@ -7,7 +7,7 @@ This backend constructs explicit raw programs, never admits Python functions.
 """
 import ast
 from dataclasses import dataclass,replace
-from .heap_buffers import UnsupportedBufferKernel,lower_buffer_kernel
+from .heap_buffers import UnsupportedBufferKernel,lower_buffer_kernel,_check_source_constants
 
 
 @dataclass(frozen=True)
@@ -198,6 +198,9 @@ class _Matrix:
 
 
 def lower_fixed_float_matrix(program):
+    _check_source_constants(program.entry.node)
     matrix=_Matrix(program.entry.node)
     source='def run(F, I, top, st):\n'+'\n'.join(matrix.lines)+'\n'
-    return replace(lower_buffer_kernel(source,'run',_result_schema_code='LLf'),representation='fixed-float-matrix-v1')
+    from .fixed_float_domain import prove_float_domain
+    proved=prove_float_domain(matrix,program.entry.node)
+    return replace(lower_buffer_kernel(source,'run',_result_schema_code='LLf',_float_domain_proved=proved),representation='fixed-float-matrix-v1')

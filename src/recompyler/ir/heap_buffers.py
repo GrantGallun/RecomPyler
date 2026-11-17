@@ -41,6 +41,7 @@ class BufferKernel:
     source_digest: str
     result_schema_code: str = ''
     representation: str = 'checked-heap-v1'
+    float_domain_proved: bool = False
 
 
 class _Function:
@@ -158,9 +159,11 @@ class _Function:
 
 
 class _Compiler:
-    def __init__(self,source,schema_code):
+    def __init__(self,source,schema_code,float_domain_proved):
         self.module=ir.Module(name='checked_heap_buffers')
         self.digest=hashlib.sha256(source.encode()+(b'\0result-schema-v1:'+schema_code.encode() if schema_code else b'')).hexdigest()
+        self.float_domain_proved=float_domain_proved
+        if float_domain_proved:self.digest=hashlib.sha256(bytes.fromhex(self.digest)+b'finite-domain-v1').hexdigest()
         self.prefix='rph_'+self.digest[:16]+'_'
         tree=ast.parse(source)
         self.nodes={}
@@ -239,7 +242,7 @@ class _Emitter:
         kind=self.info.expression(node);left=self.coerce(left,kind,self.info.expression(node.left));right=self.coerce(right,kind,self.info.expression(node.right))
         if kind=='d':
             code={ast.Add:0,ast.Sub:10,ast.Mult:5,ast.Div:11}[type(node.op)]
-            return self.compiler.floats.emit_unboxed_binary(self.builder,code,left,right,self.failure)
+            return self.compiler.floats.emit_unboxed_binary(self.builder,code,left,right,self.failure,_domain_proved=self.compiler.float_domain_proved)
         operation={ast.Add:self.builder.add,ast.Sub:self.builder.sub,ast.Mult:self.builder.mul,
                    ast.BitAnd:self.builder.and_,ast.BitOr:self.builder.or_,ast.BitXor:self.builder.xor}[type(node.op)]
         return operation(left,right)
@@ -358,7 +361,7 @@ class _Emitter:
             else:raise UnsupportedBufferKernel('unsupported statement during raw emission')
 
 
-def lower_buffer_kernel(source,entry,*,_result_schema_code=''):
+def lower_buffer_kernel(source,entry,*,_result_schema_code='',_float_domain_proved=False):
     """Lower a trusted generated four-arena entry; never execute/install source.
 
     Public native signature is int64(F*,Flen,I*,Ilen,top*,toplen,st*,stlen).
@@ -372,7 +375,8 @@ def lower_buffer_kernel(source,entry,*,_result_schema_code=''):
     if type(source) is not str or type(entry) is not str:raise TypeError('literal source and entry strings required')
     if type(_result_schema_code) is not str or len(_result_schema_code)>32 or (_result_schema_code and (not _result_schema_code.startswith('L') or any(c!='L' for c in _result_schema_code[:-1]) or _result_schema_code[-1] not in 'fib')):
         raise UnsupportedBufferKernel('closed list result schema required')
-    compiler=_Compiler(source,_result_schema_code);info=compiler.analyse(entry,('F','I','top','st'))
+    if type(_float_domain_proved) is not bool:raise TypeError('literal float-domain proof flag required')
+    compiler=_Compiler(source,_result_schema_code,_float_domain_proved);info=compiler.analyse(entry,('F','I','top','st'))
     if info.result not in ('i','u'):raise UnsupportedBufferKernel('integer handle result required')
     for item in compiler.functions.values():_Emitter(item)
     arguments=[]
@@ -414,7 +418,21 @@ def lower_buffer_kernel(source,entry,*,_result_schema_code=''):
         value=builder.insert_value(value,scope.args[2*number],0);value=builder.insert_value(value,scope.args[2*number+1],1);values.append(value)
     builder.ret(builder.call(info.function,values))
     binding.parse_assembly(str(compiler.module)).verify()
-    return BufferKernel(compiler.module,symbol,len(compiler.functions),compiler.digest,_result_schema_code)
+    return BufferKernel(compiler.module,symbol,len(compiler.functions),compiler.digest,_result_schema_code,float_domain_proved=_float_domain_proved)
+
+
+def _check_source_constants(node):
+    # Python's code object owns constants folded when the function was defined.
+    # Recomputing a literal binary expression in the caller's current FP mode
+    # is not equivalent. Until bytecode-position witnesses are carried through
+    # this frontend, decline the region rather than recompute such expressions.
+    def literal(part):
+        if isinstance(part,ast.Constant):return type(part.value) in (bool,int,float,complex)
+        if isinstance(part,ast.UnaryOp):return literal(part.operand)
+        if isinstance(part,ast.BinOp):return literal(part.left) and literal(part.right)
+        return False
+    if any(isinstance(part,ast.BinOp) and literal(part) for part in ast.walk(node)):
+        raise UnsupportedBufferKernel('constant-folded source arithmetic needs a bytecode constant witness')
 
 
 def lower_heap_program(program):
@@ -428,6 +446,7 @@ def lower_heap_program(program):
     if type(program) is not heap._Program:raise TypeError('canonical heap program required')
     if program.entry.params or program.global_objects or not heap._buffer_stamp_compatible(program):
         raise UnsupportedBufferKernel('closed zero-argument numeric/list region required')
+    _check_source_constants(program.entry.node)
     kind=program.entry.ret;code='';seen=set()
     while type(kind) is heap.ListT:
         cell=heap._find(kind.cell)
