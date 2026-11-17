@@ -284,3 +284,73 @@ def test_full_candidate_native_share_is_not_inferred_from_default_install_count(
     assert result['headline']['installed_default'] == 0
     assert result['rows'][0]['native_share']['default']['fraction'] == 0
     assert result['rows'][0]['native_share']['full']['fraction'] is None
+
+@pytest.mark.parametrize('field', [
+    'concurrent_tests_before', 'concurrent_tests_after', 'concurrent_tests_observed'])
+def test_scoreboard_surfaces_selected_load_in_headline_rows_and_markdown(field):
+    from bench.libs.scoreboard_runner import summarize, render, ENGINES
+    samples = [{engine: dict(status='ok', seconds=1, digest='same', installed=0,
+        installed_ids=[]) for engine in ENGINES} for _ in range(3)]
+    row = dict(name='nbody', samples=samples, concurrent_tests_before=[],
+        concurrent_tests_after=[], concurrent_tests_observed=[])
+    row[field] = [dict(ProcessId=42, Name='python.exe')]
+    result = summarize([row], ['nbody'])
+    assert result['status'] == 'ok'  # Exact output is independent of load.
+    assert result['headline']['timing_quality']['status'] == 'load-flagged'
+    assert result['headline']['timing_quality']['flagged_workloads'] == ['nbody']
+    assert result['rows'][0]['timing_quality']['status'] == 'load-flagged'
+    assert result['headline']['default']['us_over_c']['median'] == 1
+    markdown = render(dict(summary=result))
+    assert 'LOAD-FLAGGED' in markdown and 'provisional' in markdown
+    assert '| nbody |' in markdown and 'load-flagged' in markdown
+
+
+def test_scoreboard_load_quality_uses_only_selected_repeat_and_keeps_legacy_unknown():
+    from bench.libs.scoreboard_runner import summarize, render, ENGINES
+    samples = [{engine: dict(status='ok', seconds=1, digest='same', installed=0,
+        installed_ids=[]) for engine in ENGINES} for _ in range(3)]
+    quiet = dict(name='nbody', samples=samples, concurrent_tests_before=[],
+        concurrent_tests_after=[], concurrent_tests_observed=[],
+        attempts=[dict(concurrent_tests_observed=[dict(ProcessId=42)])])
+    legacy = dict(name='float', samples=samples)
+    result = summarize([quiet, legacy], ['nbody', 'float'])
+    assert result['headline']['timing_quality']['status'] == 'unknown'
+    assert result['headline']['timing_quality']['flagged_workloads'] == []
+    assert result['headline']['timing_quality']['unknown_workloads'] == ['float']
+    assert result['rows'][0]['timing_quality']['status'] == 'quiet'
+    assert result['rows'][1]['timing_quality']['status'] == 'unknown'
+    assert 'UNKNOWN' in render(dict(summary=result))
+
+@pytest.mark.parametrize('name', ['nbody', 'spectral_norm'])
+def test_typed_cython_reference_column_never_borrows_another_workload(name):
+    from bench.libs.scoreboard_runner import summarize, render, ENGINES
+    samples = [{engine: dict(status='ok', seconds=1, digest='same', installed=0,
+        installed_ids=[]) for engine in ENGINES} for _ in range(3)]
+    result = summarize([dict(name=name, samples=samples)], [name])
+    column = result['rows'][0]['columns']['cython_typed']
+    assert column['status'] == 'unavailable'
+    assert 'median' not in column
+    if name == 'nbody':
+        assert 'workload mismatch' in column['reasons'][0]
+        assert column['available_workload'] == dict(bodies=12, steps=120, calls=64)
+        assert column['required_workload'] == dict(bodies=5, steps=20000, dt=.01,
+            repetitions=256)
+    else:
+        assert 'no existing matched typed-Cython port' in column['reasons'][0]
+    markdown = render(dict(summary=result))
+    assert 'Typed Cython ms' in markdown
+    assert column['reasons'][0] in markdown
+    assert result['headline']['default']['us_over_c']['median'] == 1
+    assert result['headline']['installed_default'] == 0
+
+
+def test_raw_kernel_counter_prevents_zero_default_native_share():
+    from bench.libs.scoreboard_runner import summarize, ENGINES
+    samples = [{engine: dict(status='ok', seconds=1, digest='same', installed=0,
+        installed_ids=[]) for engine in ENGINES} for _ in range(3)]
+    for sample in samples:
+        sample['us_default']['counters']=dict(loader=dict(buffer_kernel_calls=4))
+    result=summarize([dict(name='nbody',samples=samples)],['nbody'])
+    assert result['headline']['installed_default']==0
+    assert result['rows'][0]['native_share']['default']['fraction'] is None
+    assert result['account_summary']['buffer_kernel_calls']==[4,None]
