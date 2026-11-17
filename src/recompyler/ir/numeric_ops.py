@@ -231,3 +231,46 @@ class FloatOps(TaggedIntOps):
         return builder.call(intrinsic, [left, right,
             ir.MetaDataString(builder.module, 'round.dynamic'),
             ir.MetaDataString(builder.module, 'fpexcept.strict')])
+
+
+    def emit_unboxed_compare(self, builder, operation, left, right, miss):
+        """Compare exact binary64 origins under the caller's FP environment.
+
+        The raw-region caller owns origins, current-PC and lifetime proofs. Subnormal
+        operands decline before comparison: LLVM's IEEE constant folding does
+        not model DAZ, including for constrained comparisons. The pinned
+        MSVC CPython build uses quiet equality and signalling ordered relations;
+        retain both qNaN and sNaN exception effects on the accepted domain.
+        """
+        predicates={'==':'oeq','!=':'une','<':'olt','<=':'ole','>':'ogt','>=':'oge'}
+        if type(operation) is not str or operation not in predicates:
+            raise ValueError('unsupported raw float comparison')
+        double=ir.DoubleType()
+        if left.type!=double or right.type!=double:
+            raise TypeError('raw float comparison requires binary64 operands')
+        if not isinstance(miss,ir.Block) or miss.parent is not builder.function or miss is builder.block:
+            raise ValueError('raw comparison miss block must be separate in the same function')
+        word=ir.IntType(64)
+        def safe(value):
+            bits=builder.bitcast(value,word)
+            exponent=builder.and_(bits,ir.Constant(word,0x7ff0000000000000))
+            magnitude=builder.and_(bits,ir.Constant(word,0x7fffffffffffffff))
+            return builder.or_(builder.icmp_unsigned('!=',exponent,ir.Constant(word,0)),
+                               builder.icmp_unsigned('==',magnitude,ir.Constant(word,0)))
+        ready=builder.function.append_basic_block('numeric.float.compare')
+        builder.cbranch(builder.and_(safe(left),safe(right)),ready,miss)
+        builder.position_at_end(ready)
+        operation_kind='fcmp' if operation in ('==','!=') else 'fcmps'
+        return self._constrained_float(builder,operation_kind,ir.IntType(1),[left,right,
+            ir.MetaDataString(builder.module,predicates[operation]),
+            ir.MetaDataString(builder.module,'fpexcept.strict')])
+
+    @staticmethod
+    def _constrained_float(builder,operation,result,operands):
+        name='llvm.experimental.constrained.'+operation+'.f64'
+        signature=ir.FunctionType(result,[value.type for value in operands])
+        intrinsic=builder.module.globals.get(name)
+        if intrinsic is None:intrinsic=ir.Function(builder.module,signature,name)
+        if not isinstance(intrinsic,ir.Function) or not intrinsic.is_declaration or intrinsic.function_type!=signature:
+            raise TypeError('conflicting constrained float declaration')
+        return builder.call(intrinsic,operands)
