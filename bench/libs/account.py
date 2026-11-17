@@ -113,11 +113,11 @@ def ensure_counter():
         return 'native-audit'
 
 
-def run_accounts(name,split,*,pairs,cache_state,library_cache,folder,lock,ledger,tier='result'):
+def run_accounts(name,split,*,pairs,cache_state,library_cache,folder,lock,ledger,tier='result',pypy=None):
     if tier not in ('inner','result'):raise ValueError('inner or result account tier required')
     ensure_counter()
     normal=run_case(name,pairs=pairs,split=split,lock=lock,ledger=ledger,
-        cache_state=cache_state,library_cache=library_cache,importtime=False)
+        cache_state=cache_state,library_cache=library_cache,importtime=False,pypy=pypy)
     diagnostics={}
     if tier=='result':
         from .programs import manifest
@@ -127,6 +127,8 @@ def run_accounts(name,split,*,pairs,cache_state,library_cache,folder,lock,ledger
                     cache_state=cache_state if engine=='recompyler' else 'existing',
                     library_cache=library_cache if engine=='recompyler' else None,bench_lock=lock,importtime=True)
                 diagnostics[engine]=dict(observation=row,importtime=import_costs(row.get('importtime','')))
+    if tier=='result' and pypy is not None:
+        diagnostics['pypy']=dict(status='unavailable',reason='PyPy importtime unsupported; stamped process account and audit/module counters retained',importtime=import_costs(''))
     return dict(**normal,diagnostics=diagnostics,tier=tier)
 
 
@@ -220,20 +222,21 @@ def main():
             if value is not None:forwarded += [option,str(value)]
         if args.native_profiles:forwarded += ['--profiles',str(args.native_profiles)]
         return scoreboard_main(forwarded)
-    if args.pypy is not None or args.full_worker or args.full_cache:p.error('these options require cpu_scoreboard')
+    if args.full_worker or args.full_cache:p.error('these options require cpu_scoreboard')
     ensure_counter();root=workspace();folder=args.output.parent.resolve();folder.mkdir(parents=True,exist_ok=True)
     rows=[];source=source_fingerprint()
+    engines=(*ENGINES,'pypy') if args.pypy is not None else ENGINES
     for name in args.only:
         if name not in manifest(args.split):p.error('program outside selected split')
         row=run_accounts(name,args.split,pairs=args.pairs,cache_state=args.cache_state,library_cache=args.library_cache,
-            folder=folder,lock=root/'TIMING.lock',ledger=root/'WAVE21-LIBS-PLAN.md',tier=args.tier)
+            folder=folder,lock=root/'TIMING.lock',ledger=root/'WAVE21-LIBS-PLAN.md',tier=args.tier,pypy=args.pypy)
         if source_fingerprint()!=source:raise ValueError('source changed during account cohort')
         rows.append(row)
         report=dict(source_sha256=source,split=args.split,only=args.only,rows=rows,
-            headline=headline(rows,args.only),account_summary=summary(rows),caveats=['same-run exact process stamps and native audit/import counters; no blanket cProfile run',
+            headline=headline(rows,args.only),account_summary=summary(rows,engines=engines),caveats=['same-run exact process stamps and native audit/import counters; no blanket cProfile run',
                 'stock-wide allocation totals unavailable; exact counters never invented',
                 'native-installed profiles require native sampling; cProfile invokes observer fallback'])
-        needs_samples=any(sample[engine]['time_account']['unexplained_fraction']>.05 for sample in row['samples'] for engine in ENGINES)
+        needs_samples=any(sample[engine]['time_account']['unexplained_fraction']>.05 for sample in row['samples'] for engine in engines if sample[engine].get('status')=='ok')
         if args.tier=='result' and needs_samples and args.spy:
             native_folder=folder/(name+'-native')
             command=[sys.executable,'-m','bench.libs.profile_programs','--spy',str(args.spy),'--only',name,

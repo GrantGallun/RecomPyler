@@ -272,3 +272,55 @@ def test_lightweight_snapshot_avoids_per_module_python_generator_calls(monkeypat
     finally:sys.setprofile(previous)
     assert row['modules_total_stock']+row['modules_total_ours']>0
     assert not generator_calls
+
+
+@pytest.mark.parametrize('tier',['inner','result'])
+def test_short_program_accounts_forward_pypy_without_importtime(tmp_path,monkeypatch,tier):
+    from contextlib import contextmanager
+    from bench.libs import account
+    calls=[];runs=[]
+    monkeypatch.setattr(account,'ensure_counter',lambda:None)
+    def run_case(*args,**kwargs):
+        runs.append(kwargs)
+        return dict(name='nbody',samples=[])
+    def observe(name,engine,**kwargs):
+        calls.append(engine)
+        assert engine!='pypy'
+        return dict(status='ok',importtime='import time: 1 | 1 | json')
+    @contextmanager
+    def locked(*args,**kwargs):yield
+    monkeypatch.setattr(account,'run_case',run_case)
+    monkeypatch.setattr(account,'observe',observe)
+    monkeypatch.setattr(account,'timing_lock',locked)
+    row=account.run_accounts('nbody','train',pairs=3,cache_state='cold',library_cache=None,
+        folder=tmp_path,lock=tmp_path/'lock',ledger=tmp_path/'ledger',tier=tier,pypy=tmp_path/'pypy.exe')
+    assert runs[0]['pypy']==tmp_path/'pypy.exe'
+    assert runs[0]['importtime'] is False
+    assert calls==(list(account.ENGINES) if tier=='result' else [])
+    if tier=='result':
+        assert row['diagnostics']['pypy']['status']=='unavailable'
+        assert row['diagnostics']['pypy']['importtime']['ours_self_seconds'] is None
+
+
+def test_short_program_account_cli_includes_all_pypy_accounts(tmp_path,monkeypatch):
+    import json,sys
+    from bench.libs import account
+    calls=[]
+    sample={engine:dict(status='ok',digest='exact',seconds=13,installed=0,installed_ids=[],
+        time_account=stamp_account(stamps(),installed=0),counters={})
+        for engine in (*account.ENGINES,'pypy')}
+    def run_accounts(*args,**kwargs):
+        calls.append(kwargs)
+        return dict(name='nbody',status='ok',samples=[sample]*3)
+    monkeypatch.setattr(account,'run_accounts',run_accounts)
+    monkeypatch.setattr(account,'ensure_counter',lambda:None)
+    monkeypatch.setattr(account,'workspace',lambda:tmp_path)
+    monkeypatch.setattr(account,'source_fingerprint',lambda:'frozen')
+    target=tmp_path/'account.json'
+    monkeypatch.setattr(sys,'argv',['account','--split','train','--only','nbody','--pypy','existing-pypy.exe',
+        '--tier','inner','--output',str(target)])
+    assert account.main()==0
+    assert calls[0]['pypy'].name=='existing-pypy.exe'
+    report=json.loads(target.read_text())
+    assert report['headline']['pypy']['workloads']==1
+    assert report['account_summary']['accounted_processes']==12
