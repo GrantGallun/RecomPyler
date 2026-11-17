@@ -240,13 +240,15 @@ cache=DecisionCache(Path(sys.argv[1]),compiler_tag='frameless-fixture')
 # Synthetic admission fixture only, never performance evidence.
 cache.record(module.peek,calls=100,cpython_ns=10,native_ns=5,verified=True,artifact_digest=sys.argv[2],artifact_manifest_digest=sys.argv[3])
 session=enable(packages=(module.__name__,),cache=cache)
+assert session.report['installed']==0 # no whole-program receipt
+session.handles.append(session._install_artifact(module.peek,cache.receipt(module.peek)))
 function=module.peek
 class Owner:pass
 owner=Owner();owner.parent=object()
 try:
  info=compilation_info(function)
  assert info and info['installed'] and info['abi']=='callback-free-vectorcall',session.report
- assert session.report['installed']==1
+ assert session.report['installed']==0
  assert function(owner) is owner.parent
  class Cold:
   @property

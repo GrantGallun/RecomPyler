@@ -19,7 +19,8 @@ def test_policy_requires_hot_verified_finite_speed_evidence(tmp_path):
         cache.record(target, calls=calls, cpython_ns=stock, native_ns=native, verified=verified)
         assert cache.eligible(target) is False
     cache.record(target, calls=100, cpython_ns=10, native_ns=10, verified=True)
-    assert cache.eligible(target) is True
+    assert cache.receipt(target) is not None
+    assert cache.eligible(target) is False
     for invalid in [0, -1, float('nan'), float('inf')]:
         with pytest.raises(ValueError):
             cache.record(target, calls=100, cpython_ns=invalid, native_ns=5, verified=True)
@@ -33,13 +34,13 @@ def test_policy_invalidates_on_code_source_and_compiler_changes(tmp_path):
     f = scope['f']
     cache = api.DecisionCache(tmp_path/'cache', compiler_tag='one')
     cache.record(f,calls=100,cpython_ns=10,native_ns=5,verified=True)
-    assert cache.eligible(f)
-    assert not api.DecisionCache(tmp_path/'cache',compiler_tag='two').eligible(f)
+    assert cache.receipt(f) is not None
+    assert api.DecisionCache(tmp_path/'cache',compiler_tag='two').receipt(f) is None
     source.write_text('# source changed\ndef f(x): return x + 1\n')
-    assert not cache.eligible(f)
+    assert cache.receipt(f) is None
     source.write_text('def f(x): return x + 1\n')
     f.__code__ = f.__code__.replace(co_consts=(None,2))
-    assert not cache.eligible(f)
+    assert cache.receipt(f) is None
 
 
 def test_corrupt_decision_cache_falls_back_to_python(tmp_path):

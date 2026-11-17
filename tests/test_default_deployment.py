@@ -1,4 +1,4 @@
-﻿"""Public default deployment must use the measured ordinary frameless owner."""
+"""Public default deployment must use the measured ordinary frameless owner."""
 from pathlib import Path
 import sys
 import pytest
@@ -42,7 +42,7 @@ def test_hook_requires_portable_artifact_for_prepared_frameless_handle(tmp_path)
         session=enable(packages=(module.__name__,),cache=cache)
         assert not compilation_info(module.getter)['installed']
         assert session.report['installed']==0 and session.handles==[]
-        assert 'prepare offline' in session.report['declined'][0]['reason']
+        assert session.report['eligible']==0
         disable()
         assert not candidate.active, 'library close left its ordinary slot installed'
     finally:

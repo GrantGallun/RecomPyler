@@ -27,11 +27,13 @@ root=Item(); leaf=Item(Item(root))
 for _ in range(32): assert function(leaf) is root
 cache.record(function,calls=100,cpython_ns=10,native_ns=5,verified=True,artifact_digest='f'*64,artifact_manifest_digest=artifact['manifest_digest'])
 session=enable(packages=('library_artifact_cases',),cache=cache)
-assert not compilation_info(function)['installed']
+assert not (compilation_info(function) or {}).get('installed')
 disable();_entry_native.forget_compilation(function)
 cache.record(function,calls=100,cpython_ns=10,native_ns=5,verified=True,artifact_digest=artifact['object_digest'],artifact_manifest_digest=artifact['manifest_digest'])
 session=enable(packages=('library_artifact_cases',),cache=cache)
 try:
+ assert session.report['installed']==0 # micro hints do not authorize default
+ session.handles.append(session._install_artifact(function,cache.receipt(function)))
  assert compilation_info(function)['installed'],session.report
  for _ in range(32): assert function(leaf) is root
  function_ref=weakref.ref(function);code_ref=weakref.ref(function.__code__)
@@ -116,6 +118,8 @@ for _ in range(32): assert module.walk(leaf) is root
 cache.record(module.walk,calls=100,cpython_ns=10,native_ns=5,verified=True,artifact_digest=artifact['object_digest'],artifact_manifest_digest=artifact['manifest_digest'])
 function_ref=weakref.ref(module.walk);code_ref=weakref.ref(module.walk.__code__);observed=[]
 session=enable(packages=('library_artifact_cases',),cache=cache)
+session.handles.append(session._install_artifact(module.walk,cache.receipt(module.walk)))
+cache.receipt(module.total)
 try: assert observed==[(True,True)],observed
 finally: disable()
 '''
@@ -152,5 +156,7 @@ def test_equal_native_bytes_cannot_authorize_different_compile_options(tmp_path)
         session.process_module(module)
         assert not (compilation_info(function) or {}).get('installed')
         assert session.report['installed']==0
-        assert any('provenance' in row['reason'] for row in session.report['declined'])
+        assert session.report['eligible']==0
+        with pytest.raises(ValueError,match='provenance'):
+            session._install_artifact(function,cache.receipt(function))
     finally:session.close();_entry_native.forget_compilation(function)

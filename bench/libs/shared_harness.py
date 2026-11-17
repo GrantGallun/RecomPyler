@@ -89,8 +89,14 @@ def observation_cache(state, directory):
         raise ValueError('invalid cache state or unexpected library cache')
 
 
-def observe(name,engine,*,executable=None,repeats=1,split='train',timeout=1800,body_map=None,worker_module='bench.libs.program_worker',cache_state='existing',library_cache=None,run_name='wave21-libs',prepared_cache=None,bench_lock=None):
+def observe(name,engine,*,executable=None,repeats=1,split='train',timeout=1800,body_map=None,worker_module='bench.libs.program_worker',cache_state='existing',library_cache=None,run_name='wave21-libs',prepared_cache=None,bench_lock=None,worker_arguments=(),profile_output=None,importtime=False):
     command=[str(executable or sys.executable),'-m',worker_module,name,'--engine',engine,'--split',split,'--repeats',str(repeats)]
+    if profile_output is not None:command[1:1]=['-m','cProfile','-o',str(profile_output)]
+    if importtime:command[1:1]=['-X','importtime']
+    command.extend(worker_arguments)
+    if engine=='recompyler' and worker_module=='bench.libs.program_worker' and '--program-context' not in worker_arguments:
+        from .admit import benchmark_context
+        command+=['--program-context',benchmark_context(name,split)]
     if body_map is not None: command+=['--body-map',str(body_map)]
     with observation_cache(cache_state,library_cache) as directory:
         env=environment(engine)
@@ -104,17 +110,23 @@ def observe(name,engine,*,executable=None,repeats=1,split='train',timeout=1800,b
         before=cache_fingerprint(directory) if directory is not None else None
         if directory is not None: env['RECOMPYLER_LIBRARY_CACHE']=str(directory)
         start=perf_counter()
+        env['RECOMPYLER_BENCH_PARENT_STARTED']=str(start)
         try:
             result=subprocess.run(command,cwd=ROOT,env=env,capture_output=True,text=True,timeout=timeout,
                 creationflags=0x08004000 if os.name=='nt' else 0)
         except (OSError,subprocess.TimeoutExpired) as error: return dict(status='error',reason=str(error))
-        elapsed=perf_counter()-start
+        parent_ended=perf_counter();elapsed=parent_ended-start
         after=cache_fingerprint(directory) if directory is not None else None
         if cache_state=='warm' and before!=after: raise ValueError('warm library cache changed during observation')
         if result.returncode: return dict(status='error',returncode=result.returncode,stderr=result.stderr[-6000:])
         try: row=json.loads(result.stdout.splitlines()[-1])
         except (ValueError,IndexError): return dict(status='error',stdout=result.stdout[-1000:])
-        row.update(seconds=elapsed,command=command,cache_state=cache_state,
+        if importtime:row['importtime']=result.stderr
+        if row.get('phase_stamps'):
+            from .account import stamp_account
+            row['phase_stamps'].update(parent_started=start,parent_ended=parent_ended)
+            row['time_account']=stamp_account(row['phase_stamps'],installed=row.get('installed',0),counters=row.get('counters'))
+        row.update(seconds=elapsed,command=command,cache_state=cache_state,process_nonce=hashlib.sha256(os.urandom(32)).hexdigest(),
                    cache_sha256_before=before,cache_sha256_after=after)
         return row
 
@@ -131,7 +143,7 @@ def validate_samples(samples):
     return valid
 
 
-def run_case(name,*,pairs=5,pypy=None,split='train',lock=None,ledger=None,worker_module='bench.libs.program_worker',cache_state='existing',library_cache=None,run_name='wave21-libs'):
+def run_case(name,*,pairs=5,pypy=None,split='train',lock=None,ledger=None,worker_module='bench.libs.program_worker',cache_state='existing',library_cache=None,run_name='wave21-libs',importtime=False):
     if pairs<3: raise ValueError('at least three fresh processes required')
     engines=list(ENGINES)+(['pypy'] if pypy else [])
     # Fixed repetition count is shared across engines; no engine-specific calibration.
@@ -146,7 +158,7 @@ def run_case(name,*,pairs=5,pypy=None,split='train',lock=None,ledger=None,worker
         for pair in range(pairs):
             sample={}
             for engine in engines[::1 if pair%2==0 else -1]:
-                sample[engine]=observe(name,engine,executable=pypy if engine=='pypy' else None,repeats=repeats,split=split,worker_module=worker_module if engine=='recompyler' else 'bench.libs.program_worker',cache_state=cache_state if engine=='recompyler' else 'existing',library_cache=library_cache if engine=='recompyler' else None,run_name=run_name)
+                sample[engine]=observe(name,engine,executable=pypy if engine=='pypy' else None,repeats=repeats,split=split,worker_module=worker_module if engine=='recompyler' else 'bench.libs.program_worker',cache_state=cache_state if engine=='recompyler' else 'existing',library_cache=library_cache if engine=='recompyler' else None,run_name=run_name,bench_lock=lock,importtime=importtime)
             samples.append(sample)
     after=test_processes()
     ok=validate_samples(samples)
@@ -157,7 +169,7 @@ def run_case(name,*,pairs=5,pypy=None,split='train',lock=None,ledger=None,worker
 
 def source_fingerprint(worker_module=None):
     paths=sorted(p for p in (ROOT/'src').rglob('*') if p.suffix in ('.py','.c','.h','.pyd'))
-    paths+=sorted((ROOT/'bench/libs').glob('*.py'))
+    paths+=sorted(p for p in (ROOT/'bench/libs').iterdir() if p.suffix in ('.py','.c','.pyd'))
     paths+=sorted((ROOT/'tools').rglob('*.py'))
     if worker_module is not None:
         if not all(part.isidentifier() for part in worker_module.split('.')):raise ValueError('local worker module required')
