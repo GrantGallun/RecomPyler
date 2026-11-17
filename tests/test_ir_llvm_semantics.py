@@ -116,3 +116,61 @@ def test_subtype_reads_indirect_base_chain_after_an_unrelated_global_store():
     engine.finalize_object()
     run=ctypes.PYFUNCTYPE(ctypes.c_int)(engine.get_function_address('subtype_probe'))
     assert run()==-1
+
+
+
+def test_reference_helpers_return_their_argument_without_claiming_purity():
+    from recompyler.ir.symbols import CPythonSymbols
+    symbols=CPythonSymbols();module=ir.Module();pointer=ir.IntType(8).as_pointer()
+    newref=symbols.declare(module,'Py_NewRef',pointer,[pointer])
+    nullable=symbols.declare(module,'Py_XNewRef',pointer,[pointer])
+    incref=symbols.declare(module,'Py_IncRef',ir.VoidType(),[pointer])
+    assert {'returned','nonnull'} <= set(newref.args[0].attributes)
+    assert 'nonnull' in newref.return_value.attributes
+    assert 'returned' in nullable.args[0].attributes
+    assert 'nonnull' not in nullable.args[0].attributes
+    assert 'nonnull' not in nullable.return_value.attributes
+    assert 'returned' not in incref.args[0].attributes
+    for function in (newref,nullable,incref):
+        assert not {'readnone','readonly','argmemonly'} & set(function.attributes)
+    binding.parse_assembly(str(module)).verify()
+
+
+def test_reference_identity_facts_fold_comparisons_and_preserve_exact_lifetime():
+    import weakref
+    from recompyler.ir.symbols import CPythonSymbols
+    from recompyler.ir.llvm_semantics import optimize_module
+    symbols=CPythonSymbols();module=ir.Module();pointer=ir.IntType(8).as_pointer();i32=ir.IntType(32)
+    newref=symbols.declare(module,'Py_NewRef',pointer,[pointer])
+    decref=symbols.declare(module,'Py_DecRef',ir.VoidType(),[pointer])
+    nullable=symbols.declare(module,'Py_XNewRef',pointer,[pointer])
+    function=ir.Function(module,ir.FunctionType(i32,[pointer]),'owned_identity')
+    builder=ir.IRBuilder(function.append_basic_block('entry'))
+    owned=builder.call(newref,[function.args[0]])
+    same=builder.icmp_unsigned('==',owned,function.args[0])
+    not_null=builder.icmp_unsigned('!=',owned,ir.Constant(pointer,None))
+    builder.call(decref,[owned]);builder.ret(builder.zext(builder.and_(same,not_null),i32))
+    function=ir.Function(module,ir.FunctionType(i32,[]),'nullable_identity')
+    builder=ir.IRBuilder(function.append_basic_block('entry'))
+    empty=builder.call(nullable,[ir.Constant(pointer,None)])
+    builder.ret(builder.zext(builder.icmp_unsigned('==',empty,ir.Constant(pointer,None)),i32))
+    binding.initialize_native_target();binding.initialize_native_asmprinter()
+    machine=binding.Target.from_default_triple().create_target_machine(opt=3)
+    native=binding.parse_assembly(str(module));optimize_module(native,machine)
+    text=str(native)
+    assert 'icmp' not in text,text
+    assert 'call ptr @Py_NewRef' in text and 'call void @Py_DecRef' in text
+    assert 'call ptr @Py_XNewRef' in text
+    assert text.count('ret i32 1')==2,text
+    engine=binding.create_mcjit_compiler(native,machine);engine.finalize_object()
+    run=ctypes.PYFUNCTYPE(ctypes.c_int,ctypes.py_object)(engine.get_function_address('owned_identity'))
+    null=ctypes.PYFUNCTYPE(ctypes.c_int)(engine.get_function_address('nullable_identity'))
+    events=[]
+    class Victim:
+        def __del__(self):events.append('finalize')
+    value=Victim();ref=weakref.ref(value,lambda unused:events.append('weakref'))
+    for _ in range(20):assert run(value)==1
+    assert ref() is value and events==[]
+    del value
+    assert ref() is None and events==['finalize','weakref']
+    assert null()==1

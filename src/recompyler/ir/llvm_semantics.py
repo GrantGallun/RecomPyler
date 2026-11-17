@@ -7,12 +7,13 @@ TBAA labels describe physical fields, never the Python variable's inferred type.
 from llvmlite import binding, ir
 
 
-# Only exports inspected in CPython 3.14.4 Objects/{type,object}.c.
+# Only exports inspected in CPython 3.14.4 Objects/{type,object}.c and Include/refcount.h.
 # No generic protocol, allocation, decref, error or watcher helper is pure.
 API_ATTRIBUTES={
     # Subtype walks indirect MRO/base objects, not just its direct arguments.
     'PyType_IsSubtype': ('readonly','nounwind'),
     'Py_NewRef': ('nounwind',),
+    'Py_XNewRef': ('nounwind',),
     'Py_IncRef': ('nounwind',),
     'Py_Is': ('readnone','nounwind'),
     'Py_IsNone': ('readnone','nounwind'),
@@ -25,6 +26,13 @@ IMMUTABLE_FIELDS=frozenset({'type.basicsize'})
 def annotate_api(function):
     for attribute in API_ATTRIBUTES.get(function.name,()):
         function.attributes.add(attribute)
+    # Both helpers return the same pointer after their reference-count effect.
+    # Only Py_NewRef requires/returns non-NULL; Py_XNewRef(NULL) stays NULL.
+    if function.name in ('Py_NewRef','Py_XNewRef'):
+        function.args[0].attributes.add('returned')
+        if function.name=='Py_NewRef':
+            function.args[0].attributes.add('nonnull')
+            function.return_value.attributes.add('nonnull')
     return function
 
 
