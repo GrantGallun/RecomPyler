@@ -15,49 +15,69 @@ from .artifacts import UnportableBody, _normalise
 
 
 def _context_ir(text, count, index, abi, *, counted=False):
-    """Turn normalised object symbols into checked per-function SSA slot loads."""
-    pattern=r'define i8\* @"body"\((.*?)\)\n\{\n([^:\n]+):\n'
-    match=re.search(pattern,text)
-    if match is None:raise UnportableBody('canonical typed body required')
-    signature,label=match.groups()
-    arguments=signature.split(', ')
-    expected=3 if abi=='frame' else 4
-    if len(arguments)!=expected:raise UnportableBody('entry signature mismatch')
-    datum=arguments[0].split(' ',1)[1]
-    fallback='rc_ir_artifact_frame_decline' if abi=='frame' else 'rc_ir_saved_vectorcall'
-    entry=[f'rpl_context_entry:',f'  %rpl_slots = call i8** @"rpl_context_{index}"(i8* {datum})',
-           '  %rpl_valid = icmp ne i8** %rpl_slots, null',
-           '  br i1 %rpl_valid, label %rpl_context_ready, label %rpl_context_miss',
-           'rpl_context_miss:',f'  %rpl_fallback = musttail call i8* @"{fallback}"({signature})',
-           '  ret i8* %rpl_fallback','rpl_context_ready:']
-    # First remove external declarations, then replace constant expressions in
-    # instructions. A remaining object symbol anywhere else is unsupported.
+    """Load per-attachment slots in the hot body and pinned cold thunks."""
+    declarations=set();found_body=False
     for slot in range(count):
-        symbol=f'@"rc_library_object_{slot}"'
-        text=text.replace('\n'+symbol+' = external global i8\n','\n')
-        tagged=r'ptrtoint \(i8\* getelementptr \(i8, i8\* '+re.escape(symbol)+r', i64 (\d+)\) to i64\)'
-        tags=set(re.findall(tagged,text))
-        entry += [f'  %rpl_at_{slot} = getelementptr i8*, i8** %rpl_slots, i64 {slot}',
-                  f'  %rpl_object_{slot} = load i8*, i8** %rpl_at_{slot}']
-        for tag in sorted(tags):
-            entry += [f'  %rpl_tag_{slot}_{tag} = getelementptr i8, i8* %rpl_object_{slot}, i64 {tag}',
-                      f'  %rpl_word_{slot}_{tag} = ptrtoint i8* %rpl_tag_{slot}_{tag} to i64']
-        text=re.sub(tagged,lambda m:f'%rpl_word_{slot}_{m[1]}',text)
-        text=text.replace(symbol,f'%rpl_object_{slot}')
-    if counted:
-        entry += [f'  %rpl_hits = load i64, i64* @"rpl_hits_{index}"',
-                  '  %rpl_next = add i64 %rpl_hits, 1',
-                  f'  store i64 %rpl_next, i64* @"rpl_hits_{index}"']
-        text+=f'\n@"rpl_hits_{index}" = global i64 0\n'
-    entry.append(f'  br label %"{label}"')
-    # Definitions have no source effects before this prologue. The fallback may
-    # call Python, allocate and retire an entry: deliberately no purity attrs.
-    text=re.sub(pattern,lambda m:f'define i8* @"rpl_body_{index}"({signature})\n{{\n'+ '\n'.join(entry)+'\n'+label+':\n',text,count=1)
-    text+=f'\ndeclare i8** @"rpl_context_{index}"(i8*)\n'
-    if not re.search(r'declare .*@"'+fallback+r'"',text):
-        text+=f'\ndeclare i8* @"{fallback}"({", ".join(a.rsplit(" ",1)[0] for a in arguments)})\n'
-    if 'rc_library_object_' in text:raise UnportableBody('object reference outside canonical body')
-    return text
+        text=text.replace(f'\n@"rc_library_object_{slot}" = external global i8\n','\n')
+    pattern=r'define( internal)? i8\* @"([^"\n]+)"\(([^\n]*)\)([^\n]*)\n\{\n([^:\n]+):\n([\s\S]*?)\n\}'
+    def rewrite(match):
+        nonlocal found_body
+        linkage,name,signature,attributes,label,body=match.groups()
+        main=name=='body';cold=name=='cold_body' or name.startswith('deopt_resume')
+        slots=sorted({int(v) for v in re.findall(r'@"rc_library_object_(\d+)"',body)})
+        if not main and not slots:return match[0]
+        if not main and not cold:raise UnportableBody('object relocation in unsupported helper')
+        arguments=signature.split(', ')
+        expected=(3 if abi=='frame' else 4) if main else (5 if name=='cold_body' else 4)
+        if len(arguments)!=expected:raise UnportableBody('entry signature mismatch')
+        if main:found_body=True
+        if main and count==0 and abi=='callback-free-vectorcall':
+            # An argument-only leaf needs neither resource lookup nor capsule.
+            if counted:
+                body=(f'  %rpl_hits = load i64, i64* @"rpl_hits_{index}"\n'
+                      '  %rpl_next = add i64 %rpl_hits, 1\n'
+                      f'  store i64 %rpl_next, i64* @"rpl_hits_{index}"\n')+body
+            return f'define i8* @"rpl_body_{index}"({signature}){attributes}\n{{\n{label}:\n{body}\n}}'
+        datum=arguments[0].split(' ',1)[1]
+        context=f'rpl_cold_context_{index}' if cold else f'rpl_context_{index}'
+        declarations.add(f'declare i8** @"{context}"(i8*)')
+        entry=['rpl_context_entry:',f'  %rpl_slots = call i8** @"{context}"(i8* {datum})',
+               '  %rpl_valid = icmp ne i8** %rpl_slots, null',
+               '  br i1 %rpl_valid, label %rpl_context_ready, label %rpl_context_miss',
+               'rpl_context_miss:']
+        if cold:
+            # A current-state cold transition cannot replay source entry.
+            fallback=f'rpl_bad_context_{index}'
+            declarations.add(f'declare i8* @"{fallback}"()')
+            entry.append(f'  %rpl_fallback = call i8* @"{fallback}"()')
+        else:
+            fallback='rc_ir_artifact_frame_decline' if abi=='frame' else 'rc_ir_saved_vectorcall'
+            if not re.search(r'declare .*@"'+fallback+r'"',text):
+                declarations.add(f'declare i8* @"{fallback}"({", ".join(a.rsplit(" ",1)[0] for a in arguments)})')
+            entry.append(f'  %rpl_fallback = musttail call i8* @"{fallback}"({signature})')
+        entry += ['  ret i8* %rpl_fallback','rpl_context_ready:']
+        for slot in slots:
+            symbol=f'@"rc_library_object_{slot}"'
+            tagged=r'ptrtoint \(i8\* getelementptr \(i8, i8\* '+re.escape(symbol)+r', i64 (\d+)\) to i64\)'
+            tags=sorted(set(re.findall(tagged,body)))
+            entry += [f'  %rpl_at_{slot} = getelementptr i8*, i8** %rpl_slots, i64 {slot}',
+                      f'  %rpl_object_{slot} = load i8*, i8** %rpl_at_{slot}']
+            for tag in tags:
+                entry += [f'  %rpl_tag_{slot}_{tag} = getelementptr i8, i8* %rpl_object_{slot}, i64 {tag}',
+                          f'  %rpl_word_{slot}_{tag} = ptrtoint i8* %rpl_tag_{slot}_{tag} to i64']
+            body=re.sub(tagged,lambda m:f'%rpl_word_{slot}_{m[1]}',body)
+            body=body.replace(symbol,f'%rpl_object_{slot}')
+        if counted and main:
+            entry += [f'  %rpl_hits = load i64, i64* @"rpl_hits_{index}"',
+                      '  %rpl_next = add i64 %rpl_hits, 1',
+                      f'  store i64 %rpl_next, i64* @"rpl_hits_{index}"']
+        entry.append(f'  br label %"{label}"')
+        exported=f'rpl_body_{index}' if main else f'rpl_cold_{index}' if name=='cold_body' else name
+        return f'define{linkage or ""} i8* @"{exported}"({signature}){attributes}\n{{\n'+'\n'.join(entry)+'\n'+label+':\n'+body+'\n}'
+    text=re.sub(pattern,rewrite,text)
+    if not found_body or 'rc_library_object_' in text:raise UnportableBody('object reference outside canonical body')
+    if counted:text+=f'\n@"rpl_hits_{index}" = global i64 0\n'
+    return text+'\n'+'\n'.join(sorted(declarations))+'\n'
 
 
 _COMMON=r'''
@@ -66,7 +86,7 @@ _COMMON=r'''
 #include <windows.h>
 #include "native_artifact.h"
 typedef struct {int kind,index;} Relocation;
-typedef struct {uint64_t version,count;PyObject *keepalive;void *slots[1];} Context;
+typedef struct {uint64_t version,count;PyObject *keepalive;uint64_t cold_state[2];void *slots[1];} Context;
 static void destroy_context(PyObject *capsule){
     Context *ctx=PyCapsule_GetPointer(capsule,"recompyler.native_context.v1");
     if(ctx){Py_XDECREF(ctx->keepalive);PyMem_Free(ctx);}
@@ -103,7 +123,24 @@ static void **context_slots(PyObject *owner,uint64_t count){
     Context *ctx=PyCapsule_GetPointer(capsule,"recompyler.native_context.v1");
     return ctx && ctx->version==1 && ctx->count==count?ctx->slots:NULL;
 }
-static PyObject *new_context(PyObject *fn,PyObject *structures,const Relocation *items,size_t count){
+static PyObject *new_weak_plan(PyObject *provider,PyCodeObject *code,int offset){
+    PyObject *method=PyObject_GetAttrString(provider,"plan"),*locals=NULL,*kinds=NULL,*empty=NULL,*pc=NULL,*result=NULL;
+    if(!method)goto done;
+    if(!PyCFunction_Check(method) || PyCFunction_GET_SELF(method)!=provider || PyCFunction_GET_FLAGS(method)!=METH_VARARGS){
+        PyErr_SetString(PyExc_ValueError,"canonical native plan factory required");goto done;
+    }
+    locals=PyTuple_New(code->co_nlocals);kinds=PyTuple_New(code->co_nlocals);empty=PyTuple_New(0);pc=PyLong_FromLong(offset);
+    if(!locals || !kinds || !empty || !pc)goto done;
+    for(Py_ssize_t i=0;i<code->co_nlocals;i++){
+        PyObject *position=PyLong_FromSsize_t(i),*kind=PyLong_FromLong(0);
+        if(!position || !kind){Py_XDECREF(position);Py_XDECREF(kind);goto done;}
+        PyTuple_SET_ITEM(locals,i,position);PyTuple_SET_ITEM(kinds,i,kind);
+    }
+    result=PyObject_CallFunctionObjArgs(method,code,pc,pc,locals,empty,locals,kinds,Py_True,NULL);
+done:
+    Py_XDECREF(method);Py_XDECREF(locals);Py_XDECREF(kinds);Py_XDECREF(empty);Py_XDECREF(pc);return result;
+}
+static PyObject *new_context(PyObject *fn,PyObject *structures,PyObject *deopt,const Relocation *items,size_t count){
     Context *ctx=PyMem_Calloc(1,sizeof(Context)+count*sizeof(void*));
     if(!ctx)return PyErr_NoMemory();
     ctx->version=1;ctx->count=count;ctx->keepalive=PyList_New(0);
@@ -136,11 +173,20 @@ static PyObject *new_context(PyObject *fn,PyObject *structures,const Relocation 
             else if(index==6){value=PyUnicode_New(0,0);Py_XDECREF(value);}
         }
         else if(kind==5){value=PyLong_FromLong(index);Py_XDECREF(value);}
+        else if(kind==6){ctx->slots[i]=ctx->cold_state;continue;}
+        else if(kind==7){
+            PyObject *plan=new_weak_plan(deopt,code,index);
+            if(!plan){failed=1;break;}
+            ctx->slots[i]=plan;
+            if(PyList_Append(ctx->keepalive,plan)<0)failed=1;
+            Py_DECREF(plan);continue;
+        }
         if(!value){failed=1;if(!PyErr_Occurred())PyErr_SetString(PyExc_ValueError,"invalid native relocation");}
         ctx->slots[i]=value;
     }
     Py_DECREF(code);
     if(!failed && structures && PyList_Append(ctx->keepalive,structures)<0)failed=1;
+    if(!failed && deopt && PyList_Append(ctx->keepalive,deopt)<0)failed=1;
     if(failed){Py_DECREF(ctx->keepalive);PyMem_Free(ctx);return NULL;}
     PyObject *capsule=PyCapsule_New(ctx,"recompyler.native_context.v1",destroy_context);
     if(!capsule){Py_DECREF(ctx->keepalive);PyMem_Free(ctx);}return capsule;
@@ -148,17 +194,22 @@ static PyObject *new_context(PyObject *fn,PyObject *structures,const Relocation 
 '''
 
 
-def _shim(entries, helpers, stamp, *, counted=False):
+def _shim(entries, helpers, stamp, *, counted=False, entry_helpers=None):
     declarations=[];rows=[];factories=[]
     for name in sorted(helpers):declarations.append(f'void *__imp_{name}=NULL;')
     immortal={'None':0,'True':1,'False':2,'float_type':3,'int_type':4,'SystemError':5,'empty':6}
-    kinds={'code':0,'constant':1,'name':2,'structure_cache':3,'immortal':4,'small_int':5}
+    kinds={'code':0,'constant':1,'name':2,'structure_cache':3,'immortal':4,'small_int':5,'cold_state':6,'cold_plan':7}
     for i,item in enumerate(entries):
         fn,owner,relocations,name,digest=item
         frame=owner.abi=='frame'
         owner_symbol='rc_ir_artifact_frame_owner' if frame else 'rc_ir_callback_free_owner'
-        declarations += [f'extern void *rpl_body_{i};',
-            f'__declspec(dllexport) void **rpl_context_{i}(void *datum){{return context_slots(((PyObject*(*)(void*))__imp_{owner_symbol})(datum),{len(relocations)});}}']
+        declarations.append(f'extern void *rpl_body_{i};')
+        if relocations or frame:
+            declarations.append(f'__declspec(dllexport) void **rpl_context_{i}(void *datum){{return context_slots(((PyObject*(*)(void*))__imp_{owner_symbol})(datum),{len(relocations)});}}')
+        if owner.cold_address:
+            declarations += [f'extern void *rpl_cold_{i};',
+                f'__declspec(dllexport) void **rpl_cold_context_{i}(void *datum){{return context_slots(((PyObject*(*)(void*))__imp_rc_ir_callback_free_cold_owner)(datum),{len(relocations)});}}',
+                f'__declspec(dllexport) PyObject *rpl_bad_context_{i}(void){{PyErr_SetString(PyExc_SystemError,"missing pinned native cold context");return NULL;}}']
         encoded=[]
         for d in relocations:
             if d[0] not in kinds:raise UnportableBody('unsupported DLL relocation: '+d[0])
@@ -166,35 +217,41 @@ def _shim(entries, helpers, stamp, *, counted=False):
             encoded.append('{'+str(kinds[d[0]])+','+str(n)+'}')
         declarations.append(f'static const Relocation relocations_{i}[]={{'+(','.join(encoded) or '{0,0}')+'};')
         statements=[]
-        has_structure=any(h.startswith('rc_structure_') for h in helpers) or any(d[0]=='structure_cache' for d in relocations)
+        required=helpers if entry_helpers is None else entry_helpers[i]
+        has_structure=any(h.startswith('rc_structure_') for h in required) or any(d[0]=='structure_cache' for d in relocations)
         groups={}
-        for h in sorted(helpers):
+        for h in sorted(required):
             if h.startswith('rc_structure_'):
                 statements.append(f'if(structure_helper(&__imp_{h},structures,"{h}")<0)goto error;');continue
             if h.startswith('rc_ir_artifact_frame_'):group,key='artifact',h.removeprefix('rc_ir_artifact_')
             elif h.startswith('rc_ir_frame_'):group,key='frames',h.removeprefix('rc_ir_frame_')
+            elif h=='rc_ir_deopt_reify':group,key='deopt','reify'
             elif h=='rc_ir_saved_vectorcall':group,key='entry','saved'
             elif h.startswith('rc_ir_callback_free_'):group,key='entry',h.removeprefix('rc_ir_callback_free_')
             else:raise UnportableBody('DLL helper lacks canonical native binder: '+h)
             groups[group]=True
             statements.append(f'if(set_helper(&__imp_{h},{group},"{key}")<0)goto error;')
-        setup=['PyObject *entry=NULL,*artifact=NULL,*frames=NULL,*provider=NULL,*structures=NULL,*result=NULL;']
+        setup=['PyObject *entry=NULL,*artifact=NULL,*frames=NULL,*provider=NULL,*structures=NULL,*deopt=NULL,*deopt_provider=NULL,*loader=NULL,*result=NULL;']
         if has_structure:setup.append('structures=PyImport_ImportModule("recompyler._structure_ops_native");if(!structures)goto error;')
         for group in groups:
-            if group=='frames':
+            if group=='deopt':
+                setup.append('loader=PyImport_ImportModule("recompyler._rploader");if(!loader)goto error;deopt_provider=call_native(loader,"_load_deopt_native");if(!deopt_provider)goto error;deopt=call_native(deopt_provider,"addresses");if(!deopt)goto error;')
+            elif group=='frames':
                 setup.append('provider=PyImport_ImportModule("recompyler._source_frames_native");if(!provider)goto error;frames=call_native(provider,"addresses");if(!frames)goto error;')
             else:
                 method='_artifact_entry_addresses' if group=='artifact' else '_callback_free_addresses'
                 setup.append(f'{group}=call_native(native,"{method}");if(!{group})goto error;')
-        cleanup='Py_XDECREF(entry);Py_XDECREF(artifact);Py_XDECREF(frames);Py_XDECREF(provider);Py_XDECREF(structures);return result;'
-        factories.append(f'static PyObject *bind_{i}(PyObject *fn,PyObject *native,PyObject *heap){{'+''.join(setup+statements)+f'result=new_context(fn,structures,relocations_{i},{len(relocations)});error:'+cleanup+'}')
+        cleanup='Py_XDECREF(entry);Py_XDECREF(artifact);Py_XDECREF(frames);Py_XDECREF(provider);Py_XDECREF(structures);Py_XDECREF(deopt);Py_XDECREF(deopt_provider);Py_XDECREF(loader);return result;'
+        result=f'new_context(fn,structures,deopt_provider,relocations_{i},{len(relocations)})' if relocations or frame else 'Py_NewRef(Py_None)'
+        factories.append(f'static PyObject *bind_{i}(PyObject *fn,PyObject *native,PyObject *heap){{'+''.join(setup+statements)+f'result={result};error:'+cleanup+'}')
         frame_metadata='NULL'
         if frame:
             pcs=sorted(op.offset for op in dis.get_instructions(fn) if op.opname in ('POP_JUMP_IF_NONE','POP_JUMP_IF_NOT_NONE','POP_JUMP_IF_TRUE','POP_JUMP_IF_FALSE'))
             declarations.append(f'static const uint32_t branches_{i}[]={{'+(','.join(map(str,pcs)) or '0')+'};')
             declarations.append(f'static const RecompylerFrameV1 frame_{i}={{sizeof(RecompylerFrameV1),{owner.entry_offset},{len(pcs)},branches_{i}}};')
             frame_metadata=f'&frame_{i}'
-        rows.append('{sizeof(RecompylerEntryV1),'+str(3 if frame else 4)+','+json.dumps(name)+',{'+','.join(map(str,digest))+f'}},(void*)&rpl_body_{i},NULL,bind_{i},{frame_metadata}'+'}')
+        cold_address=f'(void*)&rpl_cold_{i}' if owner.cold_address else 'NULL'
+        rows.append('{sizeof(RecompylerEntryV1),'+str(3 if frame else 4)+','+json.dumps(name)+',{'+','.join(map(str,digest))+f'}},(void*)&rpl_body_{i},{cold_address},bind_{i},{frame_metadata}'+'}')
     if counted:
         declarations += [f'extern uint64_t rpl_hits_{i};' for i in range(len(entries))]
         cases=''.join(f'case {i}:return rpl_hits_{i};' for i in range(len(entries)))
@@ -242,35 +299,39 @@ def build_native_dll(entries, output, *, counted=False):
     output=Path(output).resolve();folder=output.parent/(output.name+'.build');folder.mkdir(parents=True,exist_ok=True)
     binding.initialize_native_target();binding.initialize_native_asmprinter()
     machine=binding.Target.from_default_triple().create_target_machine(codemodel='default',opt=3)
-    items=[];objects=[];helpers=set()
+    items=[];objects=[];helpers=set();entry_helpers=[]
     for i,(name,pair) in enumerate(entries.items()):
         fn,compiled=pair
         if type(name) is not str or not name or '\0' in name or not name.isascii():raise ValueError('nonempty ASCII entry name required')
         if type(fn) is not FunctionType:raise TypeError('exact source function required')
         code=fn.__code__;owner=_certified_owner(fn,compiled,code)
         if owner.optimization_level!=3:raise UnportableBody('canonical LLVM O3 owner required')
-        if owner.cold_address or owner.cold_plans or owner.cold_state is not None:raise UnportableBody('cold maps need a native resource binder')
+        has_cold=bool(owner.cold_address or owner.cold_plans or owner.cold_state is not None)
+        if has_cold and (owner.abi!='callback-free-vectorcall' or not owner.cold_address or owner.cold_state is None or len(owner.cold_plans)!=2):
+            raise UnportableBody('incomplete native cold maps')
         digest=_rploader.code_digest(code)
         text,relocations=_normalise(fn,owner,code=code)
         text=_context_ir(text,len(relocations),i,owner.abi,counted=counted)
         native=binding.parse_assembly(text);native.verify()
         owner_helper='rc_ir_artifact_frame_owner' if owner.abi=='frame' else 'rc_ir_callback_free_owner'
-        helpers.add(owner_helper)
+        required={owner_helper} if relocations or owner.abi=='frame' else set()
+        if has_cold:required.add('rc_ir_callback_free_cold_owner')
         # Canonical helper IATs hold only process-stable C addresses. The OS
         # resolves all code/data relocations when it maps this linked image.
         for value in list(native.functions)+list(native.global_variables):
             if value.is_declaration and value.name.startswith('rc_'):
-                helpers.add(value.name);value.storage_class='dllimport'
+                required.add(value.name);value.storage_class='dllimport'
             elif value.is_declaration and not value.name.startswith(('llvm.','rpl_context_')):
                 value.storage_class='dllimport'
-            elif not value.is_declaration and value.name not in (f'rpl_body_{i}',f'rpl_hits_{i}'):
+            elif not value.is_declaration and value.name not in (f'rpl_body_{i}',f'rpl_cold_{i}',f'rpl_hits_{i}'):
                 value.linkage='internal'
+        helpers.update(required);entry_helpers.append(required)
         native.triple=binding.get_process_triple();native.data_layout=str(machine.target_data)
         optimize_module(native,machine);data=machine.emit_object(native)
         target=folder/f'body_{i}.obj';target.write_bytes(data);objects.append(str(target))
         if fn.__code__ is not code:raise UnportableBody('source changed during DLL export')
         items.append((fn,owner,relocations,name,digest))
-    source=folder/'artifact.c';source.write_text(_shim(items,helpers,_rploader.build_stamp(),counted=counted),encoding='utf-8')
+    source=folder/'artifact.c';source.write_text(_shim(items,helpers,_rploader.build_stamp(),counted=counted,entry_helpers=entry_helpers),encoding='utf-8')
     from setuptools._distutils.ccompiler import new_compiler
     from setuptools._distutils.sysconfig import customize_compiler
     import sysconfig

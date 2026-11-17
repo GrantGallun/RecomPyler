@@ -85,7 +85,11 @@ def _normalise(function, owner, *, code=None):
             cache_index += 1
     if owner.cold_state is not None:
         targets[ctypes.addressof(owner.cold_state)]=['cold_state']
-    for plan in owner.cold_plans:targets[id(plan.capsule)]=['cold_plan',plan.offset]
+    for plan in owner.cold_plans:
+        from recompyler.ir import _deopt_native
+        if not _deopt_native._readonly_plan_matches(plan.capsule,code,plan.offset):
+            raise UnportableBody('cold plan differs from original native source map')
+        targets[id(plan.capsule)]=['cold_plan',plan.offset]
     descriptors=[]; names={}
     def symbol(address):
         if address not in targets: raise UnportableBody('unrecognised embedded object address')

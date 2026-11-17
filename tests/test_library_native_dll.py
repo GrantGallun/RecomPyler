@@ -126,6 +126,8 @@ handle=_rploader.attach(identity,sys.argv[2],'identity')
 library=ctypes.WinDLL(sys.argv[2]);hits=library.Recompyler_EntryHits;hits.argtypes=[ctypes.c_size_t];hits.restype=ctypes.c_uint64
 before=hits(0)
 assert handle is not None and handle.active
+assert 'recompyler._source_frames_native' not in sys.modules
+assert 'recompyler.ir._deopt_native' not in sys.modules
 marker=object()
 for _ in range(50):assert identity(marker) is marker
 assert hits(0)==before+50
