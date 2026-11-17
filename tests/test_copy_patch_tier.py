@@ -71,7 +71,7 @@ def test_plan_is_immutable_and_bytecode_prefix_is_fully_checked():
 def test_pack_is_bound_to_build_and_rejects_modified_stencils(tmp_path):
     _, load_pack, _ = api()
     pack = load_pack()
-    assert set(pack.stencils) == {'entry', 'entry_arg', 'arg', 'const', 'small_int', 'cached_add', 'cached_sub', 'cached_mul', 'attr', 'global', 'index_const', 'index', 'return', 'counted_return'}
+    assert set(pack.stencils) == {'entry', 'entry_arg', 'arg', 'const', 'small_int', 'cached_add', 'cached_sub', 'cached_mul', 'attr', 'global', 'index_const', 'index', 'return', 'counted_return', 'pass', 'compare', 'is', 'truth', 'jump', 'jump_false', 'jump_true', 'jump_none', 'jump_not_none'}
     assert all(stencil.code for stencil in pack.stencils.values())
     document = json.loads(pack.path.read_text())
     document['stencils']['arg']['code'] = 'c3'

@@ -46,6 +46,65 @@ PyObject *_JIT_ENTRY(PyObject *fn, PyObject *const *args, size_t aux, PyObject *
      * native entry module. No boxing call/allocation is needed on this path. */
     PyObject *value = (PyObject *)&rc_cached_integer_base[5+(size_t)&_JIT_OPERAND0];
     __attribute__((musttail)) return _JIT_CONTINUE(fn, args, (size_t)top, value);
+#elif defined(RP_PASS)
+    __asm__ volatile("nop");
+    __attribute__((musttail)) return _JIT_CONTINUE(fn, args, aux, top);
+#elif defined(RP_COMPARE)
+    PyObject *left=(PyObject *)aux;
+    if (!PyLong_CheckExact(left) || !PyLong_CheckExact(top) ||
+        !PyUnstable_Long_IsCompact((PyLongObject *)left) ||
+        !PyUnstable_Long_IsCompact((PyLongObject *)top)) goto branch_miss;
+    Py_ssize_t a=PyUnstable_Long_CompactValue((PyLongObject *)left);
+    Py_ssize_t b=PyUnstable_Long_CompactValue((PyLongObject *)top);
+    int result;
+    size_t comparison=(size_t)&_JIT_OPERAND0;
+    /* Relocations may replace a symbol address by zero. Hide the address
+     * provenance so LLVM cannot fold bounded immediates as nonnull pointers. */
+    __asm__("" : "+r"(comparison));
+    switch (comparison) {
+        case Py_LT: result=a<b;break;
+        case Py_LE: result=a<=b;break;
+        case Py_EQ: result=a==b;break;
+        case Py_NE: result=a!=b;break;
+        case Py_GT: result=a>b;break;
+        default: result=a>=b;break;
+    }
+    __attribute__((musttail)) return _JIT_CONTINUE(fn,args,0,result ? Py_True : Py_False);
+#elif defined(RP_IS)
+    int same=(PyObject *)aux==top;
+    size_t invert=(size_t)&_JIT_OPERAND0;
+    __asm__("" : "+r"(invert));
+    __attribute__((musttail)) return _JIT_CONTINUE(fn,args,0,
+        (same ^ (int)invert) ? Py_True : Py_False);
+#elif defined(RP_TRUTH)
+    int truth;
+    if (top==Py_True) truth=1;
+    else if (top==Py_False || top==Py_None) truth=0;
+    else if (PyLong_CheckExact(top))
+        truth=!PyUnstable_Long_IsCompact((PyLongObject *)top) ||
+            PyUnstable_Long_CompactValue((PyLongObject *)top)!=0;
+    else goto branch_miss;
+    __attribute__((musttail)) return _JIT_CONTINUE(fn,args,0,truth ? Py_True : Py_False);
+#elif defined(RP_JUMP)
+    __attribute__((musttail)) return ((RPEntry)&_JIT_OPERAND0)(fn,args,aux,top);
+#elif defined(RP_JUMP_FALSE) || defined(RP_JUMP_TRUE) || defined(RP_JUMP_NONE) || defined(RP_JUMP_NOT_NONE)
+    int taken;
+#if defined(RP_JUMP_FALSE) || defined(RP_JUMP_TRUE)
+    if (top!=Py_True && top!=Py_False) goto branch_miss;
+#if defined(RP_JUMP_TRUE)
+    taken=top==Py_True;
+#else
+    taken=top==Py_False;
+#endif
+#elif defined(RP_JUMP_NONE)
+    taken=top==Py_None;
+#else
+    taken=top!=Py_None;
+#endif
+    if (taken) {
+        __attribute__((musttail)) return ((RPEntry)&_JIT_OPERAND0)(fn,args,0,NULL);
+    }
+    __attribute__((musttail)) return _JIT_CONTINUE(fn,args,0,NULL);
 #elif defined(RP_CACHED_ADD) || defined(RP_CACHED_SUB) || defined(RP_CACHED_MUL)
 #if PyLong_SHIFT > 30
 #error "compact integer arithmetic requires digits of at most 30 bits"
@@ -144,4 +203,10 @@ index_miss:;
 #else
 #error "Choose a stencil"
 #endif
+#if defined(RP_COMPARE) || defined(RP_TRUTH) || defined(RP_JUMP_FALSE) || defined(RP_JUMP_TRUE)
+branch_miss:;
+    PyCodeObject *source_code=(PyCodeObject *)PyFunction_GET_CODE(fn);
+    __attribute__((musttail)) return rc_ir_saved_vectorcall(fn,args,(size_t)source_code->co_argcount,NULL);
+#endif
+
 }

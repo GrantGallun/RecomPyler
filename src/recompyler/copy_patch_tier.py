@@ -1,4 +1,4 @@
-"""Experimental copy-and-patch T1: strict straight-line borrowed return plans.
+"""Experimental copy-and-patch T1: strict read-only borrowed return plans.
 
 Classification, IR construction, copying and patching are all runtime work.
 Unsupported functions stay in CPython. This module never imports an LLVM API.
@@ -32,6 +32,8 @@ class Unsupported(ValueError):
 class Step:
     name: str
     operand: int = 0
+    label: int | None = None
+    target: int | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -41,7 +43,7 @@ class Plan:
     bytecodes: int
 
 
-def classify(function):
+def _classify_linear(function):
     """Linear complete classification; never calls the target or user protocols."""
     if type(function) is not FunctionType:
         raise Unsupported('exact Python function required')
@@ -151,6 +153,14 @@ def classify(function):
     return Plan(weakref.ref(code), tuple(operations), logical_bytecodes)
 
 
+def classify(function):
+    """Classify the complete straight-line or forward-branch source body."""
+    try:return _classify_linear(function)
+    except Unsupported:pass
+    from .copy_patch_branches import classify as classify_branches
+    return classify_branches(function)
+
+
 @dataclass(frozen=True, slots=True)
 class Pack:
     path: Path
@@ -177,7 +187,7 @@ def load_pack(path=None):
     if hashlib.sha256(body).hexdigest() != digest:
         raise ValueError('stencil digest mismatch')
     stencils = {}
-    if set(document['stencils']) != {'entry', 'entry_arg', 'arg', 'const', 'small_int', 'cached_add', 'cached_sub', 'cached_mul', 'attr', 'global', 'index_const', 'index', 'return', 'counted_return'}:
+    if set(document['stencils']) != {'entry', 'entry_arg', 'arg', 'const', 'small_int', 'cached_add', 'cached_sub', 'cached_mul', 'attr', 'global', 'index_const', 'index', 'return', 'counted_return', 'pass', 'compare', 'is', 'truth', 'jump', 'jump_false', 'jump_true', 'jump_none', 'jump_not_none'}:
         raise ValueError('stencil operation set mismatch')
     for name, record in document['stencils'].items():
         stencils[name] = Stencil(bytes.fromhex(record['code']), bytes.fromhex(record['data']),
@@ -248,7 +258,7 @@ def compile_function(function, *, pack=None, counted=False):
     it to the default runtime policy. The canonical C entry owns all installation,
     invalidation and observer handling. No per-function optimizer is invoked.
     """
-    from .copy_patch import Operation, prepare
+    from .copy_patch import Operation, Target, prepare
     from .ir import _entry_native
     if type(counted) is not bool: raise TypeError('counted must be a bool')
     plan = classify(function)
@@ -271,6 +281,10 @@ def compile_function(function, *, pack=None, counted=False):
     if any(step.name in ('index_const', 'index') for step in plan.operations):
         for name in ('PyList_Type', 'PyTuple_Type') + (('PyLong_Type',) if any(step.name == 'index' for step in plan.operations) else ()):
             symbols[name] = _python_address(name)
+    branch_operations = any(step.name in ('compare','is','truth','jump_false','jump_true','jump_none','jump_not_none') for step in plan.operations)
+    if branch_operations:
+        for name in ('PyLong_Type','_Py_NoneStruct','_Py_TrueStruct','_Py_FalseStruct'):
+            symbols[name] = _python_address(name)
     resources = []; operations = []
     support = _structure_support() if any(step.name == 'attr' for step in plan.operations) else None
     if support is not None:
@@ -280,7 +294,7 @@ def compile_function(function, *, pack=None, counted=False):
         resources.extend((provider, library))
         symbols['rc_structure_try_load_attr'] = address
     steps = plan.operations
-    if len(steps) > 1 and steps[1].name == 'arg':
+    if len(steps) > 1 and steps[1].name == 'arg' and steps[1].label is None:
         # A local emission fusion, after complete classification and lift.
         steps = (Step('entry_arg', steps[1].operand),) + steps[2:]
     globals_support = _preload_support(pack.global_layout) if any(step.name == 'global' for step in plan.operations) else None
@@ -309,17 +323,18 @@ def compile_function(function, *, pack=None, counted=False):
             capsule = globals_provider.new_global_cache(); resources.append(capsule)
             bindings['operand0'] = id(source_code.co_names[step.operand])
             bindings['operand1'] = globals_provider.global_cache_address(capsule)
-        operations.append(Operation(stencil, bindings))
+        if step.target is not None: bindings['operand0'] = Target(step.target)
+        operations.append(Operation(stencil, bindings, step.label))
     executable = _Executable(prepare(operations), symbols)
     return Compilation(plan, executable, pack.digest, tuple(resources), counter)
 
 
-@lru_cache(maxsize=5)
+@lru_cache(maxsize=8)
 def _python_address(name):
     import ctypes
     if name == 'PyLong_FromLong':
         return ctypes.cast(ctypes.pythonapi.PyLong_FromLong, ctypes.c_void_p).value
-    if name not in ('PyList_Type', 'PyTuple_Type', 'PyLong_Type', 'PyDict_Type'):
+    if name not in ('PyList_Type', 'PyTuple_Type', 'PyLong_Type', 'PyDict_Type', '_Py_NoneStruct', '_Py_TrueStruct', '_Py_FalseStruct'):
         raise ValueError('unknown T1 interpreter symbol')
     return ctypes.addressof(ctypes.c_char.in_dll(ctypes.pythonapi, name))
 
