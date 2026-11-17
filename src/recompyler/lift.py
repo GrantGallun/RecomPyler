@@ -4012,10 +4012,6 @@ class Lifted:
                     out[i] = {call}"""}[backend]
         source = f"def _rc_driver(out, status{columns}):{body}\n"
         scope = {"_rc_root": self._compiled, "prange": prange}
-        if backend == "parallel":
-            # Without this, idle OpenMP threads spin between batches and each
-            # parallel call can stall for many milliseconds.
-            os.environ.setdefault("OMP_WAIT_POLICY", "PASSIVE")
         if backend == "gpu":
             from numba import cuda
 
