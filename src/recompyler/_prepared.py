@@ -868,13 +868,15 @@ def _restore(core, entry, run):
 
 class VerifiedExports(dict):
     allow_jit=False
-    def __init__(self, values, signatures):
+    def __init__(self, values, signatures, *, buffer_abi=None):
         import json
         super().__init__(values); self.signatures=json.loads(canonical(signatures))
+        self.buffer_abi = buffer_abi
     def resolve_program(self, program):
         run=self.get(program.digest)
         if run is None: raise PreparedMiss('no exact AOT export')
         if _signature(program)!=self.signatures[program.digest]: raise PreparedMiss('AOT signature changed')
+        program.buffer_abi = self.buffer_abi
         return run
 
 
@@ -913,7 +915,9 @@ class PreparedIndex:
                 if core_id(core)!=sealed_id: raise PreparedMiss('changed bound metadata')
                 if core['plan_key']!=self.snapshot_key: miss('plan'); self.reasons.append(last_miss()); continue
                 if core['build_key']!=self.build_key: miss('compiler'); self.reasons.append(last_miss()); continue
-                yield _restore(core,entry,self.exports[core['generated']['digest']])
+                program = _restore(core,entry,self.exports[core['generated']['digest']])
+                program.buffer_abi = getattr(self.exports, 'buffer_abi', None)
+                yield program
             except (PreparedMiss,OSError,KeyError,IndexError,TypeError,ValueError,AttributeError,RecursionError) as exc:
                 miss('binding',exc); self.reasons.append(last_miss())
 
@@ -989,7 +993,7 @@ def open_index(section, function_row, *, plan_snapshot, module=None):
         records=[(c,core_id(c)) for c in data['cores']]
         records=[(c,i) for c,i in records if i in ids]
         cores=[c for c,_ in records]
-        return PreparedIndex(native,VerifiedExports(values,signatures),cores,plan_key(plan_snapshot),build,
+        return PreparedIndex(native,VerifiedExports(values,signatures,buffer_abi=data['manifest'].get('buffer_abi')),cores,plan_key(plan_snapshot),build,
                              _authority=_AUTHORITY,_sealed_ids=tuple(i for _,i in records))
     except PreparedArtifactMismatch as exc:
         miss('artifact',exc); return None

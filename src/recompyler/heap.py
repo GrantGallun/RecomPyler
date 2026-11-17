@@ -836,13 +836,13 @@ class _Program:
         constants, laid out just after the global slots; worked out once."""
         cached = self.__dict__.get("_constant_blocks")
         if cached is None:
-            import numpy as np
-
             holder = self.__dict__.get("str_constants")
             start = at = len(self.global_objects)
             slots, blocks = {}, []
             for slot, (namespace, name, _) in enumerate(self.global_objects):
                 if holder is not None and namespace is holder:
+                    import numpy as np
+
                     points = np.frombuffer(name.encode("utf-32-le", "surrogatepass"), dtype=np.uint32).astype(np.int64)
                     slots[slot] = at
                     blocks.append((at, len(name), points))
@@ -7426,13 +7426,13 @@ class _Unloader:
             raise _Mismatch
         if _is_np(kind):
             number = self.value(_NP_BASE[kind], where)
-            return _np_scalar(kind, number, kind in (NPF, NPI, NPB) or self.I.item(where + 1))
+            return _np_scalar(kind, number, kind in (NPF, NPI, NPB) or int(self.I[where + 1]))
         if kind == FLOAT:
-            return self.F.item(where)
+            return float(self.F[where])
         if isinstance(kind, OptT):
-            return self.value(kind.base, where) if self.I.item(where + _slots(kind.base)) else None
+            return self.value(kind.base, where) if int(self.I[where + _slots(kind.base)]) else None
         if isinstance(kind, TupT):
-            block = self.I.item(where)
+            block = int(self.I[where])
             if block < 0:
                 return None
             out, at = [], 0
@@ -7441,9 +7441,9 @@ class _Unloader:
                 at += _slots(item)
             return tuple(out)
         if kind == MIXED:
-            number = self.F.item(where)
-            return int(number) if self.I.item(where + 1) else number
-        raw = self.I.item(where)
+            number = float(self.F[where])
+            return int(number) if int(self.I[where + 1]) else number
+        raw = int(self.I[where])
         if kind == INT:
             return raw
         if kind == BOOL:
@@ -7465,7 +7465,7 @@ class _Unloader:
         if isinstance(kind, ObjT):
             program = self.program
             root = program.family(kind.cls)
-            cls = program.members[root][self.I.item(handle)] if program.polymorphic(root) else next(iter(kind.classes))
+            cls = program.members[root][int(self.I[handle])] if program.polymorphic(root) else next(iter(kind.classes))
             made = self.made[handle] = cls.__new__(cls)
             offsets = program.layout(cls)[0]
             for name, field in program.fields[root].items():
@@ -7483,11 +7483,11 @@ class _Unloader:
         """A view made in the region (``grid[i]``), as a view of the array it is of."""
         import numpy as np
 
-        root = self.made[self.I.item(handle + 1 + 2 * kind.ndim)]
+        root = self.made[int(self.I[handle + 1 + 2 * kind.ndim])]
         size = root.itemsize
-        shape = tuple(self.I.item(handle + 1 + k) for k in range(kind.ndim))
-        strides = tuple(size * self.I.item(handle + 1 + kind.ndim + k) for k in range(kind.ndim))
-        offset = self.I.item(handle) - root.__array_interface__["data"][0]
+        shape = tuple(int(self.I[handle + 1 + k]) for k in range(kind.ndim))
+        strides = tuple(size * int(self.I[handle + 1 + kind.ndim + k]) for k in range(kind.ndim))
+        offset = int(self.I[handle]) - root.__array_interface__["data"][0]
         try:
             made = np.ndarray(shape, root.dtype, buffer=root, offset=offset, strides=strides)
         except (ValueError, TypeError, BufferError):
@@ -7499,9 +7499,13 @@ class _Unloader:
     def container(self, kind, handle):
         I = self.I
         if isinstance(kind, StrT):
-            count = I.item(handle)
-            made = self.made[handle] = I[handle + 2:handle + 2 + count].astype("<u4").tobytes().decode(
-                "utf-32-le", "surrogatepass")
+            count = int(I[handle])
+            if type(I) is memoryview:
+                made = "".join(chr(I[at]) for at in range(handle + 2, handle + 2 + count))
+            else:
+                made = I[handle + 2:handle + 2 + count].astype("<u4").tobytes().decode(
+                    "utf-32-le", "surrogatepass")
+            self.made[handle] = made
             return made
         if isinstance(kind, DictT):
             made = self.made[handle] = {}
@@ -7514,30 +7518,30 @@ class _Unloader:
     def entries(self, kind, handle):
         """The live (key, value) pairs of a dict in the heap, in order."""
         I = self.I
-        used, entries, stride = I.item(handle + 1), I.item(handle + 3), I.item(handle + 6)
+        used, entries, stride = int(I[handle + 1]), int(I[handle + 3]), int(I[handle + 6])
         key, value = kind.key, kind.value
         out = []
         for position in range(used):
             at = entries + position * stride
-            if I.item(at + 2):
+            if int(I[at + 2]):
                 out.append((self.value(key, at + 1), self.value(value, at + 3)))
         return out
 
     def replay(self, kind, handle, target):
         """Make on ``target`` the adds and discards the region made on a set, in order."""
         I = self.I
-        log = I.item(handle + 7)
+        log = int(I[handle + 7])
         if log < 0:
             return
-        count, data, elem = I.item(log), I.item(log + 2), kind.elem
+        count, data, elem = int(I[log]), int(I[log + 2]), kind.elem
         position, frozen = 0, []
         while position < count:
-            op = I.item(data + position)
+            op = int(I[data + position])
             item = self.value(elem, data + position + 1) if op != 2 else None
             position += 2
             if op == 3:
                 frozen.append(item)
-                if position < count and I.item(data + position) == 3:
+                if position < count and int(I[data + position]) == 3:
                     continue
                 target.update(frozenset(frozen))
                 frozen = []
@@ -7549,7 +7553,7 @@ class _Unloader:
                 target.clear()
 
     def items(self, kind, handle):
-        count, data = self.I.item(handle), self.I.item(handle + 2)
+        count, data = int(self.I[handle]), int(self.I[handle + 2])
         elem = kind.elem
         if elem == FLOAT:
             return self.F[data:data + count].tolist()
@@ -7841,12 +7845,22 @@ class Region:
         self.slots = START_SLOTS
         self._arrays = None
 
-    def arrays(self):
-        import numpy as np
+    def arrays(self, program=None):
+        # Only native memoryview exports accept these buffers. Legacy/JIT
+        # signatures keep NumPy arrays, even when specializations alternate.
+        buffered = getattr(program if program is not None else self.latest,
+                           "buffer_abi", None) == "memoryview-v1"
+        if (self._arrays is None or len(self._arrays[0]) != self.slots
+                or (type(self._arrays[0]) is memoryview) != buffered):
+            if buffered:
+                from . import _rploader
 
-        if self._arrays is None or len(self._arrays[0]) != self.slots:
-            F = np.zeros(self.slots, dtype=np.float64)
-            self._arrays = F, F.view(np.int64), np.zeros(4, dtype=np.int64), np.zeros(1, dtype=np.uint8)
+                self._arrays = _rploader.heap_buffers(self.slots)
+            else:
+                import numpy as np
+
+                F = np.zeros(self.slots, dtype=np.float64)
+                self._arrays = F, F.view(np.int64), np.zeros(4, dtype=np.int64), np.zeros(1, dtype=np.uint8)
         return self._arrays
 
     def program_for(self, args):
@@ -7963,7 +7977,7 @@ class Region:
     def load(self, program, args):
         entry = program.entry
         while True:
-            F, I = self.arrays()[:2] if NATIVE else (None, None)
+            F, I = self.arrays(program)[:2] if NATIVE else (None, None)
             loader = _Loader(program, F, I)
             constants = self.constants(program, loader)
             try:
@@ -8005,7 +8019,11 @@ class Region:
                 for handle, count, points in blocks:
                     loader.I[handle] = count
                     loader.I[handle + 1] = 0
-                    loader.I[handle + 2:handle + 2 + count] = points
+                    if type(loader.I) is memoryview:
+                        for index, point in enumerate(points, handle + 2):
+                            loader.I[index] = int(point)
+                    else:
+                        loader.I[handle + 2:handle + 2 + count] = points
                 self._prefix = program, loader.F
         else:
             self._prefix = None
@@ -8041,7 +8059,7 @@ class Region:
             return False, None
         # Reuse the signature's four buffers; checked primitive-only bodies do
         # not touch F/I or allocation/depth controls. Only failure state is reset.
-        F, I, top, st = self._arrays if self._arrays is not None else self.arrays()
+        F, I, top, st = self.arrays(program)
         top[3], st[0] = -1, 0
         try:
             result = program.run(F, I, top, st, *passed)
@@ -8105,8 +8123,6 @@ class Region:
             answer = self._scalar_attempt(program, args)
             if answer is not None:
                 return answer
-        import numpy as np
-
         if program is not None:
             try:
                 loaded = self.load(program, args)
@@ -8140,13 +8156,24 @@ class Region:
                 self.slots = max(self.slots * 2, 1 << (loader.top + 64).bit_length())
                 if self.slots > MAX_SLOTS:
                     return False, None
-            F, I, top, st = self.arrays()
-            if loader.float_at:
-                F[np.array(loader.float_at, dtype=np.int64)] = loader.float_values
-            if loader.int_at:
-                I[np.array(loader.int_at, dtype=np.int64)] = loader.int_values
-            for start, values in loader.blocks:
-                I[start:start + len(values)] = values
+            F, I, top, st = self.arrays(program)
+            if type(F) is memoryview:
+                for at, value in zip(loader.float_at, loader.float_values):
+                    F[at] = value
+                for at, value in zip(loader.int_at, loader.int_values):
+                    I[at] = value
+                for start, values in loader.blocks:
+                    for at, value in enumerate(values, start):
+                        I[at] = int(value)
+            elif loader.float_at or loader.int_at or loader.blocks:
+                import numpy as np
+
+                if loader.float_at:
+                    F[np.array(loader.float_at, dtype=np.int64)] = loader.float_values
+                if loader.int_at:
+                    I[np.array(loader.int_at, dtype=np.int64)] = loader.int_values
+                for start, values in loader.blocks:
+                    I[start:start + len(values)] = values
             top[0], top[1], top[3] = loader.top, 0, -1
             if getattr(program, 'needs_recursion_budget', True):
                 frame, depth = sys._getframe(), 0

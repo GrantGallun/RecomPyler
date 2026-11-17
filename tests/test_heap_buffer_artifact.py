@@ -152,3 +152,108 @@ def test_buffer_artifact_remains_usable_by_existing_prepared_runtime(artifact):
     assert [[struct.pack("=d", value).hex() for value in row] for row in result] == bits
     assert region.aot_calls == region.compiled_calls == region.prepared_hits == 1, region.problem
     assert region.fallback_calls == 0
+
+
+def test_region_selects_native_buffers_for_buffer_program():
+    from types import SimpleNamespace
+    from recompyler import heap
+
+    def original():
+        return 1
+    region = heap.lift_region(original)
+    program = SimpleNamespace(buffer_abi="memoryview-v1")
+    buffers = region.arrays(program)
+    assert all(type(value) is memoryview for value in buffers)
+    assert region.arrays(program) is buffers
+    buffers[0][3] = -0.0
+    assert buffers[1][3] == -(1 << 63)
+    region.slots *= 2
+    grown = region.arrays(program)
+    assert len(grown[0]) == region.slots
+    assert grown is not buffers
+    # Legacy/JIT bodies still require actual NumPy arrays, including after a
+    # buffer artifact was the latest successful specialization.
+    legacy = region.arrays(SimpleNamespace())
+    assert type(legacy[0]).__module__ == "numpy"
+    assert all(type(value) is memoryview for value in region.arrays(program))
+
+
+def test_prepared_region_uses_no_numpy_after_index_validation(artifact, monkeypatch):
+    import builtins
+    from recompyler import heap, _prepared as pc
+
+    _, section, _, bits, function = artifact
+    snapshot = dict(mode="standalone", functions=[], plan=dict(aot_regions=section))
+    index = pc.open_index(section, section["functions"][0], plan_snapshot=snapshot)
+    assert index is not None, pc.last_miss()
+    programs = index.bind(function)
+    assert programs and all(p.buffer_abi == "memoryview-v1" for p in programs)
+    # This covers Region only. The legacy index's runtime-key check still uses
+    # NumPy; removing that check is a separate loader/identity capability.
+    old_import = builtins.__import__
+    def guarded_import(name, *args, **kwargs):
+        assert name.split(".")[0] not in {"numpy", "numba", "llvmlite"}, name
+        return old_import(name, *args, **kwargs)
+    monkeypatch.setattr(builtins, "__import__", guarded_import)
+    region = heap.lift_region(function, index.exports, prepared=index, prepared_only=True)
+    region.slots = 8  # Exercise normal exhaustion/growth and retry too.
+    for _ in range(3):
+        result = region()
+        assert [[struct.pack("=d", value).hex() for value in row] for row in result] == bits
+        assert all(type(v) is float for row in result for v in row)
+    assert all(type(value) is memoryview for value in region._arrays)
+    assert region.aot_calls == region.compiled_calls == 3, region.problem
+    assert region.fallback_calls == 0
+
+
+def _buffer_mutate(left, right, count):
+    for _ in range(count):
+        left.append(right[0] + 0.25)
+    right[0] += 0.5
+    return left
+
+
+@pytest.fixture(scope="module")
+def mutable_artifact(tmp_path_factory):
+    from recompyler import heap
+    folder = tmp_path_factory.mktemp("heap-buffer-mutable")
+    region = heap.lift_region(_buffer_mutate)
+    values = [1.0]
+    assert region(values, values, 2) is values
+    assert region.compiled_calls == 1, region.problem
+    section = heap.build_regions(
+        [(("_buffer_mutate", _buffer_mutate.__code__.co_firstlineno), _buffer_mutate, region)],
+        folder, buffer_abi=True)
+    return section
+
+
+@pytest.mark.parametrize("native", [False, True])
+def test_buffer_region_preserves_aliases_growth_and_failure(mutable_artifact, monkeypatch, native):
+    import builtins
+    from recompyler import heap, _prepared as pc
+    section = mutable_artifact
+    snapshot = dict(mode="standalone", functions=[], plan=dict(aot_regions=section))
+    index = pc.open_index(section, section["functions"][0], plan_snapshot=snapshot)
+    assert index is not None, pc.last_miss()
+    old_import = builtins.__import__
+    def guarded_import(name, *args, **kwargs):
+        assert name.split(".")[0] not in {"numpy", "numba", "llvmlite"}, name
+        return old_import(name, *args, **kwargs)
+    monkeypatch.setattr(builtins, "__import__", guarded_import)
+    monkeypatch.setattr(heap, "NATIVE", native)
+    region = heap.lift_region(_buffer_mutate, index.exports, prepared=index, prepared_only=True)
+    region.slots = 8
+    for count in (1, 1000, 0):
+        expected, actual = [1.0], [1.0]
+        _buffer_mutate(expected, expected, count)
+        assert region(actual, actual, count) is actual
+        assert actual == expected
+        assert all(type(item) is float for item in actual)
+    assert region.compiled_calls == region.aot_calls == 3, region.problem
+    # A declined source operation must leave the original inputs unchanged,
+    # then raise the original exception through the normal fallback.
+    left, right = [1.0], []
+    with pytest.raises(IndexError):
+        region(left, right, 1)
+    assert left == [1.0] and right == []
+    assert region.fallback_calls == 1
