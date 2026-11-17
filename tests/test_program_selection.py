@@ -49,6 +49,7 @@ def test_measured_trial_does_not_publish_a_slower_default(tmp_path,monkeypatch):
             installed_ids=[m['identity'] for m in members] if engine=='recompyler' else [],
             native_entries={members[0]['identity']:1} if proof else {},
             counters=dict(compile_calls_after_bootstrap=0),
+            exit_resources=dict(private_bytes=10485760,page_faults=1000,os_threads=1,python_modules=100),
             time_account=dict(whole_seconds=seconds,seconds={'other':seconds},sum_error_fraction=0,unexplained_fraction=0))
     monkeypatch.setattr(admit,'observe',observe)
     from bench.libs import account
