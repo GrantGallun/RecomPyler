@@ -88,41 +88,61 @@ def summarize(rows,expected,*,source=None,profiles=()):
     for row in reports:
         default=row['columns']['us_default'];c=row['columns']['c']
         ranked.append(dict(name=row['name'],us_seconds=default['median'],c_seconds=c.get('median')))
-    return dict(status='different-output' if any('different-output' in column.get('reasons',[]) for row in reports for column in row['columns'].values()) else 'ok',headline=headline,rows=reports,opportunities=rank_opportunities(ranked) if ranked else [],
+    from .account import summary as account_summary
+    return dict(account_summary=account_summary(rows,ENGINES),status='different-output' if any('different-output' in column.get('reasons',[]) for row in reports for column in row['columns'].values()) else 'ok',headline=headline,rows=reports,opportunities=rank_opportunities(ranked) if ranked else [],
         ratio_direction='runtime(us)/runtime(opponent); smaller is faster',warm_scope='resident work; excludes startup/warmup, separate cold column includes startup')
 
 
-def observation(name,engine,case,*,pypy,library_cache,full_worker=None,full_cache=None,bench_lock=None,warmup=5):
+def observation(name,engine,case,*,pypy,library_cache,full_worker=None,full_cache=None,bench_lock=None,warmup=5,importtime=False):
+    from .account import observation_account
     if engine=='c':
         if name not in PORTS:return dict(status='unavailable',reason='no existing C port')
         executable=c_root()/(PORTS[name]+'.exe')
         if not executable.is_file():return dict(status='unavailable',reason='existing C binary missing; no build or download')
         command=[str(executable),str(REPETITIONS[name])];start=perf_counter()
         result=subprocess.run(command,cwd=ROOT,capture_output=True,text=True,timeout=600,creationflags=0x08004000 if os.name=='nt' else 0)
-        elapsed=perf_counter()-start
+        ended=perf_counter();elapsed=ended-start
         if result.returncode:return dict(status='error',returncode=result.returncode,reason=result.stderr[-2000:])
-        return dict(status='ok',seconds=elapsed,digest=checks_digest(parse_checks(result.stdout)),command=command,stdout=result.stdout,
-            metric='whole fresh C process including startup and exit',repetitions=REPETITIONS[name])
+        return observation_account(dict(status='ok',seconds=elapsed,digest=checks_digest(parse_checks(result.stdout)),command=command,stdout=result.stdout,
+            metric='whole fresh C process including startup and exit',repetitions=REPETITIONS[name]),start,ended)
     if engine=='us_full' and full_worker is None:return dict(status='unavailable',reason='no cache-only full worker/artifact supplied')
     if engine=='pypy_warm':
         command=[str(pypy),'-m','bench.libs.pypy_warm_worker',name,'--split','cpu_scoreboard','--repeats',str(case.repeats),'--warmup-seconds',str(warmup)]
         env=environment('pypy');env['RECOMPYLER_BENCH_LOAD_ONLY']='1';start=perf_counter()
         result=subprocess.run(command,cwd=ROOT,env=env,capture_output=True,text=True,timeout=1200,creationflags=0x08004000 if os.name=='nt' else 0)
-        elapsed=perf_counter()-start
+        ended=perf_counter();elapsed=ended-start
         if result.returncode:return dict(status='error',reason=result.stderr[-2000:])
         row=json.loads(result.stdout.splitlines()[-1]);row.update(command=command,process_seconds_including_warmup=elapsed)
+        observation_account(row,start,ended)
         if row['status']=='ok':row['seconds']=row['work_seconds']
         return row
     target='recompyler' if engine.startswith('us_') else 'pypy' if engine=='pypy_cold' else engine
     row=observe(name,target,executable=pypy if engine=='pypy_cold' else None,repeats=case.repeats,split='cpu_scoreboard',
-        worker_module=full_worker if engine=='us_full' else 'bench.libs.program_worker',cache_state='warm' if engine.startswith('us_') else 'existing',library_cache=library_cache if engine.startswith('us_') else None,prepared_cache=full_cache if engine=='us_full' else None,bench_lock=bench_lock)
+        worker_module=full_worker if engine=='us_full' else 'bench.libs.program_worker',cache_state='warm' if engine.startswith('us_') else 'existing',library_cache=library_cache if engine.startswith('us_') else None,prepared_cache=full_cache if engine=='us_full' else None,bench_lock=bench_lock,importtime=importtime)
     if engine=='us_full' and row.get('status')=='ok' and (row.get('runtime_native_compilations')!=0 or row.get('delivery_mode')!='full-cache'):
         return dict(status='unavailable',reason='full worker did not verify cache-only delivery contract',raw=row)
     return row
 
 
+def diagnostics(name,case,*,tier,lock,ledger,**options):
+    """One import observation per supported engine, never in ratio samples."""
+    if tier=='inner':return {}
+    from .account import import_costs
+    from .runner import timing_lock
+    result={engine:dict(status='unavailable',reason='existing read-only native binary has no import instrumentation') for engine in ('c',)}
+    result['pypy_warm']=dict(status='unavailable',reason='resident PyPy uses stamped startup/warmup/work phases; importtime unsupported')
+    result['pypy_cold']=dict(status='unavailable',reason='PyPy importtime unsupported; audit/module-diff counters reported')
+    with timing_lock(lock,ledger,purpose='S111 scoreboard import diagnostics '+name,expected=120):
+        for engine in ('cpython_off','cpython_on','us_default','us_full'):
+            row=observation(name,engine,case,bench_lock=lock,importtime=True,**options)
+            result[engine]=dict(observation=row,importtime=import_costs(row.get('importtime','')))
+    return result
+
+
 def render(report):
     lines=['# S107 CPU scoreboard','',report['summary']['ratio_direction']+'. '+report['summary']['warm_scope']+'.',
+        '',report['summary']['account_summary']['line'],
+        'Uninstrumented C/full-worker intervals remain unexplained and request native sampling. Warm PyPy also carries a separate resident-work account.',
         '', '| Program | CP off ms | CP on ms | PyPy cold ms | PyPy warm ms | C ms | Us default ms | Us full ms | Us/PyPy warm | Us/C | Native share |','|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|']
     for row in report['summary']['rows']:
         def cell(engine):
@@ -141,7 +161,7 @@ def render(report):
     return '\n'.join(lines)+'\n'
 
 
-def main():
+def main(argv=None):
     from .programs import manifest
     from .cpu_programs import fixture_identity
     from .bytecode_cache import prepare
@@ -153,7 +173,10 @@ def main():
     workspace=next((parent for parent in ROOT.parents if (parent/'CLAUDE-STEERING.md').is_file()),ROOT.parent)
     parser.add_argument('--lock',type=Path,default=workspace/'TIMING.lock');parser.add_argument('--ledger',type=Path,default=workspace/'WAVE21-LIBS-PLAN.md')
     parser.add_argument('--profiles',type=Path,nargs='*',default=[]);parser.add_argument('--resume',action='store_true')
-    args=parser.parse_args()
+    parser.add_argument('--tier',choices=('inner','result'),default='result')
+    args=parser.parse_args(argv)
+    from .account import ensure_counter
+    ensure_counter()
     if args.pairs<3 or not math.isfinite(args.warmup_seconds) or args.warmup_seconds<0:parser.error('three fresh samples and finite nonnegative warmup required')
     if args.full_worker and (args.full_cache is None or not args.full_cache.is_dir()):parser.error('full worker requires explicit immutable --full-cache')
     output=args.output.resolve();allowed=(ROOT/'.cache').resolve();evidence=(workspace/'evidence').resolve()
@@ -162,7 +185,7 @@ def main():
     cases=manifest('cpu_scoreboard');names=args.only or list(cases)
     if not set(names)<=set(cases):parser.error('unknown CPU program')
     source=source_fingerprint(args.full_worker);fixtures=fixture_identity('cpu_scoreboard');cache_sha=cache_fingerprint(cache)
-    config=dict(pairs=args.pairs,pypy=str(args.pypy.resolve()),python=sys.executable,warmup=args.warmup_seconds,cache=str(cache),cache_sha256=cache_sha,full_worker=args.full_worker,fixture_sha256=fixtures,
+    config=dict(tier=args.tier,pairs=args.pairs,pypy=str(args.pypy.resolve()),python=sys.executable,warmup=args.warmup_seconds,cache=str(cache),cache_sha256=cache_sha,full_worker=args.full_worker,fixture_sha256=fixtures,
         bytecode='pyc-fixed checked-hash package precompile; load-only content-addressed fixture code; inherited disable unset')
     def full_fingerprint():
         import hashlib
@@ -200,7 +223,8 @@ def main():
             output.parent.mkdir(parents=True,exist_ok=True)
             output.with_name(output.stem+'-'+name+'-raw.json').write_text(json.dumps(dict(source_sha256=source,bytecode=bytecode,attempts=attempts),indent=2))
             if not (before or after or load.observed):break
-        check();rows.append(dict(name=name,samples=samples,bytecode=bytecode,attempts=len(attempts),concurrent_tests_before=before,concurrent_tests_after=after,concurrent_tests_observed=load.observed))
+        details=diagnostics(name,case,tier=args.tier,lock=args.lock,ledger=args.ledger,pypy=args.pypy,library_cache=cache,full_worker=args.full_worker,full_cache=args.full_cache,warmup=args.warmup_seconds)
+        check();rows.append(dict(name=name,samples=samples,bytecode=bytecode,diagnostics=details,attempts=len(attempts),concurrent_tests_before=before,concurrent_tests_after=after,concurrent_tests_observed=load.observed))
         report=publish();print(name,json.dumps(report['summary']['headline']),flush=True)
     report=publish()
     return int(report['summary']['status']!='ok')

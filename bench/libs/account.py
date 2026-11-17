@@ -21,20 +21,23 @@ BUCKETS=('interpreter_startup','our_imports_and_loader','cache_or_stamp_checks',
 
 
 def import_costs(text):
-    ours=stock=0
+    ours=stock=matched=0
     for line in text.splitlines():
         match=re.match(r'import time:\s*(\d+)\s*\|\s*\d+\s*\|\s*(\S+)',line)
         if not match:continue
-        duration,name=match.groups()
+        duration,name=match.groups();matched+=1
         if name=='recompyler' or name.startswith('recompyler.'):ours+=int(duration)
         else:stock+=int(duration)
-    return dict(ours_self_seconds=ours/1e6,stock_self_seconds=stock/1e6,scope='separate -X importtime diagnostic; excluded from whole-process ratio samples')
+    return dict(ours_self_seconds=ours/1e6 if matched else None,stock_self_seconds=stock/1e6 if matched else None,scope='separate -X importtime diagnostic; excluded from whole-process ratio samples')
 
 
 def stamp_account(stamps,*,installed,counters=None):
     """Disjoint same-clock process boundaries, including parent launch and wait."""
     order=('parent_started','worker_entered','counter_ready','main_entered','enable_begin','enable_end',
         'prepare_begin','prepare_end','install_begin','install_end','work_begin','work_end','worker_leaving','parent_ended')
+    if 'warmup_begin' in stamps or 'warmup_end' in stamps:
+        index=order.index('work_begin')
+        order=order[:index]+('warmup_begin','warmup_end')+order[index:]
     values=[stamps[key] for key in order]
     if any(not math.isfinite(value) for value in values) or any(b<a for a,b in zip(values,values[1:])):
         raise ValueError('non-monotonic cross-process clock boundaries')
@@ -51,7 +54,7 @@ def stamp_account(stamps,*,installed,counters=None):
     result['boxing_and_allocation']=None
     result['interpreted_work']=None
     result['compile']=0.0 if counters and type(counters.get('compile_calls_after_bootstrap')) is int and counters['compile_calls_after_bootstrap']==0 else None
-    if installed:
+    if installed or counters is not None and counters.get('boundary_crossings') is None:
         result['boundary_crossings']=result['guards_and_deopts']=result['boxing_and_allocation']=result['native_work']=None
     unexplained=result['unexplained']/whole
     return dict(whole_seconds=whole,seconds=result,exact_phase_seconds=parts,
@@ -63,6 +66,38 @@ def stamp_account(stamps,*,installed,counters=None):
             our_imports_and_loader='public enable plus actual factory delivery; cache checks contained here',
             other='named neutral counter/import/parser/fixture/output/shutdown boundaries; see exact_phase_seconds',
             compile='not timed separately; exact audit counts are reported; interpreter bootstrap outside audit scope'))
+
+
+def unexplained_account(whole, scope):
+    """An uninstrumented interval stays unknown, never a fabricated native time."""
+    if not math.isfinite(whole) or whole<=0:
+        raise ValueError('positive finite duration required')
+    seconds=dict.fromkeys(BUCKETS)
+    seconds['unexplained']=whole
+    return dict(whole_seconds=whole,seconds=seconds,exact_phase_seconds={},
+        sum_error_fraction=0.,unexplained_fraction=1.,scope=scope,
+        method='uninstrumented interval; no internal attribution available',
+        work_items=['unexplained time exceeds 5%; collect native samples'])
+
+
+def observation_account(row, started, ended):
+    """Attach the same account contract to stock, full and opponent workers."""
+    if row.get('status')!='ok':return row
+    counters=row.setdefault('counters',dict.fromkeys((
+        'compile_calls_after_bootstrap','compile_source_calls_after_bootstrap',
+        'modules_imported_ours','modules_imported_stock','boundary_crossings',
+        'deopts_by_reason','guard_checks','allocations','artifacts_loaded')))
+    stamps=row.get('phase_stamps')
+    if stamps:
+        stamps.update(parent_started=started,parent_ended=ended)
+        row['time_account']=stamp_account(stamps,installed=row.get('installed',0),counters=counters)
+    else:
+        row['time_account']=unexplained_account(ended-started,
+            'whole fresh process including startup and exit; worker did not publish stamps')
+    if row.get('metric','').startswith('resident work'):
+        row['work_account']=unexplained_account(row['work_seconds'],
+            'resident work after warmup; excludes process startup and warmup')
+    return row
 
 
 def ensure_counter():
@@ -94,10 +129,10 @@ def run_accounts(name,split,*,pairs,cache_state,library_cache,folder,lock,ledger
     return dict(**normal,diagnostics=diagnostics,tier=tier)
 
 
-def summary(rows):
-    observations=[sample[e] for row in rows for sample in row['samples'] for e in ENGINES]
+def summary(rows,engines=ENGINES):
+    observations=[sample[e] for row in rows for sample in row['samples'] for e in engines if sample.get(e,{}).get('status')=='ok']
     accounts=[row['time_account'] for row in observations if row.get('time_account')]
-    return dict(processes=len(observations),accounted_processes=len(accounts),
+    return dict(processes=len(observations),accounted_processes=len(accounts),missing_accounts=len(observations)-len(accounts),
         max_sum_error_fraction=max((row['sum_error_fraction'] for row in accounts),default=None),
         max_unexplained_fraction=max((row['unexplained_fraction'] for row in accounts),default=None),
         compile_calls_after_bootstrap=sorted({row.get('counters',{}).get('compile_calls_after_bootstrap') for row in observations},key=repr),
@@ -150,9 +185,22 @@ def main():
     p.add_argument('--only',nargs='+',required=True);p.add_argument('--split',choices=SPLITS,default='libraries')
     p.add_argument('--tier',choices=('inner','result'),default='result');p.add_argument('--pairs',type=int,default=3);p.add_argument('--output',type=Path,required=True)
     p.add_argument('--cache-state',choices=('cold','warm','existing'),default='cold');p.add_argument('--library-cache',type=Path)
+    p.add_argument('--pypy',type=Path);p.add_argument('--full-worker');p.add_argument('--full-cache',type=Path)
+    p.add_argument('--warmup-seconds',type=float,default=5)
     p.add_argument('--verify-counter-budget',action='store_true');p.add_argument('--native-profiles',type=Path);p.add_argument('--redundancy',type=Path)
     p.add_argument('--spy',type=Path,help='existing py-spy executable; adds native samples without installation')
-    args=p.parse_args();ensure_counter();root=workspace();folder=args.output.parent.resolve();folder.mkdir(parents=True,exist_ok=True)
+    args=p.parse_args()
+    if args.split=='cpu_scoreboard':
+        if args.pypy is None:p.error('cpu_scoreboard requires existing --pypy')
+        if args.verify_counter_budget or args.spy or args.redundancy:p.error('scoreboard does not support these diagnostic options; use its generated sampling work items')
+        from .scoreboard_runner import main as scoreboard_main
+        forwarded=['--pypy',str(args.pypy),'--output',str(args.output),'--only',*args.only,'--pairs',str(args.pairs),'--tier',args.tier,'--warmup-seconds',str(args.warmup_seconds)]
+        for option,value in (('--library-cache',args.library_cache),('--full-worker',args.full_worker),('--full-cache',args.full_cache)):
+            if value is not None:forwarded += [option,str(value)]
+        if args.native_profiles:forwarded += ['--profiles',str(args.native_profiles)]
+        return scoreboard_main(forwarded)
+    if args.pypy is not None or args.full_worker or args.full_cache:p.error('these options require cpu_scoreboard')
+    ensure_counter();root=workspace();folder=args.output.parent.resolve();folder.mkdir(parents=True,exist_ok=True)
     rows=[];source=source_fingerprint()
     for name in args.only:
         if name not in manifest(args.split):p.error('program outside selected split')

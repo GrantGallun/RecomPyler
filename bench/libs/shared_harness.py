@@ -122,10 +122,8 @@ def observe(name,engine,*,executable=None,repeats=1,split='train',timeout=1800,b
         try: row=json.loads(result.stdout.splitlines()[-1])
         except (ValueError,IndexError): return dict(status='error',stdout=result.stdout[-1000:])
         if importtime:row['importtime']=result.stderr
-        if row.get('phase_stamps'):
-            from .account import stamp_account
-            row['phase_stamps'].update(parent_started=start,parent_ended=parent_ended)
-            row['time_account']=stamp_account(row['phase_stamps'],installed=row.get('installed',0),counters=row.get('counters'))
+        from .account import observation_account
+        observation_account(row,start,parent_ended)
         row.update(seconds=elapsed,command=command,cache_state=cache_state,process_nonce=hashlib.sha256(os.urandom(32)).hexdigest(),
                    cache_sha256_before=before,cache_sha256_after=after)
         return row

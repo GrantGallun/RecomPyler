@@ -3,15 +3,20 @@ from time import perf_counter
 _worker_entered=perf_counter()
 import sys
 _counter=None
-_compile_calls=0
+_compile_calls=_compile_source_calls=_audit_events=_import_events=0
 if '--no-counters' not in sys.argv:
     try:
         from bench.libs import _account_native as _counter
         _counter.start()
     except ImportError:
+        _initial_names=frozenset(sys.modules)
         def _audit(event,args):
-            global _compile_calls
-            if event=='compile':_compile_calls+=1
+            global _compile_calls,_compile_source_calls,_audit_events,_import_events
+            _audit_events+=1
+            if event=='compile':
+                _compile_calls+=1
+                if len(args)>=2 and type(args[1]) is str and args[1].endswith(('.py','.pyw')):_compile_source_calls+=1
+            elif event=='import':_import_events+=1
         sys.addaudithook(_audit)
 _counter_ready=perf_counter()
 import argparse
@@ -72,6 +77,28 @@ def loader_counters():
     native=sys.modules.get('recompyler._rploader')
     snapshot=getattr(native,'loader_snapshot',None)
     return snapshot() if snapshot is not None else None
+
+
+def counter_snapshot(session=None,installed=0,*,candidate=False):
+    if _counter is not None:
+        counters=_counter.snapshot();counters['backend']='native-audit'
+    else:
+        ours=sum(type(name) is str and (name=='recompyler' or name.startswith('recompyler.')) for name in sys.modules)
+        names={name for name in sys.modules if type(name) is str}
+        added=names-_initial_names
+        new_ours=sum(name=='recompyler' or name.startswith('recompyler.') for name in added)
+        counters=dict(compile_calls_after_bootstrap=_compile_calls,compile_source_calls_after_bootstrap=_compile_source_calls,
+            audit_events_after_bootstrap=_audit_events,import_events_after_bootstrap=_import_events,modules_total_ours=ours,
+            modules_total_stock=len(names)-ours,modules_imported_ours=new_ours,modules_imported_stock=len(added)-new_ours,backend='python-audit-fallback')
+    counters.update(compile_calls=counters['compile_calls_after_bootstrap'],compile_calls_total=None,
+        artifacts_loaded=None if candidate or session and session.report['prepared'] else 0,
+        native_attachments=session.report['prepared'] if session else 0,
+        boundary_crossings=0 if installed==0 and not candidate else None,deopts_by_reason={} if installed==0 and not candidate else None,
+        guard_checks=0 if installed==0 and not candidate else None,allocations=None)
+    counters['loader']=loader_counters()
+    if counters['loader'] is not None:
+        counters['artifacts_loaded']=counters['loader']['artifact_load_calls']
+    return counters
 
 
 def main():
@@ -137,23 +164,9 @@ def main():
                  pid=os.getpid(),jit=jit,python=sys.version,installed=installed,installed_ids=ids,native_entries=proof,
                  delivery=dict(session.report) if session else None)
         if not args.no_counters:
-            if _counter is not None:
-                counters=_counter.snapshot();counters['backend']='native-audit'
-            else:
-                ours=sum(type(name) is str and (name=='recompyler' or name.startswith('recompyler.')) for name in sys.modules)
-                counters=dict(compile_calls_after_bootstrap=_compile_calls,modules_total_ours=ours,
-                    modules_total_stock=len(sys.modules)-ours,modules_imported_ours=ours,modules_imported_stock=None,backend='python-audit-fallback')
-            counters.update(compile_calls=counters['compile_calls_after_bootstrap'],compile_calls_total=None,
-                artifacts_loaded=None if session and session.report['prepared'] else 0,
-                native_attachments=session.report['prepared'] if session else 0,
-                boundary_crossings=0 if installed==0 else None,deopts_by_reason={} if installed==0 else None,
-                guard_checks=0 if installed==0 else None,allocations=None)
-            counters['loader']=loader_counters()
-            if counters['loader'] is not None:
-                counters['artifacts_loaded']=counters['loader']['artifact_load_calls']
-            row['counters']=counters
-            row['counter_caveats']=['compile audit starts at neutral helper bootstrap; interpreter bootstrap compilation is outside scope',
-                'allocation totals and active native event counters need owner instrumentation; null never means zero']
+            row['counters']=counter_snapshot(session,installed)
+            row['counter_caveats']=['audit starts at neutral helper bootstrap; interpreter bootstrap compilation is outside scope',
+                'allocation totals and active native event counters remain null without owner instrumentation']
     except ModuleNotFoundError as error:
         row=dict(status='unavailable',reason=str(error))
     finally:
