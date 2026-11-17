@@ -338,3 +338,17 @@ def test_counter_batch_uses_one_engine_and_preserves_each_body_and_count(monkeyp
     assert [body.calls.value for body in bodies]==[2,1,3]
     assert all(body.original.module is None for body in bodies)
     assert len(created)==1
+
+
+def test_progress_output_survives_rebound_builtin_print(monkeypatch, capsys):
+    import builtins
+    runner = tool()
+    calls = []
+    report = dict(partial_counts={'passed': 25}, native_entries=7,
+                  ir_executed=2, ir_active_now=1, working_set_mb=10)
+    with monkeypatch.context() as patch:
+        patch.setattr(builtins, 'print', lambda value: calls.append(value))
+        runner.emit_progress(report)
+    assert calls == []
+    assert capsys.readouterr().out == ("SELFHOST {'passed': 25} native_entries 7 "
+                                     "ir_executed 2 active 1 memory_mb 10\n")
