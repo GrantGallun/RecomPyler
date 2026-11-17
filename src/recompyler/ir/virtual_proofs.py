@@ -30,7 +30,7 @@ from .types import INT64, ValueType
 from .verifier import verify
 from .cfg_analysis import AnalysisBudget, AnalysisLimit
 from .proof_checks import graph_digest
-from .memory_proofs import _dominance, _edge_transfer
+from .memory_proofs import _dominance, _edge_transfer, _unique_source_pcs
 
 RAW_RECORD=ValueType('virtual-record')
 
@@ -66,6 +66,7 @@ def plan_virtuals(graph,effects=None,*,work_limit=None):
 
     Recipe fields and aliases count toward the budget. Incompatible histories
     remain rejected; no optimistic partial recipe escapes the analysis.
+    Duplicate source PCs return an empty plan before any effect lookup.
     """
     verify(graph)
     budget=AnalysisBudget(graph,work_limit)
@@ -84,6 +85,9 @@ def _plan_virtuals(graph,effects,budget):
     Partial first-escape materialization and field phi insertion stay explicit
     future backend work; no Python store or release is moved by this planner.
     """
+    if not _unique_source_pcs(graph,budget):
+        return VirtualPlan((),MappingProxyType({}),MappingProxyType({}),0,
+                           graph_digest(graph),work=budget.used)
     effects={} if effects is None else effects
     definitions,dominators=_dominance(graph)
     incoming={graph.entry:{}};outgoing={}

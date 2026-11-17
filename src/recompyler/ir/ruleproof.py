@@ -80,6 +80,16 @@ class _Translator:
                 else:wide=aa*bb
                 result=z3.Extract(width-1,0,wide)
                 return result,z3.And(ad,bd,wide==z3.SignExt(width,result))
+            if isinstance(node.op,(ast.LShift,ast.RShift)):
+                # Python never masks counts. This native-word lane excludes
+                # wide counts even when the Python result would fit (0 << 64).
+                valid=z3.And(ad,bd,b>=0,z3.ULT(b,z3.BitVecVal(width,width)))
+                if isinstance(node.op,ast.RShift):return a>>b,valid
+                # Twice the width holds every mathematical result for an
+                # admitted count, so truncation cannot conceal overflow.
+                wide=z3.SignExt(width,a)<<z3.ZeroExt(width,b)
+                result=z3.Extract(width-1,0,wide)
+                return result,z3.And(valid,wide==z3.SignExt(width,result))
             if isinstance(node.op,(ast.FloorDiv,ast.Mod)):
                 aa,bb=z3.SignExt(width,a),z3.SignExt(width,b)
                 quotient=aa/bb
@@ -119,6 +129,8 @@ def prove(rule,*,width=64,timeout_ms=3000):
     """No rule is usable until both satisfiability and equivalence are proved.
 
     Equality includes definedness of every intermediate arithmetic operation.
+    Shift counts must be nonnegative and below width in this raw-word model;
+    Python permits wider counts, which keep their checked backend fallback.
     sat gives a counterexample; unknown, timeout and missing Z3 all refuse.
     """
     if not isinstance(rule,Rule) or type(width) is not int or not 2<=width<=64:
@@ -148,7 +160,7 @@ def prove(rule,*,width=64,timeout_ms=3000):
     if verdict==z3.sat:raise ProofFailure('counterexample: '+str(solver.model()))
     if verdict!=z3.unsat:raise ProofFailure('equivalence proof unknown: '+solver.reason_unknown())
     version=z3.get_version_string()
-    payload=(rule.name,rule.left,rule.right,rule.requires,width,version,'checked-word-v1')
+    payload=(rule.name,rule.left,rule.right,rule.requires,width,version,'checked-word-shifts-v2')
     digest=sha256(json.dumps(payload,separators=(',',':')).encode()).hexdigest()
     return ProvedRule(rule,width,digest,version)
 
@@ -166,6 +178,8 @@ CATALOGUE=(
     Rule('sub_self','x - x','0'),
     Rule('floordiv_one','x // 1','x'),
     Rule('mod_one','x % 1','0'),
+    Rule('lshift_zero','x << 0','x'),
+    Rule('rshift_zero','x >> 0','x'),
 )
 
 

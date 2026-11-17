@@ -104,7 +104,8 @@ def optimize_raw_words(graph,effects):
                 name={'and':'and_self','or':'or_self','xor':'xor_self','sub':'sub_self'}.get(effect.operator)
                 zero=effect.operator in ('xor','sub')
             if name is None and constants.get(right.id)==0:
-                name={'add':'add_zero','sub':'sub_zero','and':'and_zero','or':'or_zero','xor':'xor_zero'}.get(effect.operator)
+                name={'add':'add_zero','sub':'sub_zero','and':'and_zero','or':'or_zero','xor':'xor_zero',
+                      'lshift':'lshift_zero','rshift':'rshift_zero'}.get(effect.operator)
                 zero=effect.operator=='and'
             if name is None and constants.get(right.id)==1 and effect.operator=='mul':name='mul_one'
             if name is None and constants.get(right.id)==1:

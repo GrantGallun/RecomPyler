@@ -215,8 +215,11 @@ class IntBound:
             minimum,_=_limits(self.width)
             return (not other.contains(0) and (name=='mod' or
                     not (self.contains(minimum) and other.contains(-1))))
-        if name=='lshift' and not 0<=other.lower<=other.upper<self.width:
-            return False
+        # Python permits wide counts, but native word shifts need a separate
+        # lowering witness for them. Negative counts must retain ValueError.
+        if name in ('lshift','rshift'):
+            if not 0<=other.lower<=other.upper<self.width:return False
+            if name=='rshift':return True
         low,high=self._arithmetic_range(name,other)
         minimum,maximum=_limits(self.width)
         return minimum<=low<=high<=maximum
