@@ -251,6 +251,8 @@ def run_script(script, script_args, plan, force=False):
                 options = {"seeds": region_seeds[key]} if region_seeds.get(key) else {}
                 if prepared is not None:
                     options["prepared"] = prepared
+                if "prepared" in (region_section or {}):
+                    options["prepared_only"] = aot_only
                 state["lifted"] = lift_region(fn, built_ahead if hasattr(built_ahead, 'resolve_program') else (_AotOnlyExports(built_ahead) if aot_only else built_ahead),
                                               **options)
                 return

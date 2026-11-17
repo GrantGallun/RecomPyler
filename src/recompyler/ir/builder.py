@@ -9,7 +9,7 @@ from .types import PYOBJECT, INT64, NULL, Ownership, join_types
 from .semantics import contract, UnsupportedBytecode, UNCONDITIONAL, CONDITIONAL, TERMINAL
 
 
-def _layout(code):
+def _layout(code, block_starts=()):
     instructions = tuple(dis.get_instructions(code, adaptive=False))
     if not instructions:
         raise UnsupportedBytecode('empty bytecode')
@@ -18,7 +18,11 @@ def _layout(code):
                  for n,i in enumerate(instructions)}
     regions = tuple(ExceptionRegion(e.start,e.end,e.target,e.depth,e.lasti)
                     for e in dis.Bytecode(code).exception_entries)
-    leaders = {instructions[0].offset}
+    if type(block_starts) is not tuple:
+        raise TypeError('block_starts must be a tuple of original instruction offsets')
+    if any(type(offset) is not int or offset not in by_offset for offset in block_starts):
+        raise UnsupportedBytecode('block start must be an original instruction offset')
+    leaders = {instructions[0].offset, *block_starts}
     for i in instructions:
         if i.opname=='RESUME':leaders.add(i.offset)
         if i.opname in UNCONDITIONAL | CONDITIONAL | {'FOR_ITER','SEND'}:
@@ -138,16 +142,16 @@ class _Interpreter:
         return operations, edges
 
 
-def build(function):
+def build(function, *, block_starts=()):
     """Construct and verify IR without invoking the function or reading source."""
     if sys.implementation.name != 'cpython' or sys.version_info[:3] != (3,14,4):
         raise UnsupportedBytecode('IR bytecode ABI requires CPython 3.14.4')
     if not inspect.isfunction(function):
         raise TypeError('IR builder requires a Python function')
-    return _build_code(function.__code__, function)
+    return _build_code(function.__code__, function, block_starts)
 
 
-def build_code(code):
+def build_code(code, *, block_starts=()):
     """Construct callee IR from original code without a function or fake cells.
 
     The runtime still binds an actual original function and its live cells.
@@ -157,11 +161,11 @@ def build_code(code):
         raise UnsupportedBytecode('IR bytecode ABI requires CPython 3.14.4')
     if type(code) is not types.CodeType:
         raise TypeError('IR builder requires an original code object')
-    return _build_code(code, None)
+    return _build_code(code, None, block_starts)
 
 
-def _build_code(code, function):
-    entry, raw, following, regions = _layout(code)
+def _build_code(code, function, block_starts=()):
+    entry, raw, following, regions = _layout(code, block_starts)
     interpreter = _Interpreter(raw,following,regions)
     incoming = {entry: ()}
     pending = deque([entry])

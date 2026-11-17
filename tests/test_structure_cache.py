@@ -113,6 +113,11 @@ def test_borrowed_helper_declines_hostile_mro_keys_without_hash_or_equality():
     kind.changed=1;events.clear()
     assert borrowed(value,'value',ops.address(cache)) is None
     assert events==[]
-    # The real-frame owned API still performs the original lookup exactly once.
+    # Compare with the interpreter: its dictionary lookup may compare a resident
+    # key more than once, depending on the current type-cache state.
     kind.changed=2;events.clear()
-    assert ops.load(value,'value',cache)==31 and events==['value']
+    expected=value.value
+    expected_events=tuple(events)
+    kind.changed=3;events.clear()
+    actual=ops.load(value,'value',cache)
+    assert actual==expected==31 and tuple(events)==expected_events

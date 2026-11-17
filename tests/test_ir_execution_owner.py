@@ -48,3 +48,14 @@ def test_execution_owner_owns_immutable_provider_snapshot():
  lowered.providers=()
  assert owner.providers is retained and retained
  with pytest.raises((AttributeError,TypeError)):owner.providers=()
+
+
+def test_emission_certificate_does_not_extend_source_code_lifetime():
+ function=types.FunctionType(identity.__code__.replace(),{})
+ code_reference=weakref.ref(function.__code__)
+ lowered=lower(build(function),frame_entry=True)
+ owner=lowered.execution_owner
+ assert owner.emission_certificate.matches(function.__code__,owner.module)
+ del function,lowered;gc.collect()
+ assert code_reference() is None
+ assert owner.emission_certificate.code() is None

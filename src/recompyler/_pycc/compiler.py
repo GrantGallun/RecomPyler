@@ -285,15 +285,20 @@ class _ModuleCompiler(object):
         storing the pickled environment constants for each of the
         exported functions.
         """
+        # Empty constant pools need no pickle import or generated stdlib code.
+        # A null/zero definition is the native mixin's empty-list sentinel.
+        def encode(env):
+            return (ir.Constant(self.env_def_ty,None) if not env.consts
+                    else pyapi.serialize_uncached(env.consts))
         env_defs = []
         for entry in self.export_entries:
             env = self.function_environments[entry]
             # Constants may be unhashable so avoid trying to cache them
-            env_def = pyapi.serialize_uncached(env.consts)
+            env_def = encode(env)
             env_defs.append(env_def)
         # Append extra environments
         env_defs.extend([
-            pyapi.serialize_uncached(env.consts)
+            encode(env)
             for env in self.extra_environments.values()
         ])
         env_defs_init = create_constant_array(self.env_def_ty, env_defs)

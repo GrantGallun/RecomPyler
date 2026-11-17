@@ -54,16 +54,18 @@ def _immortals():
             'SystemError':ctypes.py_object.in_dll(ctypes.pythonapi,'PyExc_SystemError').value}
 
 
-def _normalise(function, owner):
+def _normalise(function, owner, *, code=None):
     from recompyler import _structure_ops_native as structures, _source_frames_native as frames
     text = str(owner.module)
     if owner.module is None or owner.abi not in ('frame','callback-free-vectorcall'):
         raise UnportableBody('original LLVM module required; reuse the receipt for an already cached object')
+    code = function.__code__ if code is None else code
+    certificate=owner.emission_certificate
+    valid_emission=certificate is not None and certificate.matches(code,owner.module,text=text)
     if 'structure_cached_' in text or 'inline_return' in text:
         raise UnportableBody('process-specific feedback or inline plans require explicit relocation support')
     targets = {}
     def add(value, descriptor): targets.setdefault(id(value),descriptor)
-    code = function.__code__
     add(code, ['code'])
     for name,value in _immortals().items():
         add(value,['immortal',name])
@@ -106,6 +108,7 @@ def _normalise(function, owner):
     text=re.sub(r'\bi64 (\d+)\b',tagged_value,text)
     for index in range(len(descriptors)):
         text+='\n@"rc_library_object_'+str(index)+'" = external global i8\n'
+    if not valid_emission:raise UnportableBody('emitted body source certificate mismatch')
     return text,descriptors
 
 
@@ -237,7 +240,7 @@ class ArtifactCache:
             owner=candidate.owner
         if code is not function.__code__: raise UnportableBody('function code changed')
         if owner.optimization_level!=3:raise UnportableBody('artifact export requires the available LLVM O3 pipeline')
-        text,relocations=_normalise(function,owner)
+        text,relocations=_normalise(function,owner,code=code)
         # Generate the object from the relocated IR, never from an object which
         # already contains absolute pointers. No target/application call occurs.
         relocated,buffers,_=_engine(text,relocations,code,abi=owner.abi)
