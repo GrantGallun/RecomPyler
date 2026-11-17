@@ -113,3 +113,63 @@ def test_undefined_raw_operands_do_not_earn_a_predicate():
     undefined = ir.Constant(ir.DoubleType(), ir.Undefined)
     left.operands = (undefined, undefined)
     with pytest.raises(ProofFailure):proofs.bind_squared_sum_nonzero(root)
+
+
+def constrained_expression():
+    module = ir.Module(name='strict_squared_sum')
+    double = ir.DoubleType()
+    function = ir.Function(module, ir.FunctionType(double, [double, double]), 'denominator')
+    builder = ir.IRBuilder(function.append_basic_block('entry'))
+    def emit(name, left, right):
+        name = 'llvm.experimental.constrained.' + name + '.f64'
+        intrinsic = module.globals.get(name)
+        if intrinsic is None:
+            intrinsic = ir.Function(module, ir.FunctionType(double,
+                [double, double, ir.MetaDataType(), ir.MetaDataType()]), name)
+        return builder.call(intrinsic, [left, right,
+            ir.MetaDataString(module, 'round.dynamic'),
+            ir.MetaDataString(module, 'fpexcept.strict')])
+    x, y = function.args
+    left, right = emit('fmul', x, x), emit('fmul', y, y)
+    total = emit('fadd', left, right)
+    literal = ir.Constant(double, .01)
+    root = emit('fadd', total, literal)
+    return module, function, (root, total, left, right, x, y, literal)
+
+
+def test_constrained_contract_uses_same_binding_and_no_ir_mutation():
+    from llvmlite import binding
+    module, function, values = constrained_expression()
+    root = values[0]
+    before = str(module)
+    witness = proofs.bind_squared_sum_nonzero(root)
+    assert witness.matches(root) and witness.predicate.normal_if_finite
+    assert str(module) == before
+    assert witness.inputs == values[4:6]
+    builder = ir.IRBuilder(function.entry_basic_block)
+    builder.position_at_end(function.entry_basic_block)
+    builder.ret(root)
+    binding.parse_assembly(str(module)).verify()
+    assert witness.matches(root)
+
+
+@pytest.mark.parametrize('mutation', ['rounding', 'exceptions', 'callee-name',
+    'fastmath', 'call-attribute', 'callee-attribute', 'different-square', 'foreign-callee'])
+def test_constrained_stale_contract_never_matches(mutation, monkeypatch):
+    module, function, values = constrained_expression()
+    root, _, left, _, x, y, _ = values
+    witness = proofs.bind_squared_sum_nonzero(root)
+    if mutation == 'rounding':root.args[2].string = 'round.tonearest'
+    elif mutation == 'exceptions':root.args[3].string = 'fpexcept.ignore'
+    elif mutation == 'callee-name':root.callee.name = 'application_function'
+    elif mutation == 'fastmath':root.fastmath.add('nnan')
+    elif mutation == 'call-attribute':root.attributes.add('readnone')
+    elif mutation == 'callee-attribute':root.callee.attributes.add('readnone')
+    elif mutation == 'different-square':left.operands[2] = y
+    elif mutation == 'foreign-callee':
+        other = ir.Module()
+        root.operands[0] = ir.Function(other, root.callee.function_type, root.callee.name)
+    def forbidden(*args, **kwargs):raise AssertionError('unmatched intrinsic reached solver')
+    monkeypatch.setattr(proofs, 'prove_squared_sum_nonzero', forbidden)
+    assert not witness.matches(root)
+    with pytest.raises(ProofFailure):proofs.bind_squared_sum_nonzero(root)

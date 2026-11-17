@@ -104,13 +104,34 @@ def _squared_sum_parts(value):
     import struct
     from llvmlite import ir
     double = ir.DoubleType()
+    bindings = []
     def operands(node, name):
-        if (type(node) is not ir.instructions.Instruction or node.opname != name
-                or node.type != double or node.flags or node.metadata
-                or len(node.operands) != 2
-                or any(operand.type != double for operand in node.operands)):
+        if type(node) is ir.instructions.Instruction and node.opname == name:
+            args = node.operands
+        elif type(node) is ir.instructions.CallInstr:
+            callee = node.callee
+            args = node.args
+            signature = ir.FunctionType(double,
+                [double, double, ir.MetaDataType(), ir.MetaDataType()])
+            if (type(callee) is not ir.Function
+                    or callee.name != 'llvm.experimental.constrained.' + name + '.f64'
+                    or callee.module is not node.function.module
+                    or not callee.is_declaration or callee.function_type != signature
+                    or callee.attributes or node.fastmath or node.attributes
+                    or node.arg_attributes or node.cconv or node.tail or len(args) != 4):
+                raise ProofFailure('strict constrained binary64 intrinsic required')
+            rounding, exceptions = args[2:]
+            if (type(rounding) is not ir.MetaDataString or rounding.string != 'round.dynamic'
+                    or type(exceptions) is not ir.MetaDataString or exceptions.string != 'fpexcept.strict'
+                    or rounding.parent is not callee.module or exceptions.parent is not callee.module):
+                raise ProofFailure('dynamic rounding and strict exception metadata required')
+            bindings.extend((callee, rounding, exceptions))
+            args = args[:2]
+        else:raise ProofFailure('ordered strict binary64 squared sum required')
+        if (node.type != double or node.flags or node.metadata or len(args) != 2
+                or any(operand.type != double for operand in args)):
             raise ProofFailure('ordered strict binary64 squared sum required')
-        return node.operands
+        return args
     total, literal = operands(value, 'fadd')
     left, right = operands(total, 'fadd')
     x, x_again = operands(left, 'fmul')
@@ -133,7 +154,7 @@ def _squared_sum_parts(value):
     bits = struct.unpack('>Q', struct.pack('>d', literal.constant))[0]
     if not 0 < bits < 0x7ff0000000000000:
         raise ProofFailure('positive finite binary64 literal required')
-    return (value, total, left, right, x, y, literal, function), bits
+    return (value, total, left, right, x, y, literal, *bindings, function), bits
 
 
 @dataclass(frozen=True, eq=False)
@@ -171,7 +192,8 @@ class SquaredSumBinding:
 def bind_squared_sum_nonzero(value):
     """Bind the existing Z3 theorem to ((x*x)+(y*y))+c in emitted LLVM SSA.
 
-    Uses the accepted FloatOps raw lane, with no boxed-type/profile inference,
+    Accepts ordinary IEEE operations or the strict constrained FloatOps lane.
+    No boxed-type/profile inference,
     new IR kind, provider or emitted instruction. Four-instruction inspection
     plus function-attribute snapshot; the existing constant-key proof is cached.
     No source operations, comparisons or guards are removed by this API.
