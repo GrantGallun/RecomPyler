@@ -91,9 +91,14 @@ def test_keyword_only_aot_fresh_child_and_python_binding_fallback(tmp_path):
     source=tmp_path/'keyword_lib.py';source.write_text('def work(x, /, *, scale=3):\n    return x*scale\n')
     spec=importlib.util.spec_from_file_location('keyword_lib',source);m=importlib.util.module_from_spec(spec);sys.modules[m.__name__]=m;spec.loader.exec_module(m)
     region=lift_region(m.work);assert region(2,scale=4)==8 and region.aot_calls==0 and region.jit_calls==1
-    folder=tmp_path/'aot';folder.mkdir();section=build_regions([(('work',1),m.work,region)],folder)
+    folder=tmp_path/'aot';folder.mkdir()
     script=tmp_path/'app.py';script.write_text('from keyword_lib import work\nassert work(2,scale=4)==8\nassert work(2)==6\nwork.__kwdefaults__["scale"]=5\nassert work(2)==10\nwork.__kwdefaults__={"scale":7}\nassert work(2)==14\nassert work(2**80,scale=4)==2**82\ntry:\n    work(2,4)\nexcept TypeError:\n    pass\nelse:\n    raise AssertionError("invalid binding accepted")\n')
-    plan=tmp_path/'plan.json';plan.write_text(json.dumps(dict(script=str(script),plan=dict(worth_running=True,aot_regions=section),functions=[dict(file=str(source),function='work',line=1,candidate=dict(status='verified',recommended=True,engine='region'))])))
+    def saved_plan(regions):
+        return dict(script=str(script),plan=dict(worth_running=True,aot_regions=regions),functions=[dict(file=str(source),function='work',line=1,candidate=dict(status='verified',recommended=True,engine='region'))])
+    section=build_regions([(('work',1),m.work,region)],folder,
+                          plan_factory=lambda regions:dict(saved_plan(regions),mode='saved',force=False))
+    assert section and section['prepared']['cores']
+    plan=tmp_path/'plan.json';plan.write_text(json.dumps(saved_plan(section)))
     probe='import json,sys;from pathlib import Path;from recompyler.runner import run_script;r=run_script(Path(sys.argv[1]),[],Path(sys.argv[2]));assert "numba" not in sys.modules;assert "llvmlite" not in sys.modules;print(json.dumps(r))'
     env=dict(os.environ,PYTHONPATH=os.pathsep.join([str(next(p/'src' for p in Path(__file__).resolve().parents if (p/'src/recompyler').is_dir())),str(tmp_path)]))
     done=subprocess.run([sys.executable,'-B','-c',probe,str(script),str(plan)],env=env,capture_output=True,text=True)

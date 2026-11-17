@@ -45,7 +45,7 @@ static PyTypeObject ArtifactOwnerType={
 /* Resolve the canonical extension beside this binary. Importing ir/__init__.py
  * would import the compiler. Frozen importlib performs the normal dynamic load
  * under its per-module lock, without resolving a Python parent package. */
-static PyObject *native_path(const char *shortname){
+static PyObject *package_directory(void){
     HMODULE own=NULL;
     if(!GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS|GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
                           (LPCWSTR)(uintptr_t)PyInit__rploader,&own))return PyErr_SetFromWindowsErr(0);
@@ -53,7 +53,10 @@ static PyObject *native_path(const char *shortname){
     if(!length || length>=32768)return PyErr_SetFromWindowsErr(ERROR_FILENAME_EXCED_RANGE);
     wchar_t *slash=wcsrchr(path,L'\\');
     if(!slash){PyErr_SetString(PyExc_ImportError,"native loader package path unavailable");return NULL;}
-    PyObject *directory=PyUnicode_FromWideChar(path,slash-path+1);
+    return PyUnicode_FromWideChar(path,slash-path+1);
+}
+static PyObject *native_path(const char *shortname){
+    PyObject *directory=package_directory();
     if(!directory)return NULL;
     PyObject *result=PyUnicode_FromFormat("%Uir\\%s%s",directory,shortname,RECOMPYLER_EXTENSION_SUFFIX);
     Py_DECREF(directory);return result;
@@ -300,8 +303,9 @@ static PyMethodDef methods[]={
     {"attach",attach,METH_VARARGS,NULL},{NULL}
 };
 static PyModuleDef definition={PyModuleDef_HEAD_INIT,"_rploader",NULL,-1,methods};
-PyMODINIT_FUNC PyInit__rploader(void){
+static PyObject *rploader_new_module(PyModuleDef *module_definition){
     if(Py_Version!=PY_VERSION_HEX){PyErr_SetString(PyExc_ImportError,"native loader CPython ABI mismatch");return NULL;}
     if(PyType_Ready(&ArtifactOwnerType)<0 || rploader_arena_ready()<0)return NULL;
-    return PyModule_Create(&definition);
+    return PyModule_Create(module_definition);
 }
+PyMODINIT_FUNC PyInit__rploader(void){return rploader_new_module(&definition);}
