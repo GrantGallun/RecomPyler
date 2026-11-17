@@ -11,7 +11,8 @@ from .verifier import verify
 from .cfg_analysis import AnalysisBudget, AnalysisLimit
 
 UNBOUND='unbound-local'
-BINARY={0:'add',10:'sub',5:'mul',1:'and',7:'or',12:'xor',2:'floordiv',6:'mod'}
+BINARY={0:'add',10:'sub',5:'mul',1:'and',7:'or',12:'xor',2:'floordiv',6:'mod',
+        3:'lshift',9:'rshift'}
 LOADS={'frame.load','frame.borrow','frame.load_check','frame.load_load','frame.borrow_borrow'}
 NEUTRAL={'resume','nop','jump','null','exception_state'}
 # Dropping an arbitrary object can run its finalizer and mutate frame locals.
@@ -125,7 +126,7 @@ def _analyze_intbounds(graph,budget):
                     results=(loaded if isinstance(loaded,IntBound) else None,)
             elif name=='binary' and arg in BINARY and len(args)==2 and all(a is not None for a in args):
                 operation=BINARY[arg]
-                no_overflow=operation not in ('add','sub','mul','floordiv','mod') or args[0].cannot_overflow(operation,args[1])
+                no_overflow=operation not in ('add','sub','mul','floordiv','mod','lshift','rshift') or args[0].cannot_overflow(operation,args[1])
                 if no_overflow:results=(args[0].transfer(operation,args[1]),)
             elif name=='branch':
                 # int truth / None identity cannot invoke arbitrary user code.
