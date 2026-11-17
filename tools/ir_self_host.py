@@ -310,6 +310,7 @@ def worker(args):
     faulthandler.dump_traceback_later(300, repeat=True)
     repo = args.repo.resolve(); sys.path.insert(0, str(repo)); sys.path.insert(0, str(repo/'src'))
     import pytest
+    from self_census import module_matches_source
     from recompyler.ir.compiler import compile_function
     from recompyler.ir._entry_native import compilation_info, forget_compilation, _compilation_owner, prepare_frame_entry
     if not sys._jit.is_enabled(): raise RuntimeError('requires child-only PYTHON_JIT=1')
@@ -318,7 +319,7 @@ def worker(args):
         name = '.'.join(path.relative_to(repo/'src').with_suffix('').parts).removesuffix('.__init__')
         try:
             module = importlib.import_module(name)
-            if Path(module.__file__).resolve() != path.resolve(): raise ValueError('provider outside requested checkout')
+            if not module_matches_source(module, path): raise ValueError('provider outside requested checkout')
             modules.append(module)
         except Exception as error: errors.append(dict(module=name, reason=type(error).__name__+': '+str(error)))
     functions = [fn for fn in live_functions(modules) if Path(fn.__code__.co_filename).is_relative_to(repo/'src')]

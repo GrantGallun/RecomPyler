@@ -22,6 +22,23 @@ import time
 from types import CellType, CodeType, FunctionType
 
 
+def module_matches_source(module, source):
+    """Accept the exact source or its canonical native package initializer."""
+    from importlib.machinery import EXTENSION_SUFFIXES, ExtensionFileLoader
+    filename = vars(module).get('__file__')
+    if not isinstance(filename, (str, Path)):
+        return False
+    source = Path(source).resolve()
+    origin = Path(filename).resolve()
+    if origin == source:
+        return True
+    loader = vars(module).get('__loader__')
+    return (source.name == '__init__.py' and origin.parent == source.parent
+            and origin.name in {'__init__' + suffix for suffix in EXTENSION_SUFFIXES}
+            and type(loader) is ExtensionFileLoader
+            and Path(loader.path).resolve() == origin)
+
+
 def _definitions(path):
     source = Path(path).read_text(encoding='utf-8-sig')
     tree = ast.parse(source, filename=str(path))
@@ -215,7 +232,7 @@ def worker(repo, relative, skip_indices=()):
     import_error = None
     try:
         module = importlib.import_module(name)
-        if Path(module.__file__).resolve() != path.resolve():
+        if not module_matches_source(module, path):
             raise RuntimeError('module came from a different checkout')
         namespace = vars(module).copy()
         mode = 'imported-module'

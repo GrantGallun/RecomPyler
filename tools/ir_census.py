@@ -24,7 +24,7 @@ def match_baseline(baseline,current):
 
 
 def worker(repo,relative,baseline):
-    from self_census import inventory,source_functions,_priority
+    from self_census import inventory,source_functions,_priority,module_matches_source
     _priority();sys.path.insert(0,str(repo/'src'))
     from recompyler.ir import compile_function
     from recompyler.ir.semantics import UnsupportedBytecode
@@ -33,7 +33,7 @@ def worker(repo,relative,baseline):
     name='.'.join(Path(relative).with_suffix('').parts[1:]).removesuffix('.__init__')
     try:
         module=importlib.import_module(name)
-        if Path(module.__file__).resolve()!=path.resolve():raise RuntimeError('different source checkout')
+        if not module_matches_source(module,path):raise RuntimeError('different source checkout')
         namespace=vars(module).copy()
     except Exception as error:import_error=type(error).__name__+': '+str(error)
     current=inventory(path);functions=source_functions(path,namespace)
