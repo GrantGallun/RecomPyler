@@ -94,6 +94,35 @@ class CliTests(unittest.TestCase):
             self.assertEqual(run.stdout, "")
             self.assertEqual(script.read_text(), source)
 
+    def test_run_and_map_reports_cannot_overwrite_inputs(self):
+        for command, equals in (("run", False), ("run", True), ("map", False)):
+            for input_name in ("script", "plan"):
+                for hardlink in (False, True):
+                    with self.subTest(command=command, equals=equals, input=input_name, hardlink=hardlink):
+                        with tempfile.TemporaryDirectory() as tmp:
+                            root = Path(tmp)
+                            script = root / "work.py"
+                            source = "print('should not run')\n"
+                            script.write_text(source, encoding="utf-8")
+                            plan = root / "plan.json"
+                            plan_source = '{"plan": {"worth_running": false}}\n'
+                            plan.write_text(plan_source, encoding="utf-8")
+                            target = script if input_name == "script" else plan
+                            if hardlink:
+                                alias = root / "alias.json"
+                                try:
+                                    os.link(target, alias)
+                                except OSError:
+                                    continue  # The temporary filesystem does not support hard links.
+                                target = alias
+                            plan_args = [f"--plan={plan}"] if equals else ["--plan", plan]
+                            result = cli(command, *plan_args, "--json", target, script, cwd=root)
+                            self.assertEqual(result.returncode, 2, result.stderr)
+                            self.assertIn(f"the report path must differ from the {input_name} path", result.stderr)
+                            self.assertEqual(result.stdout, "")
+                            self.assertEqual(script.read_text(encoding="utf-8"), source)
+                            self.assertEqual(plan.read_text(encoding="utf-8"), plan_source)
+
     def test_profile_normal_script_runs_once_and_forwards_arguments(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
