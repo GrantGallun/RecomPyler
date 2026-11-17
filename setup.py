@@ -20,6 +20,20 @@ class RuntimeBuildExt(build_ext):
         import sysconfig
 
         package = Path(__file__).resolve().parent / "src" / "recompyler"
+        # The native package executes the same public initializer without a
+        # second filesystem import. Compilation and marshaling are build-only.
+        bootstrap = None
+        if any(extension.name == "recompyler.__init__" for extension in self.extensions):
+            import marshal
+
+            initializer = package / "__init__.py"
+            code = compile(initializer.read_bytes(), str(initializer), "exec", optimize=0)
+            payload = marshal.dumps(code)
+            bootstrap = Path(self.build_temp).resolve() / "recompyler_bootstrap.h"
+            bootstrap.parent.mkdir(parents=True, exist_ok=True)
+            header = "static const unsigned char recompyler_bootstrap[]={" + ",".join(map(str, payload)) + "};\n"
+            if not bootstrap.exists() or bootstrap.read_text() != header:
+                bootstrap.write_text(header)
         identity = hashlib.sha256()
         identity.update(b"recompyler-native-artifact-policy-v1\0")
         identity.update(sys.version.encode())
@@ -33,18 +47,30 @@ class RuntimeBuildExt(build_ext):
         headers = [str(source) for source in sorted(package.rglob("*.h"))]
         for extension in self.extensions:
             extension.depends = list(dict.fromkeys([*(extension.depends or []), *headers]))
-            if extension.name == "recompyler._rploader":
+            if extension.name in ("recompyler._rploader", "recompyler.__init__"):
                 extension.define_macros.extend([
                     ("RECOMPYLER_RUNTIME_STAMP", json.dumps(identity.hexdigest())),
                     ("RECOMPYLER_EXTENSION_SUFFIX", json.dumps(sysconfig.get_config_var("EXT_SUFFIX"))),
                 ])
+            if extension.name == "recompyler.__init__":
+                extension.include_dirs.append(str(bootstrap.parent))
+                extension.depends.extend([str(bootstrap), str(package / "__init__.py")])
         super().build_extensions()
 
     def build_extension(self, extension):
-        if extension.name != "recompyler._rploader":
+        if extension.name not in ("recompyler._rploader", "recompyler.__init__"):
             return super().build_extension(extension)
-        # Distutils ignores changed macros in its timestamp check. Rebuild this
-        # small loader on every native build, including when only a helper changed.
+        if extension.name == "recompyler.__init__":
+            # An optional first build may use Python fallback. Once a native
+            # initializer exists it shadows that source: silently retaining it
+            # after a failed rebuild would expose stale API code and policy.
+            package = Path(__file__).resolve().parent / "src" / "recompyler"
+            existing = (Path(self.get_ext_fullpath(extension.name)),
+                        package / self.get_ext_filename("__init__"))
+            if any(path.exists() for path in existing):
+                extension.optional = False
+        # Distutils ignores changed macros in its timestamp check. Rebuild these
+        # small loaders on every native build, including when only a helper changed.
         previous_force, previous_compiler_force = self.force, self.compiler.force
         try:
             self.force = self.compiler.force = True
@@ -93,6 +119,9 @@ extensions=[Extension("recompyler._flat_native", ["src/recompyler/_flat_native.c
 if sys.platform == "win32":
     extensions.append(Extension("recompyler._rploader", ["src/recompyler/_rploader.c"],
                                 libraries=["bcrypt"], optional=True))
+    if sys.version_info[:3] == (3, 14, 4):
+        extensions.append(Extension("recompyler.__init__", ["src/recompyler/native_package.c"],
+                                    libraries=["bcrypt"], optional=True))
 
 # Library guards are opt-in. NumPy headers are used only when already installed.
 extensions.append(Extension("recompyler.libraries._boundary_native",
