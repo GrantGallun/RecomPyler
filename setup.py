@@ -58,17 +58,18 @@ class RuntimeBuildExt(build_ext):
         super().build_extensions()
 
     def build_extension(self, extension):
-        if extension.name not in ("recompyler._rploader", "recompyler.__init__"):
-            return super().build_extension(extension)
-        if extension.name == "recompyler.__init__":
-            # An optional first build may use Python fallback. Once a native
-            # initializer exists it shadows that source: silently retaining it
-            # after a failed rebuild would expose stale API code and policy.
-            package = Path(__file__).resolve().parent / "src" / "recompyler"
+        if extension.optional:
+            # First builds may use source fallback. Retaining or copying back
+            # any obsolete helper after a failed rebuild would certify stale
+            # runtime code with the loader's freshly computed policy stamp.
+            filename = self.get_ext_filename(extension.name)
             existing = (Path(self.get_ext_fullpath(extension.name)),
-                        package / self.get_ext_filename("__init__"))
+                        Path(self.build_lib) / filename,
+                        Path(__file__).resolve().parent / "src" / filename)
             if any(path.exists() for path in existing):
                 extension.optional = False
+        if extension.name not in ("recompyler._rploader", "recompyler.__init__"):
+            return super().build_extension(extension)
         # Distutils ignores changed macros in its timestamp check. Rebuild these
         # small loaders on every native build, including when only a helper changed.
         previous_force, previous_compiler_force = self.force, self.compiler.force
