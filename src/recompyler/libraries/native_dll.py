@@ -345,6 +345,8 @@ def _shim(entries, helpers, stamp, *, counted=False, entry_helpers=None, root_en
         declarations += [f'extern uint64_t rpl_hits_{i};' for i in range(len(entries))]
         cases=''.join(f'case {i}:return rpl_hits_{i};' for i in range(len(entries)))
         factories.append('__declspec(dllexport) uint64_t Recompyler_EntryHits(size_t index){switch(index){'+cases+'default:return 0;}}')
+    if not rows:
+        return _COMMON+'\n'+f'static const RecompylerArtifactV1 manifest={{sizeof(RecompylerArtifactV1),1,"{stamp}",0,NULL}};\n'+ '__declspec(dllexport) const RecompylerArtifactV1 *Recompyler_ArtifactV1(void){return &manifest;}\n'
     return _COMMON+'\n'+'\n'.join(declarations+factories)+ '\nstatic const RecompylerEntryV1 entries[]={'+','.join(rows)+'};\n'+f'static const RecompylerArtifactV1 manifest={{sizeof(RecompylerArtifactV1),1,"{stamp}",{len(rows)},entries}};\n'+ '__declspec(dllexport) const RecompylerArtifactV1 *Recompyler_ArtifactV1(void){return &manifest;}\n'
 
 
@@ -373,18 +375,22 @@ def _certified_owner(function, compiled, code):
     raise UnportableBody('current source certificate required; use the candidate or lowered function')
 
 
-def build_native_dll(entries, output, *, counted=False):
+def build_native_dll(entries, output, *, counted=False, buffer_kernels=()):
     """Link name -> (function, FramelessCandidate/LoweredFunction), offline only.
 
     Admission and default-install receipts remain the caller's whole-program
     responsibility. This function never installs or executes a source function.
+    Optional raw buffer kernels are linked leaves, with no Python entry or
+    semantic admission. Their buffers and source/PC/lifetime proofs belong to
+    the native caller. An image containing only leaves installs nothing.
     """
     if type(counted) is not bool:raise TypeError('counted must be bool')
     from llvmlite import binding
     from recompyler import _rploader
     from recompyler.ir.llvm_semantics import optimize_module
     if sys.platform!='win32':raise UnportableBody('Windows DLL toolchain required')
-    if not entries or len(entries)>4096:raise ValueError('1..4096 unique entries required')
+    if type(buffer_kernels) is not tuple:raise TypeError('buffer_kernels must be a tuple')
+    if not 1<=len(entries)+len(buffer_kernels)<=4096:raise ValueError('1..4096 entries or raw kernels required')
     output=Path(output).resolve();folder=output.parent/(output.name+'.build');folder.mkdir(parents=True,exist_ok=True)
     binding.initialize_native_target();binding.initialize_native_asmprinter()
     machine=binding.Target.from_default_triple().create_target_machine(codemodel='default',opt=3)
@@ -426,17 +432,33 @@ def build_native_dll(entries, output, *, counted=False):
         target=folder/f'body_{i}.obj';target.write_bytes(data);objects.append(str(target))
         if fn.__code__ is not code:raise UnportableBody('source changed during DLL export')
         items.append((fn,owner,relocations,name,digest))
+    kernel_reports={}
+    if buffer_kernels:
+        from recompyler.ir.heap_buffers import BufferKernel
+        for i,kernel in enumerate(buffer_kernels):
+            if type(kernel) is not BufferKernel:raise TypeError('canonical raw buffer kernel required')
+            if kernel.symbol in kernel_reports:raise ValueError('duplicate raw kernel symbol')
+            native=binding.parse_assembly(str(kernel.module));native.verify()
+            function=native.get_function(kernel.symbol)
+            if function.is_declaration:raise UnportableBody('raw kernel body missing')
+            native.triple=binding.get_process_triple();native.data_layout=str(machine.target_data)
+            optimize_module(native,machine)
+            target=folder/f'buffer_{i}.obj';target.write_bytes(machine.emit_object(native));objects.append(str(target))
+            kernel_reports[kernel.symbol]={'abi':'heap-buffers-v1','source_digest':kernel.source_digest,
+                                           'functions':kernel.function_count}
     source=folder/'artifact.c';source.write_text(_shim(items,helpers,_rploader.build_stamp(),counted=counted,entry_helpers=entry_helpers,root_entries=root_entries),encoding='utf-8')
     from setuptools._distutils.ccompiler import new_compiler
     from setuptools._distutils.sysconfig import customize_compiler
     import sysconfig
     compiler=new_compiler();customize_compiler(compiler)
     compiled=compiler.compile([str(source)],output_dir=str(folder/'obj'),include_dirs=[sysconfig.get_path('include'),str(Path(__file__).resolve().parents[1])],extra_postargs=['/O2'])
-    compiler.link_shared_object(compiled+objects,str(output),libraries=['python314'],library_dirs=[str(Path(sys.base_prefix)/'libs')],extra_postargs=['/INCREMENTAL:NO'])
+    exports={'export_symbols':list(kernel_reports)} if kernel_reports else {}
+    compiler.link_shared_object(compiled+objects,str(output),libraries=['python314'],library_dirs=[str(Path(sys.base_prefix)/'libs')],extra_postargs=['/INCREMENTAL:NO'],**exports)
     for fn,owner,relocations,name,digest in items:
         if _rploader.code_digest(fn.__code__)!=digest:raise UnportableBody('source changed during DLL linking')
     report={'path':str(output),'entries':len(items),'backend':'llvm-O3-coff','counted':counted,'runtime_stamp':_rploader.build_stamp(),
             'object_digest':hashlib.sha256(output.read_bytes()).hexdigest(),
             'functions':{name:{'code_digest':digest.hex(),'abi':owner.abi,'compile_options':dict(owner.compile_options)} for fn,owner,relocations,name,digest in items}}
+    if kernel_reports:report['buffer_kernels']=kernel_reports
     output.with_suffix(output.suffix+'.json').write_text(json.dumps(report,sort_keys=True,indent=2),encoding='utf-8')
     return report
