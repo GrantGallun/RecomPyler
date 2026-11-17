@@ -23,7 +23,6 @@ import copy
 import functools
 import hashlib
 import importlib.util
-import inspect
 import itertools
 import json
 import math
@@ -38,8 +37,11 @@ import textwrap
 from time import perf_counter
 from types import FunctionType
 
-from . import facts as _facts
-from . import _text_owners
+from ._lazy import defer as _defer
+
+_defer(globals(), "_facts", "recompyler.facts")
+_defer(globals(), "_text_owners", "recompyler._text_owners")
+_defer(globals(), "inspect", "inspect")
 
 try:
     from . import _heap as _guard_native

@@ -5,7 +5,6 @@ cache: the caller owns its validation lifetime.
 """
 import builtins
 import hashlib
-import importlib.metadata
 import os
 from pathlib import Path
 import struct
@@ -112,6 +111,8 @@ def function_key(fn, refs):
 
 
 def compiler_key():
+    import importlib.metadata
+
     root = Path(__file__).parent
     sources = {p.relative_to(root).as_posix(): hashlib.sha256(p.read_bytes()).hexdigest()
                for p in sorted(root.rglob('*')) if p.suffix in ('.py', '.c', '.h', '.cpp')}
@@ -123,6 +124,15 @@ def compiler_key():
     return dict(schema=SCHEMA, sources=sources, target_cpu='', target_environment={k:os.environ.get(k) for k in ('NUMBA_CPU_NAME','NUMBA_CPU_FEATURES','NUMBA_OPT')}, use_nrt=True,
                 cflags=[], ldflags=['-pthread'] if sys.platform.startswith('linux') else [],
                 numba_build=version('numba'), llvmlite_build=version('llvmlite'))
+
+
+def native_buffer_key():
+    """Offline-built runtime/compiler policy identity for standalone buffers."""
+    try:
+        from . import _rploader
+    except ImportError as exc:
+        raise PreparedMiss("native buffer loader unavailable") from exc
+    return dict(native_buffer_stamp=_rploader.build_stamp())
 
 
 def runtime_key():
