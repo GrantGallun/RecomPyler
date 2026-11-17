@@ -10,9 +10,30 @@ from dataclasses import dataclass, replace
 from hashlib import sha256
 import marshal
 import dis
+from types import CodeType
 from .int_analysis import analyze_intbounds
 from .ops import Block
 from .verifier import verify
+
+
+def _pin_code_metadata(code):
+    # marshal's reference flags depend on unique ownership. Keep all exposed
+    # code metadata shared during serialization, without expanding a constant
+    # DAG into a tree (marshal format < 3 would do that). No pins escape.
+    pending=[code];pins=[];seen=set()
+    while pending:
+        value=pending.pop()
+        if id(value) in seen:continue
+        seen.add(id(value));pins.append(value)
+        if type(value) is CodeType:
+            pending.extend((value.co_code,value.co_consts,value.co_names,
+                            value.co_filename,value.co_name,value.co_qualname,
+                            value.co_linetable,value.co_exceptiontable))
+        elif type(value) in (tuple,frozenset,list,set):pending.extend(value)
+        elif type(value) is dict:
+            for key,item in value.items():pending.extend((key,item))
+        elif type(value) is slice:pending.extend((value.start,value.stop,value.step))
+    return pins
 
 
 def graph_digest(graph):
@@ -42,7 +63,8 @@ def graph_digest(graph):
                      tuple((e.target,tuple(value_key(v) for v in e.arguments),e.kind,e.source_offset) for e in block.edges)))
     # Exception regions are lifetime/error fences, including when the source
     # code is unchanged by a CFG transform. Never reuse an older fence map.
-    return sha256(marshal.dumps(('exception-fences-v1',graph.code,graph.entry,tuple(rows),
+    pins=_pin_code_metadata(graph.code)
+    return sha256(marshal.dumps(('pinned-code-metadata-v2',graph.code,graph.entry,tuple(rows),
                                 tuple(handler_key(h) for h in graph.exceptions)))).hexdigest()
 
 
