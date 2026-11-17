@@ -6,7 +6,7 @@ opcode lowerer preserves original success/error retirement and handler edges.
 The engine/entry must pin keepalive. No Numba/NRT or Python entry bridge.
 """
 import ctypes
-import dis
+from . import bytecode as dis
 import sys
 from dataclasses import dataclass, replace
 from llvmlite import ir

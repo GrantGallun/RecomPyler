@@ -27,7 +27,7 @@ SOFTWARE.
 from dataclasses import dataclass
 from enum import Enum
 from types import CodeType
-import dis
+from . import bytecode as dis
 
 
 class RefKind(Enum):

@@ -5,7 +5,7 @@ arbitrary arguments. Entry ownership, observer/resume and milestone gates must
 pass before a public compile_function may expose a body for general use.
 """
 import builtins
-import dis
+from . import bytecode as dis
 import inspect
 import types
 from llvmlite import ir,binding
@@ -202,7 +202,7 @@ def lower(graph,*,structure_calls=None,readonly_loops=False,frame_entry=False,en
     if native_calls:
         from .native_calls import NativeCandidate
         valid_sites={op.offset for block in graph.blocks.values() for op in block.operations if op.name in ('call','call_kw')}
-        if any(type(candidate) is not NativeCandidate or offset not in valid_sites for offset,candidate in native_calls.items()):
+        if any(type(candidate) is not NativeCandidate or candidate.code is None or offset not in valid_sites for offset,candidate in native_calls.items()):
             raise UnsupportedBytecode('native children require original call sites and prepared candidates')
     library_calls=dict(library_calls or {})
     if library_calls:
@@ -741,7 +741,7 @@ def lower(graph,*,structure_calls=None,readonly_loops=False,frame_entry=False,en
                         return helper('call_library_owned',p,arguments+[
                             integer(library.dispatcher_address).inttoptr(p),
                             integer(library.context_address).inttoptr(p)])
-                    return helper('call_native_owned',p,arguments+[pointer(candidate.code),integer(candidate.body_address).inttoptr(p),integer(candidate.entry_offset),pointer(candidate)])
+                    return helper('call_frameless_owned' if candidate.abi=='callback-free-vectorcall' else 'call_native_owned',p,arguments+[pointer(candidate._source),integer(candidate.body_address).inttoptr(p),integer(candidate.entry_offset),pointer(candidate)])
                 def canonical_call():
                     if pc not in builtin_type_sites:return generic_call()
                     from .builtin_calls import emit_type

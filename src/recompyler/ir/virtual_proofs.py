@@ -23,7 +23,7 @@ OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN
 THE SOFTWARE.
 """
 from dataclasses import dataclass
-import dis
+from . import bytecode as dis
 from collections import deque
 from types import MappingProxyType
 from .types import INT64, ValueType
