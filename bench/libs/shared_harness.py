@@ -35,6 +35,8 @@ def headline(rows, expected):
     for name in expected:
         samples=byname[name]['samples']
         if len(samples)<3: return dict(status='incomplete',reason='at least three fresh processes required')
+        fairness=bytecode_fairness(samples)
+        if fairness['comparable'] is False:return dict(status='incomplete',reason=fairness['reason'])
         for sample in samples:
             if any(sample[e].get('digest')!=sample['cpython_off'].get('digest') for e in ENGINES): raise ValueError('digest mismatch')
             candidate=sample['recompyler'];installed.append(candidate['installed'])
@@ -129,10 +131,33 @@ def observe(name,engine,*,executable=None,repeats=1,split='train',timeout=1800,b
         return row
 
 
+def bytecode_fairness(samples):
+    """Compare CPython source compilation across engines and fresh pairs.
+
+    PyPy has a different audit implementation. Equal application compile events
+    remain legal; this checks symmetric preparation, not install eligibility.
+    """
+    def source_count(observation):
+        counters=observation.get('counters')
+        return counters.get('compile_source_calls_after_bootstrap') if type(counters) is dict else None
+    counts=[{e:source_count(s.get(e,{})) for e in ENGINES} for s in samples]
+    values=[value for row in counts for value in row.values()]
+    if all(value is None for value in values):
+        return dict(status='unknown',comparable=None,source_compile_counts=counts,
+                    reason='legacy observations have no source-compile instrumentation')
+    if any(type(value) is not int or value<0 for value in values):
+        return dict(status='incomplete',comparable=False,source_compile_counts=counts,
+                    reason='source-compile counters missing or invalid')
+    matched=len(set(values))==1
+    return dict(status='symmetric' if matched else 'asymmetric',comparable=matched,source_compile_counts=counts,
+                reason='matching application source compilation' if matched else 'source compilation differs across engines or pairs; prepare bytecode offline')
+
+
 def validate_samples(samples):
     if not samples or any(s[e]['status']!='ok' for s in samples for e in ENGINES): return False
     expected=samples[0]['cpython_off']['digest']
     valid=all(s[e]['digest']==expected for s in samples for e in ENGINES)
+    if bytecode_fairness(samples)['comparable'] is False:valid=False
     for sample in samples:
         baseline=sample.get('pypy',{})
         if baseline.get('status')=='ok' and baseline['digest']!=expected:
@@ -160,7 +185,7 @@ def run_case(name,*,pairs=5,pypy=None,split='train',lock=None,ledger=None,worker
             samples.append(sample)
     after=test_processes()
     ok=validate_samples(samples)
-    return dict(name=name,status='ok' if ok else 'error',repeats=repeats,samples=samples,cache_state=cache_state,bytecode=bytecode,
+    return dict(name=name,status='ok' if ok else 'error',repeats=repeats,samples=samples,cache_state=cache_state,bytecode=bytecode,bytecode_fairness=bytecode_fairness(samples),
         summary={e:interval([s[e]['seconds'] for s in samples]) for e in engines if all(s[e]['status']=='ok' for s in samples)},
         concurrent_tests_before=before,concurrent_tests_after=after)
 

@@ -236,7 +236,7 @@ def main():
             headline=headline(rows,args.only),account_summary=summary(rows,engines=engines),caveats=['same-run exact process stamps and native audit/import counters; no blanket cProfile run',
                 'stock-wide allocation totals unavailable; exact counters never invented',
                 'native-installed profiles require native sampling; cProfile invokes observer fallback'])
-        needs_samples=any(sample[engine]['time_account']['unexplained_fraction']>.05 for sample in row['samples'] for engine in engines if sample[engine].get('status')=='ok')
+        needs_samples=row['status']=='ok' and any(sample[engine]['time_account']['unexplained_fraction']>.05 for sample in row['samples'] for engine in engines if sample[engine].get('status')=='ok')
         if args.tier=='result' and needs_samples and args.spy:
             native_folder=folder/(name+'-native')
             command=[sys.executable,'-m','bench.libs.profile_programs','--spy',str(args.spy),'--only',name,
