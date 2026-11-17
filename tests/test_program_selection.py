@@ -70,10 +70,11 @@ def test_measured_trial_does_not_publish_a_slower_default(tmp_path,monkeypatch):
 
 
 def test_preparation_records_canonical_declines_without_crashing(tmp_path,monkeypatch):
-    from types import SimpleNamespace
     from bench.libs import admit
+    from bench.libs.workloads import Workload
     from recompyler.ir import frameless
-    monkeypatch.setattr(admit,'manifest',lambda split:{'fixture':SimpleNamespace(package='not_a_loaded_package',prepare=lambda:lambda:None,repeats=1)})
+    case = Workload('fixture', 'not_a_loaded_package', lambda: lambda: None, repeats=1)
+    monkeypatch.setattr(admit, 'manifest', lambda split: {'fixture': case})
     monkeypatch.setattr(frameless,'prepare_frameless',lambda fn:None)
     row=admit.prepare_program('fixture','cpu',tmp_path)
     assert row['status']=='no-portable-candidates' and not row['members']
