@@ -284,3 +284,39 @@ def test_full_candidate_native_share_is_not_inferred_from_default_install_count(
     assert result['headline']['installed_default'] == 0
     assert result['rows'][0]['native_share']['default']['fraction'] == 0
     assert result['rows'][0]['native_share']['full']['fraction'] is None
+
+@pytest.mark.parametrize('field', [
+    'concurrent_tests_before', 'concurrent_tests_after', 'concurrent_tests_observed'])
+def test_scoreboard_surfaces_selected_load_in_headline_rows_and_markdown(field):
+    from bench.libs.scoreboard_runner import summarize, render, ENGINES
+    samples = [{engine: dict(status='ok', seconds=1, digest='same', installed=0,
+        installed_ids=[]) for engine in ENGINES} for _ in range(3)]
+    row = dict(name='nbody', samples=samples, concurrent_tests_before=[],
+        concurrent_tests_after=[], concurrent_tests_observed=[])
+    row[field] = [dict(ProcessId=42, Name='python.exe')]
+    result = summarize([row], ['nbody'])
+    assert result['status'] == 'ok'  # Exact output is independent of load.
+    assert result['headline']['timing_quality']['status'] == 'load-flagged'
+    assert result['headline']['timing_quality']['flagged_workloads'] == ['nbody']
+    assert result['rows'][0]['timing_quality']['status'] == 'load-flagged'
+    assert result['headline']['default']['us_over_c']['median'] == 1
+    markdown = render(dict(summary=result))
+    assert 'LOAD-FLAGGED' in markdown and 'provisional' in markdown
+    assert '| nbody |' in markdown and 'load-flagged' in markdown
+
+
+def test_scoreboard_load_quality_uses_only_selected_repeat_and_keeps_legacy_unknown():
+    from bench.libs.scoreboard_runner import summarize, render, ENGINES
+    samples = [{engine: dict(status='ok', seconds=1, digest='same', installed=0,
+        installed_ids=[]) for engine in ENGINES} for _ in range(3)]
+    quiet = dict(name='nbody', samples=samples, concurrent_tests_before=[],
+        concurrent_tests_after=[], concurrent_tests_observed=[],
+        attempts=[dict(concurrent_tests_observed=[dict(ProcessId=42)])])
+    legacy = dict(name='float', samples=samples)
+    result = summarize([quiet, legacy], ['nbody', 'float'])
+    assert result['headline']['timing_quality']['status'] == 'unknown'
+    assert result['headline']['timing_quality']['flagged_workloads'] == []
+    assert result['headline']['timing_quality']['unknown_workloads'] == ['float']
+    assert result['rows'][0]['timing_quality']['status'] == 'quiet'
+    assert result['rows'][1]['timing_quality']['status'] == 'unknown'
+    assert 'UNKNOWN' in render(dict(summary=result))

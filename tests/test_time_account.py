@@ -368,3 +368,22 @@ def test_summary_keeps_missing_worker_counters_unknown_without_install_metadata(
     result = summary([{'samples': [{'recompyler': row}]}], engines=('recompyler',))
     assert result['missing_native_counters'] is True
     assert row['counters']['boundary_crossings'] is None
+
+@pytest.mark.parametrize('rows,status,flagged,unknown', [
+    ([], 'unknown', [], []),
+    ([dict(name='old')], 'unknown', [], ['old']),
+    ([dict(name='partial', concurrent_tests_before=[], concurrent_tests_after=[])],
+        'unknown', [], ['partial']),
+    ([dict(name='bad', concurrent_tests_before=[], concurrent_tests_after=[],
+        concurrent_tests_observed=None)], 'unknown', [], ['bad']),
+    ([dict(name='quiet', concurrent_tests_before=[], concurrent_tests_after=[],
+        concurrent_tests_observed=[])], 'quiet', [], []),
+    ([dict(name='busy', concurrent_tests_observed=[dict(ProcessId=42)]),
+      dict(name='old')], 'load-flagged', ['busy'], ['old']),
+])
+def test_timing_quality_never_treats_missing_or_transient_load_as_quiet(rows,status,flagged,unknown):
+    from bench.libs.account import timing_quality
+    quality = timing_quality(rows)
+    assert quality['status'] == status
+    assert quality['flagged_workloads'] == flagged
+    assert quality['unknown_workloads'] == unknown

@@ -50,6 +50,7 @@ def ratio_headline(groups,expected):
 
 
 def summarize(rows,expected,*,source=None,profiles=()):
+    from .account import timing_quality
     reports=[];ratios={mode:{opponent:[] for opponent in ('pypy_warm','c','cpython_off','cpython_on')} for mode in ('default','full')}
     identities=set();count_known=True
     for row in rows:
@@ -87,9 +88,9 @@ def summarize(rows,expected,*,source=None,profiles=()):
             if mode=='default' and columns[engine]['status']=='ok' and all(sample[engine].get('installed')==0 for sample in samples):
                 native[mode]=dict(fraction=0,source='no product functions installed',ranges_complete=True)
             else:native[mode]=matched.get(engine,matched.get('recompyler') if mode=='default' else None) or dict(fraction=None,source='native profile unavailable')
-        reports.append(dict(name=row['name'],digest=reference,columns=columns,comparisons=mode_reports,native_share=native,bytecode_fairness=fairness,
+        reports.append(dict(name=row['name'],digest=reference,columns=columns,comparisons=mode_reports,native_share=native,bytecode_fairness=fairness,timing_quality=timing_quality([row]),
             ceilings={engine:matched.get(engine,dict(status='unavailable',reason='plain CPython native profile unavailable')) for engine in ('cpython_off','cpython_on')}))
-    headline={'installed_default':len(identities) if count_known else None}
+    headline={'installed_default':len(identities) if count_known else None,'timing_quality':timing_quality(rows)}
     for mode in ratios:
         headline[mode]={'us_over_'+opponent:ratio_headline(groups,sum(name in PORTS for name in expected) if opponent=='c' else len(expected)) for opponent,groups in ratios[mode].items()}
     ranked=[]
@@ -152,9 +153,10 @@ def diagnostics(name,case,*,tier,lock,ledger,run_name='wave21-libs',**options):
 
 def render(report):
     lines=['# S107 CPU scoreboard','',report['summary']['ratio_direction']+'. '+report['summary']['warm_scope']+'.',
+        '',report['summary']['headline']['timing_quality']['line'],
         '',report['summary']['account_summary']['line'],
         'Uninstrumented C/full-worker intervals remain unexplained and request native sampling. Warm PyPy also carries a separate resident-work account.',
-        '', '| Program | CP off ms | CP on ms | PyPy cold ms | PyPy warm ms | C ms | Us default ms | Us full ms | Us/PyPy warm | Us/C | Native share |','|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|']
+        '', '| Program | CP off ms | CP on ms | PyPy cold ms | PyPy warm ms | C ms | Us default ms | Us full ms | Us/PyPy warm | Us/C | Native share | Timing quality |','|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---|']
     for row in report['summary']['rows']:
         def cell(engine):
             data=row['columns'][engine]
@@ -164,7 +166,7 @@ def render(report):
             value=comparison[name]
             return f"{value['median']:.3f}" if value else '—'
         share=row['native_share']['default']['fraction']
-        lines.append('| '+' | '.join([row['name'],*(cell(engine) for engine in ENGINES[:-2]),cell('us_default'),cell('us_full'),ratio('us_over_pypy_warm'),ratio('us_over_c'),f'{share:.1%}' if share is not None else '—'])+' |')
+        lines.append('| '+' | '.join([row['name'],*(cell(engine) for engine in ENGINES[:-2]),cell('us_default'),cell('us_full'),ratio('us_over_pypy_warm'),ratio('us_over_c'),f'{share:.1%}' if share is not None else '—',row['timing_quality']['status']])+' |')
     lines+=['','C-matched preset: unchanged existing C and Python DRIVERS, matching fixed repetitions and exact emitted numeric checks. Earlier CPU/CPU-long/64-call sets remain separate. Dash means unavailable, never a substituted baseline. Full mode requires an explicit cache-only worker and runtime compilation count0. JSON includes fresh-process bootstrap intervals, both ceiling scopes, unavailable reasons and native-map completeness. Unknown native samples remain unknown.','', '| Rank | Program | Gap to C | Us time share | Gap x share |','|---|---|---:|---:|---:|']
     for row in report['summary']['opportunities']:
         gap=f"{row['gap_to_c']:.3f}" if row['gap_to_c'] is not None else '—';score=f"{row['gap_times_share']:.3f}" if row['gap_times_share'] is not None else '—'

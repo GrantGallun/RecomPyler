@@ -139,6 +139,25 @@ def run_accounts(name,split,*,pairs,cache_state,library_cache,folder,lock,ledger
     return dict(**normal,diagnostics=diagnostics,tier=tier)
 
 
+def timing_quality(rows):
+    """Qualify selected cohorts only; missing load records never prove quiet."""
+    fields=('concurrent_tests_before','concurrent_tests_after','concurrent_tests_observed')
+    flagged=[];unknown=[]
+    for row in rows:
+        if any(row.get(field) for field in fields):flagged.append(row['name'])
+        elif not all(type(row.get(field)) is list for field in fields):unknown.append(row['name'])
+    status='load-flagged' if flagged else 'unknown' if unknown or not rows else 'quiet'
+    line={
+        'load-flagged':'LOAD-FLAGGED: selected cohorts observed correctness load; ratios are provisional, no acceptance claim.',
+        'unknown':'UNKNOWN: selected-cohort load records are incomplete; quiet timing is not established.',
+        'quiet':'No correctness processes observed at selected cohort boundaries or by the load watch.',
+    }[status]
+    if flagged:line+=' Flagged: '+', '.join(flagged)+'.'
+    if unknown:line+=' Unknown: '+', '.join(unknown)+'.'
+    return dict(status=status,flagged_workloads=flagged,unknown_workloads=unknown,line=line,
+        scope='selected cohorts only; output correctness is separate; discarded attempts do not qualify retained samples')
+
+
 def summary(rows,engines=ENGINES):
     observations=[sample[e] for row in rows for sample in row['samples'] for e in engines if sample.get(e,{}).get('status')=='ok']
     accounts=[row['time_account'] for row in observations if row.get('time_account')]
@@ -280,7 +299,7 @@ def main():
         if args.tier=='result' and needs_samples and not args.spy:
             report['native_sampling_deviation']='unexplained time exceeds 5%; pass existing --spy executable; no download attempted'
         args.output.write_text(json.dumps(report,indent=2),encoding='utf-8')
-        report['timing_quality']='correctness load present; no acceptance claim' if any(r.get('concurrent_tests_before') or r.get('concurrent_tests_after') for r in rows) else 'no correctness processes observed at cohort boundaries'
+        report['timing_quality']=timing_quality(rows)['line']
         args.output.write_text(json.dumps(report,indent=2),encoding='utf-8')
         print(name,report['account_summary']['line'],flush=True)
     if args.verify_counter_budget:
