@@ -11,11 +11,17 @@
  * No compiler/analysis import or runtime relocation/linking is permitted. */
 typedef PyObject *(*RecompylerBindV1)(PyObject *function,PyObject *entry_module,PyObject *heap_module);
 typedef struct {
+    uint32_t struct_size,entry_offset;
+    size_t branch_count;
+    const uint32_t *branch_pcs;
+} RecompylerFrameV1;
+typedef struct {
     uint32_t struct_size,entry_abi;
     const char *name;
     unsigned char code_digest[32];
     void *body,*cold_body;
     RecompylerBindV1 bind;
+    const RecompylerFrameV1 *frame;
 } RecompylerEntryV1;
 typedef struct {
     uint32_t struct_size,version;
@@ -39,5 +45,6 @@ static inline PyObject *Recompyler_ResourcesV1(PyObject *owner){
  * five-argument VectorBody dispatcher. ABI4 uses certified callback-free direct
  * vectorcall with canonical guards and musttail saved/cold transfer. ABI4 bodies
  * must use the canonical owner/guard/cold addresses from entry_module; these
- * contracts are identical to existing ir._entry_native, never a new registry. */
+ * ABI3 uses the canonical real-frame JIT executor installer and frame metadata.
+ * These contracts are identical to existing ir._entry_native, never a new registry. */
 #endif

@@ -13,6 +13,7 @@ def test_incremental_native_build_refreshes_stamp_and_header_dependencies(tmp_pa
     shutil.copy2(ROOT/'setup.py',tmp_path/'setup.py')
     package=tmp_path/'src/recompyler';package.mkdir(parents=True)
     (package/'__init__.py').write_text('')
+    policy=package/'compiler.py';policy.write_text('POLICY = 1\n')
     loader=package/'_rploader.c'
     loader.write_text(r'''#include <Python.h>
 static PyObject *stamp(PyObject *m,PyObject *x){return PyUnicode_FromString(RECOMPYLER_RUNTIME_STAMP);}
@@ -59,3 +60,7 @@ PyMODINIT_FUNC PyInit__helper(void){PyObject *m=PyModule_Create(&module);if(m)Py
     final,value=build_and_read()
     assert value=='3','native helper did not rebuild after its header changed'
     assert final!=changed,'loader stamp stayed stale after native header changed'
+
+    policy.write_text('POLICY = 2\n')
+    updated,value=build_and_read();assert value=='3'
+    assert updated!=final,'loader stamp stayed stale after compiler/proof policy changed'
