@@ -1,5 +1,4 @@
 """T1 accepts only a proved callback-free prefix and uses immutable stencils."""
-import dataclasses
 import json
 import types
 import weakref
@@ -34,7 +33,7 @@ def test_identity_and_constant_plans_do_not_retain_source_or_constants():
 
 
 @pytest.mark.parametrize('source', [
-    'def f(x):\n return x+1',
+    'def f(x):\n return x/2',
     'def f(x):\n x=1\n return x',
     'def f(*x):\n return x',
     'def f(x, *, y=1):\n return x',
@@ -63,7 +62,7 @@ def test_plan_is_immutable_and_bytecode_prefix_is_fully_checked():
     classify, _, Unsupported = api()
     def identity(x): return x
     plan = classify(identity)
-    with pytest.raises(dataclasses.FrozenInstanceError): plan.bytecodes = 0
+    with pytest.raises(AttributeError): plan.bytecodes = 0
     code = identity.__code__.replace(co_code=identity.__code__.co_code + bytes([100, 255]))
     with pytest.raises(Unsupported): classify(types.FunctionType(code, {}))
 
@@ -71,7 +70,7 @@ def test_plan_is_immutable_and_bytecode_prefix_is_fully_checked():
 def test_pack_is_bound_to_build_and_rejects_modified_stencils(tmp_path):
     _, load_pack, _ = api()
     pack = load_pack()
-    assert set(pack.stencils) == {'entry', 'arg', 'const', 'small_int', 'attr', 'return', 'counted_return'}
+    assert set(pack.stencils) == {'entry', 'entry_arg', 'arg', 'const', 'small_int', 'cached_add', 'cached_sub', 'cached_mul', 'attr', 'global', 'index_const', 'index', 'return', 'counted_return', 'pass', 'compare', 'is', 'truth', 'jump', 'jump_false', 'jump_true', 'jump_none', 'jump_not_none'}
     assert all(stencil.code for stencil in pack.stencils.values())
     document = json.loads(pack.path.read_text())
     document['stencils']['arg']['code'] = 'c3'
@@ -199,3 +198,162 @@ def test_audit_mutation_between_install_check_and_publication_cannot_rebind_mach
             handle.close()
     '''
     subprocess.run([sys.executable, '-c', textwrap.dedent(program)], check=True)
+
+@pytest.mark.parametrize('operation', ['.child', '[0]'])
+def test_complete_cache_spans_are_checked_and_logical_words_counted(operation):
+    import dis,types
+    from recompyler.copy_patch_tier import classify,Unsupported
+    namespace={};exec('def read(root):return root'+operation*128,namespace)
+    function=namespace['read'];plan=classify(function)
+    assert plan.bytecodes==len(list(dis.get_instructions(function)))
+    assert len(plan.operations)==131
+    code=function.__code__
+    # Truncation leaves an incomplete final read/cache span, never valid IR.
+    truncated=types.FunctionType(code.replace(co_code=code.co_code[:-6]),{})
+    with pytest.raises(Unsupported):classify(truncated)
+
+@pytest.mark.slow
+def test_argument_root_positions_and_temporary_finalizers_match_source():
+    import subprocess,sys,textwrap
+    program=r'''
+        import sys,types
+        from recompyler.copy_patch_tier import compile_function
+        for source in ('def read(a,b):return None','def read(a,b):return a','def read(a,b):return b'):
+            namespace={};exec(source,namespace);original=namespace['read']
+            native=types.FunctionType(original.__code__,{})
+            body=compile_function(native,counted=True);handle=body.install(native)
+            def exercise(function):
+                events=[]
+                class Item:
+                    def __init__(self,label):self.label=label
+                    def __del__(self):
+                        frame=sys._getframe(1);events.append((self.label,frame.f_code,frame.f_lasti))
+                result=function(Item('a'),Item('b'));events.append('returned');del result
+                return events
+            assert exercise(native)==exercise(original) and body.native_calls==1
+            handle.close()
+        names=['arg'+str(i) for i in range(20)];arguments=[object() for i in names]
+        for index in (0,1,10,19):
+            namespace={};exec('def read('+','.join(names)+'):return '+names[index],namespace)
+            native=namespace['read'];body=compile_function(native,counted=True)
+            with body.install(native):assert native(*arguments) is arguments[index]
+            assert body.native_calls==1
+    '''
+    subprocess.run([sys.executable,'-c',textwrap.dedent(program)],check=True)
+
+@pytest.mark.slow
+@pytest.mark.parametrize('before_import',[False,True])
+def test_mutating_disassembly_metadata_cannot_change_native_source_semantics(before_import):
+    import subprocess,sys,textwrap
+    program=r'''
+        import opcode
+        def identity(value):return value
+        if BEFORE_IMPORT:opcode.opmap['LOAD_CONST']=opcode.opmap['LOAD_FAST_BORROW']
+        from recompyler.copy_patch_tier import compile_function
+        opcode.opmap['LOAD_CONST']=opcode.opmap['LOAD_FAST_BORROW']
+        opcode._inline_cache_entries['LOAD_ATTR']=0
+        opcode._inline_cache_entries['BINARY_OP']=0
+        compiled=compile_function(identity,counted=True)
+        marker=object()
+        with compiled.install(identity):assert identity(marker) is marker
+        assert compiled.native_calls==1
+        def read(root):return root[0].value
+        class Node:pass
+        node=Node();node.value=object()
+        body=compile_function(read,counted=True)
+        with body.install(read):assert read([node]) is node.value
+        assert body.native_calls==1
+    '''
+    program=program.replace('BEFORE_IMPORT',repr(before_import))
+    subprocess.run([sys.executable,'-c',textwrap.dedent(program)],check=True)
+
+@pytest.mark.slow
+def test_ephemeral_function_keeps_exact_code_and_default_destruction_order():
+    import subprocess,sys,textwrap
+    program=r'''
+        import sys,types,weakref
+        from recompyler.copy_patch_tier import compile_function
+        def stub(value):return None
+        def exercise(native):
+            events=[]
+            class Value:
+                def __init__(self,label):self.label=label
+                def __del__(self):
+                    frame=sys._getframe(1);events.append((self.label,frame.f_code,frame.f_lasti))
+            code=stub.__code__.replace(co_consts=(None,Value('const')))
+            function=types.FunctionType(code,{'hidden':Value('globals')},argdefs=(Value('defaults'),))
+            function.attribute=Value('attribute');function.__kwdefaults__={'hidden':Value('kwdefaults')}
+            refs=[weakref.ref(function,lambda _:events.append('function')),weakref.ref(code,lambda _:events.append('code'))]
+            body=compile_function(function,counted=True) if native else None
+            handle=body.install(function) if native else None
+            holder=[function];del function,code
+            events.clear();result=holder.pop()(None);events.append('returned')
+            if body:assert body.native_calls==1
+            if handle:handle.close()
+            assert result is None and all(ref() is None for ref in refs)
+            return events
+        assert exercise(True)==exercise(False)
+    '''
+    subprocess.run([sys.executable,'-c',textwrap.dedent(program)],check=True)
+
+
+@pytest.mark.slow
+@pytest.mark.parametrize('mode',['trace','profile','monitor'])
+def test_late_observers_invalidate_t1_before_any_native_work(mode):
+    import subprocess,sys,textwrap
+    program=r'''
+        import sys
+        from recompyler.copy_patch_tier import compile_function
+        def read(value):return value
+        marker=object();body=compile_function(read,counted=True);handle=body.install(read)
+        assert read(marker) is marker and body.native_calls==1
+        seen=[]
+        def callback(frame,event,arg):
+            if frame.f_code is read.__code__:seen.append(event)
+            return callback
+        if MODE=='monitor':
+            tool=4;event=sys.monitoring.events.PY_START
+            sys.monitoring.use_tool_id(tool,'wave20-t1-observer')
+            try:
+                sys.monitoring.register_callback(tool,event,lambda code,offset:seen.append(code))
+                sys.monitoring.set_local_events(tool,read.__code__,event)
+                assert read(marker) is marker and read.__code__ in seen
+            finally:
+                sys.monitoring.set_local_events(tool,read.__code__,0)
+                sys.monitoring.register_callback(tool,event,None);sys.monitoring.free_tool_id(tool)
+        else:
+            setter=sys.settrace if MODE=='trace' else sys.setprofile
+            setter(callback)
+            try:assert read(marker) is marker
+            finally:setter(None)
+            assert 'call' in seen
+        assert body.native_calls==1 and not handle.active
+        handle.close()
+    '''
+    program=program.replace('MODE',repr(mode))
+    subprocess.run([sys.executable,'-c',textwrap.dedent(program)],check=True)
+
+
+@pytest.mark.slow
+def test_precompiled_t1_import_and_identity_compile_generate_no_python_source():
+    import subprocess,sys,textwrap
+    program=r'''
+        import sys
+        generated=[]
+        sys.addaudithook(lambda event,args:generated.append(args[1]) if event=='compile' else None)
+        from recompyler.copy_patch_tier import compile_function
+        def identity(value):return value
+        body=compile_function(identity,counted=True)
+        with body.install(identity):assert identity(7)==7
+        assert body.native_calls==1
+        assert tuple(generated)==(),tuple(generated)
+        assert 'dataclasses' not in sys.modules and 'inspect' not in sys.modules
+        assert not any(name=='llvmlite' or name.startswith('llvmlite.') for name in sys.modules)
+    '''
+    # Build/install preparation is outside the audited cached path. Warm pycs
+    # in a separate process; runtime class generation would recur in the next.
+    cached=textwrap.dedent(program)
+    bootstrap=cached[:cached.index('assert tuple(generated)')]
+    bootstrap='\n'.join(line for line in bootstrap.splitlines() if 'sys.addaudithook' not in line)
+    subprocess.run([sys.executable,'-c',bootstrap],check=True)
+    subprocess.run([sys.executable,'-c',cached],check=True)

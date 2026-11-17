@@ -754,8 +754,29 @@ static PyObject *artifact_layout(PyObject *module,PyObject *unused){
         "code_names",(Py_ssize_t)offsetof(PyCodeObject,co_names),
         "tuple_items",(Py_ssize_t)offsetof(PyTupleObject,ob_item));
 }
+/* A fixed runtime fact, resolved only when the T1 integer feature is used.
+ * Validate every immortal object before exposing an array base to stencils. */
+static PyObject *cached_integer_addresses(PyObject *module,PyObject *unused) {
+    uintptr_t base=0;
+    for (int number=-5;number<=256;number++) {
+        PyObject *value=PyLong_FromLong(number);
+        if (!value) return NULL;
+        uintptr_t address=(uintptr_t)value;
+        if (number==-5) base=address;
+        int valid=PyLong_CheckExact(value) && _Py_IsImmortal(value) &&
+            address==base+(uintptr_t)(number+5)*sizeof(PyLongObject);
+        Py_DECREF(value);
+        if (!valid) {
+            PyErr_SetString(PyExc_RuntimeError,"canonical immortal integer cache unavailable");return NULL;
+        }
+    }
+    return Py_BuildValue("{s:K,s:n,s:i,s:i}","base",(unsigned long long)base,
+        "stride",(Py_ssize_t)sizeof(PyLongObject),"minimum",-5,"maximum",256);
+}
+
 static PyMethodDef methods[]={
     {"_artifact_layout",artifact_layout,METH_NOARGS,NULL},
+    {"_cached_integer_addresses",cached_integer_addresses,METH_NOARGS,NULL},
     {"_artifact_entry_addresses",artifact_entry_addresses,METH_NOARGS,NULL},
     {"install_vectorcall_entry",install_vectorcall,METH_VARARGS,NULL},
     {"_install_callback_free_entry",install_callback_free,METH_VARARGS,NULL},
