@@ -1,11 +1,19 @@
 {
   "compiler": "clang version 19.1.7",
-  "digest": "3c6ea63a1aec1f6f0392eedef18876d2af8bd13b97b8fb953e36c5a310677070",
+  "digest": "ef886957d11df10eee566938a7ef648bbcaf27172b685528ce8e41ab283799c1",
+  "global_layout": [
+    32,
+    0,
+    8,
+    12,
+    16,
+    24
+  ],
   "platform": "win32",
   "pointer_bits": 64,
   "runtime": "3.14.4 (tags/v3.14.4:23116f9, Apr  7 2026, 14:10:54) [MSC v.1944 64 bit (AMD64)]",
   "schema": 1,
-  "source_sha256": "11ffed002c4396acb97b91dfe39e8e3acc6817cb73835f8bb8ae91ede5b1fa72",
+  "source_sha256": "11e8c65c5da8af7eb9de5449917326f839773779df91c89f070b9536c71e4416",
   "stencils": {
     "arg": {
       "code": "4d89c8488b05000000004c8b0cc2",
@@ -311,6 +319,138 @@
           "addend": 0,
           "kind": "abs64",
           "offset": 40,
+          "section": "data",
+          "source": "external:rc_ir_saved_vectorcall"
+        }
+      ]
+    },
+    "global": {
+      "code": "56574c8b1500000000498b02483b050000000074095f5e48ff2500000000418b420885c074ef4c8b5910498b7308483b350000000075de49837b280075d74d8b5b2041807b0a0175cc4139430c75c641837a1800742d488b41184c8b58084c3b1d0000000075ae488378280075a74c8b582041807b0a01759c418b430c413b420c7592410fb64309bf010000004889ce89c148d3e74889f14c01df498b421048c1e004488b4438284885c00f8464ffffff4989c15f5e48ff2500000000905657534883ec204c89c34889d64889cf488b15000000004c8b0500000000ff15000000004885c0741a4889f94889f24989d84989c14883c4205b5f5e48ff2500000000488b47304c6340344889f94889f24531c94883c4205b5f5e48ff2500000000",
+      "data": "0000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000",
+      "holes": [
+        {
+          "addend": 0,
+          "kind": "rel32",
+          "offset": 5,
+          "section": "code",
+          "source": "$data"
+        },
+        {
+          "addend": 8,
+          "kind": "rel32",
+          "offset": 15,
+          "section": "code",
+          "source": "$data"
+        },
+        {
+          "addend": 16,
+          "kind": "rel32",
+          "offset": 26,
+          "section": "code",
+          "source": "$data"
+        },
+        {
+          "addend": 24,
+          "kind": "rel32",
+          "offset": 49,
+          "section": "code",
+          "source": "$data"
+        },
+        {
+          "addend": 24,
+          "kind": "rel32",
+          "offset": 97,
+          "section": "code",
+          "source": "$data"
+        },
+        {
+          "addend": 32,
+          "kind": "rel32",
+          "offset": 185,
+          "section": "code",
+          "source": "$data"
+        },
+        {
+          "addend": 8,
+          "kind": "rel32",
+          "offset": 209,
+          "section": "code",
+          "source": "$data"
+        },
+        {
+          "addend": 0,
+          "kind": "rel32",
+          "offset": 216,
+          "section": "code",
+          "source": "$data"
+        },
+        {
+          "addend": 40,
+          "kind": "rel32",
+          "offset": 222,
+          "section": "code",
+          "source": "$data"
+        },
+        {
+          "addend": 32,
+          "kind": "rel32",
+          "offset": 253,
+          "section": "code",
+          "source": "$data"
+        },
+        {
+          "addend": 48,
+          "kind": "rel32",
+          "offset": 284,
+          "section": "code",
+          "source": "$data"
+        },
+        {
+          "addend": 0,
+          "kind": "abs64",
+          "offset": 0,
+          "section": "data",
+          "source": "operand1"
+        },
+        {
+          "addend": 0,
+          "kind": "abs64",
+          "offset": 8,
+          "section": "data",
+          "source": "operand0"
+        },
+        {
+          "addend": 190,
+          "kind": "abs64",
+          "offset": 16,
+          "section": "data",
+          "source": "$code"
+        },
+        {
+          "addend": 0,
+          "kind": "abs64",
+          "offset": 24,
+          "section": "data",
+          "source": "external:PyDict_Type"
+        },
+        {
+          "addend": 0,
+          "kind": "abs64",
+          "offset": 32,
+          "section": "data",
+          "source": "$next"
+        },
+        {
+          "addend": 0,
+          "kind": "abs64",
+          "offset": 40,
+          "section": "data",
+          "source": "external:rc_preload_try_global"
+        },
+        {
+          "addend": 0,
+          "kind": "abs64",
+          "offset": 48,
           "section": "data",
           "source": "external:rc_ir_saved_vectorcall"
         }

@@ -2,11 +2,15 @@
  * Runtime code only copies and patches these bytes. No LLVM runtime is used. */
 #include "Python.h"
 #include <stdint.h>
-#if defined(RP_ATTR)
+#if defined(RP_ATTR) || defined(RP_GLOBAL)
 #define Py_BUILD_CORE
 #include "internal/pycore_dict.h"
 #include "internal/pycore_object.h"
+#if defined(RP_ATTR)
 #include "../structure_cache.h"
+#else
+#include "../global_cache.h"
+#endif
 #undef Py_BUILD_CORE
 #endif
 PyAPI_FUNC(int) rc_ir_callback_free_guard(void);
@@ -17,6 +21,7 @@ PyAPI_DATA(const char) _JIT_OPERAND1;
 PyAPI_DATA(const char) _JIT_OPERAND2;
 typedef PyObject *(*RPEntry)(PyObject *, PyObject *const *, size_t, PyObject *);
 PyAPI_FUNC(PyObject *) rc_structure_try_load_attr(PyObject *, PyObject *, void *);
+PyAPI_FUNC(PyObject *) rc_preload_try_global(PyObject *, PyObject *, void *);
 
 PyObject *_JIT_ENTRY(PyObject *fn, PyObject *const *args, size_t aux, PyObject *top)
 {
@@ -84,6 +89,21 @@ index_miss:;
     if (!value) {
         /* Every preceding operation is a callback-free borrowed read. The
          * original source graph and positional binding remain unchanged. */
+        PyCodeObject *code = (PyCodeObject *)PyFunction_GET_CODE(fn);
+        __attribute__((musttail)) return rc_ir_saved_vectorcall(fn, args, (size_t)code->co_argcount, NULL);
+    }
+    __attribute__((musttail)) return ((RPEntry)&_JIT_OPERAND2)(fn, args, aux, value);
+#elif defined(RP_GLOBAL)
+    PyObject *name = (PyObject *)&_JIT_OPERAND0;
+    PyObject *value = rc_global_inline_hit(fn, name, (RcGlobalCache *)&_JIT_OPERAND1);
+    if (!value) {
+        __attribute__((musttail)) return ((RPEntry)&_JIT_OPERAND2)(fn, args, aux, top);
+    }
+    __attribute__((musttail)) return _JIT_CONTINUE(fn, args, aux, value);
+#elif defined(RP_GLOBAL_MISS)
+    PyObject *name = (PyObject *)&_JIT_OPERAND0;
+    PyObject *value = rc_preload_try_global(fn, name, (void *)&_JIT_OPERAND1);
+    if (!value) {
         PyCodeObject *code = (PyCodeObject *)PyFunction_GET_CODE(fn);
         __attribute__((musttail)) return rc_ir_saved_vectorcall(fn, args, (size_t)code->co_argcount, NULL);
     }

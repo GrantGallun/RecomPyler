@@ -38,7 +38,7 @@ async def build(options):
     source = ROOT/'src/recompyler/stencils/templates.c'
     options.work.mkdir(parents=True, exist_ok=True)
     stencils = {}
-    for name in ('entry', 'entry_arg', 'arg', 'const', 'small_int', 'attr', 'attr_miss', 'index_const', 'index', 'return', 'counted_return'):
+    for name in ('entry', 'entry_arg', 'arg', 'const', 'small_int', 'attr', 'attr_miss', 'global', 'global_miss', 'index_const', 'index', 'return', 'counted_return'):
         obj = options.work/(name+'.obj')
         command = [str(compiler), '--target=x86_64-pc-windows-msvc', '-DNDEBUG',
             '-DRP_'+name.upper(), '-I'+str(options.config.resolve()),
@@ -48,7 +48,7 @@ async def build(options):
             '-o', str(obj), str(source)]
         subprocess.run(command, check=True)
         group = await target._parse(obj)
-        if name == 'attr':
+        if name in ('attr', 'global'):
             # CPython normally removes the final jump to physical $next. The
             # bundled cold bytes follow this hot piece, so retain that jump.
             group.code.body.extend(b'\x90')
@@ -75,40 +75,43 @@ async def build(options):
         (options.work/(name+'.asm')).write_text('\n'.join(group.code.disassembly))
     # Keep hot and cold paths in one operation. Local relocations connect them;
     # no per-function cold Operation, label, context, or extra patch pass exists.
-    fast, cold = stencils['attr'], stencils.pop('attr_miss')
-    code = bytes.fromhex(fast['code']) + bytes.fromhex(cold['code'])
-    data = bytearray(); data_holes = []; slots = {}; holes = []
-    for part, code_offset in ((fast, 0), (cold, len(bytes.fromhex(fast['code'])))):
-        old_data = bytes.fromhex(part['data']); data_map = {}
-        covered = sorted(h['offset'] for h in part['holes'] if h['section'] == 'data')
-        if (len(old_data) % 8 or len(set(covered)) != len(covered) or
-                any(offset not in range(0, len(old_data), 8) for offset in covered) or
-                any(any(old_data[offset:offset+8]) for offset in range(0, len(old_data), 8) if offset not in covered)):
-            raise ValueError('attribute GOT must contain complete relocation words and zero padding')
-        for hole in part['holes']:
-            if hole['section'] != 'data': continue
-            if hole['kind'] != 'abs64': raise ValueError('bounded GOT word required')
-            item = dict(hole)
-            if item['source'] == 'operand2':
-                item['source'] = '$code' if part is fast else '$next'
-                if part is fast: item['addend'] += len(bytes.fromhex(fast['code']))
-            key = (old_data[item['offset']:item['offset']+8], item['source'], item['addend'])
-            if key not in slots:
-                slots[key] = len(data); data.extend(key[0])
-                item['offset'] = slots[key]; data_holes.append(item)
-            data_map[hole['offset']] = slots[key]
-        for hole in part['holes']:
-            if hole['section'] != 'code': continue
-            item = dict(hole); item['offset'] += code_offset
-            if item['source'] == '$data':
-                item['addend'] = data_map[item['addend']]
-            elif item['source'] == '$code': item['addend'] += code_offset
-            elif item['source'] == 'operand2': raise ValueError('expected indirect cold-target GOT')
-            holes.append(item)
-    stencils['attr'] = dict(code=code.hex(), data=data.hex(), holes=holes+data_holes)
-    document = dict(schema=1, runtime=sys.version, platform=sys.platform,
+    for operation in ('attr', 'global'):
+        fast, cold = stencils[operation], stencils.pop(operation+'_miss')
+        code = bytes.fromhex(fast['code']) + bytes.fromhex(cold['code'])
+        data = bytearray(); data_holes = []; slots = {}; holes = []
+        for part, code_offset in ((fast, 0), (cold, len(bytes.fromhex(fast['code'])))):
+            old_data = bytes.fromhex(part['data']); data_map = {}
+            covered = sorted(h['offset'] for h in part['holes'] if h['section'] == 'data')
+            if (len(old_data) % 8 or len(set(covered)) != len(covered) or
+                    any(offset not in range(0, len(old_data), 8) for offset in covered) or
+                    any(any(old_data[offset:offset+8]) for offset in range(0, len(old_data), 8) if offset not in covered)):
+                raise ValueError('hot/cold GOT must contain complete relocation words and zero padding')
+            for hole in part['holes']:
+                if hole['section'] != 'data': continue
+                if hole['kind'] != 'abs64': raise ValueError('bounded GOT word required')
+                item = dict(hole)
+                if item['source'] == 'operand2':
+                    item['source'] = '$code' if part is fast else '$next'
+                    if part is fast: item['addend'] += len(bytes.fromhex(fast['code']))
+                key = (old_data[item['offset']:item['offset']+8], item['source'], item['addend'])
+                if key not in slots:
+                    slots[key] = len(data); data.extend(key[0])
+                    item['offset'] = slots[key]; data_holes.append(item)
+                data_map[hole['offset']] = slots[key]
+            for hole in part['holes']:
+                if hole['section'] != 'code': continue
+                item = dict(hole); item['offset'] += code_offset
+                if item['source'] == '$data':
+                    item['addend'] = data_map[item['addend']]
+                elif item['source'] == '$code': item['addend'] += code_offset
+                elif item['source'] == 'operand2': raise ValueError('expected indirect cold-target GOT')
+                holes.append(item)
+        stencils[operation] = dict(code=code.hex(), data=data.hex(), holes=holes+data_holes)
+    sys.path.insert(0, str(ROOT/'src'))
+    from recompyler.ir import _preload_native
+    document = dict(schema=1,global_layout=_preload_native.global_cache_layout(), runtime=sys.version, platform=sys.platform,
         pointer_bits=ctypes.sizeof(ctypes.c_void_p)*8, compiler=version,
-        source_sha256=hashlib.sha256(source.read_bytes() + (source.parent.parent/'structure_cache.h').read_bytes()).hexdigest(), stencils=stencils)
+        source_sha256=hashlib.sha256(source.read_bytes() + (source.parent.parent/'structure_cache.h').read_bytes() + (source.parent.parent/'global_cache.h').read_bytes()).hexdigest(), stencils=stencils)
     document['digest'] = hashlib.sha256(encoded(document)).hexdigest()
     name = hashlib.sha256(sys.version.encode()).hexdigest()[:16]+'.json'
     output = ROOT/'src/recompyler/stencils'/name

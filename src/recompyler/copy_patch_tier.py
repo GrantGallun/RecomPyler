@@ -53,7 +53,7 @@ def classify(function):
         raise Unsupported('CPython 3.14.4 required')
     resume, nop, extended = 128, 27, 69
     loads = _LOAD_OPS
-    ret, attr, binary, paired_args = 35, 80, 44, 87
+    ret, attr, binary, paired_args, global_load = 35, 80, 44, 87, 92
     body = code.co_code
     operations = [Step('entry', code.co_argcount)]
     value_loaded = returned = started = False
@@ -83,6 +83,13 @@ def classify(function):
             started = True
         elif opcode == nop and not argument:
             pass
+        elif opcode == global_load and not value_loaded:
+            index = argument >> 1
+            if argument & 1 or index >= len(code.co_names) or type(code.co_names[index]) is not str:
+                raise Unsupported('unproved global name or call marker')
+            operations.append(Step('global', index))
+            value_loaded = True
+            cache_body = b'\0' * 8
         elif opcode == paired_args and not value_loaded:
             first, second = argument >> 4, argument & 15
             if argument > 255 or first >= code.co_argcount or second >= code.co_argcount:
@@ -142,6 +149,7 @@ class Pack:
     stencils: dict
     fixed_bindings: dict
     operand_masks: dict
+    global_layout: tuple
 
 
 def load_pack(path=None):
@@ -159,7 +167,7 @@ def load_pack(path=None):
     if hashlib.sha256(body).hexdigest() != digest:
         raise ValueError('stencil digest mismatch')
     stencils = {}
-    if set(document['stencils']) != {'entry', 'entry_arg', 'arg', 'const', 'small_int', 'attr', 'index_const', 'index', 'return', 'counted_return'}:
+    if set(document['stencils']) != {'entry', 'entry_arg', 'arg', 'const', 'small_int', 'attr', 'global', 'index_const', 'index', 'return', 'counted_return'}:
         raise ValueError('stencil operation set mismatch')
     for name, record in document['stencils'].items():
         stencils[name] = Stencil(bytes.fromhex(record['code']), bytes.fromhex(record['data']),
@@ -178,7 +186,7 @@ def load_pack(path=None):
                 raise ValueError('unknown stencil binding: ' + source)
         fixed[name] = MappingProxyType(bindings); masks[name] = mask
     return Pack(path, digest, MappingProxyType(stencils),
-                MappingProxyType(fixed), MappingProxyType(masks))
+                MappingProxyType(fixed), MappingProxyType(masks), tuple(document['global_layout']))
 
 from .native_image import ExecutableImage as _Executable
 
@@ -262,6 +270,14 @@ def compile_function(function, *, pack=None, counted=False):
     if len(steps) > 1 and steps[1].name == 'arg':
         # A local emission fusion, after complete classification and lift.
         steps = (Step('entry_arg', steps[1].operand),) + steps[2:]
+    globals_support = _preload_support(pack.global_layout) if any(step.name == 'global' for step in plan.operations) else None
+    if globals_support is not None:
+        globals_provider, globals_library, globals_address = globals_support
+        resources.extend((globals_provider, globals_library))
+        symbols['rc_preload_try_global'] = globals_address
+        symbols['PyDict_Type'] = _python_address('PyDict_Type')
+        source_code = plan.source()
+        if source_code is None: raise Unsupported('source changed during compilation')
     for step in steps:
         name = 'counted_return' if counted and step.name == 'return' else step.name
         stencil = pack.stencils[name]
@@ -276,17 +292,21 @@ def compile_function(function, *, pack=None, counted=False):
             capsule = provider.new_cache(); resources.append(capsule)
             bindings['operand0'] = id(source_code.co_names[step.operand])
             bindings['operand1'] = provider.address(capsule)
+        if step.name == 'global':
+            capsule = globals_provider.new_global_cache(); resources.append(capsule)
+            bindings['operand0'] = id(source_code.co_names[step.operand])
+            bindings['operand1'] = globals_provider.global_cache_address(capsule)
         operations.append(Operation(stencil, bindings))
     executable = _Executable(prepare(operations), symbols)
     return Compilation(plan, executable, pack.digest, tuple(resources), counter)
 
 
-@lru_cache(maxsize=4)
+@lru_cache(maxsize=5)
 def _python_address(name):
     import ctypes
     if name == 'PyLong_FromLong':
         return ctypes.cast(ctypes.pythonapi.PyLong_FromLong, ctypes.c_void_p).value
-    if name not in ('PyList_Type', 'PyTuple_Type', 'PyLong_Type'):
+    if name not in ('PyList_Type', 'PyTuple_Type', 'PyLong_Type', 'PyDict_Type'):
         raise ValueError('unknown T1 interpreter symbol')
     return ctypes.addressof(ctypes.c_char.in_dll(ctypes.pythonapi, name))
 
@@ -303,6 +323,17 @@ def _structure_support():
     from . import _structure_ops_native as provider
     library = ctypes.PyDLL(provider.__file__)
     address = ctypes.cast(library.rc_structure_try_load_attr, ctypes.c_void_p).value
+    return provider, library, address
+
+
+@lru_cache(maxsize=1)
+def _preload_support(layout):
+    import ctypes
+    from .ir import _preload_native as provider
+    if provider.global_cache_layout() != layout:
+        raise ValueError('global cache ABI mismatch')
+    library = ctypes.PyDLL(provider.__file__)
+    address = ctypes.cast(library.rc_preload_try_global, ctypes.c_void_p).value
     return provider, library, address
 
 

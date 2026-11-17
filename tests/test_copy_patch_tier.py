@@ -71,7 +71,7 @@ def test_plan_is_immutable_and_bytecode_prefix_is_fully_checked():
 def test_pack_is_bound_to_build_and_rejects_modified_stencils(tmp_path):
     _, load_pack, _ = api()
     pack = load_pack()
-    assert set(pack.stencils) == {'entry', 'entry_arg', 'arg', 'const', 'small_int', 'attr', 'index_const', 'index', 'return', 'counted_return'}
+    assert set(pack.stencils) == {'entry', 'entry_arg', 'arg', 'const', 'small_int', 'attr', 'global', 'index_const', 'index', 'return', 'counted_return'}
     assert all(stencil.code for stencil in pack.stencils.values())
     document = json.loads(pack.path.read_text())
     document['stencils']['arg']['code'] = 'c3'
@@ -266,4 +266,70 @@ def test_mutating_disassembly_metadata_cannot_change_native_source_semantics(bef
         assert body.native_calls==1
     '''
     program=program.replace('BEFORE_IMPORT',repr(before_import))
+    subprocess.run([sys.executable,'-c',textwrap.dedent(program)],check=True)
+
+@pytest.mark.slow
+def test_ephemeral_function_keeps_exact_code_and_default_destruction_order():
+    import subprocess,sys,textwrap
+    program=r'''
+        import sys,types,weakref
+        from recompyler.copy_patch_tier import compile_function
+        def stub(value):return None
+        def exercise(native):
+            events=[]
+            class Value:
+                def __init__(self,label):self.label=label
+                def __del__(self):
+                    frame=sys._getframe(1);events.append((self.label,frame.f_code,frame.f_lasti))
+            code=stub.__code__.replace(co_consts=(None,Value('const')))
+            function=types.FunctionType(code,{'hidden':Value('globals')},argdefs=(Value('defaults'),))
+            function.attribute=Value('attribute');function.__kwdefaults__={'hidden':Value('kwdefaults')}
+            refs=[weakref.ref(function,lambda _:events.append('function')),weakref.ref(code,lambda _:events.append('code'))]
+            body=compile_function(function,counted=True) if native else None
+            handle=body.install(function) if native else None
+            holder=[function];del function,code
+            events.clear();result=holder.pop()(None);events.append('returned')
+            if body:assert body.native_calls==1
+            if handle:handle.close()
+            assert result is None and all(ref() is None for ref in refs)
+            return events
+        assert exercise(True)==exercise(False)
+    '''
+    subprocess.run([sys.executable,'-c',textwrap.dedent(program)],check=True)
+
+
+@pytest.mark.slow
+@pytest.mark.parametrize('mode',['trace','profile','monitor'])
+def test_late_observers_invalidate_t1_before_any_native_work(mode):
+    import subprocess,sys,textwrap
+    program=r'''
+        import sys
+        from recompyler.copy_patch_tier import compile_function
+        def read(value):return value
+        marker=object();body=compile_function(read,counted=True);handle=body.install(read)
+        assert read(marker) is marker and body.native_calls==1
+        seen=[]
+        def callback(frame,event,arg):
+            if frame.f_code is read.__code__:seen.append(event)
+            return callback
+        if MODE=='monitor':
+            tool=4;event=sys.monitoring.events.PY_START
+            sys.monitoring.use_tool_id(tool,'wave20-t1-observer')
+            try:
+                sys.monitoring.register_callback(tool,event,lambda code,offset:seen.append(code))
+                sys.monitoring.set_local_events(tool,read.__code__,event)
+                assert read(marker) is marker and read.__code__ in seen
+            finally:
+                sys.monitoring.set_local_events(tool,read.__code__,0)
+                sys.monitoring.register_callback(tool,event,None);sys.monitoring.free_tool_id(tool)
+        else:
+            setter=sys.settrace if MODE=='trace' else sys.setprofile
+            setter(callback)
+            try:assert read(marker) is marker
+            finally:setter(None)
+            assert 'call' in seen
+        assert body.native_calls==1 and not handle.active
+        handle.close()
+    '''
+    program=program.replace('MODE',repr(mode))
     subprocess.run([sys.executable,'-c',textwrap.dedent(program)],check=True)
