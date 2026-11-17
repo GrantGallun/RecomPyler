@@ -1,7 +1,9 @@
-"""Z3 certificates for an ordered IEEE binary64 zero predicate.
+"""Z3 certificates for ordered IEEE binary64 zero/lower-bound predicates.
 
 The rule only licenses removing a division-by-zero check for the expression
-((x*x)+(y*y))+c. It never licenses replacing arithmetic, boxing, NaN payloads,
+((x*x)+(y*y))+c, and proves a lower bound of c for non-NaN results.
+Normal positive c proves a normal result only after a separate finite guard.
+It never licenses replacing arithmetic, boxing, NaN payloads,
 exceptions, owner retirement or floating environment effects. A comparison
 needs its own effect witness before erasure; this is a Boolean-value proof.
 The backend must
@@ -43,6 +45,13 @@ class ProvedFloatPredicate:
     solver_version: str
     digest: str
     predicate_only: bool = True
+    lower_bound_bits: int | None = None
+
+    @property
+    def normal_if_finite(self):
+        """Positive normal lower bound; never a proof that the result is finite."""
+        return (self.lower_bound_bits is not None
+                and 0x0010000000000000 <= self.lower_bound_bits < 0x7ff0000000000000)
 
 
 @lru_cache(maxsize=256, typed=True)
@@ -70,7 +79,8 @@ def prove_squared_sum_nonzero(constant_bits, *, timeout_ms=2000):
         lemmas = (
             (z3.BoolVal(True), good(z3.fpMul(rounding, x, x))),
             (z3.And(good(x), good(y)), good(z3.fpAdd(rounding, x, y))),
-            (good(x), z3.Not(z3.fpEQ(added, zero))),
+            (good(x), z3.And(z3.Not(z3.fpEQ(added, zero)),
+                             z3.Or(z3.fpIsNaN(added), z3.fpGEQ(added, literal)))),
         )
         for premise, conclusion in lemmas:
             # Zero is an explicit witness for every premise, preventing vacuity.
@@ -83,9 +93,10 @@ def prove_squared_sum_nonzero(constant_bits, *, timeout_ms=2000):
             if verdict != z3.unsat:raise ProofFailure('float predicate unknown: ' + solver.reason_unknown())
     roundings = tuple(name for name, _ in modes)
     version = z3.get_version_string()
-    payload = ('ordered-squares-positive-nonzero-v1', constant_bits, roundings, version, 'predicate-only')
+    payload = ('ordered-squares-positive-lower-bound-v2', constant_bits, roundings, version, 'predicate-only')
     return ProvedFloatPredicate(constant_bits, roundings, 15, version,
-                                sha256(marshal.dumps(payload)).hexdigest())
+                                sha256(marshal.dumps(payload)).hexdigest(),
+                                lower_bound_bits=constant_bits)
 
 
 def _squared_sum_parts(value):
@@ -129,10 +140,11 @@ def _squared_sum_parts(value):
 class SquaredSumBinding:
     """Compiler-only SSA witness, conditional on strict IEEE execution.
 
-    This proves only that this value does not compare equal to zero. The caller
+    This binds only the nonzero/lower-bound predicates on this value. The caller
     still verifies the LLVM module, source/PC/SSA mapping, exact-float origins,
     IEEE subnormal mode, target options, and comparison/fenv effects before any
-    guard change. It grants no finite/normal result, division or owner witness.
+    guard change. It grants no finite result, division or owner witness;
+    normal_if_finite requires the caller to retain a separate finite guard.
     Keep it offline and recheck matches immediately before use, after IR edits.
     """
     predicate: ProvedFloatPredicate
