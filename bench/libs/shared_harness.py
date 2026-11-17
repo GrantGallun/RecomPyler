@@ -166,7 +166,7 @@ def validate_samples(samples):
     return valid
 
 
-def run_case(name,*,pairs=5,pypy=None,split='train',lock=None,ledger=None,worker_module='bench.libs.program_worker',cache_state='existing',library_cache=None,run_name='wave21-libs',importtime=False):
+def run_case(name,*,pairs=5,pypy=None,split='train',lock=None,ledger=None,worker_module='bench.libs.program_worker',cache_state='existing',library_cache=None,run_name='wave21-libs',importtime=False,worker_arguments=()):
     if pairs<3: raise ValueError('at least three fresh processes required')
     engines=list(ENGINES)+(['pypy'] if pypy else [])
     # Fixed repetition count is shared across engines; no engine-specific calibration.
@@ -181,7 +181,7 @@ def run_case(name,*,pairs=5,pypy=None,split='train',lock=None,ledger=None,worker
         for pair in range(pairs):
             sample={}
             for engine in engines[::1 if pair%2==0 else -1]:
-                sample[engine]=observe(name,engine,executable=pypy if engine=='pypy' else None,repeats=repeats,split=split,worker_module=worker_module if engine=='recompyler' else 'bench.libs.program_worker',cache_state=cache_state if engine=='recompyler' else 'existing',library_cache=library_cache if engine=='recompyler' else None,run_name=run_name,bench_lock=lock,importtime=importtime)
+                sample[engine]=observe(name,engine,executable=pypy if engine=='pypy' else None,repeats=repeats,split=split,worker_module=worker_module if engine=='recompyler' else 'bench.libs.program_worker',cache_state=cache_state if engine=='recompyler' else 'existing',library_cache=library_cache if engine=='recompyler' else None,run_name=run_name,bench_lock=lock,importtime=importtime,worker_arguments=worker_arguments if engine=='recompyler' else ())
             samples.append(sample)
     after=test_processes()
     ok=validate_samples(samples)

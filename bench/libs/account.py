@@ -113,11 +113,11 @@ def ensure_counter():
         return 'native-audit'
 
 
-def run_accounts(name,split,*,pairs,cache_state,library_cache,folder,lock,ledger,tier='result',pypy=None):
+def run_accounts(name,split,*,pairs,cache_state,library_cache,folder,lock,ledger,tier='result',pypy=None,worker_arguments=()):
     if tier not in ('inner','result'):raise ValueError('inner or result account tier required')
     ensure_counter()
     normal=run_case(name,pairs=pairs,split=split,lock=lock,ledger=ledger,
-        cache_state=cache_state,library_cache=library_cache,importtime=False,pypy=pypy)
+        cache_state=cache_state,library_cache=library_cache,importtime=False,pypy=pypy,worker_arguments=worker_arguments)
     diagnostics={}
     if tier=='result':
         from .programs import manifest
@@ -125,7 +125,8 @@ def run_accounts(name,split,*,pairs,cache_state,library_cache,folder,lock,ledger
             for engine in ENGINES:
                 row=observe(name,engine,split=split,repeats=manifest(split)[name].repeats,
                     cache_state=cache_state if engine=='recompyler' else 'existing',
-                    library_cache=library_cache if engine=='recompyler' else None,bench_lock=lock,importtime=True)
+                    library_cache=library_cache if engine=='recompyler' else None,bench_lock=lock,importtime=True,
+                    worker_arguments=worker_arguments if engine=='recompyler' else ())
                 diagnostics[engine]=dict(observation=row,importtime=import_costs(row.get('importtime','')))
     if tier=='result' and pypy is not None:
         diagnostics['pypy']=dict(status='unavailable',reason='PyPy importtime unsupported; stamped process account and audit/module counters retained',importtime=import_costs(''))

@@ -49,15 +49,20 @@ def test_measured_trial_does_not_publish_a_slower_default(tmp_path,monkeypatch):
             installed_ids=[m['identity'] for m in members] if engine=='recompyler' else [],
             native_entries={members[0]['identity']:1} if proof else {},
             counters=dict(compile_calls_after_bootstrap=0),
-            time_account=dict(whole_seconds=seconds,seconds={'other':seconds}))
+            time_account=dict(whole_seconds=seconds,seconds={'other':seconds},sum_error_fraction=0,unexplained_fraction=0))
     monkeypatch.setattr(admit,'observe',observe)
     from bench.libs import account
+    account_options=[]
     def default_accounts(*args,**kwargs):
-        return dict(samples=[{engine:observe('fixture',engine) for engine in ('cpython_off','cpython_on','recompyler')} for _ in range(3)],diagnostics={})
+        account_options.append(kwargs)
+        return dict(samples=[{engine:observe('fixture',engine,worker_arguments=kwargs.get('worker_arguments',())) for engine in ('cpython_off','cpython_on','recompyler')} for _ in range(3)],diagnostics={})
     monkeypatch.setattr(account,'run_accounts',default_accounts)
     cache=tmp_path/'cache'
     report=admit.measure_program('nbody','cpu',cache,dict(members=members,artifact=binary,proof_artifact=binary,predictions={members[0]['identity']:prediction()}),
-        lock=tmp_path/'TIMING.lock',ledger=tmp_path/'ledger.md')
+        lock=tmp_path/'TIMING.lock',ledger=tmp_path/'ledger.md',cache_state='cold')
+    assert account_options[0]['cache_state']=='cold' and account_options[0]['library_cache'] is None
+    assert account_options[1]['cache_state']=='warm' and 'worker_arguments' not in account_options[1]
+    assert report['default_cache_state']=='warm'
     assert report['status']=='default-validation-declined' and report['installed_default']==0
     assert DecisionCache(cache).program_receipt('a'*64) is None
     assert _rploader.approved_modules(cache/'approved.rpi')==()
