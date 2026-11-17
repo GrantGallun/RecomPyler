@@ -46,6 +46,7 @@ def test_cold_observations_use_distinct_empty_library_caches(tmp_path, monkeypat
     from types import SimpleNamespace
     from bench.libs import shared_harness as harness
     monkeypatch.setattr(harness, 'ROOT', tmp_path)
+    (tmp_path/'bench/libs').mkdir(parents=True)
     seen = []
     def launch(command, **kwargs):
         cache = Path(kwargs['env']['RECOMPYLER_LIBRARY_CACHE'])
@@ -65,6 +66,7 @@ def test_warm_observations_require_a_frozen_explicit_library_cache(tmp_path, mon
     from types import SimpleNamespace
     from bench.libs import shared_harness as harness
     monkeypatch.setattr(harness, 'ROOT', tmp_path)
+    (tmp_path/'bench/libs').mkdir(parents=True)
     with pytest.raises(ValueError, match='explicit'):
         harness.observe('json_encode','recompyler',cache_state='warm')
     cache = tmp_path/'prepared'; cache.mkdir()
@@ -127,3 +129,54 @@ def test_package_precompile_stays_inside_cache(tmp_path,monkeypatch):
     assert report['label']=='pyc-fixed' and report['files']==1
     assert list(cache.rglob('*.pyc'))
     assert not (root/'src/pkg/__pycache__').exists()
+
+
+def test_dependency_pyc_preparation_covers_unimported_lazy_modules(tmp_path,monkeypatch):
+    import importlib.util,sys,types
+    from bench.libs import bytecode_cache
+    root=tmp_path/'clone';prefix=root/'.cache'/'pyc'
+    package=tmp_path/'read_only_origin'/'fixture_dependency';package.mkdir(parents=True)
+    (package/'__init__.py').write_text('')
+    lazy=package/'lazy.py';lazy.write_text('raise AssertionError("offline preparation must not execute dependency code")')
+    module=types.ModuleType('fixture_dependency');module.__path__=[str(package)]
+    nested=types.ModuleType('fixture_dependency.child');nested.__path__=[str(package/'child')]
+    (package/'child').mkdir();(package/'child'/'__init__.py').write_text('')
+    monkeypatch.setattr(bytecode_cache,'ROOT',root)
+    monkeypatch.setattr(sys,'pycache_prefix',str(prefix));monkeypatch.setattr(sys,'dont_write_bytecode',False)
+    monkeypatch.delenv('PYTHONDONTWRITEBYTECODE',raising=False)
+    report=bytecode_cache.precompile_dependencies({'fixture_dependency':module,'fixture_dependency.child':nested})
+    pyc=Path(importlib.util.cache_from_source(str(lazy)))
+    assert pyc.is_file() and pyc.is_relative_to(prefix)
+    assert int.from_bytes(pyc.read_bytes()[4:8],'little')==3
+    assert not (package/'__pycache__').exists()
+    assert len(report)==1 and report[0]['files']==3
+    assert 'fixture_dependency.lazy' not in sys.modules
+
+
+def test_dependency_pyc_preparation_rejects_external_cache_prefix(tmp_path,monkeypatch):
+    import sys,pytest
+    from bench.libs import bytecode_cache
+    monkeypatch.setattr(bytecode_cache,'ROOT',tmp_path/'clone')
+    monkeypatch.setattr(sys,'pycache_prefix',str(tmp_path/'outside'))
+    with pytest.raises(ValueError,match='clone-local'):
+        bytecode_cache.precompile_dependencies({})
+
+
+def test_bytecode_preparation_imports_declared_lazy_dependencies_without_running_workload(tmp_path,monkeypatch,capsys):
+    from types import SimpleNamespace
+    from bench.libs import bytecode_cache,programs
+    calls=[]
+    def prepare():
+        calls.append('prepare')
+        def forbidden():raise AssertionError('offline preparation executed workload')
+        return forbidden
+    case=SimpleNamespace(prepare=prepare,bytecode_imports=('fixture.lazy_plugin',))
+    monkeypatch.setattr(programs,'manifest',lambda split:{'fixture':case})
+    monkeypatch.setattr(bytecode_cache,'precompile',lambda:{'label':'fixture'})
+    monkeypatch.setattr(bytecode_cache,'precompile_dependencies',lambda modules:calls.append('precompile') or [])
+    import importlib
+    monkeypatch.setattr(importlib,'import_module',lambda name:calls.append(name))
+    monkeypatch.setattr(sys,'argv',['bytecode_cache','--split','train','--only','fixture'])
+    bytecode_cache.main()
+    assert calls==['prepare','fixture.lazy_plugin','precompile']
+    assert json.loads(capsys.readouterr().out)['dependency_preparation']['fixture']=='ok'
