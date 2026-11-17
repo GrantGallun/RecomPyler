@@ -15,7 +15,11 @@ typedef struct {
 
 static void rpa_buffer_dealloc(RPArenaBuffer *self)
 {
-    PyMem_Free(self->data);
+    if (self->data != NULL) {
+        PyMem_Free(self->data);
+        ++rploader_events.arena_backing_frees;
+        rploader_events.arena_backing_bytes_live -= (unsigned long long)self->nbytes;
+    }
     Py_TYPE(self)->tp_free((PyObject *)self);
 }
 
@@ -98,6 +102,8 @@ static PyObject *rpa_new_view(Py_ssize_t count, Py_ssize_t itemsize, char format
         Py_DECREF(owner);
         return PyErr_NoMemory();
     }
+    ++rploader_events.arena_backing_allocations;
+    rploader_events.arena_backing_bytes_live += (unsigned long long)owner->nbytes;
     view = PyMemoryView_FromObject((PyObject *)owner);
     Py_DECREF(owner);
     return view;

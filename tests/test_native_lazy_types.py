@@ -28,9 +28,17 @@ static int counted_ready(PyTypeObject *type) {
     if (fail_ready) {fail_ready=0;PyErr_NoMemory();return -1;}
     return PyType_Ready(type);
 }
+static int fail_backing_after=-1;
+static void *counted_calloc(size_t count,size_t size) {
+    if (fail_backing_after==0) {fail_backing_after=-1;return NULL;}
+    if (fail_backing_after>0) --fail_backing_after;
+    return PyMem_Calloc(count,size);
+}
+#define PyMem_Calloc counted_calloc
 #define PyType_Ready counted_ready
 #include "_rploader.c"
 #undef PyType_Ready
+#undef PyMem_Calloc
 static PyObject *count(PyObject *self,PyObject *unused) {
     return PyLong_FromUnsignedLong(ready_calls);
 }
@@ -56,8 +64,17 @@ static PyObject *prepare(PyObject *self,PyObject *function) {
     memcpy(entry.code_digest,PyBytes_AS_STRING(digest),32);
     Py_DECREF(digest);Py_RETURN_NONE;
 }
+static PyObject *fail_backing(PyObject *self,PyObject *after) {
+    long value=PyLong_AsLong(after);
+    if (value<0 || value>2) {
+        if (!PyErr_Occurred()) PyErr_SetString(PyExc_ValueError,"failure position must be 0, 1 or 2");
+        return NULL;
+    }
+    fail_backing_after=(int)value;Py_RETURN_NONE;
+}
 static PyMethodDef diagnostics[]={
     {"ready_count",count,METH_NOARGS,NULL},{"fail_next_ready",fail_next,METH_NOARGS,NULL},
+    {"fail_backing",fail_backing,METH_O,NULL},
     {"prepare_entry",prepare,METH_O,NULL},{NULL}
 };
 PyMODINIT_FUNC PyInit_rp_lazy_fixture(void) {
@@ -155,3 +172,36 @@ print('lazy-types-exact',expected)
         creationflags=0x08004000 if os.name == "nt" else 0)
     assert result.returncode == 0, result.stdout + result.stderr
     assert "lazy-types-exact " + ("6" if fail_first else "3") in result.stdout
+
+
+
+def test_loader_snapshot_records_partial_arena_failure_and_retry(counted_loader):
+    script = r"""
+import sys,gc
+sys.path.insert(0,sys.argv[1])
+import rp_lazy_fixture as loader
+for position in (0,1,2):
+    before=loader.loader_snapshot()
+    loader.fail_backing(position)
+    try:loader.heap_buffers(8)
+    except MemoryError:pass
+    else:raise AssertionError('injected allocation failure ignored')
+    failed=loader.loader_snapshot()
+    assert failed['arena_backing_allocations']-before['arena_backing_allocations']==position
+    assert failed['arena_backing_frees']-before['arena_backing_frees']==position
+    assert failed['arena_backing_bytes_live']==0
+    views=loader.heap_buffers(8)
+    retained=loader.loader_snapshot()
+    assert retained['arena_backing_allocations']-failed['arena_backing_allocations']==3
+    assert retained['arena_backing_bytes_live']==97
+    del views;gc.collect()
+    released=loader.loader_snapshot()
+    assert released['arena_backing_frees']-failed['arena_backing_frees']==3
+    assert released['arena_backing_bytes_live']==0
+print('partial-arena-counter-unwind-exact')
+"""
+    result=subprocess.run([sys.executable,"-I","-S","-c",script,str(counted_loader)],
+        capture_output=True,text=True,timeout=20,
+        creationflags=0x08004000 if os.name=="nt" else 0)
+    assert result.returncode==0,result.stdout+result.stderr
+    assert "partial-arena-counter-unwind-exact" in result.stdout

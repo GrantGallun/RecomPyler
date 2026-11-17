@@ -273,3 +273,91 @@ def test_deopt_bootstrap_declines_noncanonical_module_and_allows_retry(poison):
         print('native-deopt-retry-exact')
     ''',poison)
     assert 'native-deopt-retry-exact' in out
+
+
+
+def test_loader_snapshot_empty_path_and_exact_buffer_filter_lifetimes():
+    out=run_isolated("""
+        import sys,gc
+        sys.path.insert(0,sys.argv[1])
+        import recompyler
+        from recompyler import _rploader as loader
+        expected={
+            'schema_version':1,
+            'artifact_load_calls':0,'artifact_unload_calls':0,
+            'artifact_owners_live':0,'artifact_attach_successes':0,
+            'arena_backing_allocations':0,'arena_backing_frees':0,
+            'arena_backing_bytes_live':0,'module_filters_live':0,
+        }
+        assert loader.loader_snapshot()==expected
+        assert recompyler.loader_snapshot()==expected
+        assert loader.approved_modules(sys.argv[1]+'/missing.rpi')==()
+        assert loader.loader_snapshot()==expected
+        changed=loader.loader_snapshot();changed['module_filters_live']=999
+        assert loader.loader_snapshot()==expected
+        finder=loader.module_filter(('approved',),lambda *args:None)
+        expected['module_filters_live']=1
+        assert loader.loader_snapshot()==expected
+        for _ in range(100):assert finder.find_spec('unrelated') is None
+        assert loader.loader_snapshot()==expected
+        del finder;gc.collect()
+        expected['module_filters_live']=0
+        assert loader.loader_snapshot()==expected
+        try:loader.heap_buffers(0)
+        except ValueError:pass
+        else:raise AssertionError('invalid arena accepted')
+        assert loader.loader_snapshot()==expected
+        buffers=loader.heap_buffers(8)
+        expected['arena_backing_allocations']=3
+        expected['arena_backing_bytes_live']=97
+        assert loader.loader_snapshot()==expected
+        ints=buffers[1];del buffers;gc.collect()
+        expected['arena_backing_frees']=2
+        expected['arena_backing_bytes_live']=64
+        assert loader.loader_snapshot()==expected
+        ints[0]=42
+        assert ints[0]==42
+        del ints;gc.collect()
+        expected['arena_backing_frees']=3
+        expected['arena_backing_bytes_live']=0
+        assert loader.loader_snapshot()==expected
+        print('native-loader-counter-lifetimes-exact')
+    """)
+    assert 'native-loader-counter-lifetimes-exact' in out
+
+
+def test_loader_snapshot_counts_real_dll_lifecycle_without_per_call_updates(artifact):
+    out=run_isolated("""
+        import sys,gc
+        sys.path.insert(0,sys.argv[1])
+        from recompyler import _rploader as loader
+        def identity(value):return value
+        baseline=loader.loader_snapshot()
+        assert loader.attach(identity,sys.argv[2]+'.missing','identity') is None
+        assert loader.loader_snapshot()==baseline
+        assert loader.attach(identity,sys.argv[2],'absent') is None
+        expected=dict(baseline,artifact_load_calls=1,artifact_unload_calls=1)
+        assert loader.loader_snapshot()==expected
+        handle=loader.attach(identity,sys.argv[2],'identity')
+        assert handle is not None and handle.active
+        expected.update(artifact_load_calls=2,artifact_owners_live=1,artifact_attach_successes=1)
+        assert loader.loader_snapshot()==expected
+        marker=object()
+        for _ in range(1000):assert identity(marker) is marker
+        assert loader.loader_snapshot()==expected
+        handle.close();del handle;gc.collect()
+        expected.update(artifact_unload_calls=2,artifact_owners_live=0)
+        assert loader.loader_snapshot()==expected
+        assert identity(marker) is marker
+        handle=loader.attach(identity,sys.argv[2],'identity')
+        assert handle is not None and handle.active
+        expected.update(artifact_load_calls=3,artifact_owners_live=1,artifact_attach_successes=2)
+        assert loader.loader_snapshot()==expected
+        del identity;gc.collect()
+        assert not handle.active
+        handle.close();del handle;gc.collect()
+        expected.update(artifact_unload_calls=3,artifact_owners_live=0)
+        assert loader.loader_snapshot()==expected
+        print('native-loader-counter-dll-exact')
+    """,artifact)
+    assert 'native-loader-counter-dll-exact' in out
