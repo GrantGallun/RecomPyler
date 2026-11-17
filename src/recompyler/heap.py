@@ -8388,14 +8388,34 @@ def _source_digest(source):
     return digest.hexdigest()
 
 
-def build_regions(entries, folder, *, plan_factory=None):
+def _buffer_signature(signature):
+    """Replace only the four checked arena arrays, preserving scalar ABI."""
+    from numba import types
+    dtypes = (types.float64, types.int64, types.int64, types.uint8)
+    arrays = signature.args[:4]
+    if len(arrays) != 4 or any(
+            type(kind) is not types.Array or kind.dtype != dtype
+            or kind.ndim != 1 or kind.layout != "C" or not kind.mutable
+            for kind, dtype in zip(arrays, dtypes)):
+        raise Unsupported("buffer ABI requires four writable contiguous heap arrays")
+    buffers = tuple(types.MemoryView(dtype, 1, "C") for dtype in dtypes)
+    return signature.return_type(*buffers, *signature.args[4:])
+
+
+def build_regions(entries, folder, *, plan_factory=None, buffer_abi=False):
     """Compile the regions the profiler verified into one extension module, so a
     later run uses them without importing Numba.
 
     ``entries`` holds ((name, line), function, region). Every program the region
     compiled with exactly one signature is exported, keyed by its source digest.
     Returns the plan section, or None if nothing was built.
+
+    ``buffer_abi`` builds the same bodies with native memoryview inputs and no
+    NumPy module initializer. This is an offline export option; the legacy
+    prepared Python runtime still has its own NumPy dependencies.
     """
+    if type(buffer_abi) is not bool:
+        raise TypeError("buffer_abi must be a bool")
     planned, exports, pending = [], [], []
     export_numbers = itertools.count()
     for (name, line), fn, region in entries:
@@ -8482,6 +8502,8 @@ def build_regions(entries, folder, *, plan_factory=None):
     from ._pycc import CC
     from . import _prepared as pc
     section = dict(functions=planned)
+    if buffer_abi:
+        section["buffer_abi"] = "memoryview-v1"
     snapshot = (plan_factory(section) if plan_factory is not None else
                 dict(mode='standalone', functions=[], plan=dict(aot_regions=section)))
     key = pc.plan_key(snapshot)
@@ -8505,6 +8527,8 @@ def build_regions(entries, folder, *, plan_factory=None):
     import json
     signatures = json.loads(pc.canonical(signatures))
     manifest = dict(functions=json.loads(pc.canonical(planned)), signatures=signatures)
+    if buffer_abi:
+        manifest["buffer_abi"] = section["buffer_abi"]
     prepared = pc.bundle(cores, manifest, build_key)
     prepared['diagnostics'] = diagnostics
     identity = prepared['bundle_seal'][:24]
@@ -8512,7 +8536,11 @@ def build_regions(entries, folder, *, plan_factory=None):
     cc = CC(module)
     cc.output_dir = str(folder)
     cc.verbose = False
+    if buffer_abi:
+        cc.use_numpy = False
     for export, signature, function in exports:
+        if buffer_abi:
+            signature = _buffer_signature(signature)
         cc.export(export, signature)(function)
     words = tuple(int(prepared['bundle_seal'][i:i+8], 16) for i in range(0, 64, 8))
     namespace = {'__name__': __name__}
