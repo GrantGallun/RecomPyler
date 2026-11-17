@@ -186,18 +186,20 @@ def run_case(name,*,pairs=5,pypy=None,split='train',lock=None,ledger=None,worker
         **(compiler_options if engine!='pypy' else {})) for engine in ('cpython_off',)+(('pypy',) if pypy else ())}
     samples=[]
     from bench.libs.timing_runner import test_processes
-    before=test_processes()
+    from .cohort_load import LoadWatch
     with timing_lock(Path(lock) if lock is not None else ROOT.parent/'TIMING.lock',Path(ledger) if ledger is not None else ROOT.parent/'WAVE21-LIBS-PLAN.md',run_name=run_name,purpose='S97 '+cache_state+' whole-program '+name,expected=600 if name=='selfcompile' else 30):
-        for pair in range(pairs):
-            sample={}
-            for engine in engines[::1 if pair%2==0 else -1]:
-                sample[engine]=observe(name,engine,executable=pypy if engine=='pypy' else None,repeats=repeats,split=split,worker_module=worker_module if engine=='recompyler' else 'bench.libs.program_worker',cache_state=cache_state if engine=='recompyler' else 'existing',library_cache=library_cache if engine=='recompyler' else None,run_name=run_name,bench_lock=lock,importtime=importtime,worker_arguments=worker_arguments if engine=='recompyler' else ())
-            samples.append(sample)
-    after=test_processes()
+        with LoadWatch(poll=test_processes) as load:
+            before=test_processes()
+            for pair in range(pairs):
+                sample={}
+                for engine in engines[::1 if pair%2==0 else -1]:
+                    sample[engine]=observe(name,engine,executable=pypy if engine=='pypy' else None,repeats=repeats,split=split,worker_module=worker_module if engine=='recompyler' else 'bench.libs.program_worker',cache_state=cache_state if engine=='recompyler' else 'existing',library_cache=library_cache if engine=='recompyler' else None,run_name=run_name,bench_lock=lock,importtime=importtime,worker_arguments=worker_arguments if engine=='recompyler' else ())
+                samples.append(sample)
+            after=test_processes()
     ok=validate_samples(samples)
     return dict(name=name,status='ok' if ok else 'error',repeats=repeats,samples=samples,cache_state=cache_state,bytecode=bytecode,bytecode_fairness=bytecode_fairness(samples),
         summary={e:interval([s[e]['seconds'] for s in samples]) for e in engines if all(s[e]['status']=='ok' for s in samples)},
-        concurrent_tests_before=before,concurrent_tests_after=after)
+        concurrent_tests_before=before,concurrent_tests_after=after,concurrent_tests_observed=load.observed)
 
 
 def source_fingerprint(worker_module=None):
