@@ -17,6 +17,11 @@ import weakref
 from .copy_patch import Hole, Stencil, Symbol
 
 
+# CPython 3.14.4 opcode_ids.h. Public opcode/dis tables are mutable and cannot
+# authenticate machine semantics. Packs and this decoder fail closed by build.
+_LOAD_OPS = MappingProxyType({84: 'arg', 86: 'arg', 82: 'const', 94: 'small_int'})
+
+
 class Unsupported(ValueError):
     """The small initial T1 proof does not cover this source shape."""
 
@@ -44,17 +49,11 @@ def classify(function):
         code.co_freevars or code.co_exceptiontable or code.co_nlocals != code.co_argcount):
         raise Unsupported('unproved call/local shape')
     # Numeric opcodes belong to the exact 3.14 runtime to which packs are bound.
-    if sys.version_info[:2] != (3, 14):
-        raise Unsupported('CPython 3.14 required')
-    from opcode import opmap, _inline_cache_entries
-    resume, nop, extended = (opmap[n] for n in ('RESUME', 'NOP', 'EXTENDED_ARG'))
-    loads = {opmap[n]: 'arg' for n in ('LOAD_FAST', 'LOAD_FAST_BORROW') if n in opmap}
-    loads[opmap['LOAD_CONST']] = 'const'
-    loads[opmap['LOAD_SMALL_INT']] = 'small_int'
-    ret, attr = (opmap[n] for n in ('RETURN_VALUE', 'LOAD_ATTR'))
-    binary = opmap['BINARY_OP']
-    paired_args = opmap['LOAD_FAST_BORROW_LOAD_FAST_BORROW']
-    attr_cache_body = index_cache_body = None
+    if sys.version_info[:3] != (3, 14, 4):
+        raise Unsupported('CPython 3.14.4 required')
+    resume, nop, extended = 128, 27, 69
+    loads = _LOAD_OPS
+    ret, attr, binary, paired_args = 35, 80, 44, 87
     body = code.co_code
     operations = [Step('entry', code.co_argcount)]
     value_loaded = returned = started = False
@@ -118,15 +117,13 @@ def classify(function):
         elif opcode == binary and argument == 26 and pending_index is not None:
             operations.append(Step('index') if pending_index is True else Step('index_const', pending_index))
             pending_index = None
-            if index_cache_body is None: index_cache_body = bytes(2 * _inline_cache_entries['BINARY_OP'])
-            cache_body = index_cache_body
+            cache_body = b'\0' * 10
         elif opcode == attr and value_loaded and pending_index is None:
             index = argument >> 1
             if argument & 1 or index >= len(code.co_names) or type(code.co_names[index]) is not str:
                 raise Unsupported('unproved attribute name or method')
             operations.append(Step('attr', index))
-            if attr_cache_body is None: attr_cache_body = bytes(2 * _inline_cache_entries['LOAD_ATTR'])
-            cache_body = attr_cache_body
+            cache_body = b'\0' * 18
         elif opcode == ret and not argument and value_loaded and pending_index is None:
             operations.append(Step('return'))
             returned = True

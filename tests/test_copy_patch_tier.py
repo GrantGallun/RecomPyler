@@ -241,3 +241,29 @@ def test_argument_root_positions_and_temporary_finalizers_match_source():
             assert body.native_calls==1
     '''
     subprocess.run([sys.executable,'-c',textwrap.dedent(program)],check=True)
+
+@pytest.mark.slow
+@pytest.mark.parametrize('before_import',[False,True])
+def test_mutating_disassembly_metadata_cannot_change_native_source_semantics(before_import):
+    import subprocess,sys,textwrap
+    program=r'''
+        import opcode
+        def identity(value):return value
+        if BEFORE_IMPORT:opcode.opmap['LOAD_CONST']=opcode.opmap['LOAD_FAST_BORROW']
+        from recompyler.copy_patch_tier import compile_function
+        opcode.opmap['LOAD_CONST']=opcode.opmap['LOAD_FAST_BORROW']
+        opcode._inline_cache_entries['LOAD_ATTR']=0
+        opcode._inline_cache_entries['BINARY_OP']=0
+        compiled=compile_function(identity,counted=True)
+        marker=object()
+        with compiled.install(identity):assert identity(marker) is marker
+        assert compiled.native_calls==1
+        def read(root):return root[0].value
+        class Node:pass
+        node=Node();node.value=object()
+        body=compile_function(read,counted=True)
+        with body.install(read):assert read([node]) is node.value
+        assert body.native_calls==1
+    '''
+    program=program.replace('BEFORE_IMPORT',repr(before_import))
+    subprocess.run([sys.executable,'-c',textwrap.dedent(program)],check=True)
