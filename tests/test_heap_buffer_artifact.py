@@ -308,7 +308,8 @@ def test_fresh_buffer_prepared_runtime_needs_no_numpy_compiler_or_metadata(artif
         expected = json.loads(sys.argv[4])
         forbidden = {'numpy', 'numba', 'llvmlite', 'importlib.metadata',
                      'recompyler.facts', 'recompyler.escape', 'recompyler.scalar',
-                     'recompyler.numeric_versions', 'recompyler.provenance', 'recompyler._text_owners'}
+                     'recompyler.numeric_versions', 'recompyler.provenance', 'recompyler._text_owners',
+                     'recompyler.flow', 'platform'}
         class Forbidden:
             def find_spec(self, name, path=None, target=None):
                 if name in forbidden or name.split('.')[0] in forbidden:
@@ -326,11 +327,7 @@ def test_fresh_buffer_prepared_runtime_needs_no_numpy_compiler_or_metadata(artif
         sys.addaudithook(audit)
         from recompyler import heap, _prepared as pc
         runtime_ready = True
-        # Interim limitation, not S106a acceptance: heap's analysis imports
-        # generate stdlib dataclass/namedtuple methods despite prebuilt bytecode.
-        generators = {sys.modules['dataclasses'].__file__, sys.modules['collections'].__file__}
-        assert all(name == '<string>' and caller in generators
-                   for name, caller in startup_compiles), startup_compiles
+        assert not startup_compiles, startup_compiles
         snapshot = dict(mode='standalone', functions=[], plan=dict(aot_regions=section))
         index = pc.open_index(section, section['functions'][0], plan_snapshot=snapshot)
         assert index is not None, pc.last_miss()
@@ -353,8 +350,8 @@ def test_fresh_buffer_prepared_runtime_needs_no_numpy_compiler_or_metadata(artif
     assert child.returncode == 0, child.stdout + child.stderr
     (folder / "fresh-runtime-counters.json").write_text(child.stdout)
     observed = json.loads(child.stdout)
-    observed.pop("startup_compile_calls")  # Kept in child diagnostics; not hidden in load/work count.
-    assert observed == dict(native_completions=3, compile_calls=0, forbidden_imports=[])
+    assert observed == dict(native_completions=3, compile_calls=0, startup_compile_calls=0,
+                            forbidden_imports=[])
 
 
 def _buffer_identity(value):
@@ -381,7 +378,8 @@ def test_prepared_runtime_import_defers_analysis_codegen():
         sys.path.insert(0, sys.argv[1])
         forbidden = {'recompyler.facts', 'recompyler.escape', 'recompyler.scalar',
                      'recompyler.numeric_versions', 'recompyler.provenance',
-                     'recompyler._text_owners', 'inspect', 'numpy', 'numba', 'llvmlite'}
+                     'recompyler._text_owners', 'recompyler.flow', 'platform',
+                     'inspect', 'numpy', 'numba', 'llvmlite'}
         class Forbidden:
             def find_spec(self, name, path=None, target=None):
                 if name in forbidden or name.split('.')[0] in forbidden:
@@ -392,10 +390,9 @@ def test_prepared_runtime_import_defers_analysis_codegen():
             if event == 'compile':
                 generator = sys._getframe(1).f_code
                 owner = sys._getframe(2).f_globals.get('__name__')
-                # Remaining stdlib import-time records are explicit. Package
-                # source compilation and analysis class generation are forbidden.
+                # functools still creates its own records in a bare interpreter.
                 assert (args[1] == '<string>' and generator.co_name == 'namedtuple'
-                        and owner in {'functools', 'platform'}), (args[1], generator.co_filename, owner)
+                        and owner == 'functools'), (args[1], generator.co_filename, owner)
                 stdlib_compiles.append(owner)
         sys.addaudithook(audit)
         from recompyler import heap, _prepared
