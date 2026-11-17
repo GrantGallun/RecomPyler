@@ -37,6 +37,7 @@ def record(command,*,env,timeout=90):
 
 def main():
     p=argparse.ArgumentParser(description=__doc__);p.add_argument('--spy',type=Path,required=True)
+    p.add_argument('--lock',type=Path,default=ROOT.parent/'TIMING.lock');p.add_argument('--ledger',type=Path,default=ROOT.parent/'WAVE21-LIBS-PLAN.md')
     p.add_argument('--only',nargs='+');p.add_argument('--output',type=Path,required=True)
     p.add_argument('--engine',choices=['cpython_off','cpython_on','recompyler'],default='recompyler')
     p.add_argument('--split',choices=['train','heldout','libraries','cpu','cpu_long','cpu_scoreboard'],default='train')
@@ -62,7 +63,7 @@ def main():
             observations=[];counts=Counter();failed=False;before=test_processes()
             if source_fingerprint()!=frozen:raise ValueError('source changed during profile')
             if fixture_hash is not None and fixture_identity(args.split)!=fixture_hash:raise ValueError('CPU fixture changed during profile')
-            with timing_lock(ROOT.parent/'TIMING.lock',ROOT.parent/'WAVE21-LIBS-PLAN.md',purpose='native '+args.engine+' '+args.split+':'+name+' attempt'+str(attempt+1),expected=90):
+            with timing_lock(args.lock,args.ledger,purpose='native '+args.engine+' '+args.split+':'+name+' attempt'+str(attempt+1),expected=90):
                 for sample in range(args.samples):
                     dest=args.output/(name+f'-{attempt}-{sample}.speedscope.json')
                     mapping=args.output/(name+f'-{attempt}-{sample}.bodies.json')

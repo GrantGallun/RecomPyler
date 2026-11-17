@@ -163,3 +163,23 @@ def test_full_cache_and_real_lock_reach_only_the_selected_child(tmp_path,monkeyp
     harness.observe('nbody','recompyler',prepared_cache=cache,bench_lock=lock)
     assert seen['RECOMPYLER_PREPARED_CACHE']==seen['RECOMPYLER_FULL_CACHE']==str(cache.resolve())
     assert seen['RECOMPYLER_BENCH_LOCK']==str(lock.resolve())
+
+def test_native_profiles_honor_explicit_shared_lock(tmp_path,monkeypatch):
+    import json,sys
+    from types import SimpleNamespace
+    from bench.libs import profile_programs as profile,bytecode_cache,cpu_programs,timing_runner
+    lock=tmp_path/'shared/TIMING.lock';lock.parent.mkdir();ledger=tmp_path/'ledger.md';output=tmp_path/'profiles'
+    monkeypatch.setattr(profile,'source_fingerprint',lambda *args:'source')
+    monkeypatch.setattr(cpu_programs,'fixture_identity',lambda *args:'fixtures')
+    monkeypatch.setattr(bytecode_cache,'prepare',lambda *args,**kwargs:{'label':'pyc-fixed'})
+    monkeypatch.setattr(timing_runner,'test_processes',lambda:[])
+    def record(command,**kwargs):
+        assert lock.is_dir()
+        from pathlib import Path
+        Path(command[command.index('--output')+1]).write_text(json.dumps({'shared':{'frames':[{'name':'PyEval_EvalFrameDefault','file':'python314.dll'}]},'profiles':[{'type':'sampled','samples':[[0]],'weights':[1],'unit':'seconds'}]}))
+        Path(command[command.index('--body-map')+1]).write_text('[]')
+        return SimpleNamespace(returncode=0,stdout='{"status":"ok","digest":"d"}\n',stderr='')
+    monkeypatch.setattr(profile,'record',record)
+    monkeypatch.setattr(sys,'argv',['profile','--spy','existing.exe','--only','nbody','--engine','cpython_off','--split','cpu_scoreboard','--samples','1','--output',str(output),'--lock',str(lock),'--ledger',str(ledger)])
+    assert profile.main()==0
+    assert not lock.exists() and 'TIMING release' in ledger.read_text()
