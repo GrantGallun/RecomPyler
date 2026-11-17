@@ -11,7 +11,8 @@ from .verifier import verify
 from .cfg_analysis import AnalysisBudget, AnalysisLimit
 
 UNBOUND='unbound-local'
-BINARY={0:'add',10:'sub',5:'mul',1:'and',7:'or',12:'xor'}
+BINARY={0:'add',10:'sub',5:'mul',1:'and',7:'or',12:'xor',2:'floordiv',6:'mod',
+        3:'lshift',9:'rshift'}
 LOADS={'frame.load','frame.borrow','frame.load_check','frame.load_load','frame.borrow_borrow'}
 NEUTRAL={'resume','nop','jump','null','exception_state'}
 # Dropping an arbitrary object can run its finalizer and mutate frame locals.
@@ -70,6 +71,14 @@ def _analyze_intbounds(graph,budget):
     queue=deque([graph.entry])
     queued={graph.entry}
     records={}
+    # Transforms can attach multiple operations to one original PC. Public
+    # certificates name only that PC, so no one operation may supply its fact.
+    seen=set();ambiguous=set()
+    for block in graph.blocks.values():
+        budget.charge(len(block.operations))
+        for op in block.operations:
+            if op.offset in seen:ambiguous.add(op.offset)
+            seen.add(op.offset)
     iterations=0
     while queue:
         key=queue.popleft();queued.remove(key)
@@ -117,7 +126,7 @@ def _analyze_intbounds(graph,budget):
                     results=(loaded if isinstance(loaded,IntBound) else None,)
             elif name=='binary' and arg in BINARY and len(args)==2 and all(a is not None for a in args):
                 operation=BINARY[arg]
-                no_overflow=operation not in ('add','sub','mul') or args[0].cannot_overflow(operation,args[1])
+                no_overflow=operation not in ('add','sub','mul','floordiv','mod','lshift','rshift') or args[0].cannot_overflow(operation,args[1])
                 if no_overflow:results=(args[0].transfer(operation,args[1]),)
             elif name=='branch':
                 # int truth / None identity cannot invoke arbitrary user code.
@@ -159,7 +168,8 @@ def _analyze_intbounds(graph,budget):
                 incoming[target]=merged
                 revisions[target]=revisions.get(target,0)+1
                 if target not in queued:queue.append(target);queued.add(target)
-    at={offset:fact for rows in records.values() for offset,fact in rows.items()}
+    at={offset:(IntegerFacts((),()) if offset in ambiguous else fact)
+        for rows in records.values() for offset,fact in rows.items()}
     return IntegerAnalysis(MappingProxyType(at),
                            MappingProxyType({k:MappingProxyType(v) for k,v in incoming.items()}),
                            iterations,work=budget.used)

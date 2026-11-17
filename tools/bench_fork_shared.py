@@ -13,7 +13,6 @@ import os
 from pathlib import Path
 import subprocess
 import sys
-import uuid
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
@@ -26,23 +25,10 @@ def utc():
 
 @contextmanager
 def timing_session(root, purpose):
-    lock = root / 'TIMING.lock'
-    lock.mkdir()
-    token = 'wave20-cinder-' + uuid.uuid4().hex
-    owner = lock / 'owner.txt'
-    ledger = root / 'WAVE20-CINDER-PLAN.md'
-    def record(action):
-        with ledger.open('a', encoding='utf-8') as stream:
-            stream.write(f'\n- TIMING {action} {utc()} {token} {purpose}.\n')
-    try:
-        owner.write_text(f'{token}\nclass: development\npurpose: {purpose}\nstart: {utc()}\nexpected: 600 seconds\n')
-        record('acquire')
+    from bench.libs.runner import timing_lock
+    with timing_lock(root / 'TIMING.lock', root / 'WAVE20-CINDER-PLAN.md',
+                     purpose=purpose, expected=600, run_name='wave20-cinder'):
         yield
-    finally:
-        if owner.exists() and owner.read_text().splitlines()[0] == token:
-            owner.unlink()
-            lock.rmdir()
-            record('release')
 
 
 def run_case(name, *, stock, fork, pypy=None, pairs=3, split='train',

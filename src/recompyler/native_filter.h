@@ -26,6 +26,7 @@ static void rpf_dealloc(RPModuleFilter *self)
 {
     PyObject_GC_UnTrack(self);
     rpf_clear(self);
+    --rploader_events.module_filters_live;
     Py_TYPE(self)->tp_free((PyObject *)self);
 }
 
@@ -123,6 +124,7 @@ static PyObject *rploader_module_filter(PyObject *module, PyObject *args)
     if (!result) { Py_DECREF(frozen); return NULL; }
     result->modules = frozen;
     result->delegate = Py_NewRef(delegate);
+    ++rploader_events.module_filters_live;
     PyObject_GC_Track(result);
     return (PyObject *)result;
 }

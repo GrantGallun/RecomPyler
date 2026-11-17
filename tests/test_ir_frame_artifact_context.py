@@ -1,5 +1,7 @@
 """DLL frame contexts borrow the canonical dispatcher's existing owner pin."""
-import ctypes,types,weakref
+import ctypes,types,weakref,sys
+import pytest
+pytestmark=pytest.mark.skipif(not sys._jit.is_enabled(),reason="requires process-enabled CPython JIT")
 from llvmlite import binding,ir
 from recompyler.ir import build,_entry_native
 from recompyler.ir.lower_llvm import lower

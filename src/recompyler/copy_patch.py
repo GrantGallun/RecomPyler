@@ -32,6 +32,11 @@ class _Record:
     def __hash__(self):
         return hash(tuple(getattr(self, name) for name in self._fields))
 
+    def __replace__(self, /, **changes):
+        unknown = changes.keys() - self._fields
+        if unknown: raise TypeError('unknown record fields: ' + ', '.join(sorted(unknown)))
+        return type(self)(**{name: changes.get(name, getattr(self, name)) for name in self._fields})
+
     def __getstate__(self):
         return [getattr(self, name) for name in self._fields]
 

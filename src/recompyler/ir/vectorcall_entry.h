@@ -258,13 +258,34 @@ static int callback_free_guard(void) {
 /* The hot body tail-transfers here before any callback. Pin the executable
  * separately from the handle: close() may clear handle->keepalive in a callback.
  * The existing source runner/deopt thunk owns frame binding and resumption. */
+/* Stack-scoped extension of the existing cold owner pin. Native source-frame
+ * allocation may run a callback which retires the handle before a deopt thunk. */
+typedef struct VectorColdActivation {
+    PyObject *function,*owner;
+    PyThreadState *thread;
+    struct VectorColdActivation *previous;
+} VectorColdActivation;
+#if defined(_MSC_VER)
+static __declspec(thread) VectorColdActivation *vector_cold_activation=NULL;
+#else
+static _Thread_local VectorColdActivation *vector_cold_activation=NULL;
+#endif
+static PyObject *callback_free_cold_owner(PyObject *function){
+    PyThreadState *thread=PyThreadState_Get();
+    for(VectorColdActivation *a=vector_cold_activation;a;a=a->previous)
+        if(a->function==function && a->thread==thread)return a->owner;
+    return NULL; /* Borrowed from the canonical cold dispatch pin. */
+}
 static PyObject *callback_free_cold(PyObject *function,PyObject *const *args,size_t nargsf,PyObject *names) {
     VectorHandle *self=vector_handles[vector_bucket(function)];
     while(self && (self->function!=function || !self->valid || !self->callback_free || !self->cold_body || !vector_active(self)))self=self->next;
     if(!self){PyErr_SetString(PyExc_SystemError,"missing certified cold entry");return NULL;}
     Py_INCREF(self);Py_INCREF(function);
     PyObject *owner=Py_NewRef(self->keepalive);
+    VectorColdActivation activation={function,owner,PyThreadState_Get(),vector_cold_activation};
+    vector_cold_activation=&activation;
     PyObject *result=self->cold_body(function,args,nargsf,names,self->saved);
+    vector_cold_activation=activation.previous;
     if(!result && !PyErr_Occurred())PyErr_SetString(PyExc_SystemError,"cold body returned NULL without an exception");
     Py_DECREF(function);Py_DECREF(owner);Py_DECREF(self);
     return result;
@@ -278,10 +299,11 @@ static PyObject *callback_free_owner(PyObject *function) {
     return self ? self->keepalive : NULL;
 }
 static PyObject *callback_free_addresses(PyObject *module,PyObject *unused) {
-    return Py_BuildValue("{s:K,s:K,s:n,s:K,s:K,s:K}","guard",(unsigned long long)(uintptr_t)callback_free_guard,
+    return Py_BuildValue("{s:K,s:K,s:n,s:K,s:K,s:K,s:K}","guard",(unsigned long long)(uintptr_t)callback_free_guard,
         "saved",(unsigned long long)(uintptr_t)standard_vectorcall,
         "refcount",(Py_ssize_t)offsetof(PyObject,ob_refcnt),
         "immortal",(unsigned long long)_Py_IMMORTAL_INITIAL_REFCNT,
         "cold",(unsigned long long)(uintptr_t)callback_free_cold,
-        "owner",(unsigned long long)(uintptr_t)callback_free_owner);
+        "owner",(unsigned long long)(uintptr_t)callback_free_owner,
+        "cold_owner",(unsigned long long)(uintptr_t)callback_free_cold_owner);
 }

@@ -162,10 +162,23 @@ static int reify(_PyInterpreterFrame *frame,PyObject *plan_object,const uint64_t
     if(status==0 && pending)PyErr_SetRaisedException(pending);else Py_XDECREF(pending);
     return status;
 }
+/* Offline exporter check for the canonical unchanged-argument traversal map.
+ * Never trust a Python ColdPlan wrapper's offset independently of its C plan. */
+static PyObject *readonly_plan_matches(PyObject *module,PyObject *args){
+    Plan *p;PyCodeObject *code;Py_ssize_t offset;
+    if(!PyArg_ParseTuple(args,"O!O!n",&PlanType,&p,&PyCode_Type,&code,&offset))return NULL;
+    PyObject *expected=p->weak_code?PyWeakref_GetObject(p->weak_code):NULL;
+    if(expected!=(PyObject*)code || p->cause!=offset || p->next!=offset ||
+       p->nlocals!=code->co_nlocals || p->nstack || p->nvalues!=p->nlocals ||
+       code->co_nlocals!=code->co_nlocalsplus)Py_RETURN_FALSE;
+    for(Py_ssize_t i=0;i<p->nlocals;i++)
+        if(p->locals[i]!=i || p->locations[i]!=i || p->kinds[i]!=0)Py_RETURN_FALSE;
+    Py_RETURN_TRUE;
+}
 static PyObject *addresses(PyObject *module,PyObject *ignored) {
     return Py_BuildValue("{s:K}","reify",(unsigned long long)(uintptr_t)reify);
 }
-static PyMethodDef methods[]={{"plan",plan,METH_VARARGS,NULL},{"addresses",addresses,METH_NOARGS,NULL},{NULL}};
+static PyMethodDef methods[]={{"_readonly_plan_matches",readonly_plan_matches,METH_VARARGS,NULL},{"plan",plan,METH_VARARGS,NULL},{"addresses",addresses,METH_NOARGS,NULL},{NULL}};
 static PyModuleDef definition={PyModuleDef_HEAD_INIT,"_deopt_native",NULL,-1,methods};
 PyMODINIT_FUNC PyInit__deopt_native(void) {
     if(PyType_Ready(&PlanType)<0)return NULL;

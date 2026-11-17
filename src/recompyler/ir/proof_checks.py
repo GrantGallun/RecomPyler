@@ -9,10 +9,31 @@ integer fixpoint and common verification have explicit linear work limits.
 from dataclasses import dataclass, replace
 from hashlib import sha256
 import marshal
-import dis
+from . import bytecode as dis
+from types import CodeType
 from .int_analysis import analyze_intbounds
 from .ops import Block
 from .verifier import verify
+
+
+def _pin_code_metadata(code):
+    # marshal's reference flags depend on unique ownership. Keep all exposed
+    # code metadata shared during serialization, without expanding a constant
+    # DAG into a tree (marshal format < 3 would do that). No pins escape.
+    pending=[code];pins=[];seen=set()
+    while pending:
+        value=pending.pop()
+        if id(value) in seen:continue
+        seen.add(id(value));pins.append(value)
+        if type(value) is CodeType:
+            pending.extend((value.co_code,value.co_consts,value.co_names,
+                            value.co_filename,value.co_name,value.co_qualname,
+                            value.co_linetable,value.co_exceptiontable))
+        elif type(value) in (tuple,frozenset,list,set):pending.extend(value)
+        elif type(value) is dict:
+            for key,item in value.items():pending.extend((key,item))
+        elif type(value) is slice:pending.extend((value.start,value.stop,value.step))
+    return pins
 
 
 def graph_digest(graph):
@@ -22,6 +43,9 @@ def graph_digest(graph):
         t=v.type
         return (v.id,t.kind,t.exact is None,t.exact is int,t.exact is bool,
                 t.maybe_unbound,v.ownership.value)
+    def handler_key(handler):
+        if handler is None:return None
+        return (handler.start,handler.end,handler.target,handler.depth,handler.lasti)
     rows=[]
     for instruction in dis.get_instructions(graph.code):
         key=instruction.offset
@@ -33,10 +57,15 @@ def graph_digest(graph):
             value=op.attributes.get('argval')
             if type(value) not in (type(None),bool,int,str,bytes):value=None
             operations.append((op.name,op.offset,tuple(value_key(v) for v in op.arguments),
-                               tuple(value_key(v) for v in op.results),arg,value,op.attributes.get('slots'),op.instruction.opname,op.instruction.arg))
+                               tuple(value_key(v) for v in op.results),arg,value,op.attributes.get('slots'),op.instruction.opname,op.instruction.arg,
+                               handler_key(op.handler)))
         rows.append((key,tuple(value_key(v) for v in block.parameters),tuple(operations),
                      tuple((e.target,tuple(value_key(v) for v in e.arguments),e.kind,e.source_offset) for e in block.edges)))
-    return sha256(marshal.dumps((graph.code,graph.entry,tuple(rows)))).hexdigest()
+    # Exception regions are lifetime/error fences, including when the source
+    # code is unchanged by a CFG transform. Never reuse an older fence map.
+    pins=_pin_code_metadata(graph.code)
+    return sha256(marshal.dumps(('pinned-code-metadata-v2',graph.code,graph.entry,tuple(rows),
+                                tuple(handler_key(h) for h in graph.exceptions)))).hexdigest()
 
 
 @dataclass(frozen=True)

@@ -10,12 +10,7 @@
 #include "internal/pycore_typeobject.h"
 #undef Py_BUILD_CORE
 
-typedef struct {
-    PyObject *name;
-    unsigned int version;
-    Py_ssize_t index;
-    unsigned long long hits;
-} AttrCache;
+#include "structure_cache.h"
 
 typedef struct {
     int64_t interp_id;
@@ -131,15 +126,41 @@ static int specialize(PyObject *owner,PyObject *name,AttrCache *cache) {
     Py_XSETREF(cache->name,Py_NewRef(name));
     if (!type->tp_version_tag) PyUnstable_Type_AssignVersionTag(type);
     cache->version=type->tp_version_tag;
-    int legacy=!(type->tp_flags & Py_TPFLAGS_MANAGED_DICT) && type->tp_dictoffset>0;
-    if (!legacy && (!(type->tp_flags & Py_TPFLAGS_INLINE_VALUES) ||
-                    !(type->tp_flags & Py_TPFLAGS_MANAGED_DICT))) return 0;
+    if (!PyUnicode_CheckExact(name) || type->tp_getattro!=PyObject_GenericGetAttr) return 0;
     PyObject *descriptor=_PyType_LookupRef(type,name);
+    if (descriptor && Py_TYPE(descriptor)==&PyMemberDescr_Type) {
+        PyMemberDef *member=((PyMemberDescrObject *)descriptor)->d_member;
+        PyTypeObject *declaring=PyDescr_TYPE(descriptor);
+        Py_ssize_t offset=member->offset;
+        /* Exact immutable member descriptor: no __get__, audit, boxing or
+         * relative-address callback. Descriptor applicability matches CPython's
+         * descr_check, including descriptors copied onto unrelated classes. */
+        int slot=(member->type==_Py_T_OBJECT || member->type==Py_T_OBJECT_EX) &&
+                 !(member->flags & ~Py_READONLY) &&
+                 PyType_IsSubtype(type,declaring) && !type->tp_itemsize &&
+                 offset>=(Py_ssize_t)sizeof(PyObject) &&
+                 offset%(Py_ssize_t)sizeof(PyObject *)==0 &&
+                 offset<=PY_SSIZE_T_MAX-3 &&
+                 type->tp_basicsize>=(Py_ssize_t)sizeof(PyObject *) &&
+                 offset<=type->tp_basicsize-(Py_ssize_t)sizeof(PyObject *) &&
+                 declaring->tp_basicsize>=(Py_ssize_t)sizeof(PyObject *) &&
+                 offset<=declaring->tp_basicsize-(Py_ssize_t)sizeof(PyObject *);
+        Py_DECREF(descriptor);
+        if (slot && (type->tp_version_tag || PyUnstable_Type_AssignVersionTag(type))) {
+            cache->version=type->tp_version_tag;
+            /* Existing LLVM inline-values lanes require index>=0. */
+            cache->index=-3-offset;
+        }
+        return 0;
+    }
     int class_attribute=descriptor!=NULL;
     Py_XDECREF(descriptor);
     /* A descriptor's class can gain __set__ without invalidating this owner's
      * type version. No class attribute is a sufficient callback-free proof. */
     if (class_attribute) return 0;
+    int legacy=!(type->tp_flags & Py_TPFLAGS_MANAGED_DICT) && type->tp_dictoffset>0;
+    if (!legacy && (!(type->tp_flags & Py_TPFLAGS_INLINE_VALUES) ||
+                    !(type->tp_flags & Py_TPFLAGS_MANAGED_DICT))) return 0;
     /* Traditional dictionaries (including ast.AST) have no inline values.
      * A negative marker keeps existing LLVM inline guards out of this lane. */
     if (legacy) { cache->version=type->tp_version_tag;cache->index=-2;return 0; }
@@ -178,13 +199,23 @@ static PyObject *legacy_value(PyObject *owner,PyObject *name,AttrCache *cache) {
             ((PyDictObject *)dictionary)->ma_keys->dk_kind==DICT_KEYS_GENERAL) return NULL;
     return PyDict_GetItemWithError(dictionary,name);
 }
+/* Negative slot markers retain no descriptor, class, owner or value. Type
+ * versions cover class/MRO/descriptor replacement; the owner keeps its slot
+ * alive throughout the caller's separately proved callback-free interval. */
+static PyObject *slot_value(PyObject *owner,PyObject *name,AttrCache *cache) {
+    PyTypeObject *type=Py_TYPE(owner);
+    if (cache->index>-3 || cache->name!=name || !cache->version ||
+            type->tp_version_tag!=cache->version) return NULL;
+    Py_ssize_t offset=-(cache->index+3);
+    return *(PyObject **)((char *)owner+offset);
+}
 /* Nullable BORROWED result for a proved callback-free loop. A miss does not
  * invoke Python or set an exception. The shared lowerer owns current-state
  * fallback and the lifetime proof for borrowed operands/results. */
 __declspec(dllexport) PyObject *rc_structure_try_load_attr(PyObject *owner,PyObject *name,AttrCache *cache) {
     if (!PyUnicode_CheckExact(name)) return NULL;
     PyDictValues *values=values_for(owner,name,cache);
-    if (!values) return legacy_value(owner,name,cache);
+    if (!values) return cache->index<=-3 ? slot_value(owner,name,cache) : legacy_value(owner,name,cache);
     if (_PyObject_GetManagedDict(owner)) return NULL;
     return values->values[cache->index];
 }

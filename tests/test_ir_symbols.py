@@ -91,3 +91,96 @@ def test_aot_object_links_to_python_import_library_and_executes(tmp_path):
     assert call([object(),object()])==2
     error_type=library.RP_AOT_ErrorType;error_type.restype=ctypes.py_object;error_type.argtypes=[]
     assert error_type() is ValueError
+
+
+
+@pytest.mark.parametrize('name',['Py_NewRef','Py_Is','PyObject_Length','PyExc_TypeError'])
+def test_external_helpers_cannot_shadow_canonical_cpython_exports(name):
+    import os
+    import subprocess
+    import sys
+    script=r"""
+import ctypes,sys,weakref
+sys.path.insert(0,sys.argv[1])
+from llvmlite import binding
+from recompyler.ir import symbols as subject
+symbols=subject.CPythonSymbols()
+name=sys.argv[2]
+original=symbols.install([name])[name]
+assert binding.address_of_symbol(name)==original
+class Owner:pass
+owner=Owner();ref=weakref.ref(owner)
+callback=ctypes.CFUNCTYPE(ctypes.c_void_p,ctypes.c_void_p)(lambda value:value)
+other=ctypes.cast(callback,ctypes.c_void_p).value
+for address in (other,original):
+    try:symbols.register_external(name,address,owner)
+    except ValueError as error:assert 'CPython export' in str(error)
+    else:raise AssertionError('canonical export accepted as an external helper: '+name)
+    assert name not in subject._external_symbols
+    assert binding.address_of_symbol(name)==original
+    assert symbols.resolve(name)==original
+del owner
+assert ref() is None
+print('canonical-export-namespace-preserved')
+"""
+    result=subprocess.run([sys.executable,'-c',script,str(Path(__file__).resolve().parents[1]/'src'),name],
+        capture_output=True,text=True,timeout=20,
+        creationflags=0x08004000 if os.name=='nt' else 0)
+    assert result.returncode==0,result.stdout+result.stderr
+    assert 'canonical-export-namespace-preserved' in result.stdout
+
+
+def test_external_helper_name_can_match_library_metadata_without_shadowing_an_export():
+    from recompyler.ir.symbols import CPythonSymbols
+    symbols=CPythonSymbols();address=symbols.resolve('PyObject_Length')
+    # _handle is a Python attribute of ctypes.PyDLL, not a CPython DLL export.
+    symbols.register_external('_handle',address,symbols.library)
+    assert symbols.resolve('_handle')==address
+    module=ir.Module();pointer=ir.IntType(8).as_pointer()
+    function=symbols.declare(module,'_handle',ir.IntType(64),[pointer])
+    assert not function.attributes
+
+
+
+def test_external_cpython_namespace_is_rejected_before_audit_or_string_subclass_callbacks():
+    import os
+    import subprocess
+    import sys
+    script=r"""
+import ctypes,sys
+sys.path.insert(0,sys.argv[1])
+from recompyler.ir.symbols import CPythonSymbols
+symbols=CPythonSymbols()
+callback=ctypes.CFUNCTYPE(ctypes.c_void_p,ctypes.c_void_p)(lambda value:value)
+address=ctypes.cast(callback,ctypes.c_void_p).value
+events=[]
+def audit(event,args):
+    if event=='ctypes.dlsym' and args[1]=='Py_NewRef':
+        events.append(event);raise AttributeError('literal audit lookup refusal')
+sys.addaudithook(audit)
+class Name(str):
+    def startswith(self,*args):raise AssertionError('user startswith called')
+for name in (Name('Py_NewRef'),Name('_Py_NewRef'),'Py_Future_UnknownExport'):
+    try:symbols.register_external(name,address,callback)
+    except ValueError as error:assert 'CPython export' in str(error)
+    else:raise AssertionError('CPython namespace accepted: '+name)
+symbols.register_external('_namespace_warm',address,callback)
+import builtins
+original_str=builtins.str
+class Replacement(original_str):
+    def startswith(self,*args):
+        events.append('rebound-str-startswith');return False
+try:
+    builtins.str=Replacement
+    try:symbols.register_external(Replacement('Py_NewRef'),address,callback)
+    except ValueError:pass
+    else:raise AssertionError('rebound builtin str bypassed the namespace')
+finally:builtins.str=original_str
+assert events==[],events
+print('canonical-namespace-no-audit-callback')
+"""
+    result=subprocess.run([sys.executable,'-c',script,str(Path(__file__).resolve().parents[1]/'src')],
+        capture_output=True,text=True,timeout=20,
+        creationflags=0x08004000 if os.name=='nt' else 0)
+    assert result.returncode==0,result.stdout+result.stderr
+    assert 'canonical-namespace-no-audit-callback' in result.stdout

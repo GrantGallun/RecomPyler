@@ -80,6 +80,24 @@ class _Translator:
                 else:wide=aa*bb
                 result=z3.Extract(width-1,0,wide)
                 return result,z3.And(ad,bd,wide==z3.SignExt(width,result))
+            if isinstance(node.op,(ast.LShift,ast.RShift)):
+                # Python never masks counts. This native-word lane excludes
+                # wide counts even when the Python result would fit (0 << 64).
+                valid=z3.And(ad,bd,b>=0,z3.ULT(b,z3.BitVecVal(width,width)))
+                if isinstance(node.op,ast.RShift):return a>>b,valid
+                # Twice the width holds every mathematical result for an
+                # admitted count, so truncation cannot conceal overflow.
+                wide=z3.SignExt(width,a)<<z3.ZeroExt(width,b)
+                result=z3.Extract(width-1,0,wide)
+                return result,z3.And(valid,wide==z3.SignExt(width,result))
+            if isinstance(node.op,(ast.FloorDiv,ast.Mod)):
+                aa,bb=z3.SignExt(width,a),z3.SignExt(width,b)
+                quotient=aa/bb
+                adjust=z3.And(z3.SRem(aa,bb)!=0,(aa<0)!=(bb<0))
+                quotient=z3.If(adjust,quotient-1,quotient)
+                wide=quotient if isinstance(node.op,ast.FloorDiv) else aa-quotient*bb
+                result=z3.Extract(width-1,0,wide)
+                return result,z3.And(ad,bd,b!=0,wide==z3.SignExt(width,result))
             if isinstance(node.op,ast.BitAnd):result=a&b
             elif isinstance(node.op,ast.BitOr):result=a|b
             elif isinstance(node.op,ast.BitXor):result=a^b
@@ -111,6 +129,8 @@ def prove(rule,*,width=64,timeout_ms=3000):
     """No rule is usable until both satisfiability and equivalence are proved.
 
     Equality includes definedness of every intermediate arithmetic operation.
+    Shift counts must be nonnegative and below width in this raw-word model;
+    Python permits wider counts, which keep their checked backend fallback.
     sat gives a counterexample; unknown, timeout and missing Z3 all refuse.
     """
     if not isinstance(rule,Rule) or type(width) is not int or not 2<=width<=64:
@@ -130,15 +150,17 @@ def prove(rule,*,width=64,timeout_ms=3000):
         raise ProofFailure('precondition introduces an unbound variable')
     solver=z3.Solver();solver.set(timeout=timeout_ms)
     solver.add(condition)
+    solver.push();solver.add(ld)
     feasible=solver.check()
-    if feasible==z3.unsat:raise ProofFailure('vacuous rule precondition')
+    solver.pop()
+    if feasible==z3.unsat:raise ProofFailure('vacuous rule precondition/source')
     if feasible!=z3.sat:raise ProofFailure('precondition proof unknown: '+solver.reason_unknown())
     solver.add(z3.Or(ld!=rd,z3.And(ld,rd,left!=right)))
     verdict=solver.check()
     if verdict==z3.sat:raise ProofFailure('counterexample: '+str(solver.model()))
     if verdict!=z3.unsat:raise ProofFailure('equivalence proof unknown: '+solver.reason_unknown())
     version=z3.get_version_string()
-    payload=(rule.name,rule.left,rule.right,rule.requires,width,version,'checked-word-v1')
+    payload=(rule.name,rule.left,rule.right,rule.requires,width,version,'checked-word-shifts-v2')
     digest=sha256(json.dumps(payload,separators=(',',':')).encode()).hexdigest()
     return ProvedRule(rule,width,digest,version)
 
@@ -154,6 +176,10 @@ CATALOGUE=(
     Rule('or_zero','x | 0','x'),
     Rule('xor_zero','x ^ 0','x'),
     Rule('sub_self','x - x','0'),
+    Rule('floordiv_one','x // 1','x'),
+    Rule('mod_one','x % 1','0'),
+    Rule('lshift_zero','x << 0','x'),
+    Rule('rshift_zero','x >> 0','x'),
 )
 
 

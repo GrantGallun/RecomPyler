@@ -50,3 +50,12 @@ def test_refcount_scaling_cases_have_bounded_work_and_alias_certificates():
         assert prove_count_window(plan[0], immortal_at=1 << 32) is not None
         work.append(plan.work)
     assert work[-1] < 16 * work[0]
+
+
+@pytest.mark.parametrize('operation', ['floordiv', 'mod'])
+def test_division_scaling_fixtures_run_the_verified_word_consumers(operation):
+    from recompyler.ir.raw_passes import optimize_raw_words
+    _, graph, effects = make_case(8, 'raw_words', word_operator=operation)
+    transformed = optimize_raw_words(graph, effects)
+    expected = 'nop' if operation == 'floordiv' else 'constant'
+    assert sum(op.name == expected for op in transformed.blocks[0].operations) == (8 if expected == 'nop' else 9)

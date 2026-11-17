@@ -1,5 +1,5 @@
 """Lift non-adaptive CPython bytecode into a stack-parameter SSA CFG."""
-import dis
+from . import bytecode as dis
 import inspect
 import sys
 import types

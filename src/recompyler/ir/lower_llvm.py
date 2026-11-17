@@ -5,7 +5,7 @@ arbitrary arguments. Entry ownership, observer/resume and milestone gates must
 pass before a public compile_function may expose a body for general use.
 """
 import builtins
-import dis
+from . import bytecode as dis
 import inspect
 import types
 from llvmlite import ir,binding
@@ -165,6 +165,10 @@ def lower(graph,*,structure_calls=None,readonly_loops=False,frame_entry=False,en
     if numeric_ops is not None and (not builtins.callable(getattr(numeric_ops, 'emit_binary', None))
                                     or not isinstance(getattr(numeric_ops, 'keepalive', None), tuple)):
         raise TypeError('numeric_ops requires emit_binary and a keepalive tuple')
+    numeric_opargs = getattr(numeric_ops, 'binary_opargs', (0, 10, 5))
+    if numeric_ops is not None and (type(numeric_opargs) is not tuple or any(
+            type(arg) is not int or arg not in (0, 10, 5, 11) for arg in numeric_opargs)):
+        raise TypeError('numeric_ops binary_opargs requires a tuple of supported binary operations')
     compile_options=tuple(sorted(dict(frame_entry=bool(frame_entry),readonly_loops=bool(readonly_loops),
         owned_readonly_loops=bool(owned_readonly_loops),inline_returns=bool(inline_returns),
         refcounts=bool(refcounts),builtin_calls=bool(builtin_calls),constant_words=bool(constant_words),
@@ -202,7 +206,7 @@ def lower(graph,*,structure_calls=None,readonly_loops=False,frame_entry=False,en
     if native_calls:
         from .native_calls import NativeCandidate
         valid_sites={op.offset for block in graph.blocks.values() for op in block.operations if op.name in ('call','call_kw')}
-        if any(type(candidate) is not NativeCandidate or offset not in valid_sites for offset,candidate in native_calls.items()):
+        if any(type(candidate) is not NativeCandidate or candidate.code is None or offset not in valid_sites for offset,candidate in native_calls.items()):
             raise UnsupportedBytecode('native children require original call sites and prepared candidates')
     library_calls=dict(library_calls or {})
     if library_calls:
@@ -367,7 +371,7 @@ def lower(graph,*,structure_calls=None,readonly_loops=False,frame_entry=False,en
     def integer(value):return ir.Constant(word,value)
     def pointer(value):return integer(id(value)).inttoptr(p)
     def call(name,result,operands):
-        return builder.call(symbols.declare(module,name,result,[x.type for x in operands]),operands)
+        return symbols.call(builder,name,result,operands)
     def helper(name,result,operands):return call('rc_ir_frame_'+name,result,operands)
     def raw(value):return builder.inttoptr(builder.and_(value,integer((1<<64)-1-layout['tag_refcnt'])),p)
     if not frame_entry:
@@ -741,7 +745,7 @@ def lower(graph,*,structure_calls=None,readonly_loops=False,frame_entry=False,en
                         return helper('call_library_owned',p,arguments+[
                             integer(library.dispatcher_address).inttoptr(p),
                             integer(library.context_address).inttoptr(p)])
-                    return helper('call_native_owned',p,arguments+[pointer(candidate.code),integer(candidate.body_address).inttoptr(p),integer(candidate.entry_offset),pointer(candidate)])
+                    return helper('call_frameless_owned' if candidate.abi=='callback-free-vectorcall' else 'call_native_owned',p,arguments+[pointer(candidate._source),integer(candidate.body_address).inttoptr(p),integer(candidate.entry_offset),pointer(candidate)])
                 def canonical_call():
                     if pc not in builtin_type_sites:return generic_call()
                     from .builtin_calls import emit_type
@@ -1051,7 +1055,7 @@ def lower(graph,*,structure_calls=None,readonly_loops=False,frame_entry=False,en
                                 resume_at(pc,before,nonfinite)
                         return call(BINARY[arg],p,arguments)
                     result=(numeric_ops.emit_binary(builder,arg,arguments[0],arguments[1],generic_binary)
-                            if numeric_ops is not None and arg in (0,10,5) else generic_binary())
+                            if numeric_ops is not None and arg in numeric_opargs else generic_binary())
                 fail_if(builder.icmp_unsigned('==',result,null_pointer),before,pc)
                 value=helper('word_from_owned',word,[result])
                 sync(prefix+[value,operands[1]]);close(operands[0])

@@ -1,5 +1,7 @@
 ﻿"""Redundancy counts prioritize checks; they never become proof premises."""
 from dataclasses import replace
+import pytest
+from recompyler.ir.ops import ExceptionRegion
 from recompyler.ir.builder import build
 from recompyler.ir.proof_checks import CheckObservation, decide_checks, graph_digest, annotate_integer_proofs
 
@@ -61,3 +63,39 @@ def test_digest_binds_instruction_and_value_representation():
     assert graph_digest(graph)!=original
 
 
+
+
+@pytest.mark.parametrize('field', ['start', 'end', 'target', 'depth', 'lasti'])
+def test_digest_binds_each_operation_handler_field(field):
+    graph=build(example)
+    block=next(iter(graph.blocks.values()))
+    operation=block.operations[0]
+    handler=ExceptionRegion(operation.offset, operation.offset+2, graph.entry, 0, False)
+    block.operations[0]=replace(operation,handler=handler)
+    original=graph_digest(graph)
+    value=True if field=='lasti' else getattr(handler,field)+2
+    block.operations[0]=replace(operation,handler=replace(handler,**{field:value}))
+    assert graph_digest(graph)!=original
+
+
+def test_digest_binds_exception_table_even_without_handler_operations():
+    graph=build(example)
+    original=graph_digest(graph)
+    graph.exceptions=(ExceptionRegion(0,2,graph.entry,0,False),)
+    assert graph_digest(graph)!=original
+
+
+def test_exception_fence_invalidates_old_count_window_certificate():
+    from test_ir_refcount_windows import window_graph
+    from recompyler.ir.refcount_windows import plan_refcount_windows, prove_count_window
+    graph,effects=window_graph([(0,1),(0,-1)])
+    window,=plan_refcount_windows(graph,effects)
+    assert prove_count_window(window,immortal_at=16) is not None
+    operation=graph.blocks[0].operations[2]
+    graph.blocks[0].operations[2]=replace(operation,handler=ExceptionRegion(
+        operation.offset,operation.offset+2,graph.entry,0,False))
+    # The current planner flushes before the protected action. A previously
+    # issued window must not match that new graph and bypass the fence.
+    current,=plan_refcount_windows(graph,effects)
+    assert current.events!=window.events
+    assert graph_digest(graph)!=window.graph_digest
