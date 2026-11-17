@@ -11,7 +11,7 @@ import types
 from llvmlite import ir,binding
 from .builder import UnsupportedBytecode
 from .verifier import verify
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from .semantics import contract
 from .symbols import CPythonSymbols
 from .. import _source_frames_native as provider
@@ -33,6 +33,25 @@ BINARY={8:'PyNumber_Power',21:'PyNumber_InPlacePower',0:'PyNumber_Add',1:'PyNumb
 
 
 @dataclass(frozen=True)
+class EmissionCertificate:
+    """Offline source/module binding; weak references never extend source life."""
+    code: object
+    module: object
+    text_digest: bytes
+
+    @classmethod
+    def capture(cls, code, module):
+        from weakref import ref
+        import hashlib
+        return cls(ref(code),ref(module),hashlib.sha256(str(module).encode()).digest())
+
+    def matches(self, code, module, *, text=None):
+        import hashlib
+        return (self.code() is code and self.module() is module and
+                self.text_digest==hashlib.sha256((str(module) if text is None else text).encode()).digest())
+
+
+@dataclass(frozen=True)
 class ExecutionOwner:
     """Executable resources only; installed original functions own source life."""
     module: object
@@ -47,6 +66,7 @@ class ExecutionOwner:
     cold_plans: tuple = ()
     optimization_level: int = 3
     compile_options: tuple = ()
+    emission_certificate: EmissionCertificate | None = None
 
     @property
     def keepalive(self):
@@ -68,6 +88,10 @@ class LoweredFunction:
     refcount_stats: dict | None = None
     optimization_level: int = 3
     compile_options: tuple = ()
+    emission_certificate: EmissionCertificate = field(init=False,repr=False)
+
+    def __post_init__(self):
+        self.emission_certificate=EmissionCertificate.capture(self.graph.code,self.module)
 
     @property
     def keepalive(self):
@@ -78,7 +102,8 @@ class LoweredFunction:
         return ExecutionOwner(self.module,self.native_module,self.engine,
                               self.body_address,self.execution_providers,
                               self.abi,self.entry_offset,optimization_level=self.optimization_level,
-                              compile_options=self.compile_options)
+                              compile_options=self.compile_options,
+                              emission_certificate=self.emission_certificate)
 
 
 
