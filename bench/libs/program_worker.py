@@ -10,6 +10,7 @@ from bench.libs.workloads import output_digest
 
 def installation_snapshot(session):
     if session is None or session.report['installed']==0: return 0,[]
+    if hasattr(session,'installation_snapshot'): return session.installation_snapshot()
     from recompyler.libraries.hook import _functions
     from recompyler.ir import compilation_info
     identities=set();seen=set();count=0
@@ -67,6 +68,7 @@ def main():
             from recompyler.libraries.hook import enable
             session=enable(packages=(case.package,),profile=False)
         run=case.prepare()
+        if session is not None: run=session.process_function(run)
         if session is not None and args.split in ('cpu','cpu_long'):
             module=sys.modules.get(case.package)
             if module is not None:session.process_module(module)

@@ -71,6 +71,7 @@ class LibrarySession:
         self.profile = profile
         self.finder = _Finder(self)
         self.handles = []
+        self.installations = weakref.WeakKeyDictionary()
         self.codes = {}
         self.counts = {}
         self.tool_id = None
@@ -151,28 +152,57 @@ class LibrarySession:
         if (not self.profile and type(self.cache) is DecisionCache and 'receipt' not in vars(self.cache)
                 and not any(self.cache.directory.glob('*.json'))): return
         for function in _functions(module):
-            self._enroll(function)
-            try:
-                receipt=self.cache.receipt(function)
-                if not (receipt and receipt['verified'] and receipt['calls']>=self.cache.minimum_calls
-                        and receipt['native_ns']<=receipt['cpython_ns']): continue
-                self.report['eligible'] += 1
-                if not receipt.get('artifact_digest') or not receipt.get('artifact_manifest_digest'):
-                    self.report['declined'].append({'function':function.__qualname__,'reason':'verified native artifact required; prepare offline'})
-                    continue
-                from recompyler.ir import compilation_info
-                before=compilation_info(function)
-                if before and before.get('installed'): continue
-                if before is not None:
-                    raise ValueError('existing prepared body has no cached artifact provenance')
-                handle=self._install_artifact(function,receipt)
-                if handle is not None and handle.active:
-                    self.handles.append(handle)
-                    self.report['installed'] += 1
-                else:
-                    self.report['declined'].append({'function':function.__qualname__,'reason':'new native body has no current measurement; portable artifact unavailable'})
-            except Exception as exc:
-                self.report['declined'].append({'function':function.__qualname__,'reason':type(exc).__name__+': '+str(exc)})
+            self.process_function(function)
+
+    def process_function(self, function):
+        """Apply the normal receipt policy to an actual factory result.
+
+        Returns the original function. No wrapper, compilation or invocation is
+        introduced; missing and slower cache receipts leave its entry unchanged.
+        """
+        if self.closed or type(function) is not types.FunctionType:
+            return function
+        if not self.selected(function.__module__): return function
+        existing = self.installations.get(function)
+        if existing is not None and existing.active: return function
+        if (not self.profile and type(self.cache) is DecisionCache and 'receipt' not in vars(self.cache)
+                and not any(self.cache.directory.glob('*.json'))): return function
+        self._enroll(function)
+        try:
+            receipt=self.cache.receipt(function)
+            if not (receipt and receipt['verified'] and receipt['calls']>=self.cache.minimum_calls
+                    and receipt['native_ns']<=receipt['cpython_ns']): return function
+            self.report['eligible'] += 1
+            if not receipt.get('artifact_digest') or not receipt.get('artifact_manifest_digest'):
+                self.report['declined'].append({'function':function.__qualname__,'reason':'verified native artifact required; prepare offline'})
+                return function
+            from recompyler.ir import compilation_info
+            before=compilation_info(function)
+            if before and before.get('installed'): return function
+            if before is not None:
+                raise ValueError('existing prepared body has no cached artifact provenance')
+            handle=self._install_artifact(function,receipt)
+            if handle is not None and handle.active:
+                self.handles.append(handle)
+                self.installations[function] = handle
+                self.report['installed'] += 1
+            else:
+                self.report['declined'].append({'function':function.__qualname__,'reason':'new native body has no current measurement; portable artifact unavailable'})
+        except Exception as exc:
+            self.report['declined'].append({'function':function.__qualname__,'reason':type(exc).__name__+': '+str(exc)})
+        return function
+
+    def installation_snapshot(self):
+        """Active owned handles, including factory functions, without a compiler import."""
+        identities = set(); count = 0
+        for function, handle in tuple(self.installations.items()):
+            if not handle.active: continue
+            module, name, code = function.__module__, function.__qualname__, function.__code__
+            if not handle.active: continue
+            count += 1
+            if type(module) is str and type(name) is str:
+                identities.add(module+':'+name+':'+str(code.co_firstlineno))
+        return count, sorted(identities)
 
     def close(self):
         if self.closed: return
@@ -184,6 +214,7 @@ class LibrarySession:
             monitoring.register_callback(self.tool_id,monitoring.events.PY_START,None)
             monitoring.free_tool_id(self.tool_id)
         for handle in reversed(self.handles): handle.close()
+        self.installations.clear()
         self.handles.clear()
 
 
