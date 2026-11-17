@@ -6,12 +6,13 @@ import subprocess
 import sys
 
 
-def cli(*arguments,extra_path=None):
+def cli(*arguments,extra_path=None,no_site=False):
     env=dict(os.environ)
     paths=[str(Path.cwd()/'src'),str(Path.cwd())]
     if extra_path: paths.append(str(extra_path))
     env['PYTHONPATH']=os.pathsep.join(paths)
-    return subprocess.run([sys.executable,'-m','recompyler',*map(str,arguments)],env=env,capture_output=True,text=True,timeout=60)
+    flags = ['-S'] if no_site else []
+    return subprocess.run([sys.executable,*flags,'-m','recompyler',*map(str,arguments)],env=env,capture_output=True,text=True,timeout=60)
 
 
 def test_run_without_plan_preserves_script_imports_arguments_and_exit(tmp_path):
@@ -101,3 +102,33 @@ def test_opt_in_cli_starts_with_the_canonical_entry_backend_enabled(tmp_path,mon
     result=cli('run','--cache-dir',tmp_path/'cache','--library-package','fixture_cli_entry',app)
     assert result.returncode==0,result.stderr
     assert result.stdout=='True\n'
+
+def test_bare_run_resolves_script_and_leaves_cli_modules_unloaded(tmp_path, monkeypatch):
+    if getattr(sys, '_jit', None) is None or not sys._jit.is_available():
+        return
+    monkeypatch.setenv('PYTHON_JIT', '0')
+    monkeypatch.setenv('RECOMPYLER_LIBRARY_CACHE', str(tmp_path / 'empty-cache'))
+    (tmp_path / 'bare_run_helper.py').write_text('value = 42\n')
+    app = tmp_path / 'app with spaces.py'
+    app.write_text(
+        'import atexit, os, sys, bare_run_helper\n'
+        'assert not {"argparse", "json", "pathlib", "subprocess", "recompyler.runner"} & sys.modules.keys()\n'
+        'assert sys._jit.is_enabled()\n'
+        'assert "RECOMPYLER_ENTRY_REEXEC" not in os.environ\n'
+        'assert __name__ == "__main__"\n'
+        'assert __package__ is __spec__ is __loader__ is __cached__ is None\n'
+        'assert __file__ == sys.argv[0]\n'
+        'assert sys.path[0] == os.path.dirname(__file__)\n'
+        'assert bare_run_helper.value == 42\n'
+        'def shutdown():\n'
+        '    import __main__\n'
+        '    assert __main__.__file__ == sys.argv[0]\n'
+        '    print(sys.argv[1:])\n'
+        'atexit.register(shutdown)\n'
+        'raise SystemExit("application exit")\n'
+    )
+    relative_app = os.path.relpath(app)
+    result = cli('run', relative_app, '--', '--input', 'argument with spaces', no_site=True)
+    assert result.returncode == 1
+    assert result.stdout == "['--input', 'argument with spaces']\n", result.stderr
+    assert result.stderr == 'application exit\n'

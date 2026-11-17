@@ -1,16 +1,14 @@
 """Opt-in script runner and offline preparation of library native artifacts."""
 import builtins
-import importlib
 import os
-from pathlib import Path
 import sys
-import subprocess
-import time
 import types
 
 
 
 def cache_directory(directory=None):
+    from pathlib import Path
+
     if directory is not None: return Path(directory)
     configured=os.environ.get('RECOMPYLER_LIBRARY_CACHE')
     return Path(configured) if configured else Path(os.environ.get('RECOMPYLER_CACHE','.recompyler-cache'))/'libraries'
@@ -21,6 +19,8 @@ def ensure_entry_backend():
     marker=os.environ.pop('RECOMPYLER_ENTRY_REEXEC',None)
     jit=getattr(sys,'_jit',None)
     if marker=='1' or jit is None or not jit.is_available() or jit.is_enabled(): return
+    import subprocess
+
     environment=dict(os.environ,PYTHON_JIT='1',RECOMPYLER_ENTRY_REEXEC='1')
     # Windows exec overlays do not preserve the process handle waited on by
     # callers. Wait for the one child and propagate its actual exit status.
@@ -30,10 +30,11 @@ def ensure_entry_backend():
 
 def run_script(script, arguments=(), *, cache_dir=None, packages=(), profile=False, restore=True):
     """Run original source once; imports use the opt-in measured delivery policy."""
-    script=Path(script).resolve()
-    code=compile(script.read_bytes(),str(script),'exec')
+    script = os.fsdecode(os.path.realpath(script))
+    with open(script, 'rb') as source:
+        code = compile(source.read(), script, 'exec')
     module=types.ModuleType('__main__')
-    module.__dict__.update(__file__=str(script),__builtins__=builtins,
+    module.__dict__.update(__file__=script,__builtins__=builtins,
                            __package__=None,__spec__=None,__loader__=None,__cached__=None)
     previous=sys.modules.get('__main__'),sys.argv,sys.path[:]
     session=None
@@ -45,8 +46,8 @@ def run_script(script, arguments=(), *, cache_dir=None, packages=(), profile=Fal
     report=None
     try:
         sys.modules['__main__']=module
-        sys.argv=[str(script),*arguments]
-        sys.path.insert(0,str(script.parent))
+        sys.argv=[script,*arguments]
+        sys.path.insert(0,os.path.dirname(script))
         session=previous_session if previous_session is not None and not previous_session.closed else enable(
             packages=packages,cache_dir=cache_dir,profile=profile)
         exit_code=None;exit_message=None
@@ -68,6 +69,10 @@ def run_script(script, arguments=(), *, cache_dir=None, packages=(), profile=Fal
 
 def compile_package(package, *, cache_dir=None, budget=120, measure=None, measure_split="libraries", measure_predictions=None):
     """Import and prepare loaded package definitions; never invoke a target."""
+    import importlib
+    from pathlib import Path
+    import time
+
     from .cache import DecisionCache
     from .artifacts import ArtifactCache
     from .hook import _functions
