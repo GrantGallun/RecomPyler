@@ -1,4 +1,4 @@
-﻿#ifndef RECOMPYLER_NATIVE_ARENA_H
+#ifndef RECOMPYLER_NATIVE_ARENA_H
 #define RECOMPYLER_NATIVE_ARENA_H
 
 /* Private fixed-size owners for the existing 1D writable MemoryView ABI. */
@@ -67,6 +67,7 @@ static PyTypeObject RPArenaBufferType = {
 
 static int rploader_arena_ready(void)
 {
+    if (RPArenaBufferType.tp_flags & Py_TPFLAGS_READY) return 0;
     return PyType_Ready(&RPArenaBufferType);
 }
 
@@ -118,6 +119,11 @@ static PyObject *rploader_heap_buffers(PyObject *module, PyObject *slots)
         PyErr_SetString(PyExc_ValueError, "native arena slots must be positive");
         return NULL;
     }
+    if (count > PY_SSIZE_T_MAX / 8) {
+        PyErr_SetString(PyExc_OverflowError, "native arena byte size overflows Py_ssize_t");
+        return NULL;
+    }
+    if (rploader_arena_ready() < 0) return NULL;
     floats = rpa_new_view(count, 8, 'd');
     if (floats == NULL) goto done;
     /* memoryview casts must pass through bytes when changing between two

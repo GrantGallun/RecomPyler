@@ -230,6 +230,9 @@ static PyObject *attach(PyObject *module,PyObject *args){
         int valid=PyThreadState_Get()->interp->jit?frame_metadata_valid(entry->frame,(PyCodeObject*)expected):0;
         if(valid<=0){FreeLibrary(image);Py_DECREF(expected);if(valid<0)return NULL;Py_RETURN_NONE;}
     }
+    if(!(ArtifactOwnerType.tp_flags & Py_TPFLAGS_READY) && PyType_Ready(&ArtifactOwnerType)<0){
+        FreeLibrary(image);Py_DECREF(expected);return NULL;
+    }
     ArtifactOwner *owner=PyObject_GC_New(ArtifactOwner,&ArtifactOwnerType);
     if(!owner){FreeLibrary(image);Py_DECREF(expected);return NULL;}
     owner->image=image;owner->resources=NULL;PyObject_GC_Track(owner);
@@ -305,7 +308,6 @@ static PyMethodDef methods[]={
 static PyModuleDef definition={PyModuleDef_HEAD_INIT,"_rploader",NULL,-1,methods};
 static PyObject *rploader_new_module(PyModuleDef *module_definition){
     if(Py_Version!=PY_VERSION_HEX){PyErr_SetString(PyExc_ImportError,"native loader CPython ABI mismatch");return NULL;}
-    if(PyType_Ready(&ArtifactOwnerType)<0 || rploader_arena_ready()<0)return NULL;
     return PyModule_Create(module_definition);
 }
 PyMODINIT_FUNC PyInit__rploader(void){return rploader_new_module(&definition);}
