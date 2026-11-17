@@ -324,3 +324,14 @@ def test_short_program_account_cli_includes_all_pypy_accounts(tmp_path,monkeypat
     report=json.loads(target.read_text())
     assert report['headline']['pypy']['workloads']==1
     assert report['account_summary']['accounted_processes']==12
+
+
+@pytest.mark.parametrize('loads', [0, 6])
+def test_generic_candidate_keeps_artifact_count_unknown_with_loader_history(monkeypatch, loads):
+    from bench.libs import program_worker as worker
+    monkeypatch.setattr(worker, 'loader_counters', lambda: {'artifact_load_calls': loads})
+    row = worker.counter_snapshot(session=None, installed=0, candidate=True)
+    assert row['artifacts_loaded'] is None
+    assert row['loader']['artifact_load_calls'] == loads
+    # A normal loader-backed observation retains its exact process total.
+    assert worker.counter_snapshot()['artifacts_loaded'] == loads
