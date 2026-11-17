@@ -136,7 +136,7 @@ def link_buffer_archive(directory,libraries):
     It does not import modules, patch code pages or infer admission from a cache.
     """
     from recompyler import _rploader
-    from .native_dll import _shim,_buffer_shim,_link_image
+    from .native_dll import _shim,_buffer_shim,_link_image,_indexed_buffer_reports
     from .environment_archive import publish_archive,ArchiveLibrary
     from .library_cache import LibraryArtifact
     # The caller owns mutable manifest dictionaries. A compiler/linker child
@@ -159,6 +159,7 @@ def link_buffer_archive(directory,libraries):
         if set(records).intersection(own):raise UnportableBody('overlapping exports require identical cached objects')
         objects[digest]=artifact;records.update(own)
     if len(records)>4096:raise UnportableBody('too many archive raw kernels')
+    records=_indexed_buffer_reports(records)
     directory.mkdir(parents=True,exist_ok=True)
     with tempfile.TemporaryDirectory(prefix='.link-',dir=directory) as temporary:
         folder=Path(temporary);paths=[]
@@ -169,5 +170,6 @@ def link_buffer_archive(directory,libraries):
         if buffer_compiler_stamp()!=stamp or _rploader.build_stamp()!=runtime:raise UnportableBody('compiler changed during archive linking')
         report=dict(backend='llvm-O3-coff-pic',entries=0,functions={},counted=False,runtime_stamp=runtime,
             compiler_stamp=stamp,object_digest=hashlib.sha256(data).hexdigest(),buffer_kernels=records,
-            library_objects={item.artifact.key:item.artifact.manifest['object_digest'] for item in libraries})
+            library_objects={item.artifact.key:item.artifact.manifest['object_digest'] for item in libraries},
+            library_slots={item.artifact.key:{name:records[name]['slot_index'] for name in item.artifact.manifest['buffer_kernels']} for item in libraries})
         return publish_archive(directory,data,libraries,report)

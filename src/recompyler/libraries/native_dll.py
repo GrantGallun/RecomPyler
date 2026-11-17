@@ -375,9 +375,15 @@ def _certified_owner(function, compiled, code):
     raise UnportableBody('current source certificate required; use the candidate or lowered function')
 
 
+def _indexed_buffer_reports(kernels):
+    """Physical image slots have one deterministic order, independent of JSON."""
+    return {name:dict(kernels[name],slot_index=index) for index,name in enumerate(sorted(kernels))}
+
+
 def _buffer_shim(kernels,stamp):
     declarations=[];rows=[]
-    for symbol,record in kernels.items():
+    for symbol in sorted(kernels):
+        record=kernels[symbol]
         declarations.append(f'extern int64_t {symbol}(double*,int64_t,int64_t*,int64_t,int64_t*,int64_t,uint8_t*,int64_t);')
         digest=','.join(map(str,bytes.fromhex(record['source_digest'])))
         code=record['result_schema_code']
@@ -488,6 +494,7 @@ def build_native_dll(entries, output, *, counted=False, buffer_kernels=()):
             if kernel.symbol in kernel_reports:raise ValueError('duplicate raw kernel symbol')
             target=folder/f'buffer_{i}.obj';target.write_bytes(machine.emit_object(native));objects.append(str(target))
             kernel_reports[kernel.symbol]=record
+    kernel_reports=_indexed_buffer_reports(kernel_reports)
     shim=_shim(items,helpers,_rploader.build_stamp(),counted=counted,entry_helpers=entry_helpers,root_entries=root_entries)
     if kernel_reports:shim+=_buffer_shim(kernel_reports,_rploader.build_stamp())
     source=folder/'artifact.c';source.write_text(shim,encoding='utf-8')

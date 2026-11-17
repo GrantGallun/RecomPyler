@@ -169,6 +169,10 @@ def test_nbody_native_body_has_no_helper_calls_or_fused_arithmetic():
     # The public ABI wrapper may call the private native body. No helper/runtime
     # call is allowed anywhere in that body, including cold branches.
     assert not re.search(r'^\s*call\w*\s',body,re.M)
+    from bench.libs.instruction_account import analyze_assembly,check_budget
+    account=analyze_assembly(assembly,names[0])
+    assert any(row['inner'] and row['totals']['fp_div'] for row in account['loops'])
+    assert check_budget(account,max_loop_calls=0,max_inner_instructions=34)['passed'],account
     assert not re.search(r'^\s*\w*(?:fmadd|fmsub|fnmadd)\w*\b',assembly,re.M)
     assert not re.search(r'^\s*i?div[qwl]?\b',assembly,re.M)
 

@@ -95,7 +95,7 @@ def test_distinct_libraries_share_one_image_and_fresh_loader_only_runtime(compil
     records=[]
     for fn,item in ((plain_matrix,artifact),(clipped_matrix,second)):
         symbol,record=next(iter(item.manifest['buffer_kernels'].items()))
-        records.append([symbol,record['source_digest'],[[part.hex() for part in row] for row in bits(fn())]])
+        records.append([symbol,archive.manifest['buffer_kernels'][symbol]['slot_index'],record['source_digest'],[[part.hex() for part in row] for row in bits(fn())]])
     script='''
 import json,struct,sys
 sys.path.insert(0,sys.argv[1])
@@ -108,12 +108,15 @@ compiles=[]
 sys.addaudithook(lambda event,args:compiles.append(event) if event=='compile' else None)
 from recompyler import _rploader
 before=_rploader.loader_snapshot()
-for name,digest,wanted in json.loads(sys.argv[3]):
- call=_rploader.load_heap_kernel(sys.argv[2],name,bytes.fromhex(digest))
+image=_rploader.open_heap_image(sys.argv[2])
+assert image is not None
+for name,index,digest,wanted in json.loads(sys.argv[3]):
+ call=_rploader.bind_heap_kernel(image,index,name,bytes.fromhex(digest))
  for _ in range(2):
   actual=call()
   assert [[struct.pack('=d',value).hex() for value in row] for row in actual]==wanted
 assert _rploader.loader_snapshot()['buffer_kernel_calls']==before['buffer_kernel_calls']+4
+assert _rploader.loader_snapshot()['artifact_load_calls']==before['artifact_load_calls']+1
 assert not compiles,compiles
 assert not forbidden.intersection(sys.modules)
 print('archive-native-exact')
