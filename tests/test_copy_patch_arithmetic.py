@@ -88,10 +88,10 @@ def test_small_integer_loads_do_not_call_a_boxing_helper():
     ''')
 
 def test_integer_cache_layout_mismatch_declines_before_execution():
-    import dataclasses
+    import copy
     from recompyler.copy_patch_tier import compile_function,load_pack
     def add(a,b):return a+b
-    pack=load_pack();bad=dataclasses.replace(pack,integer_layout=(0,0,0))
+    pack=load_pack();bad=copy.replace(pack,integer_layout=(0,0,0))
     with pytest.raises(ValueError,match='integer cache ABI'):compile_function(add,pack=bad)
 
 

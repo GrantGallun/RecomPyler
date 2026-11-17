@@ -1,5 +1,4 @@
 """T1 accepts only a proved callback-free prefix and uses immutable stencils."""
-import dataclasses
 import json
 import types
 import weakref
@@ -63,7 +62,7 @@ def test_plan_is_immutable_and_bytecode_prefix_is_fully_checked():
     classify, _, Unsupported = api()
     def identity(x): return x
     plan = classify(identity)
-    with pytest.raises(dataclasses.FrozenInstanceError): plan.bytecodes = 0
+    with pytest.raises(AttributeError): plan.bytecodes = 0
     code = identity.__code__.replace(co_code=identity.__code__.co_code + bytes([100, 255]))
     with pytest.raises(Unsupported): classify(types.FunctionType(code, {}))
 
@@ -333,3 +332,28 @@ def test_late_observers_invalidate_t1_before_any_native_work(mode):
     '''
     program=program.replace('MODE',repr(mode))
     subprocess.run([sys.executable,'-c',textwrap.dedent(program)],check=True)
+
+
+@pytest.mark.slow
+def test_precompiled_t1_import_and_identity_compile_generate_no_python_source():
+    import subprocess,sys,textwrap
+    program=r'''
+        import sys
+        generated=[]
+        sys.addaudithook(lambda event,args:generated.append(args[1]) if event=='compile' else None)
+        from recompyler.copy_patch_tier import compile_function
+        def identity(value):return value
+        body=compile_function(identity,counted=True)
+        with body.install(identity):assert identity(7)==7
+        assert body.native_calls==1
+        assert tuple(generated)==(),tuple(generated)
+        assert 'dataclasses' not in sys.modules and 'inspect' not in sys.modules
+        assert not any(name=='llvmlite' or name.startswith('llvmlite.') for name in sys.modules)
+    '''
+    # Build/install preparation is outside the audited cached path. Warm pycs
+    # in a separate process; runtime class generation would recur in the next.
+    cached=textwrap.dedent(program)
+    bootstrap=cached[:cached.index('assert tuple(generated)')]
+    bootstrap='\n'.join(line for line in bootstrap.splitlines() if 'sys.addaudithook' not in line)
+    subprocess.run([sys.executable,'-c',bootstrap],check=True)
+    subprocess.run([sys.executable,'-c',cached],check=True)

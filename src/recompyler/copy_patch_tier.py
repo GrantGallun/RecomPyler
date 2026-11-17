@@ -4,7 +4,6 @@ Classification, IR construction, copying and patching are all runtime work.
 Unsupported functions stay in CPython. This module never imports an LLVM API.
 It does not participate in default admission until whole-program gates pass.
 """
-from dataclasses import dataclass
 from functools import lru_cache
 import hashlib
 import json
@@ -14,7 +13,7 @@ import sys
 from types import FunctionType, MappingProxyType
 import weakref
 
-from .copy_patch import Hole, Stencil, Symbol
+from .copy_patch import Hole, Stencil, Symbol, _Record
 
 
 # CPython 3.14.4 opcode_ids.h. Public opcode/dis tables are mutable and cannot
@@ -28,19 +27,34 @@ class Unsupported(ValueError):
     """The small initial T1 proof does not cover this source shape."""
 
 
-@dataclass(frozen=True, slots=True)
-class Step:
+class Step(_Record):
+    __slots__ = ('name', 'operand', 'label', 'target')
+    _fields = __slots__
+    __match_args__ = _fields
     name: str
-    operand: int = 0
-    label: int | None = None
-    target: int | None = None
+    operand: int
+    label: int | None
+    target: int | None
+
+    def __init__(self, name, operand=0, label=None, target=None):
+        object.__setattr__(self, 'name', name)
+        object.__setattr__(self, 'operand', operand)
+        object.__setattr__(self, 'label', label)
+        object.__setattr__(self, 'target', target)
 
 
-@dataclass(frozen=True, slots=True)
-class Plan:
+class Plan(_Record):
+    __slots__ = ('source', 'operations', 'bytecodes')
+    _fields = __slots__
+    __match_args__ = _fields
     source: weakref.ReferenceType
     operations: tuple[Step, ...]
     bytecodes: int
+
+    def __init__(self, source, operations, bytecodes):
+        object.__setattr__(self, 'source', source)
+        object.__setattr__(self, 'operations', operations)
+        object.__setattr__(self, 'bytecodes', bytecodes)
 
 
 def _classify_linear(function):
@@ -161,8 +175,10 @@ def classify(function):
     return classify_branches(function)
 
 
-@dataclass(frozen=True, slots=True)
-class Pack:
+class Pack(_Record):
+    __slots__ = ('path', 'digest', 'stencils', 'fixed_bindings', 'operand_masks', 'global_layout', 'integer_layout')
+    _fields = __slots__
+    __match_args__ = _fields
     path: Path
     digest: str
     stencils: dict
@@ -170,6 +186,15 @@ class Pack:
     operand_masks: dict
     global_layout: tuple
     integer_layout: tuple
+
+    def __init__(self, path, digest, stencils, fixed_bindings, operand_masks, global_layout, integer_layout):
+        object.__setattr__(self, 'path', path)
+        object.__setattr__(self, 'digest', digest)
+        object.__setattr__(self, 'stencils', stencils)
+        object.__setattr__(self, 'fixed_bindings', fixed_bindings)
+        object.__setattr__(self, 'operand_masks', operand_masks)
+        object.__setattr__(self, 'global_layout', global_layout)
+        object.__setattr__(self, 'integer_layout', integer_layout)
 
 
 def load_pack(path=None):
@@ -211,13 +236,22 @@ def load_pack(path=None):
 from .native_image import ExecutableImage as _Executable
 
 
-@dataclass(frozen=True, slots=True)
-class Compilation:
+class Compilation(_Record):
+    __slots__ = ('plan', 'executable', 'stencil_digest', 'resources', '_counter')
+    _fields = __slots__
+    __match_args__ = _fields
     plan: Plan
     executable: _Executable
     stencil_digest: str
-    resources: tuple = ()
-    _counter: object = None
+    resources: tuple
+    _counter: object
+
+    def __init__(self, plan, executable, stencil_digest, resources=(), _counter=None):
+        object.__setattr__(self, 'plan', plan)
+        object.__setattr__(self, 'executable', executable)
+        object.__setattr__(self, 'stencil_digest', stencil_digest)
+        object.__setattr__(self, 'resources', resources)
+        object.__setattr__(self, '_counter', _counter)
     recompyler_tier = 'T1'
     backend = 'copy-patch'
     abi = 'callback-free-vectorcall'

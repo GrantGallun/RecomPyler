@@ -99,10 +99,10 @@ def test_global_root_index_attribute_and_other_function_same_code_use_actual_con
     ''')
 
 def test_global_cache_layout_mismatch_declines_before_native_publication():
-    import dataclasses
+    import copy
     from recompyler.copy_patch_tier import compile_function,load_pack
     def read():return item
-    pack=load_pack();bad=dataclasses.replace(pack,global_layout=(0,)*6)
+    pack=load_pack();bad=copy.replace(pack,global_layout=(0,)*6)
     with pytest.raises(ValueError,match='global cache ABI'):compile_function(read,pack=bad)
 
 @pytest.mark.slow
