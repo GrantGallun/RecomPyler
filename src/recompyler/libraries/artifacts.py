@@ -64,8 +64,18 @@ def _normalise(function, owner, *, code=None):
     valid_emission=certificate is not None and certificate.matches(code,owner.module,text=text)
     if 'structure_cached_' in text or 'inline_return' in text:
         raise UnportableBody('process-specific feedback or inline plans require explicit relocation support')
-    targets = {}
-    def add(value, descriptor): targets.setdefault(id(value),descriptor)
+    targets = {};ambiguous=set()
+    # Literal-derived canonical types survive application rebinding of builtin
+    # names. Numeric identities are explicitly outside the project contract.
+    canonical_type=(0).__class__.__class__
+    numeric_types=((0).__class__,(0.0).__class__,(0j).__class__)
+    def add(value, descriptor):
+        address=id(value);previous=targets.get(address)
+        if (previous is not None and previous!=descriptor and
+                previous[0]!='immortal' and descriptor[0]!='immortal' and
+                canonical_type(value) not in numeric_types):
+            ambiguous.add(address)
+        targets.setdefault(address,descriptor)
     add(code, ['code'])
     for name,value in _immortals().items():
         add(value,['immortal',name])
@@ -85,9 +95,14 @@ def _normalise(function, owner, *, code=None):
             cache_index += 1
     if owner.cold_state is not None:
         targets[ctypes.addressof(owner.cold_state)]=['cold_state']
-    for plan in owner.cold_plans:targets[id(plan.capsule)]=['cold_plan',plan.offset]
+    for plan in owner.cold_plans:
+        from recompyler.ir import _deopt_native
+        if not _deopt_native._readonly_plan_matches(plan.capsule,code,plan.offset):
+            raise UnportableBody('cold plan differs from original native source map')
+        targets[id(plan.capsule)]=['cold_plan',plan.offset]
     descriptors=[]; names={}
     def symbol(address):
+        if address in ambiguous:raise UnportableBody('ambiguous code-owned object relocation')
         if address not in targets: raise UnportableBody('unrecognised embedded object address')
         if address not in names:
             names[address]='rc_library_object_'+str(len(descriptors))

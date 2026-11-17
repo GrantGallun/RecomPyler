@@ -746,7 +746,16 @@ static PyObject *compilation_handle(PyObject *module,PyObject *function) {
     if(!self)Py_RETURN_NONE;
     return Py_NewRef((PyObject *)self);
 }
+/* Offline-only offsets for source-rooted DLL leaves. No runtime lookup. */
+static PyObject *artifact_layout(PyObject *module,PyObject *unused){
+    return Py_BuildValue("{s:n,s:n,s:n,s:n}",
+        "function_code",(Py_ssize_t)offsetof(PyFunctionObject,func_code),
+        "code_constants",(Py_ssize_t)offsetof(PyCodeObject,co_consts),
+        "code_names",(Py_ssize_t)offsetof(PyCodeObject,co_names),
+        "tuple_items",(Py_ssize_t)offsetof(PyTupleObject,ob_item));
+}
 static PyMethodDef methods[]={
+    {"_artifact_layout",artifact_layout,METH_NOARGS,NULL},
     {"_artifact_entry_addresses",artifact_entry_addresses,METH_NOARGS,NULL},
     {"install_vectorcall_entry",install_vectorcall,METH_VARARGS,NULL},
     {"_install_callback_free_entry",install_callback_free,METH_VARARGS,NULL},

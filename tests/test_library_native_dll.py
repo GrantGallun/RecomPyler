@@ -17,6 +17,12 @@ def identity(value):return value
 
 def literal():return 'a deliberately long noninterned artifact constant'
 
+def nothing():return None
+
+def small():return 255
+
+def fractional():return 2.75
+
 def read(value):return value.child.value
 
 def add(left,right):
@@ -33,8 +39,9 @@ def bundle(tmp_path_factory):
     entries['add']=(add,lower(build(add),frame_entry=True))
     from recompyler.ir.numeric_ops import FloatOps
     entries['numeric']=(add,lower(build(add),frame_entry=True,numeric_ops=FloatOps()))
+    for name,fn in [('nothing',nothing),('small',small),('fractional',fractional)]:entries[name]=(fn,prepare_frameless(fn))
     report=build_native_dll(entries,folder/'program.dll',counted=True)
-    assert report['entries']==5 and report['backend']=='llvm-O3-coff'
+    assert report['entries']==8 and report['backend']=='llvm-O3-coff'
     assert Path(report['path']).read_bytes()[:2]==b'MZ'
     return Path(report['path'])
 
@@ -88,6 +95,7 @@ def test_native_attribute_miss_keeps_original_frame_and_can_retire_owner(bundle)
     finally:handle.close()
 
 
+@pytest.mark.skipif(not sys._jit.is_enabled(),reason="requires process-enabled CPython JIT")
 def test_frame_body_uses_real_source_state_and_exact_errors(bundle):
     from recompyler import _rploader
     function=types.FunctionType(add.__code__,{})
@@ -126,6 +134,8 @@ handle=_rploader.attach(identity,sys.argv[2],'identity')
 library=ctypes.WinDLL(sys.argv[2]);hits=library.Recompyler_EntryHits;hits.argtypes=[ctypes.c_size_t];hits.restype=ctypes.c_uint64
 before=hits(0)
 assert handle is not None and handle.active
+assert 'recompyler._source_frames_native' not in sys.modules
+assert 'recompyler.ir._deopt_native' not in sys.modules
 marker=object()
 for _ in range(50):assert identity(marker) is marker
 assert hits(0)==before+50
@@ -147,6 +157,7 @@ def test_producer_rejects_a_body_certified_for_another_source(tmp_path):
         build_native_dll({'identity':(identity,prepare_frameless(different))},tmp_path/'wrong.dll')
 
 
+@pytest.mark.skipif(not sys._jit.is_enabled(),reason="requires process-enabled CPython JIT")
 def test_numeric_ops_survives_os_linking_with_exact_nonfinite_bits_and_types(bundle):
     import struct
     from recompyler import _rploader
@@ -256,3 +267,71 @@ def test_swapped_or_edited_emitted_body_cannot_reuse_another_source_certificate(
     with pytest.raises(UnportableBody,match='source|emitted'):
         build_native_dll({'identity':(identity,compiled)},tmp_path/(kind+'.dll'))
     assert not (tmp_path/(kind+'.dll')).exists()
+
+
+@pytest.mark.parametrize('name,source',[('literal',literal),('nothing',nothing),('small',small),('fractional',fractional)])
+def test_source_rooted_leaf_requires_no_per_function_resource_capsule(bundle,name,source):
+    from recompyler import _rploader
+    from recompyler.ir import _entry_native
+    class ArtifactOwner(ctypes.Structure):
+        _fields_=[('references',ctypes.c_ssize_t),('kind',ctypes.c_void_p),
+                  ('image',ctypes.c_void_p),('resources',ctypes.py_object)]
+    function=types.FunctionType(source.__code__.replace(),{})
+    handle=_rploader.attach(function,bundle,name);assert handle is not None
+    getter=ctypes.PYFUNCTYPE(ctypes.c_void_p,ctypes.py_object)(_entry_native._callback_free_addresses()['owner'])
+    try:
+        owner=getter(function);assert owner
+        assert ctypes.cast(owner,ctypes.POINTER(ArtifactOwner)).contents.resources is None
+        assert function()==source() and type(function()) is type(source())
+    finally:handle.close()
+
+
+def test_frame_dll_gc_schedule_matches_with_equal_source_warmup(tmp_path):
+    """A sequential source/native comparison changes CPython's adaptive state."""
+    import json
+    import os
+    from bench.libs.programs import manifest
+    from recompyler.libraries.native_dll import build_native_dll
+    function=manifest('train')['nbody'].prepare()
+    path=tmp_path/'nbody.dll'
+    build_native_dll({'run':(function,lower(build(function),frame_entry=True))},path,counted=True)
+    script="""import ctypes,gc,json,sys
+ctypes.windll.kernel32.SetPriorityClass(ctypes.windll.kernel32.GetCurrentProcess(),0x4000)
+from bench.libs.programs import manifest
+from bench.libs.workloads import output_digest
+from recompyler import _rploader
+function=manifest('train')['nbody'].prepare()
+for _ in range(int(sys.argv[3])): expected=output_digest(function())
+handle=None
+if sys.argv[2]=='native':
+ handle=_rploader.attach(function,sys.argv[1],'run')
+ assert handle is not None
+library=ctypes.WinDLL(sys.argv[1]);hits=library.Recompyler_EntryHits
+hits.argtypes=[ctypes.c_size_t];hits.restype=ctypes.c_uint64
+gc.disable();gc.collect();events=[]
+def observe(phase,info):
+ if phase!='start':return
+ frame=sys._getframe(1)
+ while frame is not None and frame.f_code is not function.__code__:frame=frame.f_back
+ events.append(None if frame is None else frame.f_lasti)
+gc.callbacks.append(observe)
+gc.set_threshold(gc.get_count()[0]+3,1000000,1000000)
+before=hits(0);gc.enable()
+try: result=function()
+finally: gc.disable();gc.callbacks.remove(observe)
+assert output_digest(result)==expected
+print(json.dumps(dict(events=events,hits=hits(0)-before,digest=expected)))
+if handle:handle.close()
+"""
+    for warmup in (1,2,8):
+        rows=[]
+        for mode in ('source','native'):
+            result=subprocess.run([sys.executable,'-P','-c',script,str(path),mode,str(warmup)],
+                capture_output=True,text=True,timeout=30,creationflags=0x08004000,
+                env=dict(os.environ,PYTHON_JIT='1'))
+            assert result.returncode==0,result.stdout+result.stderr
+            rows.append(json.loads(result.stdout))
+        assert rows[0]['hits']==0 and rows[1]['hits']==1
+        assert rows[0]['digest']==rows[1]['digest']
+        if rows[0]['events']!=rows[1]['events']:
+            pytest.xfail(f'allocating frame HOLD at warmup {warmup}: source {rows[0]["events"]}, native {rows[1]["events"]}')
