@@ -11,10 +11,46 @@ import re
 import sys
 from types import FunctionType
 
-from .artifacts import UnportableBody, _normalise
+from .artifacts import UnportableBody, _normalise, _immortals
 
 
-def _context_ir(text, count, index, abi, *, counted=False):
+def _source_roots(code, descriptors):
+    """Source-retained immutable objects need no per-function context lookup."""
+    immortals=_immortals();roots=[]
+    for descriptor in descriptors:
+        kind=descriptor[0]
+        if kind in ('code','constant','name'):
+            roots.append(descriptor);continue
+        if kind=='small_int':value=descriptor[1]
+        elif kind=='immortal':value=immortals[descriptor[1]]
+        else:return None
+        slot=next((i for i,item in enumerate(code.co_consts) if item is value),None)
+        if slot is not None:roots.append(['constant',slot])
+        elif kind=='small_int' and 0<=value<=255:roots.append(descriptor)
+        else:return None
+    return roots
+
+
+def _root_loads(roots, datum, layout):
+    lines=[];declarations=set()
+    def load(name,base,offset):
+        lines.extend([f'  %{name}_at = getelementptr i8, i8* {base}, i64 {offset}',
+                      f'  %{name}_slot = bitcast i8* %{name}_at to i8**',
+                      f'  %{name} = load i8*, i8** %{name}_slot'])
+    if any(d[0] in ('code','constant','name') for d in roots):load('rpl_code',datum,layout['function_code'])
+    for kind,key in [('constant','code_constants'),('name','code_names')]:
+        if any(d[0]==kind for d in roots):load('rpl_'+kind+'s','%rpl_code',layout[key])
+    for i,descriptor in enumerate(roots):
+        kind=descriptor[0]
+        if kind=='code':lines.append(f'  %rpl_object_{i} = getelementptr i8, i8* %rpl_code, i64 0')
+        elif kind in ('constant','name'):load('rpl_object_'+str(i),'%rpl_'+kind+'s',layout['tuple_items']+8*descriptor[1])
+        else:
+            declarations.add('declare i8* @"PyLong_FromLong"(i32)')
+            lines.append(f'  %rpl_object_{i} = call i8* @"PyLong_FromLong"(i32 {descriptor[1]})')
+    return lines,declarations
+
+
+def _context_ir(text, count, index, abi, *, counted=False, roots=None, layout=None):
     """Load per-attachment slots in the hot body and pinned cold thunks."""
     declarations=set();found_body=False
     for slot in range(count):
@@ -31,8 +67,13 @@ def _context_ir(text, count, index, abi, *, counted=False):
         expected=(3 if abi=='frame' else 4) if main else (5 if name=='cold_body' else 4)
         if len(arguments)!=expected:raise UnportableBody('entry signature mismatch')
         if main:found_body=True
-        if main and count==0 and abi=='callback-free-vectorcall':
-            # An argument-only leaf needs neither resource lookup nor capsule.
+        if main and roots is not None and abi=='callback-free-vectorcall':
+            # Read only from the actual function's unchanged code owner. The
+            # canonical source watcher still invalidates before code mutation.
+            loads,extra=_root_loads(roots,arguments[0].split(' ',1)[1],layout)
+            declarations.update(extra)
+            for slot in range(count):body=body.replace(f'@"rc_library_object_{slot}"',f'%rpl_object_{slot}')
+            body='\n'.join(loads)+('\n' if loads else '')+body
             if counted:
                 body=(f'  %rpl_hits = load i64, i64* @"rpl_hits_{index}"\n'
                       '  %rpl_next = add i64 %rpl_hits, 1\n'
@@ -194,7 +235,7 @@ static PyObject *new_context(PyObject *fn,PyObject *structures,PyObject *deopt,c
 '''
 
 
-def _shim(entries, helpers, stamp, *, counted=False, entry_helpers=None):
+def _shim(entries, helpers, stamp, *, counted=False, entry_helpers=None, root_entries=()):
     declarations=[];rows=[];factories=[]
     for name in sorted(helpers):declarations.append(f'void *__imp_{name}=NULL;')
     immortal={'None':0,'True':1,'False':2,'float_type':3,'int_type':4,'SystemError':5,'empty':6}
@@ -204,7 +245,7 @@ def _shim(entries, helpers, stamp, *, counted=False, entry_helpers=None):
         frame=owner.abi=='frame'
         owner_symbol='rc_ir_artifact_frame_owner' if frame else 'rc_ir_callback_free_owner'
         declarations.append(f'extern void *rpl_body_{i};')
-        if relocations or frame:
+        if (relocations and i not in root_entries) or frame:
             declarations.append(f'__declspec(dllexport) void **rpl_context_{i}(void *datum){{return context_slots(((PyObject*(*)(void*))__imp_{owner_symbol})(datum),{len(relocations)});}}')
         if owner.cold_address:
             declarations += [f'extern void *rpl_cold_{i};',
@@ -242,7 +283,7 @@ def _shim(entries, helpers, stamp, *, counted=False, entry_helpers=None):
                 method='_artifact_entry_addresses' if group=='artifact' else '_callback_free_addresses'
                 setup.append(f'{group}=call_native(native,"{method}");if(!{group})goto error;')
         cleanup='Py_XDECREF(entry);Py_XDECREF(artifact);Py_XDECREF(frames);Py_XDECREF(provider);Py_XDECREF(structures);Py_XDECREF(deopt);Py_XDECREF(deopt_provider);Py_XDECREF(loader);return result;'
-        result=f'new_context(fn,structures,deopt_provider,relocations_{i},{len(relocations)})' if relocations or frame else 'Py_NewRef(Py_None)'
+        result=f'new_context(fn,structures,deopt_provider,relocations_{i},{len(relocations)})' if (relocations and i not in root_entries) or frame else 'Py_NewRef(Py_None)'
         factories.append(f'static PyObject *bind_{i}(PyObject *fn,PyObject *native,PyObject *heap){{'+''.join(setup+statements)+f'result={result};error:'+cleanup+'}')
         frame_metadata='NULL'
         if frame:
@@ -299,7 +340,7 @@ def build_native_dll(entries, output, *, counted=False):
     output=Path(output).resolve();folder=output.parent/(output.name+'.build');folder.mkdir(parents=True,exist_ok=True)
     binding.initialize_native_target();binding.initialize_native_asmprinter()
     machine=binding.Target.from_default_triple().create_target_machine(codemodel='default',opt=3)
-    items=[];objects=[];helpers=set();entry_helpers=[]
+    items=[];objects=[];helpers=set();entry_helpers=[];root_entries=set()
     for i,(name,pair) in enumerate(entries.items()):
         fn,compiled=pair
         if type(name) is not str or not name or '\0' in name or not name.isascii():raise ValueError('nonempty ASCII entry name required')
@@ -311,10 +352,15 @@ def build_native_dll(entries, output, *, counted=False):
             raise UnportableBody('incomplete native cold maps')
         digest=_rploader.code_digest(code)
         text,relocations=_normalise(fn,owner,code=code)
-        text=_context_ir(text,len(relocations),i,owner.abi,counted=counted)
+        roots=_source_roots(code,relocations) if owner.abi=='callback-free-vectorcall' else None
+        layout=None
+        if roots is not None:
+            from recompyler.ir import _entry_native
+            layout=_entry_native._artifact_layout();root_entries.add(i)
+        text=_context_ir(text,len(relocations),i,owner.abi,counted=counted,roots=roots,layout=layout)
         native=binding.parse_assembly(text);native.verify()
         owner_helper='rc_ir_artifact_frame_owner' if owner.abi=='frame' else 'rc_ir_callback_free_owner'
-        required={owner_helper} if relocations or owner.abi=='frame' else set()
+        required={owner_helper} if (relocations and i not in root_entries) or owner.abi=='frame' else set()
         if has_cold:required.add('rc_ir_callback_free_cold_owner')
         # Canonical helper IATs hold only process-stable C addresses. The OS
         # resolves all code/data relocations when it maps this linked image.
@@ -331,7 +377,7 @@ def build_native_dll(entries, output, *, counted=False):
         target=folder/f'body_{i}.obj';target.write_bytes(data);objects.append(str(target))
         if fn.__code__ is not code:raise UnportableBody('source changed during DLL export')
         items.append((fn,owner,relocations,name,digest))
-    source=folder/'artifact.c';source.write_text(_shim(items,helpers,_rploader.build_stamp(),counted=counted,entry_helpers=entry_helpers),encoding='utf-8')
+    source=folder/'artifact.c';source.write_text(_shim(items,helpers,_rploader.build_stamp(),counted=counted,entry_helpers=entry_helpers,root_entries=root_entries),encoding='utf-8')
     from setuptools._distutils.ccompiler import new_compiler
     from setuptools._distutils.sysconfig import customize_compiler
     import sysconfig

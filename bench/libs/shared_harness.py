@@ -66,7 +66,7 @@ def cache_fingerprint(directory):
     """Bind a warm receipt to its decision files and relocatable native objects."""
     digest=hashlib.sha256()
     for path in sorted(Path(directory).rglob('*')):
-        if path.is_file() and path.suffix in ('.json','.o'):
+        if path.is_file() and path.suffix in ('.json','.o','.obj','.dll','.pyd','.lib'):
             digest.update(path.relative_to(directory).as_posix().encode())
             digest.update(hashlib.sha256(path.read_bytes()).digest())
     return digest.hexdigest()
@@ -89,12 +89,18 @@ def observation_cache(state, directory):
         raise ValueError('invalid cache state or unexpected library cache')
 
 
-def observe(name,engine,*,executable=None,repeats=1,split='train',timeout=1800,body_map=None,worker_module='bench.libs.program_worker',cache_state='existing',library_cache=None,run_name='wave21-libs'):
+def observe(name,engine,*,executable=None,repeats=1,split='train',timeout=1800,body_map=None,worker_module='bench.libs.program_worker',cache_state='existing',library_cache=None,run_name='wave21-libs',prepared_cache=None,bench_lock=None):
     command=[str(executable or sys.executable),'-m',worker_module,name,'--engine',engine,'--split',split,'--repeats',str(repeats)]
     if body_map is not None: command+=['--body-map',str(body_map)]
     with observation_cache(cache_state,library_cache) as directory:
         env=environment(engine)
+        if split in ('cpu','cpu_long','cpu_scoreboard'):env['RECOMPYLER_BENCH_LOAD_ONLY']='1'
         env.update(RECOMPYLER_BENCH_RUN_NAME=run_name,RECOMPYLER_TIMING_RUN=run_name,RECOMPYLER_BENCH_LOCK=str(ROOT.parent/'TIMING.lock'))
+        if prepared_cache is not None:
+            prepared=Path(prepared_cache).resolve()
+            if not prepared.is_dir():raise ValueError('existing prepared cache required')
+            env.update(RECOMPYLER_PREPARED_CACHE=str(prepared),RECOMPYLER_FULL_CACHE=str(prepared))
+        if bench_lock is not None:env['RECOMPYLER_BENCH_LOCK']=str(Path(bench_lock).resolve())
         before=cache_fingerprint(directory) if directory is not None else None
         if directory is not None: env['RECOMPYLER_LIBRARY_CACHE']=str(directory)
         start=perf_counter()
@@ -189,7 +195,7 @@ def main():
     if not set(selected)<=set(names): p.error('program outside selected split')
     source_hash=source_fingerprint(args.worker_module)
     from bench.libs.cpu_programs import fixture_identity
-    fixture_hash=fixture_identity() if args.split in ('cpu','cpu_long') else None
+    fixture_hash=fixture_identity(args.split) if args.split in ('cpu','cpu_long','cpu_scoreboard') else None
     config=dict(bytecode_treatment='pyc-fixed; checked-hash runtime precompile; inherited disable unset; clone-local pycache prefix',pairs=args.pairs,python=str(Path(sys.executable).resolve()),python_version=sys.version,pypy=str(args.pypy.resolve()) if args.pypy else None,lock=str(args.lock.resolve()),ledger=str(args.ledger.resolve()),worker_module=args.worker_module,cache_state=args.cache_state,library_cache=str(args.library_cache.resolve()) if args.library_cache else None,cache_sha256=cache_fingerprint(args.library_cache) if args.library_cache else None,run_name=args.run_name,fixture_sha256=fixture_hash)
     rows=[]
     if args.resume and args.output.exists(): rows=resume_rows(json.loads(args.output.read_text()),args.split,source_hash,config)
@@ -197,11 +203,11 @@ def main():
         if any(r['name']==name and r['status']=='ok' for r in rows): continue
         print('MEASURE '+name,flush=True)
         if source_fingerprint(args.worker_module)!=source_hash: raise ValueError('source changed during measurement cohort')
-        if fixture_hash is not None and fixture_identity()!=fixture_hash:raise ValueError('CPU fixture source changed during cohort')
+        if fixture_hash is not None and fixture_identity(args.split)!=fixture_hash:raise ValueError('CPU fixture source changed during cohort')
         if args.library_cache and cache_fingerprint(args.library_cache)!=config['cache_sha256']: raise ValueError('warm library cache changed during cohort')
         row=run_case(name,pairs=args.pairs,pypy=args.pypy,split=args.split,lock=args.lock,ledger=args.ledger,worker_module=args.worker_module,cache_state=args.cache_state,library_cache=args.library_cache,run_name=args.run_name)
         if source_fingerprint(args.worker_module)!=source_hash: raise ValueError('source changed during measurement cohort')
-        if fixture_hash is not None and fixture_identity()!=fixture_hash:raise ValueError('CPU fixture source changed during cohort')
+        if fixture_hash is not None and fixture_identity(args.split)!=fixture_hash:raise ValueError('CPU fixture source changed during cohort')
         if args.library_cache and cache_fingerprint(args.library_cache)!=config['cache_sha256']: raise ValueError('warm library cache changed during cohort')
         row['source_sha256']=source_hash
         rows=[r for r in rows if r['name']!=name]+[row]

@@ -67,7 +67,7 @@ def main():
             from recompyler.libraries.hook import enable
             session=enable(packages=(case.package,),profile=False)
         run=case.prepare()
-        if session is not None and args.split in ('cpu','cpu_long'):
+        if session is not None and args.split in ('cpu','cpu_long','cpu_scoreboard'):
             module=sys.modules.get(case.package)
             if module is not None:session.process_module(module)
         start=perf_counter();digests=[]

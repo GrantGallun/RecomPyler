@@ -424,3 +424,45 @@ def test_numeric_artifact_keeps_canonical_types_across_export_and_load(tmp_path,
         assert function([OtherFloat(1)])=='subclass-dispatch'
         assert counted.calls.value>=3
     finally:_entry_native.forget_compilation(function)
+
+@pytest.mark.parametrize('value',['noninterned alias string with spaces',b'byte alias with spaces',(17,23),frozenset({17,23})])
+def test_referenced_ambiguous_nonnumeric_constant_slots_decline(value):
+    import dis,types
+    from recompyler.ir.frameless import prepare_frameless
+    from recompyler.libraries.artifacts import _normalise,UnportableBody
+    def source():return 'placeholder with spaces'
+    code=bytearray(source.__code__.co_code)
+    load=next(op for op in dis.get_instructions(source) if op.opname=='LOAD_CONST')
+    code[load.offset+1]=1
+    function=types.FunctionType(source.__code__.replace(co_consts=(value,value),co_code=bytes(code)),{})
+    candidate=prepare_frameless(function)
+    assert candidate is not None
+    with pytest.raises(UnportableBody,match='ambiguous'):_normalise(function,candidate.owner)
+
+
+@pytest.mark.parametrize('value',[10**20,1.25,1.25+2.0j])
+def test_numeric_constant_aliases_need_only_exact_type_and_value(value):
+    import dis,types
+    from recompyler.ir.frameless import prepare_frameless
+    from recompyler.libraries.artifacts import _normalise
+    def source():return 'placeholder with spaces'
+    code=bytearray(source.__code__.co_code)
+    load=next(op for op in dis.get_instructions(source) if op.opname=='LOAD_CONST')
+    code[load.offset+1]=1
+    function=types.FunctionType(source.__code__.replace(co_consts=(value,value),co_code=bytes(code)),{})
+    candidate=prepare_frameless(function)
+    text,descriptors=_normalise(function,candidate.owner)
+    assert text and descriptors
+
+
+def test_constant_and_attribute_name_aliases_decline_without_losing_name_identity():
+    import types
+    from recompyler.ir.frameless import prepare_frameless
+    from recompyler.libraries.artifacts import _normalise,UnportableBody
+    def source(owner):return owner.attribute
+    code=source.__code__.replace(co_names=('attribute with spaces',))
+    code=code.replace(co_consts=(code.co_names[0],))
+    function=types.FunctionType(code,{})
+    candidate=prepare_frameless(function)
+    assert candidate is not None
+    with pytest.raises(UnportableBody,match='ambiguous'):_normalise(function,candidate.owner)
