@@ -2,7 +2,7 @@
 import json,sys
 import pytest
 R=Path(__file__).resolve().parents[1]
-sys.path.insert(0,str(R/'matrix'));sys.path.insert(0,str(R/'src'))
+sys.path.insert(0,str(R/'tests/support/language_matrix'));sys.path.insert(0,str(R/'src'))
 from catalogue import Case,cases
 from run_matrix import run_case
 from recompyler.lift import lift

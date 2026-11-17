@@ -1,5 +1,7 @@
 # RecomPyler
 
+[Design notes](docs/README.md) explain the pipeline; [contributing](docs/CONTRIBUTING.md) covers builds, correctness gates and measurements. Historical studies and run results live in the separate `recompyler-archive` repository.
+
 RecomPyler profiles ordinary Python scripts, tests CPU compilation on supported hot functions, and reports measured speedups alongside output checks. It includes a CPU and GPU benchmark for independent particle simulations.
 
 ## Try it
@@ -118,7 +120,7 @@ recompyler benchmark --sizes 32 512 4096 32768 --json benchmark.json
 
 Each input is a particle with an initial position, velocity, and time step. Every backend integrates the same 128-step trajectories using the same inputs. The report compares Python, compiled single-threaded CPU, compiled multithreaded CPU, and CUDA with either resident inputs or a host-to-device and device-to-host round trip. It records first-call overhead separately from the median warm times and checks every backend against the Python results.
 
-On a Ryzen 7 9800X3D and RTX 5080, the fastest compiled CPU path took 0.023 ms at 32 particles versus 0.383 ms for the CUDA round trip. At 32,768 particles, the fastest CPU path took 6.63 ms and the CUDA round trip took 0.72 ms. These are warm medians on one machine, measured with reusable buffers and shared constants resident on the GPU. [Full example results](benchmarks/rtx5080.json)
+On a Ryzen 7 9800X3D and RTX 5080, the fastest compiled CPU path took 0.023 ms at 32 particles versus 0.383 ms for the CUDA round trip. At 32,768 particles, the fastest CPU path took 6.63 ms and the CUDA round trip took 0.72 ms. These are warm medians on one machine, measured with reusable buffers and shared constants resident on the GPU. Full historical example results are preserved in the sibling `recompyler-archive/benchmarks/rtx5080.json`.
 
 ## Development
 

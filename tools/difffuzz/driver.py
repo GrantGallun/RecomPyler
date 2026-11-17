@@ -197,7 +197,7 @@ def main(argv=None):
     if a.minutes<=0 or a.case_timeout<=0 or a.trials<1:parser.error('positive duration, timeout and trials required')
     if not a.run.replace('-','').replace('_','').isalnum():parser.error('run must be a plain filename prefix')
     low_priority();root=Path(__file__).resolve().parents[2]
-    output=(a.output or root/'matrix'/('difffuzz-'+str(time.time_ns()))).resolve()
+    output=(a.output or root/'.cache/evidence'/('difffuzz-'+str(time.time_ns()))).resolve()
     if not output.is_relative_to(root):parser.error('output must stay inside this clone')
     output.mkdir(parents=True,exist_ok=False)
     descriptors=discover(root,tuple(filter(None,a.sources.split(','))),a.file)

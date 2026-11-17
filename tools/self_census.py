@@ -297,7 +297,7 @@ def main(argv=None):
         return 0
     output = (args.output or repo.parent / 'selfcompile-progress').resolve()
     output.mkdir(parents=True, exist_ok=True)
-    scratch = repo / 'lift-evidence' / 's70-census'
+    scratch = repo / '.cache/evidence' / 's70-census'
     scratch.mkdir(parents=True, exist_ok=True)
     sources = sorted((repo / 'src' / 'recompyler').rglob('*.py'))
     if args.module:

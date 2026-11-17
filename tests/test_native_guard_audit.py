@@ -94,7 +94,7 @@ def native_guard_probe(tmp_path_factory):
     from recompyler import heap
     root=Path(heap.__file__).resolve().parents[2]
     folder=tmp_path_factory.mktemp('native-guard-probe')
-    command=[sys.executable,str(root/'inplace/native_guards_probe_setup.py'),'build_ext','--force','--build-lib',str(folder/'lib'),'--build-temp',str(folder/'temp')]
+    command=[sys.executable,str(root/'tests/support/native_guards/native_guards_probe_setup.py'),'build_ext','--force','--build-lib',str(folder/'lib'),'--build-temp',str(folder/'temp')]
     child=subprocess.run(command,cwd=folder,capture_output=True,text=True,timeout=60)
     assert child.returncode==0,(child.stdout,child.stderr)
     binaries=list((folder/'lib').glob('_guard_probe*.pyd'))

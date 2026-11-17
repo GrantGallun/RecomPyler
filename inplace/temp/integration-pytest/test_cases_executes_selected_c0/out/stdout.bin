@@ -1,1 +1,0 @@
-fixture selectors ['tests/test_array_fallback.py', '-q']

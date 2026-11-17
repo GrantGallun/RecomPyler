@@ -34,14 +34,14 @@ def filtered_source(source):
 def discover(root,sources=('matrix','tests','corpus'),files=()):
     descriptors=[]
     if 'matrix' in sources:
-        spec=importlib.util.spec_from_file_location('difffuzz_catalogue',root/'matrix/catalogue.py')
+        spec=importlib.util.spec_from_file_location('difffuzz_catalogue',root/'tests/support/language_matrix/catalogue.py')
         import sys
         oldpath=sys.path[:]
         try:
-            sys.path.insert(0,str(root/'matrix'))
+            sys.path.insert(0,str(root/'tests/support/language_matrix'))
             module=importlib.util.module_from_spec(spec);sys.modules[spec.name]=module;spec.loader.exec_module(module)
             for case in module.cases():
-                descriptors.append(dict(id='matrix:'+case.id,source=module.source(case),name='construct',args=case.args,kwargs=case.kwargs,origin='matrix',owner='lift/heap',path=str(root/'matrix/catalogue.py')))
+                descriptors.append(dict(id='matrix:'+case.id,source=module.source(case),name='construct',args=case.args,kwargs=case.kwargs,origin='matrix',owner='lift/heap',path=str(root/'tests/support/language_matrix/catalogue.py')))
         finally:sys.path[:]=oldpath
     paths=[]
     if 'tests' in sources:paths+=sorted((root/'tests').glob('test_*.py'))

@@ -20,7 +20,7 @@ Layer (a), argument fuzzing, is the default. Add `--mutations 4` for layer (b): 
 Wrong outcomes trigger bounded greedy argument reduction and statement deletion, always requiring reproduction. A minimized portable recipe is checked again. This is a local minimum within the reduction/time budget, not a proof of global minimality. If an input cannot be represented portably, the original descriptor, seed and trial remain logged explicitly. `--publish` immediately writes each finding under `provenance-cases/<run>-difffuzz-*.py` and appends its seed and module to REQUESTS.md; use your own run prefix. Corpus files contain literal replay metadata so importing the shared corpus does not execute a subject. Replay one with:
 
 ```powershell
-python -m difffuzz --replay ../provenance-cases/wave17-matrix-difffuzz-1731-1.py --minutes 1 --output matrix/difffuzz-replay
+python -m difffuzz --replay ../provenance-cases/wave17-matrix-difffuzz-1731-1.py --minutes 1 --output .cache/evidence/difffuzz-replay
 ```
 
 `results.jsonl` retains each executed outcome; `report.json` summarizes checked calls, separate exclusions/errors, inventory and completed subjects, layer (a)/(b) findings and compiler engines. Exit 1 means a mismatch or compiler/worker error. A clean exit is only a report of the sampled checks; inspect timeout/unchecked counts as well.

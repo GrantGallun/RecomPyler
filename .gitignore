@@ -24,3 +24,7 @@ src/recompyler/*.exp
 .worktrees/
 
 .cache/
+
+# Native audit-probe link intermediates
+tests/support/native_guards/*.lib
+tests/support/native_guards/*.exp

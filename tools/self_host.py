@@ -1,4 +1,4 @@
-﻿"""Opt-in isolated self-host execution check; admission is not parity.
+"""Opt-in isolated self-host execution check; admission is not parity.
 
 Prepare all regions before replacing any live binding, then run pytest in the
 same child. The parent only collects the result and may kill its own timed-out
@@ -147,7 +147,7 @@ def worker(args):
                     self.counts['errors'] += 1
                     self.failures.append(dict(test=report.nodeid, phase='collection', error=str(report.longrepr)[:1800]))
         results = Results()
-        arguments = ['-q', '--tb=short', '--basetemp='+str(repo/'lift-evidence/temp'/args.label), *args.tests]
+        arguments = ['-q', '--tb=short', '--basetemp='+str(repo/'.cache/evidence/temp'/args.label), *args.tests]
         code = int(pytest.main(arguments, plugins=[results]))
         report['tests'] = dict(command=['python', '-m', 'pytest', *arguments], exit_code=code,
                                counts=results.counts, failures=results.failures)
@@ -186,7 +186,8 @@ def main(argv=None):
     args = parser.parse_args(argv)
     args.repo = args.repo.resolve()
     args.census = (args.census or args.repo.parent/'selfcompile-progress/self-census.json').resolve()
-    args.report = (args.report or args.repo/'lift-evidence'/ (args.label+'.json')).resolve()
+    args.report = (args.report or args.repo/'.cache/evidence'/ (args.label+'.json')).resolve()
+    args.report.parent.mkdir(parents=True,exist_ok=True)
     if os.name == 'nt':
         import ctypes
         ctypes.windll.kernel32.SetPriorityClass(ctypes.windll.kernel32.GetCurrentProcess(), 0x4000)

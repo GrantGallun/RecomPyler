@@ -4,7 +4,7 @@ import sys
 import types
 import pytest
 R=Path(__file__).resolve().parents[1]
-sys.path.insert(0,str(R/'matrix'));sys.path.insert(0,str(R/'src'))
+sys.path.insert(0,str(R/'tests/support/language_matrix'));sys.path.insert(0,str(R/'src'))
 import run_matrix as matrix
 from catalogue import Case
 

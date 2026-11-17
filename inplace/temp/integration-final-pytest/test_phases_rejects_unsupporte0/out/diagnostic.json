@@ -1,4 +1,0 @@
-{
-  "instrumented": true,
-  "error": "ValueError: unsupported engine: phases currently instruments only heap.Region targets"
-}
