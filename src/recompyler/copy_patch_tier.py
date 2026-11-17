@@ -20,6 +20,8 @@ from .copy_patch import Hole, Stencil, Symbol
 # CPython 3.14.4 opcode_ids.h. Public opcode/dis tables are mutable and cannot
 # authenticate machine semantics. Packs and this decoder fail closed by build.
 _LOAD_OPS = MappingProxyType({84: 'arg', 86: 'arg', 82: 'const', 94: 'small_int'})
+_CACHED_INTEGER_OPS = MappingProxyType({0:'cached_add',10:'cached_sub',5:'cached_mul'})
+_CACHED_INTEGER_NAMES = frozenset(_CACHED_INTEGER_OPS.values())
 
 
 class Unsupported(ValueError):
@@ -120,7 +122,14 @@ def classify(function):
             if type(key) is not int or not -sys.maxsize-1 <= key <= sys.maxsize:
                 raise Unsupported('exact ssize_t index required')
             # Copy bits: a compilation must not extend the source constant's life.
+            pending_load_name, pending_load_argument = name, argument
             pending_index = struct.unpack('<Q', struct.pack('<q', key))[0]
+        elif opcode == binary and argument in _CACHED_INTEGER_OPS and pending_index is not None:
+            if pending_index is not True:
+                operations.append(Step(pending_load_name, pending_load_argument))
+            operations.append(Step(_CACHED_INTEGER_OPS[argument]))
+            pending_index = None
+            cache_body = b'\0' * 10
         elif opcode == binary and argument == 26 and pending_index is not None:
             operations.append(Step('index') if pending_index is True else Step('index_const', pending_index))
             pending_index = None
@@ -150,6 +159,7 @@ class Pack:
     fixed_bindings: dict
     operand_masks: dict
     global_layout: tuple
+    integer_layout: tuple
 
 
 def load_pack(path=None):
@@ -167,7 +177,7 @@ def load_pack(path=None):
     if hashlib.sha256(body).hexdigest() != digest:
         raise ValueError('stencil digest mismatch')
     stencils = {}
-    if set(document['stencils']) != {'entry', 'entry_arg', 'arg', 'const', 'small_int', 'attr', 'global', 'index_const', 'index', 'return', 'counted_return'}:
+    if set(document['stencils']) != {'entry', 'entry_arg', 'arg', 'const', 'small_int', 'cached_add', 'cached_sub', 'cached_mul', 'attr', 'global', 'index_const', 'index', 'return', 'counted_return'}:
         raise ValueError('stencil operation set mismatch')
     for name, record in document['stencils'].items():
         stencils[name] = Stencil(bytes.fromhex(record['code']), bytes.fromhex(record['data']),
@@ -186,7 +196,7 @@ def load_pack(path=None):
                 raise ValueError('unknown stencil binding: ' + source)
         fixed[name] = MappingProxyType(bindings); masks[name] = mask
     return Pack(path, digest, MappingProxyType(stencils),
-                MappingProxyType(fixed), MappingProxyType(masks), tuple(document['global_layout']))
+                MappingProxyType(fixed), MappingProxyType(masks), tuple(document['global_layout']), tuple(document['integer_layout']))
 
 from .native_image import ExecutableImage as _Executable
 
@@ -253,8 +263,11 @@ def compile_function(function, *, pack=None, counted=False):
     if counted:
         import ctypes
         counter = ctypes.c_uint64()
-    if any(step.name == 'small_int' for step in plan.operations):
-        symbols['PyLong_FromLong'] = _python_address('PyLong_FromLong')
+    integer_operations = any(step.name in _CACHED_INTEGER_NAMES for step in plan.operations)
+    if integer_operations or any(step.name == 'small_int' for step in plan.operations):
+        symbols['rc_cached_integer_base'] = _integer_support(pack.integer_layout)
+    if integer_operations:
+        symbols['PyLong_Type'] = _python_address('PyLong_Type')
     if any(step.name in ('index_const', 'index') for step in plan.operations):
         for name in ('PyList_Type', 'PyTuple_Type') + (('PyLong_Type',) if any(step.name == 'index' for step in plan.operations) else ()):
             symbols[name] = _python_address(name)
@@ -335,6 +348,15 @@ def _preload_support(layout):
     library = ctypes.PyDLL(provider.__file__)
     address = ctypes.cast(library.rc_preload_try_global, ctypes.c_void_p).value
     return provider, library, address
+
+
+@lru_cache(maxsize=1)
+def _integer_support(layout):
+    from .ir import _entry_native
+    facts = _entry_native._cached_integer_addresses()
+    actual = (facts['stride'], facts['minimum'], facts['maximum'])
+    if layout != actual: raise ValueError('integer cache ABI mismatch')
+    return facts['base']
 
 
 _default_pack = lru_cache(maxsize=1)(load_pack)

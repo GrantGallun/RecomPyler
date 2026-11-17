@@ -17,6 +17,7 @@ PyAPI_FUNC(int) rc_ir_callback_free_guard(void);
 PyAPI_FUNC(PyObject *) rc_ir_saved_vectorcall(PyObject *, PyObject *const *, size_t, PyObject *);
 PyAPI_FUNC(PyObject *) _JIT_CONTINUE(PyObject *, PyObject *const *, size_t, PyObject *);
 PyAPI_DATA(uint64_t) _JIT_OPERAND0;
+PyAPI_DATA(PyLongObject) rc_cached_integer_base[];
 PyAPI_DATA(const char) _JIT_OPERAND1;
 PyAPI_DATA(const char) _JIT_OPERAND2;
 typedef PyObject *(*RPEntry)(PyObject *, PyObject *const *, size_t, PyObject *);
@@ -41,10 +42,35 @@ PyObject *_JIT_ENTRY(PyObject *fn, PyObject *const *args, size_t aux, PyObject *
     PyObject *value = PyTuple_GET_ITEM(code->co_consts, (size_t)&_JIT_OPERAND0);
     __attribute__((musttail)) return _JIT_CONTINUE(fn, args, (size_t)top, value);
 #elif defined(RP_SMALL_INT)
-    /* Classifier proves 0..255: these are canonical immortal cached ints, so
-     * this helper allocates nothing, cannot fail or call application code. */
-    PyObject *value = PyLong_FromLong((long)(size_t)&_JIT_OPERAND0);
-    __attribute__((musttail)) return _JIT_CONTINUE(fn, args, aux, value);
+    /* Cache geometry and immortality were authenticated once by the canonical
+     * native entry module. No boxing call/allocation is needed on this path. */
+    PyObject *value = (PyObject *)&rc_cached_integer_base[5+(size_t)&_JIT_OPERAND0];
+    __attribute__((musttail)) return _JIT_CONTINUE(fn, args, (size_t)top, value);
+#elif defined(RP_CACHED_ADD) || defined(RP_CACHED_SUB) || defined(RP_CACHED_MUL)
+#if PyLong_SHIFT > 30
+#error "compact integer arithmetic requires digits of at most 30 bits"
+#endif
+    PyObject *left = (PyObject *)aux;
+    if (!PyLong_CheckExact(left) || !PyLong_CheckExact(top) ||
+            !PyUnstable_Long_IsCompact((PyLongObject *)left) ||
+            !PyUnstable_Long_IsCompact((PyLongObject *)top)) goto integer_miss;
+    Py_ssize_t a = PyUnstable_Long_CompactValue((PyLongObject *)left);
+    Py_ssize_t b = PyUnstable_Long_CompactValue((PyLongObject *)top);
+    /* Each magnitude is below 2**30; all three operations fit signed 64 bits. */
+    _Static_assert(sizeof(Py_ssize_t)==8,"64-bit compact arithmetic required");
+#if defined(RP_CACHED_ADD)
+    Py_ssize_t result = a+b;
+#elif defined(RP_CACHED_SUB)
+    Py_ssize_t result = a-b;
+#else
+    Py_ssize_t result = a*b;
+#endif
+    if (result < -5 || result > 256) goto integer_miss;
+    PyObject *value = (PyObject *)&rc_cached_integer_base[result+5];
+    __attribute__((musttail)) return _JIT_CONTINUE(fn, args, 0, value);
+integer_miss:;
+    PyCodeObject *code = (PyCodeObject *)PyFunction_GET_CODE(fn);
+    __attribute__((musttail)) return rc_ir_saved_vectorcall(fn, args, (size_t)code->co_argcount, NULL);
 #elif defined(RP_INDEX_CONST) || defined(RP_INDEX)
     /* No user protocol, allocation, or owned temporary on this borrowed path.
      * The original arguments/constants still root every container in the chain. */

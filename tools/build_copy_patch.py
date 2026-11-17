@@ -38,7 +38,7 @@ async def build(options):
     source = ROOT/'src/recompyler/stencils/templates.c'
     options.work.mkdir(parents=True, exist_ok=True)
     stencils = {}
-    for name in ('entry', 'entry_arg', 'arg', 'const', 'small_int', 'attr', 'attr_miss', 'global', 'global_miss', 'index_const', 'index', 'return', 'counted_return'):
+    for name in ('entry', 'entry_arg', 'arg', 'const', 'small_int', 'cached_add', 'cached_sub', 'cached_mul', 'attr', 'attr_miss', 'global', 'global_miss', 'index_const', 'index', 'return', 'counted_return'):
         obj = options.work/(name+'.obj')
         command = [str(compiler), '--target=x86_64-pc-windows-msvc', '-DNDEBUG',
             '-DRP_'+name.upper(), '-I'+str(options.config.resolve()),
@@ -108,8 +108,9 @@ async def build(options):
                 holes.append(item)
         stencils[operation] = dict(code=code.hex(), data=data.hex(), holes=holes+data_holes)
     sys.path.insert(0, str(ROOT/'src'))
-    from recompyler.ir import _preload_native
-    document = dict(schema=1,global_layout=_preload_native.global_cache_layout(), runtime=sys.version, platform=sys.platform,
+    from recompyler.ir import _preload_native, _entry_native
+    integers = _entry_native._cached_integer_addresses()
+    document = dict(schema=1,integer_layout=(integers['stride'],integers['minimum'],integers['maximum']),global_layout=_preload_native.global_cache_layout(), runtime=sys.version, platform=sys.platform,
         pointer_bits=ctypes.sizeof(ctypes.c_void_p)*8, compiler=version,
         source_sha256=hashlib.sha256(source.read_bytes() + (source.parent.parent/'structure_cache.h').read_bytes() + (source.parent.parent/'global_cache.h').read_bytes()).hexdigest(), stencils=stencils)
     document['digest'] = hashlib.sha256(encoded(document)).hexdigest()
