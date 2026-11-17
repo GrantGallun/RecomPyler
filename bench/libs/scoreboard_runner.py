@@ -174,6 +174,16 @@ def render(report):
     for row in report['summary']['opportunities']:
         gap=f"{row['gap_to_c']:.3f}" if row['gap_to_c'] is not None else '—';score=f"{row['gap_times_share']:.3f}" if row['gap_times_share'] is not None else '—'
         lines.append(f"| {row['rank']} | {row['name']} | {gap} | {row['time_share']:.1%} | {score} |")
+    instruction_accounts=report['summary']['account_summary'].get('instruction_accounts',{})
+    lines += ['', 'Instruction accounts (offline):',
+        'Static listed instruction counts and loop call sites are an upper bound; fall-through CFG calls are not measured branch hotness. No complete hot-function inventory or live body linkage is inferred.',
+        '', '| Program | Function | Listed instructions | Static calls | Inner fall-through calls |', '|---|---|---:|---:|---|']
+    for name,accounts in instruction_accounts.items():
+        for item in accounts:
+            calls=[row['fallthrough_calls'] for row in item['loops'] if row['inner']]
+            shown=', '.join('unknown' if value is None else str(value) for value in calls) or 'no loops'
+            lines.append(f"| {name} | {item['function']} | {item['instructions']} | {item['totals']['call']} | {shown} |")
+    if not instruction_accounts:lines.append('Unavailable: no source-matched saved listings supplied.')
     return '\n'.join(lines)+'\n'
 
 
@@ -188,6 +198,7 @@ def main(argv=None):
     parser.add_argument('--library-cache',type=Path);parser.add_argument('--full-worker');parser.add_argument('--full-cache',type=Path);parser.add_argument('--warmup-seconds',type=float,default=5)
     workspace=next((parent for parent in ROOT.parents if (parent/'CLAUDE-STEERING.md').is_file()),ROOT.parent)
     parser.add_argument('--lock',type=Path,default=workspace/'TIMING.lock');parser.add_argument('--ledger',type=Path,default=workspace/'WAVE21-LIBS-PLAN.md')
+    parser.add_argument('--instruction-listings',type=Path,help='offline source-matched assembly inventory')
     parser.add_argument('--profiles',type=Path,nargs='*',default=[]);parser.add_argument('--resume',action='store_true')
     parser.add_argument('--tier',choices=('inner','result'),default='result')
     parser.add_argument('--run-name',default='wave21-libs')
@@ -215,6 +226,9 @@ def main(argv=None):
     config['full_cache_sha256']=full_fingerprint()
     config['port_parameters']={name:dict(PARAMETERS[name],repetitions=REPETITIONS[name]) for name in PORTS}
     profiles=[row for path in args.profiles for row in json.loads(path.read_text())];rows=[]
+    from .instruction_account import load_instruction_accounts
+    instructions=load_instruction_accounts(args.instruction_listings,source,names) if args.instruction_listings else {}
+    if args.instruction_listings:config['instruction_listings']=instructions
     if args.resume and output.exists():
         old=json.loads(output.read_text())
         old_config=dict(old['config']);old_config.setdefault('run_name','wave21-libs')
@@ -223,6 +237,8 @@ def main(argv=None):
     def check():
         if source_fingerprint(args.full_worker)!=source or fixture_identity('cpu_scoreboard')!=fixtures or cache_fingerprint(cache)!=cache_sha or full_fingerprint()!=config['full_cache_sha256']:raise ValueError('source/fixture/cache changed during scoreboard')
     def publish():
+        for row in rows:
+            if row['name'] in instructions:row['instruction_accounts']=instructions[row['name']]
         report=dict(run_name=args.run_name,lock=str(args.lock.resolve()),ledger=str(args.ledger.resolve()),head=subprocess.check_output(['git','rev-parse','HEAD'],cwd=ROOT,text=True).strip(),schema=1,label='S107 pyc-fixed C-matched CPU scoreboard',source_sha256=source,split='cpu_scoreboard',config=config,rows=rows,summary=summarize(rows,list(cases),source=source,profiles=profiles))
         output.write_text(json.dumps(report,indent=2));output.with_suffix('.md').write_text(render(report),encoding='utf-8')
         return report
