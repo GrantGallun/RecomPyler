@@ -94,7 +94,7 @@ def _edge_transfer(graph,edge,definitions,dominators):
 def plan_memory(graph,effects=None,*,work_limit=None):
     """O(N+E) bounded availability; exhaustion authorizes no replacements.
 
-    Fixed-width rules add at most eight cached proofs, two bounded Z3 queries each.
+    Fixed-width rules add at most ten cached proofs, two bounded Z3 queries each.
     Effects supplied by the backend must have O(1) lookup cost.
     """
     verify(graph)
@@ -112,6 +112,8 @@ def _plan_memory(graph,effects,budget):
     A distinct SSA owner never proves non-aliasing: any write invalidates its
     entire region. Exceptional/resume edges discard all available expressions.
     Missing, raising, observing or finalizing operations are full barriers.
+    Pure shifts additionally require backend count-in-word and signed-result
+    witnesses; a proof here never grants hardware count masking or overflow.
     """
     effects={} if effects is None else effects
     definitions,dominators=_dominance(graph)
@@ -123,7 +125,8 @@ def _plan_memory(graph,effects,budget):
     queue=deque([graph.entry]);queued={graph.entry}
     records={};digests=set();iterations=0
     expressions={'add':'x + y','sub':'x - y','mul':'x * y',
-                 'and':'x & y','or':'x | y','xor':'x ^ y','floordiv':'x // y','mod':'x % y'}
+                 'and':'x & y','or':'x | y','xor':'x ^ y','floordiv':'x // y','mod':'x % y',
+                 'lshift':'x << y','rshift':'x >> y'}
     while queue:
         block_id=queue.popleft();queued.remove(block_id)
         iterations+=1;budget.iterations=iterations;budget.charge()
