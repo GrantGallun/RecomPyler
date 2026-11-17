@@ -70,7 +70,7 @@ def test_float_ir_is_strict_and_keeps_provider_alive():
     ops=FloatOps();lowered=lower(build(add),frame_entry=True,numeric_ops=ops)
     assert ops in lowered.execution_owner.providers
     text=str(lowered.module)
-    assert 'fadd double' in text and ' fast ' not in text and 'contract ' not in text
+    assert 'constrained.fadd.f64' in text and ' fast ' not in text and 'contract ' not in text
 
 
 def test_finite_float_fast_lane_and_nonfinite_generic_lane_are_distinct():

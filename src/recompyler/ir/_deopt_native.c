@@ -162,6 +162,34 @@ static int reify(_PyInterpreterFrame *frame,PyObject *plan_object,const uint64_t
     if(status==0 && pending)PyErr_SetRaisedException(pending);else Py_XDECREF(pending);
     return status;
 }
+/* Offline serialization of the ACTUAL immutable native map. Exporters must
+ * still hold an emission/source certificate; no Python wrapper supplies fields.
+ * Published artifacts reconstruct this same weak-plan constructor, not IR. */
+static PyObject *export_weak_plan(PyObject *module,PyObject *args){
+    Plan *p;PyCodeObject *code;
+    if(!PyArg_ParseTuple(args,"O!O!",&PlanType,&p,&PyCode_Type,&code))return NULL;
+    if(!p->weak_code || PyWeakref_GetObject(p->weak_code)!=(PyObject*)code){
+        PyErr_SetString(PyExc_ValueError,"weak native plan source mismatch");return NULL;
+    }
+    PyObject *result=PyTuple_New(6);
+    if(!result)return NULL;
+    PyObject *cause=PyLong_FromSsize_t(p->cause),*next=PyLong_FromSsize_t(p->next);
+    if(!cause || !next){Py_XDECREF(cause);Py_XDECREF(next);Py_DECREF(result);return NULL;}
+    PyTuple_SET_ITEM(result,0,cause);PyTuple_SET_ITEM(result,1,next);
+    for(int group=0;group<4;group++){
+        Py_ssize_t count=group==0?p->nlocals:group==1?p->nstack:p->nvalues;
+        Py_ssize_t *values=group==0?p->locals:group==1?p->stack:group==2?p->locations:p->kinds;
+        PyObject *items=PyTuple_New(count);
+        if(!items){Py_DECREF(result);return NULL;}
+        PyTuple_SET_ITEM(result,group+2,items);
+        for(Py_ssize_t i=0;i<count;i++){
+            PyObject *value=PyLong_FromSsize_t(values[i]);
+            if(!value){Py_DECREF(result);return NULL;}
+            PyTuple_SET_ITEM(items,i,value);
+        }
+    }
+    return result;
+}
 /* Offline exporter check for the canonical unchanged-argument traversal map.
  * Never trust a Python ColdPlan wrapper's offset independently of its C plan. */
 static PyObject *readonly_plan_matches(PyObject *module,PyObject *args){
@@ -178,7 +206,7 @@ static PyObject *readonly_plan_matches(PyObject *module,PyObject *args){
 static PyObject *addresses(PyObject *module,PyObject *ignored) {
     return Py_BuildValue("{s:K}","reify",(unsigned long long)(uintptr_t)reify);
 }
-static PyMethodDef methods[]={{"_readonly_plan_matches",readonly_plan_matches,METH_VARARGS,NULL},{"plan",plan,METH_VARARGS,NULL},{"addresses",addresses,METH_NOARGS,NULL},{NULL}};
+static PyMethodDef methods[]={{"_export_weak_plan",export_weak_plan,METH_VARARGS,NULL},{"_readonly_plan_matches",readonly_plan_matches,METH_VARARGS,NULL},{"plan",plan,METH_VARARGS,NULL},{"addresses",addresses,METH_NOARGS,NULL},{NULL}};
 static PyModuleDef definition={PyModuleDef_HEAD_INIT,"_deopt_native",NULL,-1,methods};
 PyMODINIT_FUNC PyInit__deopt_native(void) {
     if(PyType_Ready(&PlanType)<0)return NULL;

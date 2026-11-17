@@ -148,26 +148,13 @@ class FloatOps(TaggedIntOps):
     def emit_binary(self, builder, oparg, left, right, generic):
         if oparg not in self.binary_opargs:
             return super().emit_binary(builder, oparg, left, right, generic)
-        word = ir.IntType(64)
         double = ir.DoubleType()
         pointer = left.type
-        number = lambda value: ir.Constant(word, value)
         body = builder.function
-        exact = body.append_basic_block('numeric.float.exact')
         miss = body.append_basic_block('numeric.float.generic')
         done = body.append_basic_block('numeric.float.done')
-
-        def field(obj, offset, kind):
-            return builder.load(builder.bitcast(builder.gep(obj, [number(offset)]), kind.as_pointer()))
-
-        float_type = number(ctypes.addressof(ctypes.c_byte.in_dll(ctypes.pythonapi,'PyFloat_Type'))).inttoptr(pointer)
-        match = builder.and_(
-            builder.icmp_unsigned('==', field(left, _FloatHead.type.offset, pointer), float_type),
-            builder.icmp_unsigned('==', field(right, _FloatHead.type.offset, pointer), float_type))
-        builder.cbranch(match, exact, miss)
-        builder.position_at_end(exact)
-        a = field(left, _FloatHead.value.offset, double)
-        b = field(right, _FloatHead.value.offset, double)
+        a = self.emit_unbox(builder, left, miss)
+        b = self.emit_unbox(builder, right, miss)
         value = self.emit_unboxed_binary(builder, oparg, a, b, miss)
         box = self.symbols.declare(builder.module, 'PyFloat_FromDouble', pointer, [double])
         fast = builder.call(box, [value])
@@ -182,6 +169,23 @@ class FloatOps(TaggedIntOps):
         result.add_incoming(fast, fast_end)
         result.add_incoming(slow, slow_end)
         return result
+
+
+    def emit_unbox(self, builder, value, miss):
+        """Borrow an exact float; the caller owns its source-PC miss snapshot."""
+        if value.type != ir.IntType(8).as_pointer():
+            raise TypeError('float unboxing requires an object pointer')
+        if not isinstance(miss, ir.Block) or miss.parent is not builder.function or miss is builder.block:
+            raise ValueError('float unbox miss block must be separate in the same function')
+        word = ir.IntType(64)
+        number = lambda value: ir.Constant(word, value)
+        def field(offset, kind):
+            return builder.load(builder.bitcast(builder.gep(value, [number(offset)]), kind.as_pointer()))
+        float_type = number(ctypes.addressof(ctypes.c_byte.in_dll(ctypes.pythonapi,'PyFloat_Type'))).inttoptr(value.type)
+        exact = builder.function.append_basic_block('numeric.float.exact')
+        builder.cbranch(builder.icmp_unsigned('==', field(_FloatHead.type.offset, value.type), float_type), exact, miss)
+        builder.position_at_end(exact)
+        return field(_FloatHead.value.offset, ir.DoubleType())
 
 
     def emit_unboxed_binary(self, builder, oparg, left, right, miss):
@@ -215,5 +219,15 @@ class FloatOps(TaggedIntOps):
         finite = builder.function.append_basic_block('numeric.float.finite')
         builder.cbranch(is_finite, finite, miss)
         builder.position_at_end(finite)
-        return {0: builder.fadd, 10: builder.fsub, 5: builder.fmul,
-                11: builder.fdiv}[oparg](left, right)
+        # Ordinary LLVM FP operations assume round-to-nearest and an inert
+        # environment even without fast-math. Keep constant-neutral operations
+        # too: CPython executes them under the caller's rounding/denormal mode.
+        name = {0: 'fadd', 10: 'fsub', 5: 'fmul', 11: 'fdiv'}[oparg]
+        name = 'llvm.experimental.constrained.' + name + '.f64'
+        intrinsic = builder.module.globals.get(name)
+        if intrinsic is None:
+            intrinsic = ir.Function(builder.module, ir.FunctionType(double,
+                [double, double, ir.MetaDataType(), ir.MetaDataType()]), name)
+        return builder.call(intrinsic, [left, right,
+            ir.MetaDataString(builder.module, 'round.dynamic'),
+            ir.MetaDataString(builder.module, 'fpexcept.strict')])

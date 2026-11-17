@@ -22,19 +22,32 @@ _READS = {'frame.borrow', 'frame.load', 'frame.load_check', 'frame.borrow_borrow
 _STRAIGHT = _READS | {'resume', 'nop', 'jump', 'constant', 'small_int', 'load_attr', 'return'}
 
 
-def _straight_operations(graph):
+def _straight_operations(graph, *, numeric=False):
     operations = []; seen = set(); offset = graph.entry
     while offset not in seen:
         seen.add(offset); block = graph.blocks[offset]
         if block.parameters: return None
         operations.extend(block.operations)
-        if any(op.name not in _STRAIGHT or op.name == 'load_attr' and op.attributes.get('method')
+        if any(op.name not in (_STRAIGHT | {'binary'} if numeric else _STRAIGHT) or op.name == 'load_attr' and op.attributes.get('method')
                for op in block.operations): return None
         if any(op.name == 'return' for op in block.operations):
             return operations if not block.edges and len(seen) == len(graph.blocks) else None
         if len(block.edges) != 1: return None
         offset = block.edges[0].target
     return None
+
+
+def _numeric_operations(graph):
+    operations = _straight_operations(graph, numeric=True)
+    if operations is None or not any(op.name == 'binary' for op in operations):
+        return None
+    for op in operations:
+        if (op.name == 'load_attr' or op.name == 'small_int'
+                or op.name == 'constant' and type(op.attributes['argval']) is not (0.0).__class__
+                or op.name == 'binary' and (type(op.attributes['oparg']) is not int
+                    or op.attributes['oparg'] not in (0, 10, 5, 11))):
+            return None
+    return operations
 
 
 class FramelessCandidate:
@@ -119,34 +132,44 @@ def _source_scope(code):
                            | inspect.CO_VARARGS | inspect.CO_VARKEYWORDS))
 
 
-def prepare_frameless(function, *, counted=False):
+def prepare_frameless(function, *, counted=False, numeric_ops=None):
     """Return a lifetime-certified candidate, or None; never invoke the target.
 
     Source arguments cannot be stored, taken, deleted, or captured. Attribute
     reads are guarded callback-free borrows rooted transitively in those inputs.
     A separate traversal local may change; its original argument stays live.
     A miss transfers to CPython with unchanged input owners and current locals.
+    Explicit numeric_ops additionally admits pure arithmetic expressions; their
+    raw stack maps are serialized from their actual weak native deopt plans.
     """
     if type(counted) is not bool: raise TypeError('counted must be bool')
+    if numeric_ops is not None and (not callable(getattr(numeric_ops, 'emit_unbox', None))
+            or not callable(getattr(numeric_ops, 'emit_unboxed_binary', None))
+            or not isinstance(getattr(numeric_ops, 'keepalive', None), tuple)):
+        raise TypeError('raw numeric_ops requires unbox/binary emitters and a keepalive tuple')
     if type(function) is not FunctionType: return None
     code = function.__code__
     if not _source_scope(code):return None
     try:graph=build(function)
     except UnsupportedBytecode:return None
     if graph.code is not code:return None
-    result=_prepare_frameless_graph(graph,counted=counted)
+    result=_prepare_frameless_graph(graph,counted=counted,numeric_ops=numeric_ops)
     if result is None or function.__code__ is not code:return None
     owner,counter=result
     return FramelessCandidate(function,code,owner,counter)
 
 
-def _prepare_frameless_graph(graph, *, counted=False, owned_call=False):
+def _prepare_frameless_graph(graph, *, counted=False, owned_call=False, numeric_ops=None):
     """One emitter; owned callers supply original code without a fake function."""
     code=graph.code
     if not _source_scope(code):return None
     plan = None if owned_call else plan_readonly_loop(graph, preserved_arguments=True)
     if plan is not None and code.co_argcount>64:return None
     operations = None if plan is not None else _straight_operations(graph)
+    numeric = False
+    if plan is None and operations is None and not owned_call and numeric_ops is not None and code.co_argcount <= 64:
+        operations = _numeric_operations(graph)
+        numeric = operations is not None
     if plan is None and (operations is None or code.co_nlocals != code.co_argcount): return None
     for block in graph.blocks.values():
         for op in block.operations:
@@ -178,19 +201,23 @@ def _prepare_frameless_graph(graph, *, counted=False, owned_call=False):
     builder.cbranch(eligible, hot, miss); builder.position_at_end(hot)
     counter = ctypes.c_uint64() if counted else None
     cold_state=None;cold_plans=()
-    def done(value):
+    def done(value, *, immortal=False, owned=False):
         if counter is not None:
             address = number(ctypes.addressof(counter)).inttoptr(word.as_pointer())
             builder.store(builder.add(builder.load(address), number(1)), address)
-        # Emit the installed release/GIL Py_INCREF exactly, including the
-        # higher incref saturation threshold; this operation cannot call back.
-        slot = builder.gep(value, [number(entry_api['refcount'])])
-        old = builder.load(builder.bitcast(slot, ir.IntType(32).as_pointer()))
-        with builder.if_then(builder.icmp_unsigned('<', old, ir.Constant(ir.IntType(32), entry_api['immortal']))):
-            new = builder.zext(builder.add(old, ir.Constant(ir.IntType(32), 1)), word)
-            builder.store(new, builder.bitcast(slot, word.as_pointer()))
+        if not immortal and not owned:
+            # Emit the installed release/GIL Py_INCREF exactly, including the
+            # higher incref saturation threshold; this operation cannot call back.
+            slot = builder.gep(value, [number(entry_api['refcount'])])
+            old = builder.load(builder.bitcast(slot, ir.IntType(32).as_pointer()))
+            with builder.if_then(builder.icmp_unsigned('<', old, ir.Constant(ir.IntType(32), entry_api['immortal']))):
+                new = builder.zext(builder.add(old, ir.Constant(ir.IntType(32), 1)), word)
+                builder.store(new, builder.bitcast(slot, word.as_pointer()))
         builder.ret(value)
-    if plan is not None:
+    if numeric:
+        cold_state, cold_plans = _emit_numeric(builder, code, operations, args, original,
+                                               symbols, numeric_ops, entry_api, done)
+    elif plan is not None:
         current = builder.load(builder.gep(args, [number(plan.initial_state_slot)]))
         owner = current if plan.kind == 'attribute' else builder.load(builder.gep(args, [number(plan.owner_slot)]))
         from .. import _source_frames_native
@@ -214,7 +241,7 @@ def _prepare_frameless_graph(graph, *, counted=False, owned_call=False):
         _emit_borrowed_loop(builder,code,plan,calls,symbols,current,owner,
                             lambda value:leave(value,0),done,backedge=backedge)
     else:
-        values = {}
+        values = {}; immortals = set()
         for op in operations:
             if op.name in ('resume', 'nop', 'jump'): continue
             operands = [values[value.id] for value in op.arguments]
@@ -222,24 +249,116 @@ def _prepare_frameless_graph(graph, *, counted=False, owned_call=False):
                 results = [builder.load(builder.gep(args, [number(slot)]))
                            for slot in op.attributes.get('slots', (op.attributes['oparg'],))]
             elif op.name in ('constant', 'small_int'):
-                results = [obj(op.attributes['argval'])]
+                value = op.attributes['argval']
+                results = [obj(value)]
+                if op.name == 'small_int' or value is None or value is True or value is False:
+                    immortals.update(result.id for result in op.results)
             elif op.name == 'load_attr':
                 value = calls.try_load_attr(builder, operands[0], obj(op.attributes['argval']))
                 hit = body.append_basic_block('attribute_hit')
                 builder.cbranch(builder.icmp_unsigned('==', value, null), miss, hit)
                 builder.position_at_end(hit); results = [value]
-            elif op.name == 'return': done(operands[0]); break
+            elif op.name == 'return':
+                done(operands[0], immortal=op.arguments[0].id in immortals); break
             for result, value in zip(op.results, results): values[result.id] = value
     builder.position_at_end(miss)
     saved = symbols.declare(module,'rc_ir_saved_vectorcall',p,list(body.function_type.args))
     builder.ret(builder.call(saved, [original, args, nargsf, names], tail='musttail'))
-    lowered = _finish(graph, module, calls, symbols)
+    lowered = _finish(graph, module, calls, symbols, numeric_ops=numeric_ops if numeric else None)
     owner = replace(lowered.execution_owner, abi='callback-free-vectorcall',
                     cold_address=lowered.engine.get_function_address('cold_body') if cold_state is not None else 0,
                     cold_state=cold_state,cold_plans=cold_plans,
-                    compile_options=(('entry_scope','source-retained'),('body_kind','traversal' if plan is not None else 'straight'),('strict',True)))
+                    compile_options=(('entry_scope','source-retained'),('body_kind','numeric' if numeric else 'traversal' if plan is not None else 'straight'),('strict',True)))
     if cold_state is not None:owner=replace(owner,providers=owner.providers+(cold_state,)+cold_plans)
     if counter is not None:
         owner = replace(owner, providers=owner.providers + (counter,))
     # Never retain graph/code/function in the source-independent execution owner.
     return owner,counter
+
+
+def _emit_numeric(builder, code, operations, args, original, symbols, numeric_ops, entry_api, done):
+    """One raw SSA chain with unchanged source owners and current-PC cold maps.
+
+    Only arguments, float constants and previous exact-float results can reach
+    this lane. There are no callbacks or owner retirements before a cold edge.
+    The existing cold dispatcher pins the executable BEFORE frame allocation;
+    the cold body snapshots the shared cell BEFORE any possible reentrancy.
+    Portable exporters serialize actual weak plans, never Python wrapper maps.
+    """
+    from .deopt import DeoptMetadata, FrameState, LiveValue, RefKind, ValueKind, prepare, emit_vectorcall_deopt
+    from . import _entry_native
+    p = ir.IntType(8).as_pointer(); word = ir.IntType(64); double = ir.DoubleType()
+    number = lambda value: ir.Constant(word, value)
+    body = builder.function
+    state = (ctypes.c_uint64 * (code.co_stacksize + 1))()
+    cell = builder.bitcast(number(ctypes.addressof(state)).inttoptr(p), word.as_pointer())
+    symbols.register_external('rc_ir_callback_free_cold', entry_api['cold'], _entry_native)
+    transfer = symbols.declare(builder.module, 'rc_ir_callback_free_cold', p, list(body.function_type.args))
+    plans = []; snapshots = []; values = {}; stack = []
+
+    def snapshot(op):
+        kinds = tuple(ValueKind.DOUBLE if values[value.id].type == double else ValueKind.OBJECT for value in stack)
+        locals_ = tuple(LiveValue(i, RefKind.BORROWED, ValueKind.OBJECT) for i in range(code.co_argcount))
+        live = locals_ + tuple(LiveValue(code.co_argcount+i,
+            RefKind.UNCOUNTED if kind is ValueKind.DOUBLE else RefKind.BORROWED, kind)
+            for i, kind in enumerate(kinds))
+        frame = FrameState(code, op.offset, op.offset, tuple(range(code.co_argcount)),
+                           tuple(range(code.co_argcount, len(live))), lazy=True)
+        plans.append(ColdPlan(prepare(DeoptMetadata(live, (frame,)), weak_code=True), op.offset))
+        snapshots.append(tuple(values[value.id] for value in stack))
+        return len(plans)-1
+
+    def leave(index):
+        builder.store(number(index), cell)
+        for slot, value in enumerate(snapshots[index], 1):
+            raw = builder.bitcast(value, word) if value.type == double else builder.ptrtoint(value, word)
+            builder.store(raw, builder.gep(cell, [number(slot)]))
+        builder.ret(builder.call(transfer, list(body.args), tail='musttail'))
+
+    for op in operations:
+        if op.name in ('resume', 'nop', 'jump'):
+            continue
+        if op.name in _READS:
+            results = [builder.load(builder.gep(args, [number(slot)]))
+                       for slot in op.attributes.get('slots', (op.attributes['oparg'],))]
+        elif op.name == 'constant':
+            results = [ir.Constant(double, op.attributes['argval'])]
+        elif op.name == 'binary':
+            index = snapshot(op)
+            miss = body.append_basic_block('numeric.current_pc_miss')
+            operands = [values[value.id] for value in op.arguments]
+            operands = [numeric_ops.emit_unbox(builder, value, miss) if value.type != double else value
+                        for value in operands]
+            results = [numeric_ops.emit_unboxed_binary(builder, op.attributes['oparg'], *operands, miss)]
+            hot = builder.block
+            builder.position_at_end(miss); leave(index); builder.position_at_end(hot)
+            del stack[-2:]
+        elif op.name == 'return':
+            result = values[op.arguments[0].id]
+            box = symbols.declare(builder.module, 'PyFloat_FromDouble', p, [double])
+            value = builder.call(box, [result])
+            # Allocation failed at the last source binary operation. Preserve
+            # that pending error and original PC through the SAME cold map.
+            with builder.if_then(builder.icmp_unsigned('==', value, ir.Constant(p, None)), likely=False):
+                leave(len(plans)-1)
+            done(value, owned=True)
+            break
+        for result, value in zip(op.results, results):
+            values[result.id] = value
+        stack.extend(op.results)
+
+    cold = ir.Function(builder.module, ir.FunctionType(p, [p, p.as_pointer(), word, p, p]), 'cold_body')
+    cb = ir.IRBuilder(cold.append_basic_block('entry'))
+    cell = cb.bitcast(number(ctypes.addressof(state)).inttoptr(p), word.as_pointer())
+    which = cb.load(cell)
+    # Every selected payload is copied to the native stack by the canonical
+    # helper before enter/reify can allocate or execute application code.
+    for index, plan in enumerate(plans):
+        with cb.if_then(cb.icmp_unsigned('==', which, number(index))):
+            raw = tuple(cb.ptrtoint(cb.load(cb.gep(cold.args[1], [number(i)])), word)
+                        for i in range(code.co_argcount))
+            raw += tuple(cb.load(cb.gep(cell, [number(i+1)])) for i in range(len(snapshots[index])))
+            emit_vectorcall_deopt(cb, original=cold.args[0], args=cold.args[1], code=code,
+                                  plan=plan.capsule, raw=raw, symbols=symbols, cause_offset=plan.offset)
+    cb.unreachable()
+    return state, tuple(plans)

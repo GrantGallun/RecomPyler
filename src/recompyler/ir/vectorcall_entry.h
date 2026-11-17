@@ -246,12 +246,14 @@ static PyObject *install_callback_free(PyObject *module,PyObject *args) {
 
 /* Every callee below is callback-free. A failed check takes a musttail jump to
  * the saved CPython slot; no JIT return address or executable owner is live. */
+/* A certified hot body cannot inspect handled exceptions. Leave that chain
+ * untouched; saved/current-PC cold handoff inherits the actual caller state.
+ * Generic/frame observation and publication guards remain conservative. */
 static int callback_free_guard(void) {
     PyThreadState *thread=PyThreadState_Get();
     _PyFrameEvalFunction eval=thread->interp->eval_frame;
     return !(_Py_atomic_load_uintptr_relaxed(&thread->eval_breaker)&_PY_EVAL_EVENTS_MASK) &&
         !thread->c_tracefunc && !thread->c_profilefunc &&
-        !(thread->exc_info && thread->exc_info->exc_value && thread->exc_info->exc_value!=Py_None) &&
         (!eval || eval==_PyEval_EvalFrameDefault) && thread->py_recursion_remaining>0 &&
         !_Py_MakeRecCheck(thread);
 }
