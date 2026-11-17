@@ -106,7 +106,7 @@ def _unique_source_pcs(graph,budget):
 def plan_memory(graph,effects=None,*,work_limit=None):
     """O(N+E) bounded availability; exhaustion authorizes no replacements.
 
-    Fixed-width rules add at most ten cached proofs, two bounded Z3 queries each.
+    Fixed-width rules add at most twelve cached proofs, two bounded Z3 queries each.
     Effects supplied by the backend must have O(1) lookup cost.
     Duplicate source PCs return an empty plan before any effect lookup.
     """
@@ -142,7 +142,7 @@ def _plan_memory(graph,effects,budget):
     records={};digests=set();iterations=0
     expressions={'add':'x + y','sub':'x - y','mul':'x * y',
                  'and':'x & y','or':'x | y','xor':'x ^ y','floordiv':'x // y','mod':'x % y',
-                 'lshift':'x << y','rshift':'x >> y'}
+                 'lshift':'x << y','rshift':'x >> y','neg':'-x','invert':'~x'}
     while queue:
         block_id=queue.popleft();queued.remove(block_id)
         iterations+=1;budget.iterations=iterations;budget.charge()
@@ -175,7 +175,8 @@ def _plan_memory(graph,effects,budget):
                         heap_keys.setdefault(location.region,set()).add(expression)
                     continue
             elif effect.kind=='pure':
-                if effect.operator not in expressions or len(op.arguments)!=2:
+                arity=1 if effect.operator in ('neg','invert') else 2
+                if effect.operator not in expressions or len(op.arguments)!=arity:
                     state.clear();heap_keys.clear();continue
                 if any(v.type!=INT64 for v in op.arguments):state.clear();heap_keys.clear();continue
                 rule=prove(Rule('cse_'+effect.operator,expressions[effect.operator],expressions[effect.operator]))
