@@ -188,6 +188,7 @@ def main():
         if args.split=='components':
             row['metric']='explicit component including compilation; not whole-program/default'
             row['component_calls']=run.calls*args.repeats
+            row['component_fixture']=run.metadata
         if component_candidate is not None:
             row['component']=component_candidate.snapshot()
             if not row['component']['active_after_work']:raise ValueError('component native entry invalidated during work')

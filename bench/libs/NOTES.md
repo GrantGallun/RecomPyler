@@ -76,3 +76,17 @@ A successful attachment is counted once, outside the call loop.
 Component installs are explicitly labelled `installed_candidate`; default
 installs stay zero. `headline` is `not-applicable` and the admission APIs reject
 this group. These numbers cannot replace the shared19 or CPU scoreboard.
+
+The LLVM component group also includes `heap_find_0` and `heap_find_4`: the actual
+unchanged `recompyler.heap._find`, on real `_Cell` chains of zero/four parent
+links. Its argument remains retained by the identical driver on every engine.
+After the loop, an exact root-identity check projects the result to a typed,
+portable digest; `component_fixture` records the target and link count. It is
+not substituted with `identity` or a traversal using a different local.
+Current T1 classification and public frameless admission refuse this function's
+source-argument rebinding. That refusal remains binding; a frame-entry seed may
+also refuse. No native coverage or cold-handoff count is inferred from the
+fixture, a body address, or an installed handle. Heap imports are included on
+both sides, and PyPy is reported unavailable if it cannot import those actual
+local dependencies. These cases do not reproduce a historical 18 ns floor by
+assumption.

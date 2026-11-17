@@ -7,16 +7,24 @@ from types import FunctionType
 from .workloads import Workload
 
 
+_NO_IDENTITY_RESULT = object()
+
+
 class Component:
-    def __init__(self, function, argument, calls=200000):
+    def __init__(self, function, argument, calls=200000, *, expected=_NO_IDENTITY_RESULT, metadata=None):
         if type(function) is not FunctionType or type(calls) is not int or calls < 1:
             raise ValueError('Python function and positive call count required')
         self.function, self.argument, self.calls = function, argument, calls
+        self.expected = expected
+        self.metadata = dict(target=function.__module__+':'+function.__qualname__, **(metadata or {}))
 
     def __call__(self):
         function, argument = self.function, self.argument
         for _ in range(self.calls):
             result = function(argument)
+        if self.expected is not _NO_IDENTITY_RESULT:
+            if result is not self.expected:raise AssertionError('component root identity differs')
+            return ('exact-root',self.metadata['parent_links'],self.calls)
         return result
 
 
@@ -41,9 +49,21 @@ def _index_fixture(): return Component(_tuple_index, (17, 31, 123))
 
 
 def workloads():
-    return {name: Workload(name, 'bench.libs.components', factory, 1)
+    result = {name: Workload(name, 'bench.libs.components', factory, 1)
             for name, factory in (('identity', _identity_fixture),
                 ('attribute_chain', _attribute_fixture), ('tuple_index', _index_fixture))}
+    for depth in (0,4):
+        name='heap_find_'+str(depth)
+        result[name]=Workload(name,'recompyler.heap',lambda depth=depth:_heap_find_fixture(depth),1)
+    return result
+
+
+def _heap_find_fixture(depth):
+    from recompyler import heap
+    root=heap._Cell();argument=root
+    for _ in range(depth):
+        item=heap._Cell();item.parent=argument;argument=item
+    return Component(heap._find,argument,expected=root,metadata=dict(parent_links=depth))
 
 
 def compiler(backend):

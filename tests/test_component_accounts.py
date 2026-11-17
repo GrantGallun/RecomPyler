@@ -7,13 +7,13 @@ import pytest
 def test_components_are_separate_and_keep_the_original_call_target():
     from bench.libs.programs import manifest
     cases = manifest('components')
-    assert set(cases) == {'identity', 'attribute_chain', 'tuple_index'}
+    assert set(cases) == {'identity', 'attribute_chain', 'tuple_index', 'heap_find_0', 'heap_find_4'}
     assert not set(cases) & set(manifest('train'))
     for name, case in cases.items():
         fixture = case.prepare()
         code = fixture.function.__code__
         expected = fixture.function(fixture.argument)
-        assert fixture() == expected
+        if not name.startswith('heap_find_'): assert fixture() == expected
         assert fixture.function.__code__ is code
         assert fixture.calls > 0 and case.repeats == 1
 
@@ -144,3 +144,48 @@ def test_component_cleanup_invalidates_t1_handle_and_keeps_original_code():
     finally: candidate.close()
     assert not candidate.handle.active and fn.__code__ is code
     assert fn(71) == 71
+
+
+@pytest.mark.parametrize('depth', [0, 4])
+def test_heap_find_fixture_uses_actual_unchanged_source_and_exact_root(depth):
+    from bench.libs.programs import manifest
+    from recompyler import heap
+    case = manifest('components')['heap_find_' + str(depth)]
+    fixture = case.prepare()
+    assert fixture.function is heap._find
+    assert fixture.function.__code__ is heap._find.__code__
+    node = fixture.argument
+    for _ in range(depth): node = node.parent
+    assert node.parent is None and node is fixture.expected
+    assert fixture.function(fixture.argument) is node
+    assert fixture() == ('exact-root', depth, fixture.calls)
+    assert fixture.metadata['target'] == 'recompyler.heap:_find'
+    assert fixture.metadata['parent_links'] == depth
+
+
+def test_heap_find_projection_detects_wrong_root():
+    from bench.libs.programs import manifest
+    fixture = manifest('components')['heap_find_4'].prepare()
+    fixture.function = lambda value: value
+    with pytest.raises(AssertionError, match='root identity'): fixture()
+
+
+@pytest.mark.parametrize('depth', [0, 4])
+def test_heap_find_stock_worker_records_exact_fixture_identity(depth):
+    from bench.libs.shared_harness import observe
+    row = observe('heap_find_' + str(depth), 'cpython_off', split='components', repeats=1)
+    assert row['status'] == 'ok', row
+    assert row['component_fixture'] == dict(target='recompyler.heap:_find', parent_links=depth)
+    assert row['component_calls'] == 200000
+    assert row['work_account']['unexplained_fraction'] == 1
+
+
+def test_heap_find_rebound_source_argument_is_not_rewritten_for_frameless_entry():
+    from bench.libs.programs import manifest
+    from recompyler.ir.frameless import prepare_frameless
+    from recompyler.copy_patch_tier import classify, Unsupported
+    fn = manifest('components')['heap_find_0'].prepare().function
+    code = fn.__code__
+    assert prepare_frameless(fn) is None
+    with pytest.raises(Unsupported): classify(fn)
+    assert fn.__code__ is code
