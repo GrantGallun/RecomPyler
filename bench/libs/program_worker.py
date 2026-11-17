@@ -102,6 +102,10 @@ def counter_snapshot(session=None,installed=0,*,candidate=False):
         boundary_crossings=0 if installed==0 and not candidate else None,deopts_by_reason={} if installed==0 and not candidate else None,
         guard_checks=0 if installed==0 and not candidate else None,allocations=None)
     counters['loader']=loader_counters()
+    if (counters['loader'] or {}).get('buffer_kernel_calls'):
+        # Raw bodies bypass source installation. Their own exact entry total
+        # cannot determine generic crossings, guards or deopt events.
+        counters.update(boundary_crossings=None,guard_checks=None,deopts_by_reason=None)
     # Generic prepared candidates can load artifacts outside this C loader. Its
     # process history stays exact below, but cannot account for their total.
     if counters['loader'] is not None and not candidate:

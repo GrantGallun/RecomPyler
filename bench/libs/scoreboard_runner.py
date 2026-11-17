@@ -50,7 +50,7 @@ def ratio_headline(groups,expected):
 
 
 def summarize(rows,expected,*,source=None,profiles=()):
-    from .account import timing_quality
+    from .account import timing_quality,buffer_kernel_calls
     reports=[];ratios={mode:{opponent:[] for opponent in ('pypy_warm','c','cpython_off','cpython_on')} for mode in ('default','full')}
     identities=set();count_known=True
     for row in rows:
@@ -84,9 +84,9 @@ def summarize(rows,expected,*,source=None,profiles=()):
                 values=[sample[engine]['seconds']/sample[opponent]['seconds'] for sample in samples] if columns[engine]['status']=='ok' and columns[opponent]['status']=='ok' else []
                 mode_reports[mode]['us_over_'+opponent]=interval(values) if values else None
                 if values:ratios[mode][opponent].append(values)
-            # Only default's install count proves no native entries. Full
-            # prepared candidates report default0 and require their own map.
-            if mode=='default' and columns[engine]['status']=='ok' and all(sample[engine].get('installed')==0 for sample in samples):
+            # Default0 excludes source entries, not raw buffer kernels. Full
+            # prepared candidates likewise require their own native map.
+            if mode=='default' and columns[engine]['status']=='ok' and all(sample[engine].get('installed')==0 and not buffer_kernel_calls(sample[engine].get('counters')) for sample in samples):
                 native[mode]=dict(fraction=0,source='no product functions installed',ranges_complete=True)
             else:native[mode]=matched.get(engine,matched.get('recompyler') if mode=='default' else None) or dict(fraction=None,source='native profile unavailable')
         reports.append(dict(name=row['name'],digest=reference,columns=columns,comparisons=mode_reports,native_share=native,bytecode_fairness=fairness,timing_quality=timing_quality([row]),

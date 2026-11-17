@@ -342,3 +342,15 @@ def test_typed_cython_reference_column_never_borrows_another_workload(name):
     assert column['reasons'][0] in markdown
     assert result['headline']['default']['us_over_c']['median'] == 1
     assert result['headline']['installed_default'] == 0
+
+
+def test_raw_kernel_counter_prevents_zero_default_native_share():
+    from bench.libs.scoreboard_runner import summarize, ENGINES
+    samples = [{engine: dict(status='ok', seconds=1, digest='same', installed=0,
+        installed_ids=[]) for engine in ENGINES} for _ in range(3)]
+    for sample in samples:
+        sample['us_default']['counters']=dict(loader=dict(buffer_kernel_calls=4))
+    result=summarize([dict(name='nbody',samples=samples)],['nbody'])
+    assert result['headline']['installed_default']==0
+    assert result['rows'][0]['native_share']['default']['fraction'] is None
+    assert result['account_summary']['buffer_kernel_calls']==[4,None]

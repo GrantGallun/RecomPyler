@@ -387,3 +387,39 @@ def test_timing_quality_never_treats_missing_or_transient_load_as_quiet(rows,sta
     assert quality['status'] == status
     assert quality['flagged_workloads'] == flagged
     assert quality['unknown_workloads'] == unknown
+
+@pytest.mark.parametrize('calls', [1, 4])
+def test_raw_kernel_calls_prevent_generic_zero_native_counters_and_time(monkeypatch,calls):
+    from bench.libs import program_worker as worker
+    from bench.libs.account import summary
+    monkeypatch.setattr(worker,'loader_counters',lambda:dict(artifact_load_calls=1,
+        buffer_kernel_calls=calls))
+    counters=worker.counter_snapshot(session=None,installed=0)
+    assert counters['loader']['buffer_kernel_calls']==calls
+    assert counters['boundary_crossings'] is None
+    assert counters['guard_checks'] is None and counters['deopts_by_reason'] is None
+    account=stamp_account(stamps(),installed=0,counters=counters)
+    assert account['seconds']['native_work'] is None
+    row=dict(status='ok',installed=0,counters=counters,time_account=account)
+    result=summary([dict(name='nbody',samples=[dict(recompyler=row)])],engines=('recompyler',))
+    assert result['buffer_kernel_calls']==[calls]
+    assert result['missing_native_counters'] is True
+
+
+def test_raw_kernel_zero_and_legacy_missing_counts_are_not_conflated(monkeypatch):
+    from bench.libs import program_worker as worker
+    from bench.libs.account import summary
+    observations=[]
+    for loader in (dict(artifact_load_calls=0,buffer_kernel_calls=0),None):
+        monkeypatch.setattr(worker,'loader_counters',lambda:loader)
+        counters=worker.counter_snapshot()
+        assert counters['boundary_crossings']==0
+        observations.append(dict(recompyler=dict(status='ok',counters=counters)))
+    result=summary([dict(name='nbody',samples=observations)],engines=('recompyler',))
+    assert result['buffer_kernel_calls']==[0,None]
+
+
+def test_raw_kernel_native_work_is_unknown_even_in_legacy_zero_crossing_account():
+    account=stamp_account(stamps(),installed=0,counters=dict(boundary_crossings=0,
+        loader=dict(buffer_kernel_calls=4)))
+    assert account['seconds']['native_work'] is None
