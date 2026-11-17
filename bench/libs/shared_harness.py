@@ -206,7 +206,7 @@ def main():
     source_hash=source_fingerprint(args.worker_module)
     from bench.libs.cpu_programs import fixture_identity
     fixture_hash=fixture_identity(args.split) if args.split in ('cpu','cpu_long','cpu_scoreboard') else None
-    config=dict(bytecode_treatment='pyc-fixed; checked-hash runtime precompile; inherited disable unset; clone-local pycache prefix',pairs=args.pairs,python=str(Path(sys.executable).resolve()),python_version=sys.version,pypy=str(args.pypy.resolve()) if args.pypy else None,lock=str(args.lock.resolve()),ledger=str(args.ledger.resolve()),worker_module=args.worker_module,cache_state=args.cache_state,library_cache=str(args.library_cache.resolve()) if args.library_cache else None,cache_sha256=cache_fingerprint(args.library_cache) if args.library_cache else None,run_name=args.run_name,fixture_sha256=fixture_hash)
+    config=dict(counter_backend=os.environ.get('RECOMPYLER_BENCH_COUNTER_BACKEND','python'),bytecode_treatment='pyc-fixed; checked-hash runtime precompile; inherited disable unset; clone-local pycache prefix',pairs=args.pairs,python=str(Path(sys.executable).resolve()),python_version=sys.version,pypy=str(args.pypy.resolve()) if args.pypy else None,lock=str(args.lock.resolve()),ledger=str(args.ledger.resolve()),worker_module=args.worker_module,cache_state=args.cache_state,library_cache=str(args.library_cache.resolve()) if args.library_cache else None,cache_sha256=cache_fingerprint(args.library_cache) if args.library_cache else None,run_name=args.run_name,fixture_sha256=fixture_hash)
     rows=[]
     if args.resume and args.output.exists(): rows=resume_rows(json.loads(args.output.read_text()),args.split,source_hash,config)
     for name in selected:

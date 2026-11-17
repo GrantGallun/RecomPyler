@@ -121,7 +121,7 @@ def test_completed_scoreboard_resume_refreshes_profiles_without_new_processes(tm
     root=tmp_path/'clone';cache=root/'.cache/s107-default-libraries';cache.mkdir(parents=True)
     output=root/'.cache/score.json';profiles=root/'.cache/profiles.json'
     samples=[{name:dict(status='ok',seconds=value,digest='same',installed=0,installed_ids=[]) for name,value in [('cpython_off',5),('cpython_on',4),('pypy_cold',2),('pypy_warm',1),('c',.5),('us_default',4)]}|{'us_full':dict(status='unavailable',reason='no full worker')} for _ in range(3)]
-    config=dict(tier='result',pairs=3,pypy=str((root/'pypy.exe').resolve()),python=sys.executable,warmup=5,cache=str(cache.resolve()),cache_sha256=cache_fingerprint(cache),full_worker=None,fixture_sha256='fixtures',bytecode='pyc-fixed checked-hash package precompile; load-only content-addressed fixture code; inherited disable unset')
+    config=dict(counter_backend='python',tier='result',pairs=3,pypy=str((root/'pypy.exe').resolve()),python=sys.executable,warmup=5,cache=str(cache.resolve()),cache_sha256=cache_fingerprint(cache),full_worker=None,fixture_sha256='fixtures',bytecode='pyc-fixed checked-hash package precompile; load-only content-addressed fixture code; inherited disable unset')
     from bench.libs.cpu_c_fixtures import PORTS,PARAMETERS,REPETITIONS
     import hashlib
     config.update(full_cache=None,full_cache_sha256=hashlib.sha256().hexdigest(),port_parameters={name:dict(PARAMETERS[name],repetitions=REPETITIONS[name]) for name in PORTS})

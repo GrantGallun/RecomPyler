@@ -101,6 +101,7 @@ def observation_account(row, started, ended):
 
 
 def ensure_counter():
+    if os.environ.get('RECOMPYLER_BENCH_COUNTER_BACKEND','python')=='python':return 'python-audit'
     try:
         from . import _account_native
         return 'native-audit'
@@ -142,41 +143,59 @@ def summary(rows,engines=ENGINES):
             format(max((row['unexplained_fraction'] for row in accounts),default=0),'.2%')))
 
 
-def verify_counter_budget(rows,*,lock,ledger):
-    """One local audit microcost cohort, conservatively including helper startup.
-
-    This is a cost model, not a sub-permille wall-clock speedup claim. A failed
-    model explicitly leaves the always-on overhead acceptance open.
-    """
-    command=[sys.executable,'-c',
-        'import json;from bench.libs import _account_native as c;print(json.dumps(c.budget(20000)))']
-    probes=[]
-    with timing_lock(Path(lock),Path(ledger),purpose='S111a one-time native audit counter cost',expected=10):
-        for _ in range(3):
-            result=subprocess.run(command,cwd=ROOT,env=environment('cpython_off'),capture_output=True,text=True,
-                creationflags=0x08004000 if os.name=='nt' else 0,timeout=30)
-            if result.returncode:raise ValueError('native audit budget probe failed: '+result.stderr[-2000:])
-            probes.append(json.loads(result.stdout.splitlines()[-1]))
-    toll=max(max(0,p['audit_enabled_seconds']-p['audit_baseline_seconds']) for p in probes)
-    snapshot=max(p['snapshot_seconds'] for p in probes)
-    estimates=[]
+def counter_cost_model(rows,probes):
+    """Conservative bootstrap + audit events + module-scaled snapshot cost."""
+    estimates=[];unmodeled=0
+    def nonnegative(value):return type(value) in (int,float) and math.isfinite(value) and value>=0
+    valid=[p for p in probes if type(p.get('event_tolls')) is dict
+        and all(nonnegative(p['event_tolls'].get(key)) for key in ('other','compile','import_'))
+        and nonnegative(p.get('snapshot_seconds')) and nonnegative(p.get('cold_snapshot_seconds'))
+        and type(p.get('modules_total')) is int and p['modules_total']>0]
     for row in rows:
         for sample in row['samples']:
             for engine in ENGINES:
                 observed=sample[engine];stamps=observed.get('phase_stamps',{});counters=observed.get('counters',{})
-                if not stamps or counters.get('backend')!='native-audit':continue
+                matching=[p for p in valid if p['backend']==counters.get('backend')
+                    and (counters.get('loader') is None or p.get('loader') is True)]
+                counts=[counters.get(key) for key in ('audit_events_after_bootstrap','compile_calls_after_bootstrap','import_events_after_bootstrap','modules_total_stock','modules_total_ours')]
+                if not stamps or not matching or any(type(value) is not int or value<0 for value in counts):
+                    unmodeled+=1;continue
+                total,compiled,imports,stock,ours=counts;other=total-compiled-imports
                 startup=stamps['counter_ready']-stamps['worker_entered']
-                # Snapshot work is linear in sys.modules. Probe starts with only
-                # the helper's minimal imports; scaling by total modules is a
-                # conservative allowance, not a claim about Python allocations.
-                cost=startup+toll*counters['audit_events_after_bootstrap']+snapshot*max(1,
-                    (counters['modules_total_stock']+counters['modules_total_ours'])/50)
-                estimates.append(dict(program=row['name'],engine=engine,whole_seconds=observed['seconds'],
+                whole=observed.get('seconds')
+                if other<0 or not nonnegative(startup) or not nonnegative(whole) or whole==0:
+                    unmodeled+=1;continue
+                costs=[]
+                for p in matching:
+                    tolls=p['event_tolls']
+                    events=tolls['compile']*compiled+tolls['import_']*imports+tolls['other']*other
+                    snapshot=max(p['snapshot_seconds'],p['cold_snapshot_seconds'])
+                    costs.append(startup+events+snapshot*max(1,(stock+ours)/p['modules_total']))
+                cost=max(costs)
+                estimates.append(dict(program=row['name'],engine=engine,backend=counters['backend'],whole_seconds=observed['seconds'],
                     helper_startup_seconds=startup,modeled_counter_seconds=cost,fraction=cost/observed['seconds']))
-    passed=bool(estimates) and all(row['fraction']<.001 for row in estimates)
-    return dict(probes=probes,estimates=estimates,budget_fraction=.001,budget_met_by_cost_model=passed,
-        scope='selected processes only; C audit microcost plus full helper-startup phase and module-scaled snapshot',
-        work_items=[] if passed else ['counter startup/model exceeds 0.1%; always-on overhead acceptance remains open'])
+    passed=bool(estimates) and unmodeled==0 and all(row['fraction']<.001 for row in estimates)
+    return dict(probes=probes,estimates=estimates,unmodeled_processes=unmodeled,budget_fraction=.001,budget_met_by_cost_model=passed,
+        scope='selected CPython processes only; full subject counter bootstrap + measured audit microcost + module-scaled full snapshot; not a sub-permille wall-clock claim',
+        work_items=[] if passed else ['counter startup/model exceeds 0.1% or is missing; always-on overhead acceptance remains open'])
+
+
+def verify_counter_budget(rows,*,lock,ledger):
+    """One backend-specific local cohort, outside ratio samples; no downloads."""
+    command=[sys.executable,'-m','bench.libs.counter_budget']
+    backends={s[e].get('counters',{}).get('backend') for row in rows for s in row['samples'] for e in ENGINES}
+    probes=[]
+    with timing_lock(Path(lock),Path(ledger),purpose='S111a one-time audit counter cost',expected=30):
+        for backend in sorted(backends,key=repr):
+            if backend not in ('native-audit','python-audit'):continue
+            for _ in range(3):
+                env=environment('cpython_off')
+                env.update(RECOMPYLER_BENCH_COUNTER_BACKEND='python' if backend=='python-audit' else 'native',RECOMPYLER_BENCH_LOCK=str(Path(lock).resolve()))
+                result=subprocess.run(command,cwd=ROOT,env=env,capture_output=True,text=True,
+                    creationflags=0x08004000 if os.name=='nt' else 0,timeout=30)
+                if result.returncode:raise ValueError('audit budget probe failed: '+result.stderr[-2000:])
+                probes.append(json.loads(result.stdout.splitlines()[-1]))
+    return counter_cost_model(rows,probes)
 
 
 def main():
@@ -185,11 +204,13 @@ def main():
     p.add_argument('--only',nargs='+',required=True);p.add_argument('--split',choices=SPLITS,default='libraries')
     p.add_argument('--tier',choices=('inner','result'),default='result');p.add_argument('--pairs',type=int,default=3);p.add_argument('--output',type=Path,required=True)
     p.add_argument('--cache-state',choices=('cold','warm','existing'),default='cold');p.add_argument('--library-cache',type=Path)
+    p.add_argument('--counter-backend',choices=('native','python'))
     p.add_argument('--pypy',type=Path);p.add_argument('--full-worker');p.add_argument('--full-cache',type=Path)
     p.add_argument('--warmup-seconds',type=float,default=5)
     p.add_argument('--verify-counter-budget',action='store_true');p.add_argument('--native-profiles',type=Path);p.add_argument('--redundancy',type=Path)
     p.add_argument('--spy',type=Path,help='existing py-spy executable; adds native samples without installation')
     args=p.parse_args()
+    if args.counter_backend is not None:os.environ['RECOMPYLER_BENCH_COUNTER_BACKEND']=args.counter_backend
     if args.split=='cpu_scoreboard':
         if args.pypy is None:p.error('cpu_scoreboard requires existing --pypy')
         if args.verify_counter_budget or args.spy or args.redundancy:p.error('scoreboard does not support these diagnostic options; use its generated sampling work items')

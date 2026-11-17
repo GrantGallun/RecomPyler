@@ -180,3 +180,95 @@ def test_stock_only_import_diagnostic_can_prove_zero_product_imports():
     costs=import_costs('import time: 12 | 12 | json')
     assert costs['ours_self_seconds']==0
     assert costs['stock_self_seconds']==12e-6
+
+
+@pytest.mark.parametrize('backend',[None,'python'])
+def test_lightweight_counter_path_avoids_loading_native_helper(monkeypatch,backend):
+    import subprocess,sys,json,os
+    script="""import json,sys
+from bench.libs.program_worker import counter_snapshot
+before=counter_snapshot()
+compile('x=1','<dynamic>','exec')
+compile('x=1','fixture.py','exec')
+after=counter_snapshot()
+print(json.dumps(dict(before=before,after=after,native='bench.libs._account_native' in sys.modules)))
+"""
+    env=dict(os.environ);env.pop('RECOMPYLER_BENCH_COUNTER_BACKEND',None)
+    if backend is not None:env['RECOMPYLER_BENCH_COUNTER_BACKEND']=backend
+    result=subprocess.run([sys.executable,'-c',script],capture_output=True,text=True,env=env,timeout=30)
+    assert result.returncode==0,result.stderr
+    row=json.loads(result.stdout)
+    assert row['native'] is False
+    assert row['after']['backend']=='python-audit'
+    for name,delta in [('compile_calls_after_bootstrap',2),('compile_source_calls_after_bootstrap',1)]:
+        assert row['after'][name]-row['before'][name]==delta
+
+
+def test_counter_cost_model_includes_bootstrap_and_scales_snapshot():
+    from bench.libs.account import counter_cost_model
+    sample=dict(status='ok',seconds=.1,phase_stamps={'worker_entered':1.,'counter_ready':1.00002},
+        counters=dict(backend='python-audit',audit_events_after_bootstrap=100,compile_calls_after_bootstrap=0,import_events_after_bootstrap=0,modules_total_ours=1,modules_total_stock=199))
+    rows=[dict(name='fixture',samples=[{engine:sample for engine in ('cpython_off','cpython_on','recompyler')}])]
+    probes=[dict(backend='python-audit',event_tolls=dict(other=1e-7,compile=1e-7,import_=1e-7),
+        snapshot_seconds=1e-5,cold_snapshot_seconds=1e-5,modules_total=100,loader=False)]
+    result=counter_cost_model(rows,probes)
+    assert result['budget_met_by_cost_model'] is True
+    assert result['estimates'][0]['modeled_counter_seconds']==pytest.approx(.00005)
+    assert result['estimates'][0]['fraction']==pytest.approx(.0005)
+    probes[0]['snapshot_seconds']=.01
+    assert counter_cost_model(rows,probes)['budget_met_by_cost_model'] is False
+
+
+def test_counter_cost_model_cannot_certify_missing_processes_or_backends():
+    from bench.libs.account import counter_cost_model
+    assert counter_cost_model([],[])['budget_met_by_cost_model'] is False
+    row=dict(name='fixture',samples=[{engine:dict(status='ok',seconds=1) for engine in ('cpython_off','cpython_on','recompyler')}])
+    result=counter_cost_model([row],[])
+    assert result['budget_met_by_cost_model'] is False
+    assert result['unmodeled_processes']==3
+
+
+def test_counter_cost_model_weights_actual_compile_and_import_events():
+    from bench.libs.account import counter_cost_model
+    subject=dict(status='ok',seconds=1,phase_stamps={'worker_entered':1.,'counter_ready':1.},
+        counters=dict(backend='python-audit',audit_events_after_bootstrap=100,compile_calls_after_bootstrap=2,
+            import_events_after_bootstrap=3,modules_total_ours=0,modules_total_stock=100,loader=None))
+    rows=[dict(name='fixture',samples=[{engine:subject for engine in ('cpython_off','cpython_on','recompyler')}])]
+    probes=[dict(backend='python-audit',snapshot_seconds=0,cold_snapshot_seconds=0,modules_total=100,loader=False,
+        event_tolls=dict(other=1e-8,compile=1e-5,import_=1e-6))]
+    result=counter_cost_model(rows,probes)
+    assert result['estimates'][0]['modeled_counter_seconds']==pytest.approx(95e-8+2e-5+3e-6)
+    subject['counters']['loader']={'schema_version':1}
+    assert counter_cost_model(rows,probes)['budget_met_by_cost_model'] is False
+
+
+def test_aggregate_only_probe_and_cold_snapshot_cannot_certify_budget():
+    from bench.libs.account import counter_cost_model
+    subject=dict(status='ok',seconds=.1,phase_stamps={'worker_entered':1.,'counter_ready':1.},
+        counters=dict(backend='python-audit',audit_events_after_bootstrap=100,compile_calls_after_bootstrap=0,
+            import_events_after_bootstrap=0,modules_total_ours=0,modules_total_stock=100,loader=None))
+    rows=[dict(name='fixture',samples=[{engine:subject for engine in ('cpython_off','cpython_on','recompyler')}])]
+    probe=dict(backend='python-audit',audit_enabled_seconds=1e-7,audit_baseline_seconds=0,
+        snapshot_seconds=1e-5,modules_total=100,loader=False)
+    assert counter_cost_model(rows,[probe])['budget_met_by_cost_model'] is False
+    probe.update(event_tolls=dict(other=1e-7,compile=1e-7,import_=1e-7),cold_snapshot_seconds=.001)
+    assert counter_cost_model(rows,[probe])['budget_met_by_cost_model'] is False
+    probe['cold_snapshot_seconds']=1e-5
+    assert counter_cost_model(rows,[probe])['budget_met_by_cost_model'] is True
+    subject['counters'].pop('compile_calls_after_bootstrap')
+    assert counter_cost_model(rows,[probe])['budget_met_by_cost_model'] is False
+
+
+def test_lightweight_snapshot_avoids_per_module_python_generator_calls(monkeypatch):
+    import sys
+    from bench.libs import program_worker as worker
+    monkeypatch.setattr(worker,'_counter',None)
+    generator_calls=[]
+    def profile(frame,event,arg):
+        if event=='call' and frame.f_code.co_filename==worker.counter_snapshot.__code__.co_filename and frame.f_code.co_name=='<genexpr>':
+            generator_calls.append(frame.f_code)
+    previous=sys.getprofile();sys.setprofile(profile)
+    try:row=worker.counter_snapshot()
+    finally:sys.setprofile(previous)
+    assert row['modules_total_stock']+row['modules_total_ours']>0
+    assert not generator_calls

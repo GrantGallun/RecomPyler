@@ -185,7 +185,7 @@ def main(argv=None):
     cases=manifest('cpu_scoreboard');names=args.only or list(cases)
     if not set(names)<=set(cases):parser.error('unknown CPU program')
     source=source_fingerprint(args.full_worker);fixtures=fixture_identity('cpu_scoreboard');cache_sha=cache_fingerprint(cache)
-    config=dict(tier=args.tier,pairs=args.pairs,pypy=str(args.pypy.resolve()),python=sys.executable,warmup=args.warmup_seconds,cache=str(cache),cache_sha256=cache_sha,full_worker=args.full_worker,fixture_sha256=fixtures,
+    config=dict(counter_backend=os.environ.get('RECOMPYLER_BENCH_COUNTER_BACKEND','python'),tier=args.tier,pairs=args.pairs,pypy=str(args.pypy.resolve()),python=sys.executable,warmup=args.warmup_seconds,cache=str(cache),cache_sha256=cache_sha,full_worker=args.full_worker,fixture_sha256=fixtures,
         bytecode='pyc-fixed checked-hash package precompile; load-only content-addressed fixture code; inherited disable unset')
     def full_fingerprint():
         import hashlib

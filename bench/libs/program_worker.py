@@ -2,10 +2,14 @@
 from time import perf_counter
 _worker_entered=perf_counter()
 import sys
+import os
 _counter=None
 _compile_calls=_compile_source_calls=_audit_events=_import_events=0
+_counter_backend=os.environ.get('RECOMPYLER_BENCH_COUNTER_BACKEND','python')
+if _counter_backend not in ('native','python'):raise ValueError('native or python counter backend required')
 if '--no-counters' not in sys.argv:
     try:
+        if _counter_backend=='python':raise ImportError('lightweight audit requested')
         from bench.libs import _account_native as _counter
         _counter.start()
     except ImportError:
@@ -83,13 +87,15 @@ def counter_snapshot(session=None,installed=0,*,candidate=False):
     if _counter is not None:
         counters=_counter.snapshot();counters['backend']='native-audit'
     else:
-        ours=sum(type(name) is str and (name=='recompyler' or name.startswith('recompyler.')) for name in sys.modules)
+        from itertools import repeat
         names={name for name in sys.modules if type(name) is str}
         added=names-_initial_names
-        new_ours=sum(name=='recompyler' or name.startswith('recompyler.') for name in added)
+        # str.startswith stays in C; a generator would re-enter Python per name.
+        ours=sum(map(str.startswith,names,repeat('recompyler.')))+('recompyler' in names)
+        new_ours=sum(map(str.startswith,added,repeat('recompyler.')))+('recompyler' in added)
         counters=dict(compile_calls_after_bootstrap=_compile_calls,compile_source_calls_after_bootstrap=_compile_source_calls,
             audit_events_after_bootstrap=_audit_events,import_events_after_bootstrap=_import_events,modules_total_ours=ours,
-            modules_total_stock=len(names)-ours,modules_imported_ours=new_ours,modules_imported_stock=len(added)-new_ours,backend='python-audit-fallback')
+            modules_total_stock=len(names)-ours,modules_imported_ours=new_ours,modules_imported_stock=len(added)-new_ours,backend='python-audit' if _counter_backend=='python' else 'python-audit-fallback')
     counters.update(compile_calls=counters['compile_calls_after_bootstrap'],compile_calls_total=None,
         artifacts_loaded=None if candidate or session and session.report['prepared'] else 0,
         native_attachments=session.report['prepared'] if session else 0,
