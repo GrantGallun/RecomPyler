@@ -22,6 +22,9 @@ def graph_digest(graph):
         t=v.type
         return (v.id,t.kind,t.exact is None,t.exact is int,t.exact is bool,
                 t.maybe_unbound,v.ownership.value)
+    def handler_key(handler):
+        if handler is None:return None
+        return (handler.start,handler.end,handler.target,handler.depth,handler.lasti)
     rows=[]
     for instruction in dis.get_instructions(graph.code):
         key=instruction.offset
@@ -33,10 +36,14 @@ def graph_digest(graph):
             value=op.attributes.get('argval')
             if type(value) not in (type(None),bool,int,str,bytes):value=None
             operations.append((op.name,op.offset,tuple(value_key(v) for v in op.arguments),
-                               tuple(value_key(v) for v in op.results),arg,value,op.attributes.get('slots'),op.instruction.opname,op.instruction.arg))
+                               tuple(value_key(v) for v in op.results),arg,value,op.attributes.get('slots'),op.instruction.opname,op.instruction.arg,
+                               handler_key(op.handler)))
         rows.append((key,tuple(value_key(v) for v in block.parameters),tuple(operations),
                      tuple((e.target,tuple(value_key(v) for v in e.arguments),e.kind,e.source_offset) for e in block.edges)))
-    return sha256(marshal.dumps((graph.code,graph.entry,tuple(rows)))).hexdigest()
+    # Exception regions are lifetime/error fences, including when the source
+    # code is unchanged by a CFG transform. Never reuse an older fence map.
+    return sha256(marshal.dumps(('exception-fences-v1',graph.code,graph.entry,tuple(rows),
+                                tuple(handler_key(h) for h in graph.exceptions)))).hexdigest()
 
 
 @dataclass(frozen=True)

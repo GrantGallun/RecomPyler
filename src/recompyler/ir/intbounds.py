@@ -196,13 +196,25 @@ class IntBound:
         if name=='mul':
             products=(a*c,a*d,b*c,b*d)
             return _extrema(products)
+        if name=='floordiv':
+            divisors=tuple(v for v in (c,d,-1,1) if v and c<=v<=d)
+            outputs=tuple(x//y for x in (a,b) for y in divisors)
+            return _extrema(outputs)
+        if name=='mod':
+            if a==b and c==d:return a%c,a%c
+            return (c+1 if c<0 else 0),(d-1 if d>0 else 0)
         if name=='lshift':
             outputs=(a<<c,a<<d,b<<c,b<<d)
             return _extrema(outputs)
         raise ValueError('not arithmetic')
 
     def cannot_overflow(self,name,other):
+        """Mathematical word result; machine sdiv/srem still need MIN/-1 handling."""
         self._check(other)
+        if name in ('floordiv','mod'):
+            minimum,_=_limits(self.width)
+            return (not other.contains(0) and (name=='mod' or
+                    not (self.contains(minimum) and other.contains(-1))))
         if name=='lshift' and not 0<=other.lower<=other.upper<self.width:
             return False
         low,high=self._arithmetic_range(name,other)
@@ -213,6 +225,13 @@ class IntBound:
         self._check(other)
         if name in ('lshift','rshift') and not 0<=other.lower<=other.upper<self.width:
             return IntBound(width=self.width)
+        if name in ('floordiv','mod'):
+            if not self.cannot_overflow(name,other):return IntBound(width=self.width)
+            low,high=self._arithmetic_range(name,other)
+            minimum,maximum=_limits(self.width)
+            # Corner divisors may include impossible endpoints of the reduced
+            # product; all actual results satisfy the independently proved lane.
+            return IntBound(_maximum(low,minimum),_minimum(high,maximum),width=self.width)
         bits=self.bits.transfer(name,other.bits)
         if name=='rshift':
             outputs=(self.lower>>other.lower,self.lower>>other.upper,

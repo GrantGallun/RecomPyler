@@ -80,6 +80,14 @@ class _Translator:
                 else:wide=aa*bb
                 result=z3.Extract(width-1,0,wide)
                 return result,z3.And(ad,bd,wide==z3.SignExt(width,result))
+            if isinstance(node.op,(ast.FloorDiv,ast.Mod)):
+                aa,bb=z3.SignExt(width,a),z3.SignExt(width,b)
+                quotient=aa/bb
+                adjust=z3.And(z3.SRem(aa,bb)!=0,(aa<0)!=(bb<0))
+                quotient=z3.If(adjust,quotient-1,quotient)
+                wide=quotient if isinstance(node.op,ast.FloorDiv) else aa-quotient*bb
+                result=z3.Extract(width-1,0,wide)
+                return result,z3.And(ad,bd,b!=0,wide==z3.SignExt(width,result))
             if isinstance(node.op,ast.BitAnd):result=a&b
             elif isinstance(node.op,ast.BitOr):result=a|b
             elif isinstance(node.op,ast.BitXor):result=a^b
@@ -130,8 +138,10 @@ def prove(rule,*,width=64,timeout_ms=3000):
         raise ProofFailure('precondition introduces an unbound variable')
     solver=z3.Solver();solver.set(timeout=timeout_ms)
     solver.add(condition)
+    solver.push();solver.add(ld)
     feasible=solver.check()
-    if feasible==z3.unsat:raise ProofFailure('vacuous rule precondition')
+    solver.pop()
+    if feasible==z3.unsat:raise ProofFailure('vacuous rule precondition/source')
     if feasible!=z3.sat:raise ProofFailure('precondition proof unknown: '+solver.reason_unknown())
     solver.add(z3.Or(ld!=rd,z3.And(ld,rd,left!=right)))
     verdict=solver.check()
@@ -154,6 +164,8 @@ CATALOGUE=(
     Rule('or_zero','x | 0','x'),
     Rule('xor_zero','x ^ 0','x'),
     Rule('sub_self','x - x','0'),
+    Rule('floordiv_one','x // 1','x'),
+    Rule('mod_one','x % 1','0'),
 )
 
 
