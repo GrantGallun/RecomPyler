@@ -107,6 +107,9 @@ def optimize_raw_words(graph,effects):
                 name={'add':'add_zero','sub':'sub_zero','and':'and_zero','or':'or_zero','xor':'xor_zero'}.get(effect.operator)
                 zero=effect.operator=='and'
             if name is None and constants.get(right.id)==1 and effect.operator=='mul':name='mul_one'
+            if name is None and constants.get(right.id)==1:
+                name={'floordiv':'floordiv_one','mod':'mod_one'}.get(effect.operator)
+                zero=effect.operator=='mod'
             if name is None:continue
             proof=prove(catalogue[name])
             if zero:
