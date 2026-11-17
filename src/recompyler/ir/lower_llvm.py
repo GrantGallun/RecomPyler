@@ -482,9 +482,31 @@ def lower(graph,*,structure_calls=None,readonly_loops=False,frame_entry=False,en
             if condition is None:leave()
             else:
                 with builder.if_then(condition):leave()
+    observer_keys=('code_instrumentation_version_offset','code_monitoring_offset','thread_interp_offset','interp_eval_frame_offset')
+    def observers_active():
+        # S120/S110: inline fast test; the full helper runs only when it cannot prove "no observers".
+        if not all(key in layout for key in observer_keys):return helper('observers_active',i32,[frame])
+        def field(base,offset,kind):
+            return builder.bitcast(builder.gep(base,[integer(layout[offset])]),kind.as_pointer())
+        version_mask=~layout['eval_events_mask']&((1<<64)-1)
+        if version_mask>=1<<63:version_mask-=1<<64
+        breaker=builder.load_atomic(field(thread,'thread_eval_breaker_offset',word),'monotonic',8)
+        version=builder.and_(breaker,integer(version_mask))
+        code_word=pointer(code)
+        code_version=builder.load_atomic(field(code_word,'code_instrumentation_version_offset',word),'monotonic',8)
+        monitoring=builder.load(field(code_word,'code_monitoring_offset',word))
+        interp=builder.load(field(thread,'thread_interp_offset',p))
+        hook=builder.load(field(interp,'interp_eval_frame_offset',word))
+        quiet=builder.and_(builder.icmp_unsigned('==',version,code_version),
+                           builder.and_(builder.icmp_unsigned('==',monitoring,zero),builder.icmp_unsigned('==',hook,zero)))
+        origin=builder.block
+        with builder.if_then(builder.not_(quiet),likely=False):
+            slow=helper('observers_active',i32,[frame]);slow_block=builder.block
+        result=builder.phi(i32);result.add_incoming(ir.Constant(i32,0),origin);result.add_incoming(slow,slow_block)
+        return result
     def observer_resume(stack,continuation):
         if not frame_entry:return
-        active=helper('observers_active',i32,[frame])
+        active=observers_active()
         condition=builder.icmp_signed('!=',active,ir.Constant(i32,0))
         offset=integer(continuation) if isinstance(continuation,int) else continuation
         destination=builder.gep(pointer(code),[builder.add(integer(layout['code_data_offset']),offset)])

@@ -935,7 +935,7 @@ static PyObject *localsplus_count(PyObject *self, PyObject *code) {
     return PyLong_FromLong(((PyCodeObject *)code)->co_nlocalsplus);
 }
 static PyObject *layout(PyObject *self, PyObject *unused) {
-    return Py_BuildValue("{s:n,s:n,s:n,s:n,s:K,s:K,s:n,s:n,s:n,s:n,s:K,s:n,s:n,s:n,s:n,s:n}",
+    return Py_BuildValue("{s:n,s:n,s:n,s:n,s:K,s:K,s:n,s:n,s:n,s:n,s:K,s:n,s:n,s:n,s:n,s:n,s:n,s:n,s:n,s:n}",
         "locals_offset",(Py_ssize_t)offsetof(_PyInterpreterFrame,localsplus),
         "stackpointer_offset",(Py_ssize_t)offsetof(_PyInterpreterFrame,stackpointer),
         "instrptr_offset",(Py_ssize_t)offsetof(_PyInterpreterFrame,instr_ptr),
@@ -951,7 +951,15 @@ static PyObject *layout(PyObject *self, PyObject *unused) {
         "object_refcount_size",(Py_ssize_t)sizeof(((PyObject *)0)->ob_refcnt),
         "frame_globals_offset",(Py_ssize_t)offsetof(_PyInterpreterFrame,f_globals),
         "object_type_offset",(Py_ssize_t)offsetof(PyObject,ob_type),
-        "float_value_offset",(Py_ssize_t)offsetof(PyFloatObject,ob_fval));
+        "float_value_offset",(Py_ssize_t)offsetof(PyFloatObject,ob_fval),
+        /* Inline observer fast test: no observer can be active while the thread's
+         * instrumentation version equals the code's, the code has no monitoring
+         * data and no frame-evaluation hook is installed. Otherwise call
+         * observers_active() for the full answer. */
+        "code_instrumentation_version_offset",(Py_ssize_t)offsetof(PyCodeObject,_co_instrumentation_version),
+        "code_monitoring_offset",(Py_ssize_t)offsetof(PyCodeObject,_co_monitoring),
+        "thread_interp_offset",(Py_ssize_t)offsetof(PyThreadState,interp),
+        "interp_eval_frame_offset",(Py_ssize_t)offsetof(PyInterpreterState,eval_frame));
 }
 /* Re-enter Tier 1 at the NEXT original opcode when a completed operation
  * enabled observers. The caller owns the real frame and publishes its stack. */
