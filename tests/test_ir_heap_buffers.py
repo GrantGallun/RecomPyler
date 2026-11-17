@@ -162,10 +162,10 @@ def test_nbody_raw_dll_runs_fresh_with_only_native_loader_buffers(nbody_dll,nbod
             if count==8:
                 assert st[0]==2;continue
             assert st[0]==0 and handle>=0
-            actual=[]
-            for index in range(I[handle]):
-                child=I[I[handle+2]+index];start=I[child+2]
-                actual.append([struct.pack('=d',v).hex() for v in F[start:start+I[child]]])
+            rows=_rploader.materialize_heap(F,I,handle,('list',('list','f')))
+            assert type(rows) is list and all(type(row) is list for row in rows)
+            assert all(type(value) is float for row in rows for value in row)
+            actual=[[struct.pack('=d',v).hex() for v in row] for row in rows]
             assert actual==expected
             complete+=1
         assert not compiles,compiles

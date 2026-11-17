@@ -24,6 +24,7 @@ static void rploader_release_image(HMODULE image){
     if(FreeLibrary(image))++rploader_events.artifact_unload_calls;
 }
 #include "native_arena.h"
+#include "native_materialize.h"
 #include "native_index.h"
 #include "native_filter.h"
 #if PY_VERSION_HEX != 0x030e04f0 || defined(Py_GIL_DISABLED) || defined(Py_DEBUG) || defined(Py_TRACE_REFS)
@@ -344,6 +345,8 @@ static PyMethodDef methods[]={
     {"approved_modules",rploader_approved_modules,METH_O,NULL},
     {"_load_deopt_native",load_deopt_native,METH_NOARGS,NULL},
     {"heap_buffers",rploader_heap_buffers,METH_O,NULL},
+    {"materialize_heap",rploader_materialize_heap,METH_VARARGS,
+     "Snapshot paired native arenas into a closed numeric/list result graph. Raw conversion only; no source admission."},
     {"build_stamp",build_stamp,METH_NOARGS,NULL},
     {"code_digest",code_digest,METH_O,NULL},
     {"attach",attach,METH_VARARGS,NULL},{NULL}
