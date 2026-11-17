@@ -132,7 +132,8 @@ _COMMON=r'''
 #include <stdint.h>
 #include <windows.h>
 #include "native_artifact.h"
-typedef struct {int kind,index;} Relocation;
+typedef struct {Py_ssize_t cause,next,counts[4];const Py_ssize_t *data;} PlanMap;
+typedef struct {int kind,index;const PlanMap *map;} Relocation;
 typedef struct {uint64_t version,count;PyObject *keepalive;uint64_t cold_state[2];void *slots[1];} Context;
 static void destroy_context(PyObject *capsule){
     Context *ctx=PyCapsule_GetPointer(capsule,"recompyler.native_context.v1");
@@ -187,6 +188,31 @@ static PyObject *new_weak_plan(PyObject *provider,PyCodeObject *code,int offset)
 done:
     Py_XDECREF(method);Py_XDECREF(locals);Py_XDECREF(kinds);Py_XDECREF(empty);Py_XDECREF(pc);return result;
 }
+static PyObject *new_map_plan(PyObject *provider,PyCodeObject *code,const PlanMap *map){
+    PyObject *method=PyObject_GetAttrString(provider,"plan"),*maps[4]={NULL},*cause=NULL,*next=NULL,*result=NULL;
+    if(!method)goto done;
+    if(!PyCFunction_Check(method) || PyCFunction_GET_SELF(method)!=provider || PyCFunction_GET_FLAGS(method)!=METH_VARARGS){
+        PyErr_SetString(PyExc_ValueError,"canonical native plan factory required");goto done;
+    }
+    cause=PyLong_FromSsize_t(map->cause);next=PyLong_FromSsize_t(map->next);
+    if(!cause || !next)goto done;
+    Py_ssize_t at=0;
+    for(int group=0;group<4;group++){
+        maps[group]=PyTuple_New(map->counts[group]);if(!maps[group])goto done;
+        for(Py_ssize_t i=0;i<map->counts[group];i++){
+            PyObject *value=PyLong_FromSsize_t(map->data[at++]);if(!value)goto done;
+            PyTuple_SET_ITEM(maps[group],i,value);
+        }
+    }
+    result=PyObject_CallFunctionObjArgs(method,code,cause,next,maps[0],maps[1],maps[2],maps[3],Py_True,NULL);
+done:
+    Py_XDECREF(method);Py_XDECREF(cause);Py_XDECREF(next);
+    for(int group=0;group<4;group++)Py_XDECREF(maps[group]);return result;
+}
+static void destroy_raw_state(PyObject *capsule){
+    void *state=PyCapsule_GetPointer(capsule,"recompyler.native_raw_state.v1");
+    if(state)PyMem_Free(state);
+}
 static PyObject *new_context(PyObject *fn,PyObject *structures,PyObject *deopt,const Relocation *items,size_t count){
     Context *ctx=PyMem_Calloc(1,sizeof(Context)+count*sizeof(void*));
     if(!ctx)return PyErr_NoMemory();
@@ -221,8 +247,18 @@ static PyObject *new_context(PyObject *fn,PyObject *structures,PyObject *deopt,c
         }
         else if(kind==5){value=PyLong_FromLong(index);Py_XDECREF(value);}
         else if(kind==6){ctx->slots[i]=ctx->cold_state;continue;}
-        else if(kind==7){
-            PyObject *plan=new_weak_plan(deopt,code,index);
+        else if(kind==9){
+            if(index!=code->co_stacksize+1){PyErr_SetString(PyExc_ValueError,"raw cold-state source capacity mismatch");failed=1;break;}
+            void *state=PyMem_Calloc((size_t)index,sizeof(uint64_t));
+            if(!state){PyErr_NoMemory();failed=1;break;}
+            PyObject *capsule=PyCapsule_New(state,"recompyler.native_raw_state.v1",destroy_raw_state);
+            if(!capsule){PyMem_Free(state);failed=1;break;}
+            ctx->slots[i]=state;
+            if(PyList_Append(ctx->keepalive,capsule)<0)failed=1;
+            Py_DECREF(capsule);continue;
+        }
+        else if(kind==7 || kind==8){
+            PyObject *plan=kind==7?new_weak_plan(deopt,code,index):new_map_plan(deopt,code,items[i].map);
             if(!plan){failed=1;break;}
             ctx->slots[i]=plan;
             if(PyList_Append(ctx->keepalive,plan)<0)failed=1;
@@ -245,7 +281,7 @@ def _shim(entries, helpers, stamp, *, counted=False, entry_helpers=None, root_en
     declarations=[];rows=[];factories=[]
     for name in sorted(helpers):declarations.append(f'void *__imp_{name}=NULL;')
     immortal={'None':0,'True':1,'False':2,'float_type':3,'int_type':4,'SystemError':5,'empty':6}
-    kinds={'code':0,'constant':1,'name':2,'structure_cache':3,'immortal':4,'small_int':5,'cold_state':6,'cold_plan':7}
+    kinds={'code':0,'constant':1,'name':2,'structure_cache':3,'immortal':4,'small_int':5,'cold_state':6,'cold_plan':7,'deopt_plan':8,'raw_state':9}
     for i,item in enumerate(entries):
         fn,owner,relocations,name,digest=item
         frame=owner.abi=='frame'
@@ -260,8 +296,14 @@ def _shim(entries, helpers, stamp, *, counted=False, entry_helpers=None, root_en
         encoded=[]
         for d in relocations:
             if d[0] not in kinds:raise UnportableBody('unsupported DLL relocation: '+d[0])
+            if d[0]=='deopt_plan':
+                cause,next_pc,*maps=d[1:]
+                label=f'plan_{i}_{len(encoded)}'
+                declarations.append(f'static const Py_ssize_t {label}_data[]={{'+','.join(str(n) for values in maps for n in values)+'};')
+                declarations.append(f'static const PlanMap {label}={{'+str(cause)+','+str(next_pc)+',{'+','.join(str(len(values)) for values in maps)+'},'+label+'_data};')
+                encoded.append('{8,0,&'+label+'}');continue
             n=immortal[d[1]] if d[0]=='immortal' else d[1] if len(d)>1 else 0
-            encoded.append('{'+str(kinds[d[0]])+','+str(n)+'}')
+            encoded.append('{'+str(kinds[d[0]])+','+str(n)+',NULL}')
         declarations.append(f'static const Relocation relocations_{i}[]={{'+(','.join(encoded) or '{0,0}')+'};')
         statements=[]
         required=helpers if entry_helpers is None else entry_helpers[i]
@@ -354,7 +396,8 @@ def build_native_dll(entries, output, *, counted=False):
         code=fn.__code__;owner=_certified_owner(fn,compiled,code)
         if owner.optimization_level!=3:raise UnportableBody('canonical LLVM O3 owner required')
         has_cold=bool(owner.cold_address or owner.cold_plans or owner.cold_state is not None)
-        if has_cold and (owner.abi!='callback-free-vectorcall' or not owner.cold_address or owner.cold_state is None or len(owner.cold_plans)!=2):
+        if has_cold and (owner.abi!='callback-free-vectorcall' or not owner.cold_address or owner.cold_state is None or not owner.cold_plans or
+                dict(owner.compile_options).get('body_kind')!='numeric' and len(owner.cold_plans)!=2):
             raise UnportableBody('incomplete native cold maps')
         digest=_rploader.code_digest(code)
         text,relocations=_normalise(fn,owner,code=code)

@@ -60,7 +60,7 @@ def assume(builder,condition):
 def optimize_module(module,target):
     """One full new-PM O3 pipeline, shared by JIT and AOT; strict FP stays on."""
     module.verify()
-    # llvmlite 0.50's IR attribute spelling table lacks willreturn, although
+    # llvmlite 0.50's IR attribute table lacks willreturn and strictfp, although
     # its bundled LLVM supports it through the public binding API.
     for function in module.functions:
         if function.is_declaration and function.name in API_ATTRIBUTES:

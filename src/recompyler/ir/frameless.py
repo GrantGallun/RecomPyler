@@ -140,7 +140,7 @@ def prepare_frameless(function, *, counted=False, numeric_ops=None):
     A separate traversal local may change; its original argument stays live.
     A miss transfers to CPython with unchanged input owners and current locals.
     Explicit numeric_ops additionally admits pure arithmetic expressions; their
-    raw stack maps are not yet accepted by the traversal-only artifact exporter.
+    raw stack maps are serialized from their actual weak native deopt plans.
     """
     if type(counted) is not bool: raise TypeError('counted must be bool')
     if numeric_ops is not None and (not callable(getattr(numeric_ops, 'emit_unbox', None))
@@ -283,7 +283,7 @@ def _emit_numeric(builder, code, operations, args, original, symbols, numeric_op
     this lane. There are no callbacks or owner retirements before a cold edge.
     The existing cold dispatcher pins the executable BEFORE frame allocation;
     the cold body snapshots the shared cell BEFORE any possible reentrancy.
-    Traversal-only portable exporters deliberately reject these different maps.
+    Portable exporters serialize actual weak plans, never Python wrapper maps.
     """
     from .deopt import DeoptMetadata, FrameState, LiveValue, RefKind, ValueKind, prepare, emit_vectorcall_deopt
     from . import _entry_native

@@ -154,12 +154,8 @@ def test_cold_temporary_argument_finalizer_and_weakref_order_match_source():
     assert observe(False) == observe(True) == [('multiply', 3.0), 'finalizer', 'weakref', 'returned']
 
 
-def test_numeric_owner_does_not_retain_source_and_portable_export_refuses_unknown_maps(tmp_path):
-    from recompyler.libraries.artifacts import UnportableBody
-    from recompyler.libraries.native_dll import build_native_dll
+def test_numeric_owner_does_not_retain_source():
     function, candidate = prepare(counted=False)
-    with pytest.raises(UnportableBody, match='cold'):
-        build_native_dll({'expression': (function, candidate)}, tmp_path / 'expression.dll')
     code = weakref.ref(function.__code__)
     source = weakref.ref(function)
     owner = candidate.owner
