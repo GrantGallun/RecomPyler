@@ -29,11 +29,9 @@ import array
 import ast
 import builtins
 import copy
-import dis
 import functools
 import hashlib
 import importlib.util
-import inspect
 import itertools
 import math
 from pathlib import Path
@@ -47,15 +45,21 @@ import types as pytypes
 import weakref
 from types import FunctionType, MethodType
 
-from . import facts as _facts
-from . import escape as _escape
-from . import scalar as _scalar
-from . import numeric_versions as _numeric_versions
+from ._lazy import defer as _defer
+
+for _alias, _module in (("_facts", "recompyler.facts"), ("_escape", "recompyler.escape"),
+                        ("_scalar", "recompyler.scalar"), ("_numeric_versions", "recompyler.numeric_versions"),
+                        ("_provenance", "recompyler.provenance"), ("dis", "dis"), ("inspect", "inspect")):
+    _defer(globals(), _alias, _module)
 from . import flow as _flow
-from .provenance import _source_lines
+
 from .lift import (INT_MAX, INT_MIN, MATH, MATH_CONSTANTS, TRANSCENDENTAL, Unsupported, _check_flow, _init_fields,
                    _cache_dir, _local_names, _math_agrees, _record_problem, _runtime_key, _start_numba, _unwrap,
                    _target_names, _write_once)
+
+
+def _source_lines(code):
+    return _provenance._source_lines(code)
 
 try:
     from . import _heap as _native
@@ -7794,10 +7798,11 @@ def _direct_text(value):
 def _known_text_source(fn):
     if any(type(name) is not str for name in fn.__code__.co_names):return True
     if any(name in _TEXT_PREDICATE_NAMES for name in fn.__code__.co_names):return True
-    instructions=list(dis.get_instructions(fn))
-    if any(ins.opname=='RETURN_CONST' and _direct_text(ins.argval)
-           or ins.opname=='LOAD_CONST' and _direct_text(ins.argval) and index+1<len(instructions)
-           and instructions[index+1].opname=='RETURN_VALUE' for index,ins in enumerate(instructions)):return True
+    if any(_direct_text(value) for value in fn.__code__.co_consts):
+        instructions=list(dis.get_instructions(fn))
+        if any(ins.opname=='RETURN_CONST' and _direct_text(ins.argval)
+               or ins.opname=='LOAD_CONST' and _direct_text(ins.argval) and index+1<len(instructions)
+               and instructions[index+1].opname=='RETURN_VALUE' for index,ins in enumerate(instructions)):return True
     namespace=fn.__globals__
     if type(namespace) is not dict:return True
     namespace=dict.copy(namespace)

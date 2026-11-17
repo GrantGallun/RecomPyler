@@ -306,7 +306,9 @@ def test_fresh_buffer_prepared_runtime_needs_no_numpy_compiler_or_metadata(artif
         function = manifest('train')['nbody'].prepare()
         section = json.loads(pathlib.Path(sys.argv[3]).read_text())
         expected = json.loads(sys.argv[4])
-        forbidden = {'numpy', 'numba', 'llvmlite', 'importlib.metadata'}
+        forbidden = {'numpy', 'numba', 'llvmlite', 'importlib.metadata',
+                     'recompyler.facts', 'recompyler.escape', 'recompyler.scalar',
+                     'recompyler.numeric_versions', 'recompyler.provenance', 'recompyler._text_owners'}
         class Forbidden:
             def find_spec(self, name, path=None, target=None):
                 if name in forbidden or name.split('.')[0] in forbidden:
@@ -371,3 +373,38 @@ def test_numpy_or_unclassified_boundary_kinds_keep_legacy_keys(kind):
     region(value)
     assert region.compiled_calls == 1, region.problem
     assert not heap._buffer_stamp_compatible(region.latest)
+
+
+def test_prepared_runtime_import_defers_analysis_codegen():
+    script = textwrap.dedent("""
+        import sys
+        sys.path.insert(0, sys.argv[1])
+        forbidden = {'recompyler.facts', 'recompyler.escape', 'recompyler.scalar',
+                     'recompyler.numeric_versions', 'recompyler.provenance',
+                     'recompyler._text_owners', 'inspect', 'numpy', 'numba', 'llvmlite'}
+        class Forbidden:
+            def find_spec(self, name, path=None, target=None):
+                if name in forbidden or name.split('.')[0] in forbidden:
+                    raise AssertionError('unused analysis import: ' + name)
+        sys.meta_path.insert(0, Forbidden())
+        stdlib_compiles = []
+        def audit(event, args):
+            if event == 'compile':
+                generator = sys._getframe(1).f_code
+                owner = sys._getframe(2).f_globals.get('__name__')
+                # Remaining stdlib import-time records are explicit. Package
+                # source compilation and analysis class generation are forbidden.
+                assert (args[1] == '<string>' and generator.co_name == 'namedtuple'
+                        and owner in {'functools', 'platform'}), (args[1], generator.co_filename, owner)
+                stdlib_compiles.append(owner)
+        sys.addaudithook(audit)
+        from recompyler import heap, _prepared
+        assert heap.Region and _prepared.open_index
+        assert not forbidden.intersection(sys.modules)
+        print('prepared-import: no analysis; stdlib records=' + str(len(stdlib_compiles)))
+    """)
+    options = {"creationflags": subprocess.BELOW_NORMAL_PRIORITY_CLASS} if os.name == "nt" else {}
+    child = subprocess.run([sys.executable, "-I", "-c", script, str(ROOT / "src")],
+                           capture_output=True, text=True, timeout=30, **options)
+    assert child.returncode == 0, child.stdout + child.stderr
+    assert child.stdout.strip().startswith('prepared-import: no analysis; stdlib records=')
