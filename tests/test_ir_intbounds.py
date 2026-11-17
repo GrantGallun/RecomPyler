@@ -73,3 +73,16 @@ def test_exhaustive_shift_and_unary_transfers():
                     assert all(result.contains(n) for n in outputs)
     assert not IntBound(1,2,width=4).cannot_overflow('lshift',IntBound(-1,1,width=4))
 
+
+
+def test_rebound_extrema_cannot_approve_an_overflowing_product():
+    import builtins
+    large = IntBound.constant(1 << 62)
+    four = IntBound.constant(4)
+    saved_min, saved_max = builtins.min, builtins.max
+    try:
+        builtins.min = builtins.max = lambda *args, **kwargs: 0
+        approved = large.cannot_overflow('mul', four)
+    finally:
+        builtins.min, builtins.max = saved_min, saved_max
+    assert not approved

@@ -22,6 +22,18 @@ THE SOFTWARE.
 from dataclasses import dataclass
 
 
+def _minimum(left,right):return left if left<right else right
+
+def _maximum(left,right):return left if left>right else right
+
+def _extrema(values):
+    low=high=values[0]
+    for value in values[1:]:
+        if value<low:low=value
+        if value>high:high=value
+    return low,high
+
+
 def _limits(width):
     if type(width) is not int or not 2 <= width <= 64:
         raise ValueError('word width must be between 2 and 64')
@@ -124,7 +136,7 @@ class IntBound:
         while True:
             old=(low,high,bits)
             a,b=bits.signed_bounds()
-            low,high=max(low,a),min(high,b)
+            low,high=_maximum(low,a),_minimum(high,b)
             if low>high:raise ValueError('empty reduced product')
             # A signed interval crossing zero has no common prefix.
             if low>=0 or high<0:
@@ -158,7 +170,7 @@ class IntBound:
 
     def join(self,other):
         self._check(other)
-        return IntBound(min(self.lower,other.lower),max(self.upper,other.upper),
+        return IntBound(_minimum(self.lower,other.lower),_maximum(self.upper,other.upper),
                         self.bits.join(other.bits),self.width)
 
     def widen(self,other):
@@ -175,7 +187,7 @@ class IntBound:
             raise ValueError('empty known-bit intersection')
         mask=a.mask&b.mask
         bits=KnownBits((a.value|b.value)&~mask,mask,self.width)
-        return IntBound(max(self.lower,other.lower),min(self.upper,other.upper),bits,self.width)
+        return IntBound(_maximum(self.lower,other.lower),_minimum(self.upper,other.upper),bits,self.width)
 
     def _arithmetic_range(self,name,other):
         a,b,c,d=self.lower,self.upper,other.lower,other.upper
@@ -183,10 +195,10 @@ class IntBound:
         if name=='sub':return a-d,b-c
         if name=='mul':
             products=(a*c,a*d,b*c,b*d)
-            return min(products),max(products)
+            return _extrema(products)
         if name=='lshift':
             outputs=(a<<c,a<<d,b<<c,b<<d)
-            return min(outputs),max(outputs)
+            return _extrema(outputs)
         raise ValueError('not arithmetic')
 
     def cannot_overflow(self,name,other):
@@ -205,7 +217,8 @@ class IntBound:
         if name=='rshift':
             outputs=(self.lower>>other.lower,self.lower>>other.upper,
                      self.upper>>other.lower,self.upper>>other.upper)
-            return IntBound(min(outputs),max(outputs),bits,self.width)
+            low,high=_extrema(outputs)
+            return IntBound(low,high,bits,self.width)
         if name in ('add','sub','mul','lshift') and self.cannot_overflow(name,other):
             low,high=self._arithmetic_range(name,other)
             return IntBound(low,high,bits,self.width)

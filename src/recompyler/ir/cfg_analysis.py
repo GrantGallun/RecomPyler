@@ -18,9 +18,9 @@ class AnalysisBudget:
         units=getattr(getattr(graph,'code',None),'co_nlocals',0)
         for block in graph.blocks.values():
             units+=1+len(block.parameters)
-            units+=sum(1+len(op.arguments)+len(op.results) for op in block.operations)
-            units+=sum(1+len(edge.arguments) for edge in block.edges)
-        if limit is None:limit=64*max(1,units)
+            for op in block.operations:units+=1+len(op.arguments)+len(op.results)
+            for edge in block.edges:units+=1+len(edge.arguments)
+        if limit is None:limit=64*(units if units>0 else 1)
         if type(limit) is not int or limit<=0:raise ValueError('positive analysis work limit required')
         self.limit=limit;self.used=0;self.iterations=0
 
