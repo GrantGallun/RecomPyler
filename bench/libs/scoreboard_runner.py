@@ -217,7 +217,7 @@ def main(argv=None):
     def check():
         if source_fingerprint(args.full_worker)!=source or fixture_identity('cpu_scoreboard')!=fixtures or cache_fingerprint(cache)!=cache_sha or full_fingerprint()!=config['full_cache_sha256']:raise ValueError('source/fixture/cache changed during scoreboard')
     def publish():
-        report=dict(head=subprocess.check_output(['git','rev-parse','HEAD'],cwd=ROOT,text=True).strip(),schema=1,label='S107 pyc-fixed C-matched CPU scoreboard',source_sha256=source,split='cpu_scoreboard',config=config,rows=rows,summary=summarize(rows,list(cases),source=source,profiles=profiles))
+        report=dict(run_name=args.run_name,lock=str(args.lock.resolve()),ledger=str(args.ledger.resolve()),head=subprocess.check_output(['git','rev-parse','HEAD'],cwd=ROOT,text=True).strip(),schema=1,label='S107 pyc-fixed C-matched CPU scoreboard',source_sha256=source,split='cpu_scoreboard',config=config,rows=rows,summary=summarize(rows,list(cases),source=source,profiles=profiles))
         output.write_text(json.dumps(report,indent=2));output.with_suffix('.md').write_text(render(report),encoding='utf-8')
         return report
     for name in names:
