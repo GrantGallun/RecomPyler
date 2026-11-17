@@ -84,10 +84,13 @@ def test_library_aot_fresh_child_and_unseen_fallback(tmp_path):
     region=lift_region(lib.work)
     assert region(2)==3 and region.compiled_calls==1
     (tmp_path/'aot').mkdir()
-    section=build_regions([(('work',1),lib.work,region)],tmp_path/'aot')
-    assert section and section['functions']
     script=tmp_path/'app.py';script.write_text('import native_lib\nfrom native_lib import work\nassert work is native_lib.work\nassert work(2)==3\nassert work(2**80)==2**80+1\nassert work is native_lib.work\n')
-    plan=tmp_path/'plan.json';plan.write_text(json.dumps(dict(script=str(script),plan=dict(worth_running=True,aot_regions=section),functions=[dict(file=str(libpath),function='work',line=1,candidate=dict(status='verified',recommended=True,engine='region'))])))
+    def saved_plan(regions):
+        return dict(script=str(script),plan=dict(worth_running=True,aot_regions=regions),functions=[dict(file=str(libpath),function='work',line=1,candidate=dict(status='verified',recommended=True,engine='region'))])
+    section=build_regions([(('work',1),lib.work,region)],tmp_path/'aot',
+                          plan_factory=lambda regions:dict(saved_plan(regions),mode='saved',force=False))
+    assert section and section['prepared']['cores']
+    plan=tmp_path/'plan.json';plan.write_text(json.dumps(saved_plan(section)))
     probe='from pathlib import Path;import json,sys;from recompyler.runner import run_script;r=run_script(Path(sys.argv[1]),[],Path(sys.argv[2]));assert "numba" not in sys.modules;print(json.dumps(r))'
     env=dict(os.environ,PYTHONPATH=os.pathsep.join([str(Path(__file__).resolve().parents[1]/'src'),str(tmp_path)]))
     done=subprocess.run([sys.executable,'-B','-c',probe,str(script),str(plan)],env=env,capture_output=True,text=True)
