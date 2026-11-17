@@ -123,9 +123,20 @@ class LibrarySession:
         loaded=artifacts.load(function)
         if loaded is None: raise ValueError('verified native artifact unavailable')
         self.report['prepared'] += 1
-        if loaded['key']!=receipt['key'] or loaded['object_digest']!=receipt['artifact_digest']:
-            raise ValueError('measurement refers to a different native artifact')
+        if (loaded['key']!=receipt['key'] or loaded['object_digest']!=receipt['artifact_digest']
+                or loaded['manifest_digest']!=receipt.get('artifact_manifest_digest')):
+            raise ValueError('measurement refers to different native artifact provenance')
         code,owner,prepared=loaded['_code'],loaded['_owner'],loaded['_prepared']
+        if owner.abi=='callback-free-vectorcall':
+            from recompyler.ir import _entry_native
+            from recompyler.ir.compiler import _frameless_candidates
+            candidate=_frameless_candidates.get(function)
+            if (_entry_native._compilation_handle(function) is not prepared or candidate is None
+                    or candidate.owner is not owner or not candidate.source_matches(function)):
+                raise ValueError('cached frameless owner changed')
+            candidate.install()
+            if not candidate.active:raise ValueError('canonical cached frameless entry declined')
+            return candidate
         handle=install_frame_entry(function,owner.body_address,owner,
             seed_arguments=(None,)*code.co_argcount,entry_offset=owner.entry_offset,
             expected_code=code,expected_prepared=prepared)
@@ -146,7 +157,7 @@ class LibrarySession:
                 if not (receipt and receipt['verified'] and receipt['calls']>=self.cache.minimum_calls
                         and receipt['native_ns']<=receipt['cpython_ns']): continue
                 self.report['eligible'] += 1
-                if not receipt.get('artifact_digest'):
+                if not receipt.get('artifact_digest') or not receipt.get('artifact_manifest_digest'):
                     self.report['declined'].append({'function':function.__qualname__,'reason':'verified native artifact required; prepare offline'})
                     continue
                 from recompyler.ir import compilation_info

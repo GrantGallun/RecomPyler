@@ -85,7 +85,8 @@ recreate_environment(PyObject *module, env_def_t env)
     EnvironmentObject *envobj;
     PyObject *env_consts;
 
-    env_consts = numba_unpickle(env.data, env.len, env.hashbuf);
+    env_consts = (env.data == NULL && env.len == 0)
+        ? PyList_New(0) : numba_unpickle(env.data, env.len, env.hashbuf);
     if (env_consts == NULL)
         return NULL;
     if (!PyList_Check(env_consts)) {
@@ -136,9 +137,14 @@ PYCC(pycc_init_) (PyObject *module, PyMethodDef *defs,
     PyObject *docobj = NULL;
     int i;
 
+#ifndef PYCC_USE_NUMPY
+#define PYCC_USE_NUMPY 1
+#endif
+#if PYCC_USE_NUMPY
     if (!init_numpy()) {
         goto error;
     }
+#endif
     if (init_dynfunc_module(module)) {
         goto error;
     }

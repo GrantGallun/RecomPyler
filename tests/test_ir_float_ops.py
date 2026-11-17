@@ -90,7 +90,8 @@ def test_finite_float_fast_lane_and_nonfinite_generic_lane_are_distinct():
 
 
 @pytest.mark.parametrize('provider', [False, True])
-def test_nonfinite_payload_uses_original_pc_without_replaying_prior_effects(provider):
+@pytest.mark.parametrize('rebind', [False, True])
+def test_nonfinite_payload_uses_original_pc_without_replaying_prior_effects(provider,rebind,monkeypatch):
     from recompyler.ir.numeric_ops import FloatOps
     def target(left, right, events):
         events.append('before')
@@ -102,6 +103,21 @@ def test_nonfinite_payload_uses_original_pc_without_replaying_prior_effects(prov
     right=struct.unpack('!d',bytes.fromhex('fff8000000004321'))[0]
     expected=target(left,right,[])
     options={'numeric_ops':FloatOps()} if provider else {}
-    entry,lowered,status=frame_entry(target,lowering_options=options)
+    import builtins
+    class OtherFloat(float):pass
+    with monkeypatch.context() as patch:
+        if rebind:patch.setattr(builtins,'float',OtherFloat)
+        entry,lowered,status=frame_entry(target,lowering_options=options)
     events=[];actual=entry(left,right,events)
     assert bits(actual)==bits(expected) and events==['before','after']
+
+
+def test_numeric_guard_uses_canonical_type_when_builtin_is_rebound(monkeypatch):
+    import builtins
+    class FloatSubclass(float):
+        def __add__(self,other):return 'subclass-dispatch'
+    with monkeypatch.context() as patch:
+        patch.setattr(builtins,'float',FloatSubclass)
+        entry,lowered,status=numeric_entry(add)
+    assert entry(FloatSubclass(1),FloatSubclass(2))=='subclass-dispatch'
+    assert entry(1.0,2.0)==3.0
