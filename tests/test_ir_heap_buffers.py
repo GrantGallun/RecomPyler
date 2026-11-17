@@ -121,7 +121,8 @@ def test_canonical_nbody_own_ir_exact_bits_and_arena_growth_exit(nbody_kernel):
         actual.append([struct.pack('=d',v) for v in F[start:start+I[child]]])
     assert actual==[[struct.pack('=d',v) for v in row] for row in fn()]
     assert invoke(kernel,8)[-1][0]==2
-    assert kernel.function_count==7
+    assert kernel.function_count==1
+    assert kernel.representation=='fixed-float-matrix-v1'
 
 @pytest.fixture(scope='module')
 def nbody_dll(nbody_kernel,tmp_path_factory):
@@ -294,7 +295,7 @@ def test_own_ir_source_producer_never_imports_numpy_or_numba():
         program=heap._Program(manifest('train')['nbody'].prepare())
         program.compile(SourceOnly())
         result=lower_heap_program(program)
-        assert result.function_count==7
+        assert result.function_count==1
         assert not {'numpy','numba'}.intersection(sys.modules)
         print('own-ir-no-numba')
     ''')

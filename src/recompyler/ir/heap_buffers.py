@@ -40,6 +40,7 @@ class BufferKernel:
     function_count: int
     source_digest: str
     result_schema_code: str = ''
+    representation: str = 'checked-heap-v1'
 
 
 class _Function:
@@ -435,4 +436,8 @@ def lower_heap_program(program):
         if len(code)>=32:raise UnsupportedBufferKernel('list result schema is too deep')
     if not code or type(kind) is not str or kind not in (heap.FLOAT,heap.INT,heap.BOOL):
         raise UnsupportedBufferKernel('closed numeric list result required')
+    if code+kind=='LLf':
+        from .fixed_lists import lower_fixed_float_matrix
+        try:return lower_fixed_float_matrix(program)
+        except UnsupportedBufferKernel:pass
     return lower_buffer_kernel(program.source,program.entry.name,_result_schema_code=code+kind)
