@@ -1,10 +1,10 @@
-"""Cache-only delivery requires artifact provenance for prepared frameless bodies."""
+"""Load-only delivery requires an artifact even for an already measured owner."""
 import types
 import pytest
 
 
 @pytest.mark.parametrize('measured', [False, True])
-def test_current_frameless_measurement_without_artifact_stays_python(tmp_path, measured):
+def test_artifactless_frameless_measurement_requires_offline_artifact(tmp_path, measured):
     from recompyler.ir import compile_function, compilation_info, _entry_native
     from recompyler.ir.compiler import _record_measurement, _frameless_candidates
     from recompyler.libraries.cache import DecisionCache
@@ -29,8 +29,8 @@ def test_current_frameless_measurement_without_artifact_stays_python(tmp_path, m
         assert not candidate.active
         assert not compilation_info(function)['installed']
         assert session.report['installed'] == 0
-        assert any('verified native artifact required' in row['reason']
-                   for row in session.report['declined'])
+        assert session.handles == []
+        assert 'prepare offline' in session.report['declined'][0]['reason']
         assert function(marker) is marker
         assert session.report['declined']
         session.process_module(module)

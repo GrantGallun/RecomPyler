@@ -213,3 +213,60 @@ def test_borrowed_context_uses_the_existing_entry_registry():
     assert lookup(function) is None
     del candidate;gc.collect()
     assert executable() is None
+
+
+@pytest.mark.parametrize('bound',[False,True])
+def test_temporary_callable_outlives_discarded_argument_cleanup(bound):
+    import weakref
+    from types import MethodType
+    def discard(value):return None
+    def observe(installed):
+        events=[];references={};candidates=[]
+        class Argument:
+            def __del__(self):
+                events.append(('argument',references['function']() is not None,
+                               references['code']() is not None))
+        def factory():
+            function=FunctionType(discard.__code__.replace(),{})
+            references['function']=weakref.ref(function,lambda ref:events.append('function'))
+            references['code']=weakref.ref(function.__code__,lambda ref:events.append('code'))
+            if installed:
+                candidate=prepare_frameless(function)
+                assert candidate is not None
+                candidate.install();candidates.append(candidate)
+            return MethodType(function,Argument()) if bound else function
+        try:
+            result=factory()() if bound else factory()(Argument())
+            assert result is None
+            events.append('returned')
+            return events
+        finally:
+            for candidate in candidates:candidate.close()
+    assert observe(True)==observe(False)
+
+
+
+def test_callable_metadata_finalizer_keeps_executable_code_alive():
+    import weakref
+    def identity(value):return value
+    def observe(installed):
+        events=[];references={};candidates=[]
+        class Metadata:
+            def __del__(self):
+                events.append(('metadata',references['code']() is not None))
+        def factory():
+            function=FunctionType(identity.__code__.replace(),{})
+            references['code']=weakref.ref(function.__code__,lambda ref:events.append('code'))
+            function.metadata=Metadata()
+            if installed:
+                candidate=prepare_frameless(function)
+                assert candidate is not None
+                candidate.install();candidates.append(candidate)
+            return function
+        try:
+            assert factory()(None) is None
+            events.append('returned')
+            return events
+        finally:
+            for candidate in candidates:candidate.close()
+    assert observe(True)==observe(False)

@@ -17,7 +17,8 @@ def ir_target(action):return action()
 def test_ir_builder_graph_and_missing_compiler_never_count_as_native(monkeypatch):
     from recompyler import ir
     census=load_census()
-    monkeypatch.delattr(ir,'compile_function',raising=False)
+    # Lazy module exports are recreated on lookup; None models unavailable.
+    monkeypatch.setattr(ir,'compile_function',None,raising=False)
     assert census.attempt_ir(ir_target)['status']=='unavailable'
     calls=[]
     def graph_only(fn):calls.append(fn);return SimpleNamespace(blocks=[])

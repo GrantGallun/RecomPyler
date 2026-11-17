@@ -126,6 +126,11 @@ def lower(graph,*,structure_calls=None,readonly_loops=False,frame_entry=False,en
     if type(_emit_only) is not bool or (_emit_only and _region is None):
         raise UnsupportedBytecode('emit-only lowering requires a bounded region')
     if type(outline_frame_paths) is not bool:raise TypeError('outline_frame_paths must be a bool')
+    if type(frameless) is not bool:raise TypeError('frameless must be a bool')
+    if frameless and (frame_entry or owned_readonly_loops):
+        raise UnsupportedBytecode('frameless body conflicts with the existing-frame ABI')
+    if frameless and not builtins.callable(frameless_deopt):
+        raise UnsupportedBytecode('frameless traversal requires a cold deopt emitter')
     if type(allow_async_resume) is not bool:
         raise TypeError('allow_async_resume must be bool')
     if allow_async_resume:
@@ -135,11 +140,6 @@ def lower(graph,*,structure_calls=None,readonly_loops=False,frame_entry=False,en
     if numeric_ops is not None and (not builtins.callable(getattr(numeric_ops, 'emit_binary', None))
                                     or not isinstance(getattr(numeric_ops, 'keepalive', None), tuple)):
         raise TypeError('numeric_ops requires emit_binary and a keepalive tuple')
-    if type(frameless) is not bool:raise TypeError('frameless must be a bool')
-    if frameless and (frame_entry or owned_readonly_loops):
-        raise UnsupportedBytecode('frameless body conflicts with the existing-frame ABI')
-    if frameless and not builtins.callable(frameless_deopt):
-        raise UnsupportedBytecode('frameless traversal requires a cold deopt emitter')
     compile_options=tuple(sorted(dict(frame_entry=bool(frame_entry),readonly_loops=bool(readonly_loops),
         owned_readonly_loops=bool(owned_readonly_loops),inline_returns=bool(inline_returns),
         refcounts=bool(refcounts),builtin_calls=bool(builtin_calls),constant_words=bool(constant_words),

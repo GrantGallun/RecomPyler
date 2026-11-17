@@ -1,6 +1,10 @@
-"""Structural and SSA verification, shared by every builder and pass."""
+"""Structural/SSA checks in linear element work plus bounded dominance.
+
+Exception sources are indexed once; no per-edge operation/predecessor scans.
+"""
 import dis
 from .semantics import UnsupportedBytecode
+from .cfg_analysis import dominator_tree
 
 class VerificationError(ValueError):
     pass
@@ -68,11 +72,13 @@ def verify(graph):
     blocks=graph.blocks
     require(graph.entry in blocks,'missing entry block')
     require(not blocks[graph.entry].parameters,'entry operand stack must be empty')
-    offsets={i.offset for i in dis.get_instructions(graph.code,adaptive=False)}
     definitions={}
     exceptional_definitions={}
     resumed_definitions={}
     instructions=tuple(dis.get_instructions(graph.code,adaptive=False))
+    offsets={i.offset for i in instructions}
+    positions={}
+    handlers={}
     following={op.offset:instructions[n+1].offset for n,op in enumerate(instructions[:-1])}
     for key,block in blocks.items():
         require(key==block.offset and key in offsets,'invalid block offset')
@@ -81,7 +87,10 @@ def verify(graph):
             for value in values:
                 require(value.id not in definitions,f'duplicate SSA definition {value.id}')
                 definitions[value.id]=(key,position,value)
-        for op in block.operations:
+        positions[key]={};handlers[key]={}
+        for number,op in enumerate(block.operations):
+            if op.name!='exception_state':positions[key].setdefault(op.offset,number)
+            if op.handler is not None:handlers[key].setdefault(op.offset,op.handler)
             if op.name in ('generator.start','yield'):
                 for value in op.results:resumed_definitions[value.id]=op.offset
             if op.name=='exception_state':
@@ -130,16 +139,14 @@ def verify(graph):
                             'exception-only value used on a different edge')
                 position=len(block.operations)
                 if edge.kind=='exception' and value.id not in exceptional_definitions:
-                    position=next((n for n,op in enumerate(block.operations)
-                                   if op.offset==edge.source_offset and op.name!='exception_state'),position)
+                    position=positions[key].get(edge.source_offset,position)
                 use(value,key,position)
                 from .types import join_types
                 require(join_types(value.type,param.type)==param.type,
                         f'incompatible stack parameter type at {key}->{edge.target}')
             if edge.kind=='exception':
-                matches=[op for op in block.operations if op.offset==edge.source_offset and op.handler is not None]
-                require(bool(matches),'exception edge lacks handler operation')
-                handler=matches[0].handler
+                handler=handlers[key].get(edge.source_offset)
+                require(handler is not None,'exception edge lacks handler operation')
                 require(edge.target==handler.target and len(edge.arguments)==handler.depth+1+handler.lasti,
                         'exception handler stack depth/lasti mismatch')
     return None

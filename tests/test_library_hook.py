@@ -205,3 +205,16 @@ def test_artifact_without_manifest_provenance_is_not_loaded(tmp_path,monkeypatch
         assert calls==[], 'object SHA alone authorized artifact loading'
         assert session.report['installed']==0 and session.report['declined']
     finally:session.close()
+
+
+def test_empty_standard_cache_skips_function_discovery(tmp_path,monkeypatch):
+    import types
+    from recompyler.libraries.hook import LibrarySession
+    from recompyler.libraries.cache import DecisionCache
+    api=delivery();module=types.ModuleType('fixture_no_discovery')
+    exec('def f(): return 42',module.__dict__)
+    def unexpected(module):raise AssertionError('unnecessary cold function discovery')
+    monkeypatch.setattr(api,'_function_references',unexpected)
+    session=LibrarySession((module.__name__,),DecisionCache(tmp_path/'missing',compiler_tag='test'),False)
+    session.process_module(module)
+    assert session.report['installed']==0 and module.f()==42

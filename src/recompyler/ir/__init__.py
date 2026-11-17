@@ -1,9 +1,22 @@
-"""Shared CPython-bytecode SSA IR; existing frontends remain independent."""
-from .builder import build, build_code, UnsupportedBytecode
-from .verifier import verify, VerificationError
-from .passes import PassManager
+"""Shared bytecode IR; importing native entry support does not load LLVM."""
 
-__all__ = ['build','build_code','verify','PassManager','UnsupportedBytecode','VerificationError']
+_EXPORTS = {
+    'build': '.builder', 'build_code': '.builder',
+    'verify': '.verifier', 'PassManager': '.passes',
+    'UnsupportedBytecode': '.builder', 'VerificationError': '.verifier',
+    'compile_function': '.compiler', 'compilation_info': '.compiler',
+}
+__all__ = list(_EXPORTS)
 
-from .compiler import compile_function, compilation_info
-__all__ += ["compile_function", "compilation_info"]
+
+def __getattr__(name):
+    if name not in _EXPORTS:
+        raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
+    from importlib import import_module
+    value = getattr(import_module(_EXPORTS[name], __name__), name)
+    globals()[name] = value
+    return value
+
+
+def __dir__():
+    return sorted(set(globals()) | set(__all__))

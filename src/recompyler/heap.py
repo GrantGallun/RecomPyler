@@ -5242,8 +5242,9 @@ class _Gen(_ContainerGen):
             return self.call_value(target, name, node)
         if node.keywords:
             self.unsupported("a keyword argument", node)
-        if getattr(builtins, name, None) is not None and self.builtins.get(name) is getattr(builtins, name):
-            self.program.guard("builtin", self.namespace, name, self.builtins, getattr(builtins, name))
+        canonical = _native._canonical_builtin(name) if _native is not None and hasattr(_native, '_canonical_builtin') else None
+        if canonical is not None and self.builtins.get(name) is canonical:
+            self.program.guard("builtin", self.namespace, name, self.builtins, canonical)
             return self.builtin(name, node)
         self.unsupported(f"a call of '{name}'", node)
 
@@ -6709,8 +6710,14 @@ class _Gen(_ContainerGen):
                 return ast.Assign(targets=[ast.Name(id=variable, ctx=ast.Store())], value=value)
 
             if name == "sum":
-                before = [store(result, node.args[1] if len(node.args) > 1 else ast.Constant(0))]
-                body = [store(result, ast.BinOp(left=load(result), op=ast.Add(), right=load(item)))]
+                correction = prefix + "correction"
+                self.info.locals = self.info.locals | {correction}
+                before = [store(result, node.args[1] if len(node.args) > 1 else ast.Constant(0)),
+                          store(correction, ast.Constant(0.0))]
+                step = ast.AugAssign(target=ast.Name(id=result, ctx=ast.Store()), op=ast.Add(), value=load(item))
+                step._rc_float_sum = correction
+                node._rc_float_sum = (item, correction)
+                body = [step]
             elif name in ("any", "all"):
                 before = [store(result, ast.Constant(name == "all"))]
                 test = load(item) if name == "any" else ast.UnaryOp(op=ast.Not(), operand=load(item))
@@ -6742,8 +6749,19 @@ class _Gen(_ContainerGen):
         self.body(statements)
         kind = self.info.vars.get(result, BOTTOM)
         if name == "sum" and kind not in (INT, BOOL, BOTTOM):
-            # Python adds floats with compensated (Neumaier) summation.
-            self.unsupported(f"sum() of {_describe(kind)}", node)
+            item, correction = node._rc_float_sum
+            start = self.peek(node.args[1]) if len(node.args) > 1 else INT
+            if (self.info.vars.get(item, BOTTOM) != FLOAT or start not in (INT, FLOAT, BOTTOM)
+                    or sys.version_info[:2] != (3, 14)):
+                self.unsupported(f"sum() of {_describe(kind)}", node)
+            low = self.var_codes(correction, FLOAT)[0]
+            # CPython skips adding a zero correction to preserve negative zero.
+            self.emit(f"if {low} != 0.0:")
+            self.depth += 1
+            high = self.as_float(kind, self.var_codes(result, kind))
+            value = self.temp(f"{high} + {low}")
+            self.assign(result, FLOAT, [value])
+            self.depth -= 1
         return self.expr(ast.copy_location(ast.Name(id=result, ctx=ast.Load()), node))
 
     def do_Assign(self, node):
@@ -6857,7 +6875,42 @@ class _Gen(_ContainerGen):
         self.check_item(cell.elem, node)
         self.store(cell.elem, where, self.coerce(kind, codes, cell.elem), nonnegative=nonnegative)
 
+    def compensated_sum_step(self, node):
+        """CPython 3.14 float accumulation; ordered doubles, no reassociation.
+
+        The int prefix's first float uses ordinary addition before entering the
+        compensated loop. Nonfinite intermediates decline the private attempt.
+        """
+        target = node.target.id
+        left = self.info.vars.get(target, BOTTOM), self.var_codes(target, self.info.vars.get(target, BOTTOM))
+        right = self.expr(node.value)
+        if right[0] != FLOAT or left[0] not in (INT, BOOL, FLOAT, MIXED):
+            kind, codes = self.binop(ast.Add, left, right, node)
+            self.assign(target, kind, codes)
+            return
+        high = self.temp(self.as_float(*left))
+        item = self.temp(right[1][0])
+        limit = '1.7976931348623157e308'
+        self.fail(f"not (-{limit} <= {high} <= {limit} and -{limit} <= {item} <= {limit})")
+        updated = self.temp(f"{high} + {item}")
+        self.fail(f"not (-{limit} <= {updated} <= {limit})")
+        floating = 'True' if left[0] == FLOAT else f"not {left[1][1]}" if left[0] == MIXED else 'False'
+        if floating != 'False':
+            self.emit(f"if {floating}:")
+            self.depth += 1
+            magnitude = self.temp(f"({high} if {high} >= 0.0 else -{high})")
+            other = self.temp(f"({item} if {item} >= 0.0 else -{item})")
+            error = self.temp(f"(({high} - {updated}) + {item}) if {magnitude} >= {other} else (({item} - {updated}) + {high})")
+            low = self.var_codes(node._rc_float_sum, FLOAT)[0]
+            corrected = self.temp(f"{low} + {error}")
+            self.fail(f"not (-{limit} <= {corrected} <= {limit})")
+            self.assign(node._rc_float_sum, FLOAT, [corrected])
+            self.depth -= 1
+        self.assign(target, FLOAT, [updated])
+
     def do_AugAssign(self, node):
+        if hasattr(node, '_rc_float_sum'):
+            return self.compensated_sum_step(node)
         target, op = node.target, type(node.op)
         if isinstance(target, ast.Name):
             self.bound_check(target, target.id)
@@ -7764,7 +7817,7 @@ def _primitive_result(kind, codes):
 class Region:
     """A compiled stand-in for ``original`` that falls back whenever it cannot be sure."""
 
-    def __init__(self, fn, ahead_of_time=None, seeds=None, prepared=None):
+    def __init__(self, fn, ahead_of_time=None, seeds=None, prepared=None, *, prepared_only=False):
         if not isinstance(fn, FunctionType):
             raise Unsupported("only plain Python functions can be lifted")
         self.original = fn
@@ -7772,6 +7825,9 @@ class Region:
         # Source digest -> function exported by an ahead-of-time module.
         self.ahead_of_time = ahead_of_time or {}
         self.seeds = seeds if type(seeds) is dict else {}
+        if type(prepared_only) is not bool:
+            raise TypeError("prepared_only must be bool")
+        self.prepared_only = prepared_only
         self.prepared = prepared
         self.prepared_hits = self.prepared_misses = 0
         self.prepared_reasons = []
@@ -7814,6 +7870,9 @@ class Region:
                 return program
             self.prepared_reasons = list(self.prepared.reasons)
             self.prepared_misses += 1
+        if self.prepared_only:
+            self.problem = "no guarded prepared artifact matches the live call"
+            return None
         try:
             candidate = self._make_program()
             seen = {}
@@ -8288,19 +8347,26 @@ def lift_calls(fn, *, callees=None, call_kinds=False):
     return CallRegion(fn, call_kinds=call_kinds)
 
 
-def lift_region(fn, ahead_of_time=None, seeds=None, prepared=None, *, backend=None, callees=None, call_kinds=False):
+def lift_region(fn, ahead_of_time=None, seeds=None, prepared=None, *, backend=None, callees=None, call_kinds=False, prepared_only=False):
 
     """Compile ``fn`` and everything it reaches as one region. Compilation happens on
     the first call, when the argument types are known; a region that cannot be
     compiled runs as plain Python, and ``problem`` says why. ``ahead_of_time`` maps
-    source digests to functions of a module built by ``build_regions``."""
+    source digests to functions of a module built by ``build_regions``. With
+    ``prepared_only=True``, cache misses run source Python without inference or
+    compilation, including when the prepared index is missing. The explicit
+    lifting API otherwise retains its ordinary JIT-on-miss behavior."""
+    if type(prepared_only) is not bool:
+        raise TypeError("prepared_only must be bool")
+    if backend is not None and prepared_only:
+        raise ValueError("prepared_only requires the heap backend")
     if backend == 'managed':
         return lift_calls(_unwrap(fn), callees=callees, call_kinds=call_kinds)
     if call_kinds or callees is not None:
         raise ValueError('call_kinds and callees require the managed backend')
     if backend is not None:
         raise ValueError("unknown region backend: " + str(backend))
-    return Region(_unwrap(fn), ahead_of_time, seeds, prepared)
+    return Region(_unwrap(fn), ahead_of_time, seeds, prepared, prepared_only=prepared_only)
 
 
 def _inlined_entry(program):

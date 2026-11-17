@@ -28,6 +28,7 @@ class Workload:
     name: str
     package: str
     prepare: object
+    repeats: int = 64
 
 
 def _shortest():

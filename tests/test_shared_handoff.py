@@ -85,3 +85,45 @@ def test_warm_observations_require_a_frozen_explicit_library_cache(tmp_path, mon
     monkeypatch.setattr(harness.subprocess, 'run', changed)
     with pytest.raises(ValueError, match='cache changed'):
         harness.observe('json_encode','recompyler',cache_state='warm',library_cache=cache)
+
+
+def test_body_map_never_runs_codegen_to_describe_a_live_body(monkeypatch):
+    import types
+    from bench.libs.program_worker import body_map
+    import recompyler.ir as ir
+    from recompyler.ir import _entry_native
+    from llvmlite import binding
+    module=types.ModuleType('fixture_sample_map')
+    exec('def f(x): return x',module.__dict__)
+    monkeypatch.setitem(sys.modules,module.__name__,module)
+    monkeypatch.setattr(ir,'compilation_info',lambda function:dict(installed=True,body_address=4096))
+    owner=types.SimpleNamespace(native_module=object(),body_address=4096)
+    monkeypatch.setattr(_entry_native,'_compilation_owner',lambda function:(function.__code__,owner))
+    def unexpected():raise AssertionError('profiling map performed LLVM code generation')
+    monkeypatch.setattr(binding.Target,'from_default_triple',unexpected)
+    session=types.SimpleNamespace(report={'installed':1},selected=lambda name:name==module.__name__)
+    result=body_map(session)
+    assert result[0]['start']==4096 and result[0]['size']==1
+    assert 'entry address only' in result[0]['bounds']
+
+def test_measured_environment_removes_inherited_bytecode_disable(monkeypatch):
+    from bench.libs.shared_harness import environment
+    monkeypatch.setenv('PYTHONDONTWRITEBYTECODE','1')
+    for engine in ('cpython_off','cpython_on','recompyler','pypy'):
+        env=environment(engine)
+        assert 'PYTHONDONTWRITEBYTECODE' not in env
+        assert Path(env['PYTHONPYCACHEPREFIX']).is_relative_to(Path(env['RECOMPYLER_CACHE']).parent)
+
+
+def test_package_precompile_stays_inside_cache(tmp_path,monkeypatch):
+    from bench.libs import bytecode_cache
+    root=tmp_path/'clone';(root/'src/pkg').mkdir(parents=True)
+    (root/'src/pkg/__init__.py').write_text('value=42\n')
+    cache=root/'.cache/pyc';cache.mkdir(parents=True)
+    monkeypatch.setattr(bytecode_cache,'ROOT',root)
+    monkeypatch.setattr(sys,'pycache_prefix',str(cache))
+    monkeypatch.setattr(sys,'dont_write_bytecode',False)
+    report=bytecode_cache.precompile()
+    assert report['label']=='pyc-fixed' and report['files']==1
+    assert list(cache.rglob('*.pyc'))
+    assert not (root/'src/pkg/__pycache__').exists()
