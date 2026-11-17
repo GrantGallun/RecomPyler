@@ -86,13 +86,23 @@ def _held_graph():
     return run
 
 
+SPLITS=('train','heldout','libraries','cpu','cpu_long','cpu_scoreboard')
+
+
 def manifest(split='train'):
+    if split=='cpu_scoreboard':
+        from .cpu_c_fixtures import workloads as scoreboard_workloads
+        return scoreboard_workloads()
+    if split=='libraries':return workloads()
+    if split in ('cpu','cpu_long'):
+        from .cpu_programs import cpu_workloads
+        return cpu_workloads(long=split=='cpu_long')
     if split=='train':
         result=workloads()
         for name,prepare in [('selfcompile',_selfcompile),('nbody',_nbody),('spectral_norm',_spectral),('binary_trees',_binarytrees)]:
-            result[name]=Workload(name,'recompyler' if name=='selfcompile' else 'bench',prepare)
+            result[name]=Workload(name,'recompyler' if name=='selfcompile' else 'bench',prepare,1 if name=='selfcompile' else 64)
         return result
     if split=='heldout':
         return {name:Workload(name,'stdlib',prepare) for name,prepare in
                 [('held_csv',_held_csv),('held_decimal',_held_decimal),('held_graph',_held_graph)]}
-    raise ValueError('split must be train or heldout')
+    raise ValueError('unknown benchmark group')

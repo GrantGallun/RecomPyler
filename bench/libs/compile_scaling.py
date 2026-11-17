@@ -40,6 +40,8 @@ def make(size,kind):
 
 def validate_compiler(compiler,tier):
     if tier not in ('T1','T2') or not callable(compiler): raise ValueError('compiler and tier required')
+    if tier=='T1' and getattr(compiler,'diagnostic_only',False):
+        raise ValueError('T1 budget cannot use diagnostic serialization timings')
     if tier=='T1' and getattr(compiler,'recompyler_tier',None)!='T1':
         raise ValueError('T1 requires an explicitly identified T1 compiler adapter')
     return compiler
@@ -54,6 +56,14 @@ def profile_stages(stats):
     return result
 
 
+def growth_exponent(sizes,values):
+    if len(sizes)<3 or len(sizes)!=len(values) or not all(value is not None and math.isfinite(value) and value>0 for value in values):
+        return None
+    xs=[math.log(n) for n in sizes];ys=[math.log(value) for value in values]
+    mx=sum(xs)/len(xs);my=sum(ys)/len(ys)
+    return sum((x-mx)*(y-my) for x,y in zip(xs,ys))/sum((x-mx)**2 for x in xs)
+
+
 def summarize(rows,*,tier):
     if tier not in ('T1','T2') or not rows: raise ValueError('tier and complete series required')
     kinds={}
@@ -63,40 +73,51 @@ def summarize(rows,*,tier):
         if len(sizes)<3 or len(set(sizes))!=len(sizes) or any(type(n) is not int or n<=0 for n in sizes):
             raise ValueError('three distinct positive bytecode sizes required')
         if any(row['tier']!=tier for row in series): raise ValueError('mixed tiers')
+        if tier=='T1' and any(row.get('diagnostic_only') for row in series): raise ValueError('diagnostic data cannot grade T1')
         for row in series:
             if not row['stages'].get('total',0)>0: raise ValueError('total stage missing')
             if any(not math.isfinite(v) or v<0 for v in row['stages'].values()): raise ValueError('finite stage times required')
         stages={}
         for stage in sorted(set().union(*(row['stages'] for row in series))):
             values=[row['stages'].get(stage,0) for row in series]
-            exponent=None
-            if all(v>0 for v in values):
-                xs=[math.log(n) for n in sizes];ys=[math.log(v) for v in values]
-                mx=sum(xs)/len(xs);my=sum(ys)/len(ys)
-                exponent=sum((x-mx)*(y-my) for x,y in zip(xs,ys))/sum((x-mx)**2 for x in xs)
+            exponent=growth_exponent(sizes,values)
             stages[stage]=dict(exponent=exponent,max_ms_per_bytecode=max(v*1000/n for n,v in zip(sizes,values)),
                                ms_per_bytecode=[v*1000/n for n,v in zip(sizes,values)])
         kinds[kind]=stages
     failures=[]
     if tier=='T1':
         for kind,stages in kinds.items():
-            if stages['total']['max_ms_per_bytecode']>.1+1e-12: failures.append(kind+': total exceeds 0.1 ms/bytecode')
-            if stages['total']['exponent']>1.1+1e-12: failures.append(kind+': total exponent exceeds 1.1')
+            if stages['total']['max_ms_per_bytecode']>.01+1e-12: failures.append(kind+': total exceeds 10 us/bytecode')
+            if stages['total']['exponent']>1.05+1e-12: failures.append(kind+': total exponent exceeds 1.05')
     return dict(ok=not failures,tier=tier,budget_enforced=tier=='T1',failures=failures,kinds=kinds)
+
+
+def preparation_receipt(function,expected_code):
+    from recompyler.ir import compilation_info
+    info=compilation_info(function)
+    if (function.__code__ is not expected_code or not info or info.get('compiled') is not True
+            or type(info.get('body_address')) is not int or info['body_address']<=0):
+        raise ValueError('adapter must prepare a real prepared native body on the unchanged function')
+    return dict(body_address=info['body_address'],abi=info.get('deployment_abi',info.get('abi')))
 
 
 def measure(size,kind,tier,adapter):
     module,name=adapter.split(':',1)
     compiler=validate_compiler(getattr(importlib.import_module(module),name),tier)
     compiler(make(1,kind),strict=True)
-    function=make(size,kind)
+    function=make(size,kind);expected_code=function.__code__
     profiler=cProfile.Profile()
     start=perf_counter();profiler.enable()
     try: compiler(function,strict=True)
     finally: profiler.disable()
     total=perf_counter()-start
-    return dict(kind=kind,size=size,tier=tier,bytecodes=len(list(dis.get_instructions(function))),
-                stages=dict(profile_stages(pstats.Stats(profiler).stats),total=total))
+    preparation=preparation_receipt(function,expected_code)
+    result=dict(kind=kind,size=size,tier=tier,bytecodes=len(list(dis.get_instructions(function))),
+                stages=dict(profile_stages(pstats.Stats(profiler).stats),total=total),
+                diagnostic_only=bool(getattr(compiler,'diagnostic_only',False)),preparation=preparation)
+    measurements=getattr(compiler,'measurements',None)
+    if callable(measurements):result['diagnostics']=measurements()
+    return result
 
 
 def main(argv=None):
@@ -142,8 +163,11 @@ def main(argv=None):
             row=dict(observations[0]);row['stages']={stage:median(sample['stages'][stage] for sample in observations) for stage in row['stages']}
             rows.append(row);raw.append(dict(kind=kind,size=size,attempts=attempts))
             print(json.dumps(row),flush=True)
+    diagnostic=any(row.get('diagnostic_only') for row in rows)
     report=dict(schema=1,source_sha256=fingerprint,compiler=adapter,python=sys.version,rows=rows,samples=raw,
-                metric='profiled compile seconds; stages overlap; imports and warm-up excluded',summary=summarize(rows,tier=args.tier))
+                diagnostic_only=diagnostic,
+                metric='diagnostic compiler run with IR snapshots; not compile-budget timing' if diagnostic else 'profiled compile seconds; stages overlap; imports and warm-up excluded',
+                limits={'T1_us_per_bytecode':10,'T1_exponent':1.05},summary=summarize(rows,tier=args.tier))
     args.output.parent.mkdir(parents=True,exist_ok=True);args.output.write_text(json.dumps(report,indent=2))
     return 0 if report['summary']['ok'] else 1
 

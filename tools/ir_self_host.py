@@ -151,13 +151,24 @@ def _counter_pool():
 
 class CountedBody:
     """Harness-only native entry counter; retains the exact compiled body."""
-    def __init__(self, original, *, pool=None):
+    def __init__(self, original, *, pool=None, discard_ir=False):
         import ctypes
         from llvmlite import ir, binding
         from dataclasses import replace
         # The LLVM engine owns executable memory. The Python code-generation
         # tree is only diagnostic data and is very large across the full census.
-        self.original = replace(original, module=None)
+        if type(discard_ir) is not bool: raise TypeError('discard_ir must be bool')
+        if discard_ir:
+            # The caller has removed this private body from the canonical
+            # registry. Finalized machine code belongs to the engine; only the
+            # now-unused compilation IR is detached and disposed here.
+            native = original.native_module
+            if native is not None:
+                original.engine.remove_module(native)
+                native.close()
+            self.original = replace(original, module=None, native_module=None)
+        else:
+            self.original = replace(original, module=None)
         self.calls = ctypes.c_uint64()
         self.entry_offset = original.entry_offset
         pointer = ir.IntType(8).as_pointer(); word = ir.IntType(64)
@@ -297,7 +308,7 @@ def worker(args):
     import faulthandler
     faulthandler.enable()
     faulthandler.dump_traceback_later(300, repeat=True)
-    repo = args.repo.resolve(); sys.path.insert(0, str(repo/'src'))
+    repo = args.repo.resolve(); sys.path.insert(0, str(repo)); sys.path.insert(0, str(repo/'src'))
     import pytest
     from recompyler.ir.compiler import compile_function
     from recompyler.ir._entry_native import compilation_info, forget_compilation, _compilation_owner, prepare_frame_entry
@@ -318,6 +329,7 @@ def worker(args):
             gc.collect()
         memory = working_set_bytes()
         report['working_set_mb'] = None if memory is None else round(memory/2**20,1)
+        if memory is not None: report['peak_working_set_mb'] = max(report.get('peak_working_set_mb',0), report['working_set_mb'])
         if memory is not None and args.memory_mb and memory > args.memory_mb*2**20:
             report.update(status='resource-limit',resource_limit='self-host working set exceeded '+str(args.memory_mb)+' MiB')
             write_report(args.report, report)
@@ -329,8 +341,8 @@ def worker(args):
     def prepare(function):
         compile_function(function, strict=True)
         code, owner = _compilation_owner(function)
-        counted = CountedBody(owner)
         forget_compilation(function)
+        counted = CountedBody(owner, discard_ir=True)
         prepare_frame_entry(function, counted.body_address, counted, code)
         counters[function] = counted
     report = dict(status='collecting', ir_prepared=0, ir_installed=0, execution_verified=False)
@@ -357,6 +369,8 @@ def worker(args):
         report['refresh_refusals'] = dict(refresher.refusals)
     def progress(counts):
         report['partial_counts'] = dict(counts)
+        report['partial_failures'] = list(results.failures)
+        report['ranked_causes'] = results.ranked()
         report['native_entries'] = sum(owner.calls.value for owner in counters.values())
         report['ir_executed'] = sum(owner.calls.value > 0 for owner in counters.values())
         report['ir_active_now'] = sum(handle is not None and handle.active for handle in handles.values())
@@ -365,7 +379,7 @@ def worker(args):
               'ir_executed',report['ir_executed'],'active',report['ir_active_now'],
               'memory_mb',report['working_set_mb'],flush=True)
     results = Results(repo, activate=activate, refresh=refresh, progress=progress)
-    arguments = ['-q', '--tb=short', '--basetemp='+str(repo/'lift-evidence/temp'/args.label)]
+    arguments = ['-q', '--tb=short', '--basetemp='+str(repo/'.cache/evidence/temp'/args.label)]
     if not args.include_slow: arguments += ['-m', 'not slow']
     if args.maxfail: arguments += ['--maxfail='+str(args.maxfail)]
     arguments += args.tests or ['tests']
@@ -407,14 +421,16 @@ def main(argv=None):
     parser.add_argument('tests', nargs='*')
     args = parser.parse_args(argv)
     args.repo = args.repo.resolve()
-    args.report = (args.report or args.repo/'lift-evidence'/(args.label+'.json')).resolve()
+    args.report = (args.report or args.repo/'.cache/evidence'/(args.label+'.json')).resolve()
+    args.report.parent.mkdir(parents=True, exist_ok=True)
+    (args.repo/'.cache/evidence/temp').mkdir(parents=True, exist_ok=True)
     if os.name == 'nt':
         import ctypes
         ctypes.windll.kernel32.SetPriorityClass(ctypes.windll.kernel32.GetCurrentProcess(), 0x4000)
     if args.worker: return worker(args)
     from affected_tests import cache_environment
     env = cache_environment(args.repo, force=True)
-    env.update(PYTHONPATH=str(args.repo/'src'), PYTHON_JIT='1')
+    env.update(PYTHONPATH=os.pathsep.join((str(args.repo/'src'),str(args.repo))), PYTHON_JIT='1')
     command = [sys.executable, str(Path(__file__).resolve()), '--worker', '--repo', str(args.repo),
                '--report', str(args.report), '--label', args.label, '--mode', args.mode,
                '--limit', str(args.limit), '--maxfail', str(args.maxfail), '--memory-mb', str(args.memory_mb)]

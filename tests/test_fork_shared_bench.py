@@ -43,7 +43,7 @@ def test_foreign_lock_survives_rejected_acquisition(tmp_path):
     lock = tmp_path / 'TIMING.lock'
     lock.mkdir()
     (lock / 'owner.txt').write_text('peer')
-    with pytest.raises(FileExistsError):
+    with pytest.raises(SystemExit, match="timing deferred"):
         with module.timing_session(tmp_path, 'test'):
             pytest.fail('foreign lock admitted')
     assert (lock / 'owner.txt').read_text() == 'peer'
@@ -108,3 +108,19 @@ def test_missing_warm_cache_declines_before_lock_or_observation(tmp_path):
         module.run_case('nbody',stock=Path('stock'),fork=Path('fork'),root=tmp_path,
             cache_state='warm',library_cache=tmp_path/'absent',harness=SimpleNamespace(),test_processes=lambda:[])
     assert not (tmp_path/'TIMING.lock').exists()
+
+
+def test_lost_ownership_rejects_cohort_and_preserves_replacement(tmp_path):
+    module = adapter()
+    with pytest.raises(RuntimeError, match='ownership'):
+        with module.timing_session(tmp_path, 'test'):
+            (tmp_path/'TIMING.lock/owner.txt').write_text('replacement-owner\n')
+    assert (tmp_path/'TIMING.lock/owner.txt').read_text() == 'replacement-owner\n'
+
+
+@pytest.mark.skipif(__import__('os').name != 'nt', reason='Windows pinned owner handle')
+def test_live_owner_file_cannot_be_unlinked(tmp_path):
+    module = adapter()
+    with module.timing_session(tmp_path, 'test'):
+        with pytest.raises(PermissionError):
+            (tmp_path/'TIMING.lock/owner.txt').unlink()

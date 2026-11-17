@@ -341,7 +341,7 @@ static PyMemberDef call_members[]={{"schema",Py_T_OBJECT_EX,offsetof(FlatCall,sc
 static PyTypeObject FlatCallType={PyVarObject_HEAD_INIT(NULL,0)
     .tp_name="recompyler._flat_native.Call",.tp_basicsize=sizeof(FlatCall),
     .tp_members=call_members,.tp_flags=Py_TPFLAGS_DEFAULT|Py_TPFLAGS_HAVE_GC,.tp_traverse=(traverseproc)call_traverse,.tp_clear=(inquiry)call_clear,.tp_dealloc=(destructor)call_dealloc};
-static PyMethodDef methods[]={{"make_call",make_call,METH_VARARGS,NULL},{"audit",audit,METH_O,NULL},{"shape",shape,METH_O,NULL},{"member_shape",member_shape,METH_VARARGS,NULL},{"addresses",addresses,METH_NOARGS,NULL},{NULL,NULL,0,NULL}};
+static PyMethodDef methods[]={{"_register_passive_attribute_audit",register_passive_audit,METH_O,NULL},{"make_call",make_call,METH_VARARGS,NULL},{"audit",audit,METH_O,NULL},{"shape",shape,METH_O,NULL},{"member_shape",member_shape,METH_VARARGS,NULL},{"addresses",addresses,METH_NOARGS,NULL},{NULL,NULL,0,NULL}};
 static struct PyModuleDef mod={PyModuleDef_HEAD_INIT,"_flat_native",NULL,-1,methods};
 PyMODINIT_FUNC PyInit__flat_native(void) {
     if (!GUARD_AUDIT_CAPABILITY || PyType_Ready(&FlatCallType)<0 || PyType_Ready(&GuardAttributeType)<0) return NULL;
@@ -356,6 +356,23 @@ PyMODINIT_FUNC PyInit__flat_native(void) {
     }
     array_type=(PyTypeObject *)t;
     PyObject *m=PyModule_Create(&mod);if (!m) return NULL;
+    /* If entry installation preceded this optional provider, register its
+       already-existing trusted capability without importing compiler modules. */
+    PyObject *name=PyUnicode_FromString("recompyler.ir._entry_native");
+    PyObject *entry=name?PyImport_GetModule(name):NULL;Py_XDECREF(name);
+    if(!entry && PyErr_Occurred()){Py_DECREF(m);return NULL;}
+    if(entry) {
+        PyObject *method=PyModule_CheckExact(entry)?
+            PyDict_GetItemString(PyModule_GetDict(entry),"_register_passive_guard_provider"):NULL;
+        if(method && Py_IS_TYPE(method,&PyCFunction_Type) &&
+           PyCFunction_GET_SELF(method)==entry && PyCFunction_GET_FLAGS(method)==METH_O &&
+           !strcmp(((PyCFunctionObject *)method)->m_ml->ml_name,"_register_passive_guard_provider")) {
+            PyObject *accepted=PyObject_CallOneArg(method,m);
+            if(!accepted){Py_DECREF(entry);Py_DECREF(m);return NULL;}
+            Py_DECREF(accepted);
+        }
+        Py_DECREF(entry);
+    }
     EntryDecline=PyErr_NewException("recompyler._flat_native.EntryDecline",NULL,NULL);
     if (!EntryDecline || PyModule_AddObjectRef(m,"EntryDecline",EntryDecline)<0) {Py_DECREF(m);return NULL;}
     if (PyModule_AddObjectRef(m,"Call",(PyObject *)&FlatCallType)<0 || PyModule_AddObjectRef(m,"GuardAttribute",(PyObject *)&GuardAttributeType)<0 ||

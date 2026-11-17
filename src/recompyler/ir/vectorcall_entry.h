@@ -64,22 +64,39 @@ static int vector_observer_audit(const char *event,PyObject *args,void *unused) 
     return 0;
 }
 static RcPassiveAttributeAudit vector_passive_audit={1,vector_observer_audit,NULL};
-static int vector_register_passive_audit(void) {
-    PyObject *module=PyImport_ImportModule("recompyler._heap");
-    if(!module)return -1;
+/* Only the canonical native guard modules receive this private capability. */
+static int vector_register_guard_provider(PyObject *module) {
     PyModuleDef *definition=PyModule_CheckExact(module)?PyModule_GetDef(module):NULL;
-    PyObject *method=definition ? PyDict_GetItemString(PyModule_GetDict(module),"_register_passive_attribute_audit"):NULL;
-    int canonical=definition && !strcmp(definition->m_name,"recompyler._heap") && method &&
-        Py_IS_TYPE(method,&PyCFunction_Type) && PyCFunction_GET_SELF(method)==module &&
-        PyCFunction_GET_FLAGS(method)==METH_O &&
+    if(!definition || (strcmp(definition->m_name,"recompyler._heap") &&
+                      strcmp(definition->m_name,"_flat_native")))return 0;
+    PyObject *method=PyDict_GetItemString(PyModule_GetDict(module),"_register_passive_attribute_audit");
+    int canonical=method && Py_IS_TYPE(method,&PyCFunction_Type) &&
+        PyCFunction_GET_SELF(method)==module && PyCFunction_GET_FLAGS(method)==METH_O &&
         !strcmp(((PyCFunctionObject *)method)->m_ml->ml_name,"_register_passive_attribute_audit");
-    if(!canonical){Py_DECREF(module);return 0;}
+    if(!canonical)return 0;
     Py_INCREF(method);
     PyObject *capsule=PyCapsule_New(&vector_passive_audit,RC_PASSIVE_AUDIT_CAPSULE,NULL);
     PyObject *result=capsule?PyObject_CallOneArg(method,capsule):NULL;
-    Py_XDECREF(capsule);Py_DECREF(method);Py_DECREF(module);
+    Py_XDECREF(capsule);Py_DECREF(method);
     if(!result)return -1;
     int accepted=result==Py_True;Py_DECREF(result);return accepted;
+}
+static PyObject *register_guard_provider(PyObject *module,PyObject *provider) {
+    int accepted=vector_register_guard_provider(provider);
+    if(accepted<0)return NULL;
+    return PyBool_FromLong(accepted);
+}
+static int vector_register_passive_audit(void) {
+    PyObject *module=PyImport_ImportModule("recompyler._heap");
+    if(!module)return -1;
+    int accepted=vector_register_guard_provider(module);Py_DECREF(module);
+    if(accepted<=0)return accepted;
+    PyObject *name=PyUnicode_FromString("recompyler._flat_native");
+    if(!name)return -1;
+    module=PyImport_GetModule(name);Py_DECREF(name);
+    if(!module)return PyErr_Occurred()?-1:accepted;
+    accepted=vector_register_guard_provider(module);Py_DECREF(module);
+    return accepted;
 }
 static int vector_hook_present(PyThreadState *thread) {
     /* AddAuditHook silently succeeds when an existing hook vetoes with a
