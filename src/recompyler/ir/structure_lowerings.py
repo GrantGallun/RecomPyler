@@ -79,8 +79,7 @@ class StructureCalls:
         return builder.inttoptr(ir.Constant(ir.IntType(64),self.provider.address(capsule)),PTR)
 
     def capi(self,builder,name,result,arguments):
-        function=self.symbols.declare(builder.module,name,result,[value.type for value in arguments])
-        return builder.call(function,arguments)
+        return self.symbols.call(builder,name,result,arguments)
 
     def field(self,builder,pointer,offset,kind,*,semantic=None):
         at=builder.gep(pointer,[ir.Constant(ir.IntType(64),offset)])

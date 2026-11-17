@@ -123,6 +123,11 @@ class CPythonSymbols:
         from .llvm_semantics import annotate_api
         return annotate_api(ir.Function(module,signature,name=name))
 
+    def call(self,builder,name,result,arguments):
+        from .llvm_semantics import annotate_call
+        function=self.declare(builder.module,name,result,[value.type for value in arguments])
+        return annotate_call(builder.call(function,arguments))
+
     def aot_linkage(self):
         if sys.platform!='win32':
             raise RuntimeError('IR AOT linker scaffolding currently supports Windows')
