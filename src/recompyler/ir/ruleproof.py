@@ -69,8 +69,15 @@ class _Translator:
                 raise ProofFailure('literal outside word range')
             return z3.BitVecVal(node.value,width),z3.BoolVal(True)
         # Treat a negative integer literal as a single constant, including MIN.
-        if isinstance(node,ast.UnaryOp) and isinstance(node.op,ast.USub) and isinstance(node.operand,ast.Constant):
+        if (isinstance(node,ast.UnaryOp) and isinstance(node.op,ast.USub)
+                and isinstance(node.operand,ast.Constant) and type(node.operand.value) is int):
             return self.integer(ast.Constant(-node.operand.value))
+        if isinstance(node,ast.UnaryOp) and isinstance(node.op,(ast.USub,ast.Invert)):
+            value,defined=self.integer(node.operand)
+            if isinstance(node.op,ast.Invert):return ~value,defined
+            wide=-z3.SignExt(width,value)
+            result=z3.Extract(width-1,0,wide)
+            return result,z3.And(defined,wide==z3.SignExt(width,result))
         if isinstance(node,ast.BinOp):
             a,ad=self.integer(node.left);b,bd=self.integer(node.right)
             if isinstance(node.op,(ast.Add,ast.Sub,ast.Mult)):
@@ -160,7 +167,7 @@ def prove(rule,*,width=64,timeout_ms=3000):
     if verdict==z3.sat:raise ProofFailure('counterexample: '+str(solver.model()))
     if verdict!=z3.unsat:raise ProofFailure('equivalence proof unknown: '+solver.reason_unknown())
     version=z3.get_version_string()
-    payload=(rule.name,rule.left,rule.right,rule.requires,width,version,'checked-word-shifts-v2')
+    payload=(rule.name,rule.left,rule.right,rule.requires,width,version,'checked-word-unary-v3')
     digest=sha256(json.dumps(payload,separators=(',',':')).encode()).hexdigest()
     return ProvedRule(rule,width,digest,version)
 

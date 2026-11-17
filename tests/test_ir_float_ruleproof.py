@@ -41,3 +41,17 @@ def test_bad_literal_bits_and_timeout_are_rejected():
     for literal in (True, -1, 1 << 64, '.01'):
         with pytest.raises(ProofFailure):prove_squared_sum_nonzero(literal)
     with pytest.raises(ProofFailure):prove_squared_sum_nonzero(bits(.01), timeout_ms=0)
+
+
+@pytest.mark.parametrize('value', [.01, 2**-1022, float.fromhex('0x1.fffffffffffffp+1023')])
+def test_ordered_sum_certificate_has_normal_lower_bound_but_no_finite_claim(value):
+    proof = prove_squared_sum_nonzero(bits(value))
+    assert proof.lower_bound_bits == bits(value)
+    assert proof.normal_if_finite
+    assert proof.predicate_only and proof.queries == 15
+
+
+def test_subnormal_lower_bound_does_not_prove_normality():
+    proof = prove_squared_sum_nonzero(bits(2**-1074))
+    assert proof.lower_bound_bits == 1
+    assert not proof.normal_if_finite
