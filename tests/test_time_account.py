@@ -335,3 +335,36 @@ def test_generic_candidate_keeps_artifact_count_unknown_with_loader_history(monk
     assert row['loader']['artifact_load_calls'] == loads
     # A normal loader-backed observation retains its exact process total.
     assert worker.counter_snapshot()['artifacts_loaded'] == loads
+
+
+@pytest.mark.parametrize('candidate', [True, False])
+def test_summary_flags_unknown_crossings_for_explicit_and_default_installs(candidate):
+    from bench.libs.account import observation_account, summary
+    row = dict(status='ok', installed=0 if candidate else 1,
+        component={'installed_candidate': 1} if candidate else {},
+        counters={'boundary_crossings': None})
+    observation_account(row, 0., 1.)
+    result = summary([{'samples': [{'recompyler': row}]}], engines=('recompyler',))
+    assert result['missing_native_counters'] is True
+    assert row['installed'] == (0 if candidate else 1)
+    assert row['counters']['boundary_crossings'] is None
+
+
+@pytest.mark.parametrize('crossings', [0, 200000])
+def test_summary_preserves_known_crossing_counts_for_explicit_installs(crossings):
+    from bench.libs.account import observation_account, summary
+    row = dict(status='ok', installed=0, component={'installed_candidate': 1},
+        counters={'boundary_crossings': crossings})
+    observation_account(row, 0., 1.)
+    result = summary([{'samples': [{'recompyler': row}]}], engines=('recompyler',))
+    assert result['missing_native_counters'] is False
+    assert row['counters']['boundary_crossings'] == crossings
+
+
+def test_summary_keeps_missing_worker_counters_unknown_without_install_metadata():
+    from bench.libs.account import observation_account, summary
+    row = dict(status='ok', installed=0)
+    observation_account(row, 0., 1.)
+    result = summary([{'samples': [{'recompyler': row}]}], engines=('recompyler',))
+    assert result['missing_native_counters'] is True
+    assert row['counters']['boundary_crossings'] is None

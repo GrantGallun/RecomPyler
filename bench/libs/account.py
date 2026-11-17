@@ -38,6 +38,9 @@ def stamp_account(stamps,*,installed,counters=None):
     if 'warmup_begin' in stamps or 'warmup_end' in stamps:
         index=order.index('work_begin')
         order=order[:index]+('warmup_begin','warmup_end')+order[index:]
+    if 'compile_begin' in stamps or 'compile_end' in stamps:
+        index=order.index('install_begin')
+        order=order[:index]+('compile_begin','compile_end')+order[index:]
     values=[stamps[key] for key in order]
     if any(not math.isfinite(value) for value in values) or any(b<a for a,b in zip(values,values[1:])):
         raise ValueError('non-monotonic cross-process clock boundaries')
@@ -56,6 +59,9 @@ def stamp_account(stamps,*,installed,counters=None):
     result['compile']=0.0 if counters and type(counters.get('compile_calls_after_bootstrap')) is int and counters['compile_calls_after_bootstrap']==0 else None
     if installed or counters is not None and counters.get('boundary_crossings') is None:
         result['boundary_crossings']=result['guards_and_deopts']=result['boxing_and_allocation']=result['native_work']=None
+    if 'compile_begin__compile_end' in parts:
+        result['compile']=parts['compile_begin__compile_end']
+        result['other']-=result['compile']
     unexplained=result['unexplained']/whole
     return dict(whole_seconds=whole,seconds=result,exact_phase_seconds=parts,
         sum_error_fraction=abs(sum(v for v in result.values() if v is not None)-whole)/whole,
@@ -65,7 +71,7 @@ def stamp_account(stamps,*,installed,counters=None):
         scopes=dict(interpreter_startup='process launch through first worker stamp, including launcher/module bootstrap',
             our_imports_and_loader='public enable plus actual factory delivery; cache checks contained here',
             other='named neutral counter/import/parser/fixture/output/shutdown boundaries; see exact_phase_seconds',
-            compile='not timed separately; exact audit counts are reported; interpreter bootstrap outside audit scope'))
+            compile='not timed separately; exact audit counts are reported; interpreter bootstrap outside audit scope; explicit component compile stamps include requested compiler import/setup'))
 
 
 def unexplained_account(whole, scope):
@@ -94,9 +100,9 @@ def observation_account(row, started, ended):
     else:
         row['time_account']=unexplained_account(ended-started,
             'whole fresh process including startup and exit; worker did not publish stamps')
-    if row.get('metric','').startswith('resident work'):
+    if row.get('metric','').startswith(('resident work','explicit component')):
         row['work_account']=unexplained_account(row['work_seconds'],
-            'resident work after warmup; excludes process startup and warmup')
+            'explicit component call loop; excludes compilation, setup and startup' if row.get('metric','').startswith('explicit component') else 'resident work after warmup; excludes process startup and warmup')
     return row
 
 
@@ -141,7 +147,7 @@ def summary(rows,engines=ENGINES):
         max_unexplained_fraction=max((row['unexplained_fraction'] for row in accounts),default=None),
         compile_calls_after_bootstrap=sorted({row.get('counters',{}).get('compile_calls_after_bootstrap') for row in observations},key=repr),
         compile_source_calls_after_bootstrap=sorted({row.get('counters',{}).get('compile_source_calls_after_bootstrap') for row in observations},key=repr),
-        missing_native_counters=any(row.get('installed',0)>0 and row.get('counters',{}).get('boundary_crossings') is None for row in observations),
+        missing_native_counters=any(row.get('counters',{}).get('boundary_crossings') is None for row in observations),
         line='accounts %d/%d; max unexplained %s; unknown counters stay null'%(len(accounts),len(observations),
             format(max((row['unexplained_fraction'] for row in accounts),default=0),'.2%')))
 
@@ -208,6 +214,7 @@ def main():
     p.add_argument('--tier',choices=('inner','result'),default='result');p.add_argument('--pairs',type=int,default=3);p.add_argument('--output',type=Path,required=True)
     p.add_argument('--cache-state',choices=('cold','warm','existing'),default='cold');p.add_argument('--library-cache',type=Path)
     p.add_argument('--run-name',default='wave21-libs');p.add_argument('--lock',type=Path);p.add_argument('--ledger',type=Path)
+    p.add_argument('--component-compiler',choices=('t1','llvm'),help='explicit component diagnostics only; includes compilation')
     p.add_argument('--counter-backend',choices=('native','python'))
     p.add_argument('--pypy',type=Path);p.add_argument('--full-worker');p.add_argument('--full-cache',type=Path)
     p.add_argument('--warmup-seconds',type=float,default=5)
@@ -216,6 +223,8 @@ def main():
     args=p.parse_args();root=workspace()
     lock=args.lock if args.lock is not None else root/'TIMING.lock'
     ledger=args.ledger if args.ledger is not None else root/'WAVE21-LIBS-PLAN.md'
+    if (args.split=='components') != (args.component_compiler is not None):p.error('components requires --component-compiler; unavailable for other groups')
+    if args.split=='components' and (args.cache_state!='cold' or args.library_cache is not None or args.spy or args.native_profiles or args.redundancy):p.error('components use isolated cold decisions; existing profile import/sampling options are not component-aware')
     if args.counter_backend is not None:os.environ['RECOMPYLER_BENCH_COUNTER_BACKEND']=args.counter_backend
     if args.split=='cpu_scoreboard':
         if args.pypy is None:p.error('cpu_scoreboard requires existing --pypy')
@@ -233,13 +242,20 @@ def main():
     for name in args.only:
         if name not in manifest(args.split):p.error('program outside selected split')
         row=run_accounts(name,args.split,pairs=args.pairs,cache_state=args.cache_state,library_cache=args.library_cache,
-            folder=folder,lock=lock,ledger=ledger,tier=args.tier,pypy=args.pypy,run_name=args.run_name)
+            folder=folder,lock=lock,ledger=ledger,tier=args.tier,pypy=args.pypy,run_name=args.run_name,
+            worker_arguments=('--component-compiler',args.component_compiler) if args.component_compiler else ())
         if source_fingerprint()!=source:raise ValueError('source changed during account cohort')
         rows.append(row)
         report=dict(run_name=args.run_name,lock=str(lock.resolve()),ledger=str(ledger.resolve()),source_sha256=source,split=args.split,only=args.only,rows=rows,
             headline=headline(rows,args.only),account_summary=summary(rows,engines=engines),caveats=['same-run exact process stamps and native audit/import counters; no blanket cProfile run',
                 'stock-wide allocation totals unavailable; exact counters never invented',
                 'native-installed profiles require native sampling; cProfile invokes observer fallback'])
+        if args.split=='components':
+            report['component_compiler']=args.component_compiler
+            from .components import comparisons
+            report['component_comparison']=comparisons(rows)
+            report['headline']=dict(status='not-applicable',installed_default=0,reason='explicit component compilation and candidate installation; not a cached whole-program/default result')
+            report['caveats'].append('same Python call loop/retained argument on all engines; native entries and native time remain unknown without separate proof/sampling')
         needs_samples=row['status']=='ok' and any(sample[engine]['time_account']['unexplained_fraction']>.05 for sample in row['samples'] for engine in engines if sample[engine].get('status')=='ok')
         if args.tier=='result' and needs_samples and args.spy:
             native_folder=folder/(name+'-native')

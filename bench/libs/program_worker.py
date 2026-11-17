@@ -117,16 +117,23 @@ def main():
     p.add_argument('--account',action='store_true')
     p.add_argument('--no-counters',action='store_true',help=argparse.SUPPRESS)
     p.add_argument('--body-map')
+    p.add_argument('--component-compiler',choices=('t1','llvm'))
     p.add_argument('--admission-spec');p.add_argument('--program-context');p.add_argument('--native-proof',action='store_true')
     args=p.parse_args()
     if args.repeats<1: raise ValueError('positive repeats required')
+    if args.component_compiler and (args.split!='components' or args.engine!='recompyler'):
+        raise ValueError('component compiler requires explicit components candidate')
+    if args.split=='components' and (args.admission_spec or args.program_context or args.native_proof):
+        raise ValueError('components cannot use whole-program admission')
+    if args.split=='components' and args.engine=='recompyler' and not args.component_compiler:
+        raise ValueError('explicit component compiler required')
     jit=bool(getattr(sys,'_jit',None) and sys._jit.is_enabled())
     if args.engine!='pypy' and jit!=(args.engine!='cpython_off'): raise RuntimeError('requested JIT state unavailable')
-    session=None
+    session=None;component_candidate=None
     try:
         case=manifest(args.split)[args.name]
         enable_begin=perf_counter()
-        if args.engine=='recompyler':
+        if args.engine=='recompyler' and args.split!='components':
             if args.admission_spec:
                 from pathlib import Path
                 from recompyler.libraries.cache import DecisionCache
@@ -147,7 +154,14 @@ def main():
         prepare_begin=perf_counter()
         run=case.prepare()
         prepare_end=perf_counter()
+        if args.split=='components':
+            compile_begin=perf_counter()
+            if args.component_compiler:
+                from .components import prepare_candidate
+                component_candidate=prepare_candidate(run.function,args.component_compiler)
+            compile_end=perf_counter() if args.component_compiler else compile_begin
         install_begin=perf_counter()
+        if component_candidate is not None:component_candidate.install()
         if session is not None: run=session.process_function(run)
         if session is not None and args.split in ('cpu','cpu_long','cpu_scoreboard'):
             module=sys.modules.get(case.package)
@@ -171,19 +185,30 @@ def main():
         row=dict(status='ok',digest=digests[0],work_seconds=elapsed,repeats=args.repeats,
                  pid=os.getpid(),jit=jit,python=sys.version,installed=installed,installed_ids=ids,native_entries=proof,
                  delivery=dict(session.report) if session else None)
+        if args.split=='components':
+            row['metric']='explicit component including compilation; not whole-program/default'
+            row['component_calls']=run.calls*args.repeats
+            row['component_fixture']=run.metadata
+        if component_candidate is not None:
+            row['component']=component_candidate.snapshot()
+            if not row['component']['active_after_work']:raise ValueError('component native entry invalidated during work')
         if not args.no_counters:
-            row['counters']=counter_snapshot(session,installed)
+            row['counters']=counter_snapshot(session,installed,candidate=component_candidate is not None)
+            if component_candidate is not None:row['counters']['native_attachments']=1
             row['counter_caveats']=['audit starts at neutral helper bootstrap; interpreter bootstrap compilation is outside scope',
                 'allocation totals and active native event counters remain null without owner instrumentation']
     except ModuleNotFoundError as error:
         row=dict(status='unavailable',reason=str(error))
     finally:
+        if component_candidate is not None:component_candidate.close()
         if session is not None: session.close()
     if row['status']=='ok':
         row['phase_stamps']=dict(worker_entered=_worker_entered,counter_ready=_counter_ready,main_entered=main_entered,
             enable_begin=enable_begin,enable_end=enable_end,prepare_begin=prepare_begin,prepare_end=prepare_end,
             install_begin=install_begin,install_end=install_end,work_begin=start,work_end=work_end,
             worker_leaving=perf_counter())
+    if row['status']=='ok' and args.split=='components':
+        row['phase_stamps'].update(compile_begin=compile_begin,compile_end=compile_end)
     print(json.dumps(row),flush=True)
 
 
