@@ -147,7 +147,7 @@ def summary(rows,engines=ENGINES):
         max_unexplained_fraction=max((row['unexplained_fraction'] for row in accounts),default=None),
         compile_calls_after_bootstrap=sorted({row.get('counters',{}).get('compile_calls_after_bootstrap') for row in observations},key=repr),
         compile_source_calls_after_bootstrap=sorted({row.get('counters',{}).get('compile_source_calls_after_bootstrap') for row in observations},key=repr),
-        missing_native_counters=any(row.get('installed',0)>0 and row.get('counters',{}).get('boundary_crossings') is None for row in observations),
+        missing_native_counters=any(row.get('counters',{}).get('boundary_crossings') is None for row in observations),
         line='accounts %d/%d; max unexplained %s; unknown counters stay null'%(len(accounts),len(observations),
             format(max((row['unexplained_fraction'] for row in accounts),default=0),'.2%')))
 
