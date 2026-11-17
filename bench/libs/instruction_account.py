@@ -1,8 +1,8 @@
 """Offline S119/S120 instruction accounts; never compile, import or run a target.
 
 Derived from steering's asmcheck.py. Listed loop ranges are static upper bounds.
-Fall-through paths assume forward conditional branches not taken and latch
-back-edges taken. This is a CFG convention, NOT measured branch hotness.
+Fall-through paths take the edge that closes a natural loop and otherwise
+follow conditional fall-through. This is a CFG convention, NOT measured hotness.
 """
 import hashlib
 import json
@@ -11,9 +11,11 @@ import re
 
 LABEL = re.compile(r'^([.\w$@?]+):(?:\s*(.*))?$')
 JUMP = re.compile(r'^(?:j\w+|loop\w*)\s+(?:SHORT\s+|NEAR PTR\s+)?([.\w$@?]+)$', re.I)
+UNCONDITIONAL = ('jmp', 'jmpq', 'jmpl', 'jmpw', 'ljmp', 'ljmpq', 'ljmpl', 'ljmpw')
+UNMODELED_TRANSFERS = ('int', 'sys', 'xbegin', 'hlt', 'bnd', 'notrack')
 TAGS = ('call', 'atomic', 'int_div', 'fp_div', 'fma')
 SCOPE = ('static saved listing, not executed instructions or native time; loop ranges include cold branches; '
-         'fall-through assumes forward conditionals not taken and latch back-edges taken; padding excluded')
+         'fall-through takes the closing latch edge and otherwise falls through conditionals; padding excluded')
 
 
 def _function_lines(text, function):
@@ -48,6 +50,82 @@ def _tags(mnemonic, line):
         fma=int(any(tag in mnemonic for tag in ('fmadd', 'fmsub', 'fnmadd', 'fnmsub'))))
 
 
+def _control_flow(insns, labels):
+    successors = []
+    unresolved = []
+    for i, (mnemonic, line) in enumerate(insns):
+        following = [i + 1] if i + 1 < len(insns) else []
+        edges = []
+        if mnemonic.startswith(('j', 'loop')) or mnemonic in UNCONDITIONAL:
+            match = JUMP.fullmatch(line)
+            target = labels.get(match[1]) if match else None
+            if target is None or target >= len(insns):
+                unresolved.append(i)
+            else:
+                edges.append(target)
+        if mnemonic.startswith(UNMODELED_TRANSFERS):
+            # These can transfer control outside a plain direct-branch graph.
+            unresolved.append(i)
+        if mnemonic not in UNCONDITIONAL and not mnemonic.startswith(('ret', 'lret', 'iret', 'ud2')):
+            edges.extend(following)
+        successors.append(tuple(dict.fromkeys(edges)))
+    return successors, unresolved
+
+
+def _reachable(edges, start, exclude):
+    seen = {exclude}
+    pending = [start]
+    while pending:
+        node = pending.pop()
+        if node not in seen:
+            seen.add(node)
+            pending.extend(edges[node])
+    seen.remove(exclude)
+    return seen
+
+
+def _natural_loops(successors):
+    # A dominating edge to a loop header must return to an ancestor in DFS.
+    # Follow only known edges from the function entry.
+    visited = {0}
+    active = {0}
+    pending = [(0, iter(successors[0]))]
+    backedges = []
+    while pending:
+        node, edges = pending[-1]
+        target = next(edges, None)
+        if target is None:
+            active.remove(node)
+            pending.pop()
+        elif target in active:
+            backedges.append((target, node))
+        elif target not in visited:
+            visited.add(target)
+            active.add(target)
+            pending.append((target, iter(successors[target])))
+
+    predecessors = [[] for _ in successors]
+    for source in visited:
+        for target in successors[source]:
+            predecessors[target].append(source)
+
+    loops = {}
+    irreducible = []
+    current_header = None
+    for header, latch in sorted(backedges):
+        if header != current_header:
+            # A latch reachable without the header proves this is not a natural loop.
+            bypass = _reachable(successors, 0, header)
+            current_header = header
+        if latch in bypass:
+            irreducible.append(dict(source=latch, target=header))
+            continue
+        latches, members = loops.setdefault(header, (set(), {header}))
+        latches.add(latch)
+        members.update(_reachable(predecessors, latch, header))
+    return loops, irreducible
+
+
 def analyze_assembly(text, function):
     """Analyze one named x86 function in LLVM AT&T or instruction-only MSVC asm."""
     insns = []; labels = {}
@@ -72,43 +150,48 @@ def analyze_assembly(text, function):
         insns.append((mnemonic, line))
     if not insns:
         raise ValueError('assembly function has no listed instructions')
-    loops = set(); unresolved=[]
-    for i, (mnemonic, line) in enumerate(insns):
-        jump = JUMP.fullmatch(line)
-        if (mnemonic.startswith('j') or mnemonic.startswith('loop')) and (not jump or jump[1] not in labels):
-            unresolved.append(i)
-        if jump and jump[1] in labels and labels[jump[1]] <= i:
-            loops.add((labels[jump[1]], i))
+    successors, unresolved = _control_flow(insns, labels)
+    loops, irreducible = _natural_loops(successors)
     rows = []
-    for start, end in sorted(loops):
+    for header, (latches, members) in loops.items():
+        # Keep an enclosing range for a conservative listed upper bound even
+        # when some cold instructions are laid out between loop blocks.
+        start, end = min(members), max(members)
         body = insns[start:end+1]
         totals = {key: sum(_tags(*insn)[key] for insn in body) for key in TAGS}
-        # Follow only the specified CFG convention; indirect exits remain unknown.
-        path = []; seen = set(); i = start; closed = False
-        while start <= i <= end and i not in seen:
-            seen.add(i); path.append(i)
-            mnemonic, line = insns[i]
-            jump = JUMP.fullmatch(line)
-            if mnemonic.startswith(('ret', 'ud2', 'int', 'sys')):
+        path = []
+        seen = set()
+        i = header
+        closed = False
+        while i in members and i not in seen:
+            seen.add(i)
+            path.append(i)
+            mnemonic = insns[i][0]
+            if mnemonic.startswith(UNMODELED_TRANSFERS):
                 break
-            if mnemonic in ('jmp', 'jmpq') or i == end and jump:
-                if not jump or jump[1] not in labels:
-                    break
-                i = labels[jump[1]]
-            else:
-                i += 1
-            if i == start:
+            if i in latches:
                 closed = True
                 break
-        rows.append(dict(start=start, end=end, instructions=len(body),
-            inner=not any(s >= start and e <= end and (s,e)!=(start,end) for s,e in loops),
+            edges = successors[i]
+            if mnemonic in UNCONDITIONAL:
+                if not edges:
+                    break
+                i = edges[0]
+            elif i + 1 in edges:
+                i += 1
+            else:
+                break
+        rows.append(dict(start=start, end=end, header=header, latches=sorted(latches), instructions=len(body),
+            inner=not any(other < members for _, other in loops.values()),
             static_calls_upper_bound=totals['call'], totals=totals,
             fallthrough_calls=sum(_tags(*insns[i])['call'] for i in path) if closed else None,
             fallthrough_instructions=len(path) if closed else None))
+    rows.sort(key=lambda row: (row['start'], row['end'], row['header']))
     return dict(schema=1, symbol=function, instructions=len(insns),
         totals={key:sum(_tags(*insn)[key] for insn in insns) for key in TAGS}, loops=rows,
-        dynamic_calls=None, unresolved_branches=unresolved,
-        loop_detection='direct backward branch ranges; no dominance or dynamic hotness proof', scope=SCOPE)
+        dynamic_calls=None, unresolved_branches=unresolved, irreducible_branches=irreducible,
+        loop_detection='natural loops from reachable direct and fall-through control flow; indirect targets unknown',
+        scope=SCOPE)
 
 
 def check_budget(account, *, max_loop_calls=None, max_inner_instructions=None):
@@ -117,8 +200,11 @@ def check_budget(account, *, max_loop_calls=None, max_inner_instructions=None):
         if value is not None and (type(value) is not int or value < 0):
             raise ValueError('nonnegative integer instruction budgets required')
     failures = []
-    if max_loop_calls is not None and account['unresolved_branches'] and not account['loops']:
-        failures.append('unresolved branch targets; complete loop inventory unknown')
+    if max_loop_calls is not None or max_inner_instructions is not None:
+        if account.get('irreducible_branches'):
+            failures.append('irreducible control flow; complete natural loop accounting unavailable')
+        if account['unresolved_branches'] and not account['loops']:
+            failures.append('unresolved branch targets; complete loop inventory unknown')
     if account['totals']['fma']:
         failures.append('FMA present; strict IEEE operation order required')
     for row in account['loops']:
@@ -127,8 +213,11 @@ def check_budget(account, *, max_loop_calls=None, max_inner_instructions=None):
         calls = row['fallthrough_calls']
         if max_loop_calls is not None and (calls is None or calls > max_loop_calls):
             failures.append('inner-loop fall-through call budget exceeded or path unresolved')
-        if max_inner_instructions is not None and row['instructions'] > max_inner_instructions:
-            failures.append('inner-loop static instruction upper bound exceeds budget')
+        if max_inner_instructions is not None:
+            if any(row['start'] <= branch <= row['end'] for branch in account['unresolved_branches']):
+                failures.append('unresolved branch in inner-loop instruction range')
+            if row['instructions'] > max_inner_instructions:
+                failures.append('inner-loop static instruction upper bound exceeds budget')
     return dict(passed=not failures, failures=failures, max_loop_calls=max_loop_calls,
         max_inner_instructions=max_inner_instructions, scope=SCOPE)
 
