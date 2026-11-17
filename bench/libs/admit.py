@@ -68,7 +68,7 @@ def _profile_functions(run,case,minimum_calls):
 
 
 def prepare_program(name,split,cache_dir,*,budget=120,minimum_calls=1):
-    if split=='heldout':raise ValueError('held-out workloads cannot drive admission')
+    if split in ('heldout','components'):raise ValueError('held-out workloads and components cannot drive admission')
     import sys,time
     from recompyler import _rploader
     from recompyler.ir.frameless import prepare_frameless
@@ -114,7 +114,7 @@ def measure_program(name,split,cache_dir,spec,*,pairs=3,lock=None,ledger=None,ca
     Final default validation always uses an explicit warm receipt cache. PyPy
     is a cold fresh-process opponent; it never receives native trial arguments.
     """
-    if split=='heldout':raise ValueError('held-out workloads cannot drive admission')
+    if split in ('heldout','components'):raise ValueError('held-out workloads and components cannot drive admission')
     if pairs<3:raise ValueError('three fresh pairs required')
     if cache_state not in ('cold','warm'):raise ValueError('cold or warm trial cache required')
     if tier not in ('inner','result'):raise ValueError('inner or result account tier required')
