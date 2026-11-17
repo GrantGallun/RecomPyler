@@ -55,7 +55,7 @@ def test_measured_trial_does_not_publish_a_slower_default(tmp_path,monkeypatch):
     account_options=[]
     def default_accounts(*args,**kwargs):
         account_options.append(kwargs)
-        return dict(samples=[{engine:observe('fixture',engine,worker_arguments=kwargs.get('worker_arguments',())) for engine in ('cpython_off','cpython_on','recompyler')} for _ in range(3)],diagnostics={})
+        return dict(name='nbody',concurrent_tests_before=[],concurrent_tests_after=[],concurrent_tests_observed=[],samples=[{engine:observe('fixture',engine,worker_arguments=kwargs.get('worker_arguments',())) for engine in ('cpython_off','cpython_on','recompyler')} for _ in range(3)],diagnostics={})
     monkeypatch.setattr(account,'run_accounts',default_accounts)
     cache=tmp_path/'cache'
     report=admit.measure_program('nbody','cpu',cache,dict(members=members,artifact=binary,proof_artifact=binary,predictions={members[0]['identity']:prediction()}),
