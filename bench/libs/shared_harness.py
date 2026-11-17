@@ -175,7 +175,15 @@ def run_case(name,*,pairs=5,pypy=None,split='train',lock=None,ledger=None,worker
     from bench.libs.programs import manifest
     repeats=manifest(split)[name].repeats
     from bench.libs.bytecode_cache import prepare
-    bytecode={engine:prepare(pypy if engine=='pypy' else sys.executable,split=split,names=[name]) for engine in ('cpython_off',)+(('pypy',) if pypy else ())}
+    compiler_options={}
+    if split=='components':
+        arguments=list(worker_arguments)
+        if arguments.count('--component-compiler')!=1:raise ValueError('explicit component compiler required')
+        position=arguments.index('--component-compiler')+1
+        if position>=len(arguments) or arguments[position] not in ('t1','llvm'):raise ValueError('t1 or llvm component compiler required')
+        compiler_options['component_compiler']=arguments[position]
+    bytecode={engine:prepare(pypy if engine=='pypy' else sys.executable,split=split,names=[name],
+        **(compiler_options if engine!='pypy' else {})) for engine in ('cpython_off',)+(('pypy',) if pypy else ())}
     samples=[]
     from bench.libs.timing_runner import test_processes
     before=test_processes()

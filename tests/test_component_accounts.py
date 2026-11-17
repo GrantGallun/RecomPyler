@@ -189,3 +189,36 @@ def test_heap_find_rebound_source_argument_is_not_rewritten_for_frameless_entry(
     assert prepare_frameless(fn) is None
     with pytest.raises(Unsupported): classify(fn)
     assert fn.__code__ is code
+
+
+def test_component_bytecode_preparation_closes_compiler_dependencies():
+    from bench.libs.bytecode_cache import prepare
+    from bench.libs.shared_harness import observe
+    receipt = prepare(sys.executable, split='components', names=['identity'], component_compiler='llvm')
+    assert receipt['component_compiler'] == 'llvm'
+    assert receipt['compiler_dependency_preparation'] == 'ok'
+    for engine in ('cpython_off', 'cpython_on', 'recompyler'):
+        row = observe('identity', engine, split='components', repeats=1,
+            worker_arguments=('--component-compiler', 'llvm') if engine == 'recompyler' else ())
+        assert row['status'] == 'ok', row
+        assert row['counters']['compile_source_calls_after_bootstrap'] == 0
+
+
+def test_shared_component_preparation_only_imports_compiler_offline_for_cpython(tmp_path, monkeypatch):
+    from contextlib import contextmanager
+    from bench.libs import shared_harness as shared, bytecode_cache, timing_runner
+    seen = []
+    def prepare(*args, **kwargs):
+        seen.append((args, kwargs))
+        return dict(label='fixture')
+    @contextmanager
+    def unlocked(*args, **kwargs): yield
+    monkeypatch.setattr(bytecode_cache, 'prepare', prepare)
+    monkeypatch.setattr(shared, 'timing_lock', unlocked)
+    monkeypatch.setattr(timing_runner, 'test_processes', lambda: [])
+    monkeypatch.setattr(shared, 'observe', lambda *a, **k: dict(status='ok', digest='x', seconds=1,
+        counters=dict(compile_source_calls_after_bootstrap=0)))
+    shared.run_case('identity', split='components', pairs=3, pypy=tmp_path/'pypy.exe',
+        lock=tmp_path/'lock', ledger=tmp_path/'ledger', worker_arguments=('--component-compiler','llvm'))
+    assert seen[0][1]['component_compiler'] == 'llvm'
+    assert seen[1][1].get('component_compiler') is None
