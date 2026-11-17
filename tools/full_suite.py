@@ -26,7 +26,7 @@ def main(argv=None):
     files=sorted((root/'tests').glob('test_*.py'))
     # Native guard equivalence requires an audit-free interpreter. Harness
     # imports may install Python audit hooks, which cannot be removed afterward.
-    audit_sensitive={'test_native_guards.py','test_native_guard_shapes.py','test_ir_frameless_entry.py'}
+    audit_sensitive={'test_native_guards.py','test_native_guard_shapes.py','test_ir_frameless_entry.py','test_flat_members.py'}
     isolated=[path for path in files if path.name in audit_sensitive]
     files=[path for path in files if path.name not in audit_sensitive]
     chunks=min(len(files),args.chunks or args.workers)
