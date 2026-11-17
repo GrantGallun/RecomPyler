@@ -182,7 +182,10 @@ def render(report):
     for name,accounts in instruction_accounts.items():
         for item in accounts:
             calls=[row['fallthrough_calls'] for row in item['loops'] if row['inner']]
-            shown=', '.join('unknown' if value is None else str(value) for value in calls) or 'no loops'
+            shown=', '.join('unknown' if value is None else str(value) for value in calls)
+            if item.get('irreducible_branches') or item.get('unresolved_branches'):
+                shown=', '.join(filter(None, (shown, 'incomplete control flow')))
+            shown=shown or 'no loops'
             lines.append(f"| {name} | {item['function']} | {item['instructions']} | {item['totals']['call']} | {shown} |")
     if not instruction_accounts:lines.append('Unavailable: no source-matched saved listings supplied.')
     return '\n'.join(lines)+'\n'

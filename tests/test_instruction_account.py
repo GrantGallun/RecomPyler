@@ -217,3 +217,55 @@ def test_outlined_indirect_slow_exit_does_not_block_closed_loop_path():
     row=analyze_assembly('body:\n.Lloop:\ntestq %rax, %rax\nje .Lslow\njmp .Lloop\n.Lslow:\njmpq *%rax','body')
     assert row['unresolved_branches'] and row['loops'][0]['fallthrough_calls']==0
     assert check_budget(row,max_loop_calls=0)['passed']
+
+def test_layout_backwards_transfer_does_not_hide_real_innermost_loop():
+    from bench.libs.instruction_account import analyze_assembly, check_budget
+    text = '''body:
+    jmp .Louter
+.Lupdate:
+    addq $1, %rcx
+    je .Ldone
+.Louter:
+    movl $4, %eax
+.Lpair:
+    decl %eax
+    jne .Lpair
+    je .Lupdate
+    jmp .Ldone
+.Ldone:
+    retq
+'''
+    row = analyze_assembly(text, 'body')
+    assert [(loop['header'], loop['latches'], loop['inner']) for loop in row['loops']] == [
+        (3, [2], False), (4, [5], True),
+    ]
+    inner = row['loops'][1]
+    assert inner['instructions'] == inner['fallthrough_instructions'] == 2
+    assert check_budget(row, max_loop_calls=0, max_inner_instructions=2)['passed']
+    assert not check_budget(row, max_inner_instructions=1)['passed']
+
+
+def test_irreducible_cycles_cannot_pass_aware_budgets():
+    from bench.libs.instruction_account import analyze_assembly, check_budget
+    text = '''body:
+    je .Lright
+.Lleft:
+    jmp .Lright
+.Lright:
+    jne .Lleft
+.Lknown:
+    decl %eax
+    jne .Lknown
+    retq
+'''
+    row = analyze_assembly(text, 'body')
+    assert row['irreducible_branches']
+    assert any(loop['header'] == 3 for loop in row['loops'])
+    assert not check_budget(row, max_loop_calls=0)['passed']
+    assert not check_budget(row, max_inner_instructions=20)['passed']
+
+
+def test_unresolved_branch_cannot_certify_an_empty_instruction_budget():
+    from bench.libs.instruction_account import analyze_assembly, check_budget
+    row = analyze_assembly('body:\njmpq *%rax', 'body')
+    assert not check_budget(row, max_inner_instructions=20)['passed']
