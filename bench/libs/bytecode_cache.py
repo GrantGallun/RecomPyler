@@ -47,7 +47,7 @@ def main():
     from .programs import manifest,SPLITS
     parser=argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--split',choices=SPLITS,default='train');parser.add_argument('--only',nargs='+',required=True)
-    args=parser.parse_args();report=precompile();cases=manifest(args.split);prepared={}
+    args=parser.parse_args();os.environ.pop('RECOMPYLER_BENCH_LOAD_ONLY',None);report=precompile();cases=manifest(args.split);prepared={}
     # Imports are allowed to populate this same prefix on both sides. Local
     # external fixtures explicitly suppress writes to their read-only origins.
     for name in args.only:

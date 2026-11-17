@@ -21,12 +21,18 @@ NAMES=('nbody','spectral_norm','richards','raytrace','chaos','deltablue','go','f
 REPEATS={'richards':16,'raytrace':8,'chaos':8,'deltablue':16,'go':1,'float':16,'fannkuch':16,'nqueens':8,'poker':1,'scimark':32}
 
 
+def data_root():
+    for parent in ROOT.parents:
+        if (parent/'CLAUDE-STEERING.md').is_file():return parent.parent
+    return ROOT.parent.parent
+
+
 def corpus_root():
-    return Path(os.environ.get('RECOMPYLER_CPU_CORPUS',str(ROOT.parent.parent/'recompyler-coverage/corpus/pyperformance-1.14.0/benchmarks')))
+    return Path(os.environ.get('RECOMPYLER_CPU_CORPUS',str(data_root()/'recompyler-coverage/corpus/pyperformance-1.14.0/benchmarks')))
 
 
 def poker_root():
-    return Path(os.environ.get('POKER_BOT',str(ROOT.parent.parent/'heads-up-bot')))
+    return Path(os.environ.get('POKER_BOT',str(data_root()/'heads-up-bot')))
 
 
 @contextmanager
@@ -48,7 +54,9 @@ def load_fixture(name,*,corpus=None):
     missing=object();previous=sys.modules.get('pyperf',missing)
     sys.modules[module_name]=module;sys.modules['pyperf']=shim
     try:
-        with no_bytecode_writes():exec(compile(data,str(path),'exec'),module.__dict__)
+        with no_bytecode_writes():
+            from .fixture_bytecode import prepared_code
+            exec(prepared_code(data,name+'-original'),module.__dict__)
     except BaseException:
         sys.modules.pop(module_name,None);raise
     finally:
@@ -58,8 +66,12 @@ def load_fixture(name,*,corpus=None):
     return module
 
 
-def fixture_identity():
-    digest=hashlib.sha256()
+def fixture_identity(split='cpu'):
+    if split=='cpu_scoreboard':
+        from .cpu_c_fixtures import identity
+        extra=identity()
+    else:extra=''
+    digest=hashlib.sha256(extra.encode())
     for name in NAMES:
         path=poker_root()/'benchmark.py' if name=='poker' else corpus_root()/('bm_'+name)/'run_benchmark.py'
         digest.update(name.encode());digest.update(str(path.resolve()).encode())
