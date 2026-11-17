@@ -51,21 +51,24 @@ def classify(function):
     loads = {opmap[n]: 'arg' for n in ('LOAD_FAST', 'LOAD_FAST_BORROW') if n in opmap}
     loads[opmap['LOAD_CONST']] = 'const'
     loads[opmap['LOAD_SMALL_INT']] = 'small_int'
-    ret, attr, cache = (opmap[n] for n in ('RETURN_VALUE', 'LOAD_ATTR', 'CACHE'))
+    ret, attr = (opmap[n] for n in ('RETURN_VALUE', 'LOAD_ATTR'))
     binary = opmap['BINARY_OP']
-    attr_caches = _inline_cache_entries['LOAD_ATTR']
-    index_caches = _inline_cache_entries['BINARY_OP']
+    attr_cache_body = index_cache_body = None
     body = code.co_code
     operations = [Step('entry', code.co_argcount)]
     value_loaded = returned = started = False
-    argument = extra_words = cache_remaining = logical_bytecodes = 0
+    argument = extra_words = logical_bytecodes = position = 0
+    cache_body = None
     pending_index = None
-    for position in range(0, len(body), 2):
-        opcode, low = body[position], body[position+1]
-        if cache_remaining:
-            if opcode != cache or low: raise Unsupported('noncanonical inline cache')
-            cache_remaining -= 1
+    while position < len(body):
+        if cache_body is not None:
+            end = position + len(cache_body)
+            if body[position:end] != cache_body: raise Unsupported('noncanonical inline cache')
+            position = end
+            cache_body = None
             continue
+        opcode, low = body[position], body[position+1]
+        position += 2
         logical_bytecodes += 1
         if returned:
             raise Unsupported('instructions after return')
@@ -75,7 +78,7 @@ def classify(function):
             if extra_words > 3: raise Unsupported('oversized operand')
             continue
         if not started:
-            if opcode != resume or argument or position:
+            if opcode != resume or argument or position != 2:
                 raise Unsupported('initial RESUME 0 required')
             started = True
         elif opcode == nop and not argument:
@@ -101,20 +104,22 @@ def classify(function):
         elif opcode == binary and argument == 26 and pending_index is not None:
             operations.append(Step('index_const', pending_index))
             pending_index = None
-            cache_remaining = index_caches
+            if index_cache_body is None: index_cache_body = bytes(2 * _inline_cache_entries['BINARY_OP'])
+            cache_body = index_cache_body
         elif opcode == attr and value_loaded and pending_index is None:
             index = argument >> 1
             if argument & 1 or index >= len(code.co_names) or type(code.co_names[index]) is not str:
                 raise Unsupported('unproved attribute name or method')
             operations.append(Step('attr', index))
-            cache_remaining = attr_caches
+            if attr_cache_body is None: attr_cache_body = bytes(2 * _inline_cache_entries['LOAD_ATTR'])
+            cache_body = attr_cache_body
         elif opcode == ret and not argument and value_loaded and pending_index is None:
             operations.append(Step('return'))
             returned = True
         else:
             raise Unsupported('unproved opcode or stack state')
         argument = extra_words = 0
-    if not returned or extra_words or cache_remaining:
+    if not returned or extra_words or cache_body is not None:
         raise Unsupported('complete return required')
     return Plan(weakref.ref(code), tuple(operations), logical_bytecodes)
 

@@ -199,3 +199,16 @@ def test_audit_mutation_between_install_check_and_publication_cannot_rebind_mach
             handle.close()
     '''
     subprocess.run([sys.executable, '-c', textwrap.dedent(program)], check=True)
+
+@pytest.mark.parametrize('operation', ['.child', '[0]'])
+def test_complete_cache_spans_are_checked_and_logical_words_counted(operation):
+    import dis,types
+    from recompyler.copy_patch_tier import classify,Unsupported
+    namespace={};exec('def read(root):return root'+operation*128,namespace)
+    function=namespace['read'];plan=classify(function)
+    assert plan.bytecodes==len(list(dis.get_instructions(function)))
+    assert len(plan.operations)==131
+    code=function.__code__
+    # Truncation leaves an incomplete final read/cache span, never valid IR.
+    truncated=types.FunctionType(code.replace(co_code=code.co_code[:-6]),{})
+    with pytest.raises(Unsupported):classify(truncated)
