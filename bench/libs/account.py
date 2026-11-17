@@ -113,20 +113,20 @@ def ensure_counter():
         return 'native-audit'
 
 
-def run_accounts(name,split,*,pairs,cache_state,library_cache,folder,lock,ledger,tier='result',pypy=None,worker_arguments=()):
+def run_accounts(name,split,*,pairs,cache_state,library_cache,folder,lock,ledger,tier='result',pypy=None,worker_arguments=(),run_name='wave21-libs'):
     if tier not in ('inner','result'):raise ValueError('inner or result account tier required')
     ensure_counter()
     normal=run_case(name,pairs=pairs,split=split,lock=lock,ledger=ledger,
-        cache_state=cache_state,library_cache=library_cache,importtime=False,pypy=pypy,worker_arguments=worker_arguments)
+        cache_state=cache_state,library_cache=library_cache,importtime=False,pypy=pypy,worker_arguments=worker_arguments,run_name=run_name)
     diagnostics={}
     if tier=='result':
         from .programs import manifest
-        with timing_lock(Path(lock),Path(ledger),purpose='S111 import diagnostics '+name,expected=30):
+        with timing_lock(Path(lock),Path(ledger),purpose='S111 import diagnostics '+name,expected=30,run_name=run_name):
             for engine in ENGINES:
                 row=observe(name,engine,split=split,repeats=manifest(split)[name].repeats,
                     cache_state=cache_state if engine=='recompyler' else 'existing',
                     library_cache=library_cache if engine=='recompyler' else None,bench_lock=lock,importtime=True,
-                    worker_arguments=worker_arguments if engine=='recompyler' else ())
+                    worker_arguments=worker_arguments if engine=='recompyler' else (),run_name=run_name)
                 diagnostics[engine]=dict(observation=row,importtime=import_costs(row.get('importtime','')))
     if tier=='result' and pypy is not None:
         diagnostics['pypy']=dict(status='unavailable',reason='PyPy importtime unsupported; stamped process account and audit/module counters retained',importtime=import_costs(''))
@@ -183,17 +183,17 @@ def counter_cost_model(rows,probes):
         work_items=[] if passed else ['counter startup/model exceeds 0.1% or is missing; always-on overhead acceptance remains open'])
 
 
-def verify_counter_budget(rows,*,lock,ledger):
+def verify_counter_budget(rows,*,lock,ledger,run_name='wave21-libs'):
     """One backend-specific local cohort, outside ratio samples; no downloads."""
     command=[sys.executable,'-m','bench.libs.counter_budget']
     backends={s[e].get('counters',{}).get('backend') for row in rows for s in row['samples'] for e in ENGINES}
     probes=[]
-    with timing_lock(Path(lock),Path(ledger),purpose='S111a one-time audit counter cost',expected=30):
+    with timing_lock(Path(lock),Path(ledger),purpose='S111a one-time audit counter cost',expected=30,run_name=run_name):
         for backend in sorted(backends,key=repr):
             if backend not in ('native-audit','python-audit'):continue
             for _ in range(3):
                 env=environment('cpython_off')
-                env.update(RECOMPYLER_BENCH_COUNTER_BACKEND='python' if backend=='python-audit' else 'native',RECOMPYLER_BENCH_LOCK=str(Path(lock).resolve()))
+                env.update(RECOMPYLER_BENCH_RUN=run_name,RECOMPYLER_BENCH_COUNTER_BACKEND='python' if backend=='python-audit' else 'native',RECOMPYLER_BENCH_LOCK=str(Path(lock).resolve()))
                 result=subprocess.run(command,cwd=ROOT,env=env,capture_output=True,text=True,
                     creationflags=0x08004000 if os.name=='nt' else 0,timeout=30)
                 if result.returncode:raise ValueError('audit budget probe failed: '+result.stderr[-2000:])
@@ -207,19 +207,22 @@ def main():
     p.add_argument('--only',nargs='+',required=True);p.add_argument('--split',choices=SPLITS,default='libraries')
     p.add_argument('--tier',choices=('inner','result'),default='result');p.add_argument('--pairs',type=int,default=3);p.add_argument('--output',type=Path,required=True)
     p.add_argument('--cache-state',choices=('cold','warm','existing'),default='cold');p.add_argument('--library-cache',type=Path)
+    p.add_argument('--run-name',default='wave21-libs');p.add_argument('--lock',type=Path);p.add_argument('--ledger',type=Path)
     p.add_argument('--counter-backend',choices=('native','python'))
     p.add_argument('--pypy',type=Path);p.add_argument('--full-worker');p.add_argument('--full-cache',type=Path)
     p.add_argument('--warmup-seconds',type=float,default=5)
     p.add_argument('--verify-counter-budget',action='store_true');p.add_argument('--native-profiles',type=Path);p.add_argument('--redundancy',type=Path)
     p.add_argument('--spy',type=Path,help='existing py-spy executable; adds native samples without installation')
-    args=p.parse_args()
+    args=p.parse_args();root=workspace()
+    lock=args.lock if args.lock is not None else root/'TIMING.lock'
+    ledger=args.ledger if args.ledger is not None else root/'WAVE21-LIBS-PLAN.md'
     if args.counter_backend is not None:os.environ['RECOMPYLER_BENCH_COUNTER_BACKEND']=args.counter_backend
     if args.split=='cpu_scoreboard':
         if args.pypy is None:p.error('cpu_scoreboard requires existing --pypy')
         if args.verify_counter_budget or args.spy or args.redundancy:p.error('scoreboard does not support these diagnostic options; use its generated sampling work items')
         from .scoreboard_runner import main as scoreboard_main
         forwarded=['--pypy',str(args.pypy),'--output',str(args.output),'--only',*args.only,'--pairs',str(args.pairs),'--tier',args.tier,'--warmup-seconds',str(args.warmup_seconds)]
-        for option,value in (('--library-cache',args.library_cache),('--full-worker',args.full_worker),('--full-cache',args.full_cache)):
+        for option,value in (('--lock',lock),('--ledger',ledger),('--library-cache',args.library_cache),('--full-worker',args.full_worker),('--full-cache',args.full_cache)):
             if value is not None:forwarded += [option,str(value)]
         if args.native_profiles:forwarded += ['--profiles',str(args.native_profiles)]
         return scoreboard_main(forwarded)
@@ -230,10 +233,10 @@ def main():
     for name in args.only:
         if name not in manifest(args.split):p.error('program outside selected split')
         row=run_accounts(name,args.split,pairs=args.pairs,cache_state=args.cache_state,library_cache=args.library_cache,
-            folder=folder,lock=root/'TIMING.lock',ledger=root/'WAVE21-LIBS-PLAN.md',tier=args.tier,pypy=args.pypy)
+            folder=folder,lock=lock,ledger=ledger,tier=args.tier,pypy=args.pypy,run_name=args.run_name)
         if source_fingerprint()!=source:raise ValueError('source changed during account cohort')
         rows.append(row)
-        report=dict(source_sha256=source,split=args.split,only=args.only,rows=rows,
+        report=dict(run_name=args.run_name,lock=str(lock.resolve()),ledger=str(ledger.resolve()),source_sha256=source,split=args.split,only=args.only,rows=rows,
             headline=headline(rows,args.only),account_summary=summary(rows,engines=engines),caveats=['same-run exact process stamps and native audit/import counters; no blanket cProfile run',
                 'stock-wide allocation totals unavailable; exact counters never invented',
                 'native-installed profiles require native sampling; cProfile invokes observer fallback'])
@@ -242,7 +245,7 @@ def main():
             native_folder=folder/(name+'-native')
             command=[sys.executable,'-m','bench.libs.profile_programs','--spy',str(args.spy),'--only',name,
                 '--engine','recompyler','--split',args.split,'--samples','1','--rate','100','--output',str(native_folder),
-                '--lock',str(root/'TIMING.lock'),'--ledger',str(root/'WAVE21-LIBS-PLAN.md')]
+                '--lock',str(lock),'--ledger',str(ledger),'--run-name',args.run_name]
             from .shared_harness import observation_cache
             with observation_cache(args.cache_state,args.library_cache) as directory:
                 env=environment('recompyler')
@@ -265,7 +268,7 @@ def main():
         args.output.write_text(json.dumps(report,indent=2),encoding='utf-8')
         print(name,report['account_summary']['line'],flush=True)
     if args.verify_counter_budget:
-        report['counter_budget']=verify_counter_budget(rows,lock=root/'TIMING.lock',ledger=root/'WAVE21-LIBS-PLAN.md')
+        report['counter_budget']=verify_counter_budget(rows,lock=lock,ledger=ledger,run_name=args.run_name)
         args.output.write_text(json.dumps(report,indent=2),encoding='utf-8')
     return 0
 
