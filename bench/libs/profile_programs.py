@@ -70,7 +70,10 @@ def main():
                     command=[str(args.spy),'record','--native','--rate',str(args.rate),'--format','speedscope','--output',str(dest),
                         '--',sys.executable,'-m','bench.libs.program_worker',name,'--engine',args.engine,'--split',args.split,
                         '--repeats',str(manifest(args.split)[name].repeats),'--body-map',str(mapping)]
-                    env=environment(args.engine);env.update(RECOMPYLER_BENCH_LOAD_ONLY='1');env.update(_NT_SYMBOL_PATH='',_NT_ALTERNATE_SYMBOL_PATH='')
+                    if args.engine=='recompyler':
+                        from .admit import benchmark_context
+                        command+=['--program-context',benchmark_context(name,args.split)]
+                    env=environment(args.engine);env.update(RECOMPYLER_BENCH_LOAD_ONLY='1',RECOMPYLER_BENCH_LOCK=str(args.lock),RECOMPYLER_BENCH_RUN_NAME='wave21-libs');env.update(_NT_SYMBOL_PATH='',_NT_ALTERNATE_SYMBOL_PATH='')
                     completed=record(command,env=env,timeout=args.timeout)
                     child=workload_result(completed.stdout)
                     observation=dict(command=command,returncode=completed.returncode,workload=child,stderr=completed.stderr[-3000:])

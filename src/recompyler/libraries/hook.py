@@ -65,10 +65,16 @@ class _Finder:
 
 
 class LibrarySession:
-    def __init__(self, packages, cache, profile):
+    def __init__(self, packages, cache, profile, *, program_context=None, trial_receipt=None):
         self.packages = tuple(packages)
         self.cache = cache
         self.profile = profile
+        self.program_context = program_context
+        self._trial_receipt = trial_receipt
+        self._program = None
+        self._program_checked = False
+        self._admission_failed = False
+        self._pending = {}
         self.finder = _Finder(self)
         self.handles = []
         self.installations = weakref.WeakKeyDictionary()
@@ -76,7 +82,7 @@ class LibrarySession:
         self.counts = {}
         self.tool_id = None
         self.closed = False
-        self.report = {'eligible':0,'prepared':0,'installed':0,'declined':[],'artifact_cache':'relocatable native objects; unsupported bodies remain Python'}
+        self.report = {'eligible':0,'prepared':0,'installed':0,'declined':[],'artifact_cache':'whole-program-approved native DLL; unsupported bodies remain Python'}
 
     def selected(self, name):
         return type(name) is str and not (name == 'recompyler' or name.startswith('recompyler.')) and (
@@ -112,6 +118,13 @@ class LibrarySession:
                 if reference and reference() is code: self.counts[key] += 1
             monitoring.register_callback(self.tool_id,monitoring.events.PY_START,started)
             monitoring.set_events(self.tool_id,monitoring.events.PY_START)
+        if not self.profile:
+            self._program = self._trial_receipt or self.cache.program_receipt(self.program_context)
+            self._program_checked = True
+            modules=tuple(sorted({m['module'] for m in self._program['members']})) if self._program else ()
+            if not modules:return
+            from recompyler import _rploader
+            self.finder=_rploader.module_filter(modules,self.finder.find_spec)
         index = next((i for i,finder in enumerate(sys.meta_path) if finder is importlib.machinery.PathFinder),len(sys.meta_path))
         sys.meta_path.insert(index,self.finder)
 
@@ -149,8 +162,7 @@ class LibrarySession:
         if type(module) is not types.ModuleType or self.closed: return
         module_name=vars(module).get('__name__')
         if not self.selected(module_name): return
-        if (not self.profile and type(self.cache) is DecisionCache and 'receipt' not in vars(self.cache)
-                and not any(self.cache.directory.glob('*.json'))): return
+        if not self.profile and self.program_context is None and self._trial_receipt is None: return
         for function in _functions(module):
             self.process_function(function)
 
@@ -160,40 +172,70 @@ class LibrarySession:
         Returns the original function. No wrapper, compilation or invocation is
         introduced; missing and slower cache receipts leave its entry unchanged.
         """
-        if self.closed or type(function) is not types.FunctionType:
+        if self.closed or self._admission_failed or type(function) is not types.FunctionType:
             return function
-        if not self.selected(function.__module__): return function
+        if not self.selected(function.__module__) or type(function.__qualname__) is not str: return function
         existing = self.installations.get(function)
         if existing is not None and existing.active: return function
-        if (not self.profile and type(self.cache) is DecisionCache and 'receipt' not in vars(self.cache)
-                and not any(self.cache.directory.glob('*.json'))): return function
-        self._enroll(function)
+        if not self.profile and self.program_context is None and self._trial_receipt is None: return function
+        if self.profile:self._enroll(function)
         try:
-            receipt=self.cache.receipt(function)
-            if not (receipt and receipt['verified'] and receipt['calls']>=self.cache.minimum_calls
-                    and receipt['native_ns']<=receipt['cpython_ns']): return function
-            self.report['eligible'] += 1
-            if not receipt.get('artifact_digest') or not receipt.get('artifact_manifest_digest'):
-                self.report['declined'].append({'function':function.__qualname__,'reason':'verified native artifact required; prepare offline'})
+            from .admission import member_identity, policy_stamp
+            if not self._program_checked:
+                self._program = self._trial_receipt or self.cache.program_receipt(self.program_context)
+                self._program_checked = True
+            if self._program is None:
+                self.report['declined'].append(dict(function=function.__qualname__,reason='whole-program measured receipt required'))
                 return function
-            from recompyler.ir import compilation_info
-            before=compilation_info(function)
-            if before and before.get('installed'): return function
-            if before is not None:
-                raise ValueError('existing prepared body has no cached artifact provenance')
-            handle=self._install_artifact(function,receipt)
-            if handle is not None and handle.active:
+            identity = member_identity(function,policy_stamp(self.cache))
+            member = next((item for item in self._program['members']
+                           if item['identity']==identity['identity']),None)
+            if member is None:return function
+            if member['key']!=identity['key']:
+                raise ValueError('whole-program member code changed')
+            previous=self._pending.get(member['identity'])
+            if previous is not None and previous() is not function:
+                raise ValueError('whole-program member function replaced')
+            def retired(reference):
+                if not self.closed:self._retire_set()
+            self._pending[member['identity']]=weakref.ref(function,retired)
+            if len(self._pending)!=len(self._program['members']):return function
+            # Keep only weak refs while waiting for factories/imports. Once all
+            # arrive, validate the entire set before attaching any entry.
+            sources=[]
+            for expected in self._program['members']:
+                source=self._pending[expected['identity']]()
+                if source is None or member_identity(source,policy_stamp(self.cache))['key']!=expected['key']:
+                    raise ValueError('whole-program pending member changed or disappeared')
+                sources.append((source,expected))
+            from recompyler import _rploader
+            for source,expected in sources:
+                self.report['eligible'] += 1
+                handle=_rploader.attach(source,self._program['artifact']['path'],expected['entry'])
+                if handle is None or not handle.active:
+                    raise ValueError('native DLL source/ABI admission declined; set retired')
                 self.handles.append(handle)
-                self.installations[function] = handle
-                self.report['installed'] += 1
-            else:
-                self.report['declined'].append({'function':function.__qualname__,'reason':'new native body has no current measurement; portable artifact unavailable'})
+                self.installations[source]=handle
+                self.report['prepared'] += 1
+            if not all(handle.active for handle in self.handles):
+                raise ValueError('whole-program member retired during attachment')
+            self.report['installed']=len(self.handles)
         except Exception as exc:
+            self._retire_set()
             self.report['declined'].append({'function':function.__qualname__,'reason':type(exc).__name__+': '+str(exc)})
         return function
 
+    def _retire_set(self):
+        self._admission_failed = True
+        self._pending.clear()
+        for handle in reversed(self.handles): handle.close()
+        self.handles.clear()
+        self.installations.clear()
+        self.report['installed'] = 0
+
     def installation_snapshot(self):
         """Active owned handles, including factory functions, without a compiler import."""
+        if self.handles and not all(handle.active for handle in self.handles):self._retire_set()
         identities = set(); count = 0
         for function, handle in tuple(self.installations.items()):
             if not handle.active: continue
@@ -216,9 +258,10 @@ class LibrarySession:
         for handle in reversed(self.handles): handle.close()
         self.installations.clear()
         self.handles.clear()
+        self._pending.clear()
 
 
-def enable(*, packages=(), cache_dir=None, cache=None, profile=False):
+def enable(*, packages=(), cache_dir=None, cache=None, profile=False, program_context=None):
     """Enable only verified hot library decisions; returns a closable session.
 
     Eligible receipts must name the exact verified relocatable native object.
@@ -231,7 +274,7 @@ def enable(*, packages=(), cache_dir=None, cache=None, profile=False):
     if cache is None:
         directory = cache_dir if cache_dir is not None else os.environ.get('RECOMPYLER_LIBRARY_CACHE') or Path(os.environ.get('RECOMPYLER_CACHE','.recompyler-cache'))/'libraries'
         cache = DecisionCache(directory)
-    session = LibrarySession(packages,cache,profile)
+    session = LibrarySession(packages,cache,profile,program_context=program_context)
     try:
         session._start()
         for name,module in tuple(sys.modules.items()):

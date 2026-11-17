@@ -16,10 +16,15 @@ def factory():
 
 
 def prepared_session(fn,tmp_path,*,calls=100,native_ns=5,verified=True):
-    cache=DecisionCache(tmp_path,compiler_tag='policy-fixture')
-    cache.record(fn,calls=calls,cpython_ns=10,native_ns=native_ns,verified=verified,
-                 artifact_digest='a'*64,artifact_manifest_digest='b'*64)
-    return LibrarySession((fn.__module__,),cache,False)
+    from test_program_admission import observations,artifact,prediction
+    from recompyler.libraries.admission import member_identity
+    cache=DecisionCache(tmp_path/'cache',compiler_tag='policy-fixture')
+    members=[dict(member_identity(fn,'policy-fixture'),entry='entry0')]
+    samples=observations(members,native=native_ns,stock=10)
+    if not verified:samples[0]['recompyler']['digest']='e'*64
+    cache.record_program('a'*64,members=members,observations=samples,
+        native_entries={members[0]['identity']:int(calls>=100)},artifact=artifact(tmp_path,stamp='policy-fixture'),prediction=prediction())
+    return LibrarySession((fn.__module__,),cache,False,program_context='a'*64)
 
 
 def test_actual_factory_function_uses_existing_policy(tmp_path,monkeypatch):
@@ -27,10 +32,11 @@ def test_actual_factory_function_uses_existing_policy(tmp_path,monkeypatch):
     fn=factory();session=prepared_session(fn,tmp_path);seen=[]
     handle=SimpleNamespace(active=True,close=lambda:None)
     monkeypatch.setattr(ir,'compilation_info',lambda function:None)
-    def install(function,receipt):
-        seen.append(id(function));assert receipt['artifact_manifest_digest']=='b'*64
+    def install(function,path,entry):
+        seen.append(id(function))
         return handle
-    monkeypatch.setattr(session,'_install_artifact',install)
+    from recompyler import _rploader
+    monkeypatch.setattr(_rploader,'attach',install)
     try:
         assert session.process_function(fn) is fn
         assert session.process_function(fn) is fn
@@ -57,7 +63,8 @@ def test_factory_inventory_does_not_extend_function_lifetime(tmp_path,monkeypatc
     fn=factory();reference=weakref.ref(fn);session=prepared_session(fn,tmp_path)
     monkeypatch.setattr(ir,'compilation_info',lambda function:None)
     handle=SimpleNamespace(active=True,close=lambda:None)
-    monkeypatch.setattr(session,'_install_artifact',lambda function,receipt:handle)
+    from recompyler import _rploader
+    monkeypatch.setattr(_rploader,'attach',lambda function,path,entry:handle)
     try:
         session.process_function(fn)
         del fn;gc.collect()
@@ -140,17 +147,17 @@ compiler.compile_function=forbidden;lower_llvm.lower=forbidden
 session=LibrarySession((fn.__module__,),DecisionCache(root/'cache',compiler_tag='policy-fixture'),False)
 try:
  assert session.process_function(fn) is fn
- assert session.report['installed']==1,session.report
+ assert session.report['installed']==0,session.report
  token=object();assert fn(token) is token
- assert session.installation_snapshot()[0]==1
+ assert session.installation_snapshot()[0]==0
  del fn;gc.collect()
  assert reference() is None
  assert session.installation_snapshot()==(0,[])
- print(json.dumps(dict(installed_before_gc=1,source_released=True,compiled_during_load=False)))
+ print(json.dumps(dict(installed_before_gc=0,source_released=True,compiled_during_load=False)))
 finally:session.close()
 ''')
     env=dict(os.environ,PYTHONPATH=str(Path(__file__).resolve().parents[1]/'src'))
     result=subprocess.run([sys.executable,str(child),str(tmp_path)],env=env,capture_output=True,text=True,
                           creationflags=0x08004000 if os.name=='nt' else 0)
     assert result.returncode==0,result.stdout+result.stderr
-    assert json.loads(result.stdout.splitlines()[-1])==dict(installed_before_gc=1,source_released=True,compiled_during_load=False)
+    assert json.loads(result.stdout.splitlines()[-1])==dict(installed_before_gc=0,source_released=True,compiled_during_load=False)

@@ -30,9 +30,9 @@ def test_artifactless_frameless_measurement_requires_offline_artifact(tmp_path, 
         assert not compilation_info(function)['installed']
         assert session.report['installed'] == 0
         assert session.handles == []
-        assert 'prepare offline' in session.report['declined'][0]['reason']
+        assert session.report['eligible']==0
         assert function(marker) is marker
-        assert session.report['declined']
+        assert session.report['eligible']==0
         session.process_module(module)
         assert session.report['installed'] == 0
     finally:

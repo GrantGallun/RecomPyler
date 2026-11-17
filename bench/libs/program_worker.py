@@ -1,4 +1,19 @@
 """One whole-program observation. No preparation hidden in a resident parent."""
+from time import perf_counter
+_worker_entered=perf_counter()
+import sys
+_counter=None
+_compile_calls=0
+if '--no-counters' not in sys.argv:
+    try:
+        from bench.libs import _account_native as _counter
+        _counter.start()
+    except ImportError:
+        def _audit(event,args):
+            global _compile_calls
+            if event=='compile':_compile_calls+=1
+        sys.addaudithook(_audit)
+_counter_ready=perf_counter()
 import argparse
 import json
 import os
@@ -53,10 +68,14 @@ def body_map(session):
 
 
 def main():
+    main_entered=perf_counter()
     p=argparse.ArgumentParser(description=__doc__)
     p.add_argument('name');p.add_argument('--engine',choices=['cpython_off','cpython_on','recompyler','pypy'],required=True)
     p.add_argument('--split',choices=SPLITS,default='train');p.add_argument('--repeats',type=int,default=1)
+    p.add_argument('--account',action='store_true')
+    p.add_argument('--no-counters',action='store_true',help=argparse.SUPPRESS)
     p.add_argument('--body-map')
+    p.add_argument('--admission-spec');p.add_argument('--program-context');p.add_argument('--native-proof',action='store_true')
     args=p.parse_args()
     if args.repeats<1: raise ValueError('positive repeats required')
     jit=bool(getattr(sys,'_jit',None) and sys._jit.is_enabled())
@@ -64,29 +83,76 @@ def main():
     session=None
     try:
         case=manifest(args.split)[args.name]
+        enable_begin=perf_counter()
         if args.engine=='recompyler':
-            from recompyler.libraries.hook import enable
-            session=enable(packages=(case.package,),profile=False)
+            if args.admission_spec:
+                from pathlib import Path
+                from recompyler.libraries.cache import DecisionCache
+                from recompyler.libraries.hook import LibrarySession
+                from recompyler.libraries.admission import validate_trial
+                trial=json.loads(Path(args.admission_spec).read_text(encoding='utf-8'))
+                validate_trial(trial)
+                session=LibrarySession(tuple(m['module'] for m in trial['members']),
+                    DecisionCache(os.environ['RECOMPYLER_LIBRARY_CACHE']),False,trial_receipt=trial)
+                session._start()
+                for name in sorted(set(m['module'] for m in trial['members'])):
+                    module=sys.modules.get(name)
+                    if module is not None and hasattr(session,'process_module'):session.process_module(module)
+            else:
+                from recompyler import enable
+                session=enable(packages=(case.package,),profile=False,program_context=args.program_context)
+        enable_end=perf_counter()
+        prepare_begin=perf_counter()
         run=case.prepare()
+        prepare_end=perf_counter()
+        install_begin=perf_counter()
         if session is not None: run=session.process_function(run)
         if session is not None and args.split in ('cpu','cpu_long','cpu_scoreboard'):
             module=sys.modules.get(case.package)
-            if module is not None:session.process_module(module)
+            if module is not None and hasattr(session,'process_module'):session.process_module(module)
+        install_end=perf_counter()
         start=perf_counter();digests=[]
         for _ in range(args.repeats): digests.append(output_digest(run()))
-        elapsed=perf_counter()-start
+        work_end=perf_counter()
+        elapsed=work_end-start
         if len(set(digests))!=1: raise ValueError('nondeterministic workload output')
         installed,ids=installation_snapshot(session)
         if args.body_map:
             from pathlib import Path
             Path(args.body_map).write_text(json.dumps(body_map(session),indent=2))
+        proof={}
+        if args.native_proof and args.admission_spec:
+            import ctypes
+            image=ctypes.WinDLL(trial['artifact']['path'])
+            hits=image.Recompyler_EntryHits;hits.argtypes=[ctypes.c_size_t];hits.restype=ctypes.c_uint64
+            proof={member['identity']:hits(member['counter_index']) for member in trial['members']}
         row=dict(status='ok',digest=digests[0],work_seconds=elapsed,repeats=args.repeats,
-                 pid=os.getpid(),jit=jit,python=sys.version,installed=installed,installed_ids=ids,
+                 pid=os.getpid(),jit=jit,python=sys.version,installed=installed,installed_ids=ids,native_entries=proof,
                  delivery=dict(session.report) if session else None)
+        if not args.no_counters:
+            if _counter is not None:
+                counters=_counter.snapshot();counters['backend']='native-audit'
+            else:
+                ours=sum(type(name) is str and (name=='recompyler' or name.startswith('recompyler.')) for name in sys.modules)
+                counters=dict(compile_calls_after_bootstrap=_compile_calls,modules_total_ours=ours,
+                    modules_total_stock=len(sys.modules)-ours,modules_imported_ours=ours,modules_imported_stock=None,backend='python-audit-fallback')
+            counters.update(compile_calls=counters['compile_calls_after_bootstrap'],compile_calls_total=None,
+                artifacts_loaded=None if session and session.report['prepared'] else 0,
+                native_attachments=session.report['prepared'] if session else 0,
+                boundary_crossings=0 if installed==0 else None,deopts_by_reason={} if installed==0 else None,
+                guard_checks=0 if installed==0 else None,allocations=None)
+            row['counters']=counters
+            row['counter_caveats']=['compile audit starts at neutral helper bootstrap; interpreter bootstrap compilation is outside scope',
+                'allocation totals and active native event counters need owner instrumentation; null never means zero']
     except ModuleNotFoundError as error:
         row=dict(status='unavailable',reason=str(error))
     finally:
         if session is not None: session.close()
+    if row['status']=='ok':
+        row['phase_stamps']=dict(worker_entered=_worker_entered,counter_ready=_counter_ready,main_entered=main_entered,
+            enable_begin=enable_begin,enable_end=enable_end,prepare_begin=prepare_begin,prepare_end=prepare_end,
+            install_begin=install_begin,install_end=install_end,work_begin=start,work_end=work_end,
+            worker_leaving=perf_counter())
     print(json.dumps(row),flush=True)
 
 
