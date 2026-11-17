@@ -178,17 +178,18 @@ def _prepare_frameless_graph(graph, *, counted=False, owned_call=False):
     builder.cbranch(eligible, hot, miss); builder.position_at_end(hot)
     counter = ctypes.c_uint64() if counted else None
     cold_state=None;cold_plans=()
-    def done(value):
+    def done(value, *, immortal=False):
         if counter is not None:
             address = number(ctypes.addressof(counter)).inttoptr(word.as_pointer())
             builder.store(builder.add(builder.load(address), number(1)), address)
-        # Emit the installed release/GIL Py_INCREF exactly, including the
-        # higher incref saturation threshold; this operation cannot call back.
-        slot = builder.gep(value, [number(entry_api['refcount'])])
-        old = builder.load(builder.bitcast(slot, ir.IntType(32).as_pointer()))
-        with builder.if_then(builder.icmp_unsigned('<', old, ir.Constant(ir.IntType(32), entry_api['immortal']))):
-            new = builder.zext(builder.add(old, ir.Constant(ir.IntType(32), 1)), word)
-            builder.store(new, builder.bitcast(slot, word.as_pointer()))
+        if not immortal:
+            # Emit the installed release/GIL Py_INCREF exactly, including the
+            # higher incref saturation threshold; this operation cannot call back.
+            slot = builder.gep(value, [number(entry_api['refcount'])])
+            old = builder.load(builder.bitcast(slot, ir.IntType(32).as_pointer()))
+            with builder.if_then(builder.icmp_unsigned('<', old, ir.Constant(ir.IntType(32), entry_api['immortal']))):
+                new = builder.zext(builder.add(old, ir.Constant(ir.IntType(32), 1)), word)
+                builder.store(new, builder.bitcast(slot, word.as_pointer()))
         builder.ret(value)
     if plan is not None:
         current = builder.load(builder.gep(args, [number(plan.initial_state_slot)]))
@@ -214,7 +215,7 @@ def _prepare_frameless_graph(graph, *, counted=False, owned_call=False):
         _emit_borrowed_loop(builder,code,plan,calls,symbols,current,owner,
                             lambda value:leave(value,0),done,backedge=backedge)
     else:
-        values = {}
+        values = {}; immortals = set()
         for op in operations:
             if op.name in ('resume', 'nop', 'jump'): continue
             operands = [values[value.id] for value in op.arguments]
@@ -222,13 +223,17 @@ def _prepare_frameless_graph(graph, *, counted=False, owned_call=False):
                 results = [builder.load(builder.gep(args, [number(slot)]))
                            for slot in op.attributes.get('slots', (op.attributes['oparg'],))]
             elif op.name in ('constant', 'small_int'):
-                results = [obj(op.attributes['argval'])]
+                value = op.attributes['argval']
+                results = [obj(value)]
+                if op.name == 'small_int' or value is None or value is True or value is False:
+                    immortals.update(result.id for result in op.results)
             elif op.name == 'load_attr':
                 value = calls.try_load_attr(builder, operands[0], obj(op.attributes['argval']))
                 hit = body.append_basic_block('attribute_hit')
                 builder.cbranch(builder.icmp_unsigned('==', value, null), miss, hit)
                 builder.position_at_end(hit); results = [value]
-            elif op.name == 'return': done(operands[0]); break
+            elif op.name == 'return':
+                done(operands[0], immortal=op.arguments[0].id in immortals); break
             for result, value in zip(op.results, results): values[result.id] = value
     builder.position_at_end(miss)
     saved = symbols.declare(module,'rc_ir_saved_vectorcall',p,list(body.function_type.args))

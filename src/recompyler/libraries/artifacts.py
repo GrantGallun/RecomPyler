@@ -300,8 +300,11 @@ class ArtifactCache:
             if function.__code__ is not expected or self.key(function)!=key: return None
             if not hit: return None
             from dataclasses import replace
+            from recompyler.ir.lower_llvm import EmissionCertificate
             owner=replace(owner,entry_offset=metadata['entry_offset'],optimization_level=3,
-                          compile_options=tuple(sorted(provenance['compile_options'].items())))
+                          compile_options=tuple(sorted(provenance['compile_options'].items())),
+                          emission_certificate=EmissionCertificate.from_verified_object(
+                              expected,bytes.fromhex(metadata['object_digest'])))
             if owner.abi=='callback-free-vectorcall':
                 from recompyler.ir.frameless import FramelessCandidate
                 from recompyler.ir.compiler import _frameless_candidates

@@ -466,3 +466,38 @@ def test_constant_and_attribute_name_aliases_decline_without_losing_name_identit
     candidate=prepare_frameless(function)
     assert candidate is not None
     with pytest.raises(UnportableBody,match='ambiguous'):_normalise(function,candidate.owner)
+
+
+def test_loaded_frameless_object_has_weak_source_certificate_and_cannot_be_reexported(tmp_path):
+    import gc
+    import types
+    import weakref
+    from recompyler.ir import compile_function, _entry_native, compiler
+    from recompyler.ir.frameless import FramelessCandidate
+    from recompyler.libraries.artifacts import ArtifactCache, UnportableBody
+    from recompyler.libraries.native_dll import build_native_dll
+    from library_artifact_cases import peek
+    function = types.FunctionType(peek.__code__.replace(), {})
+    compile_function(function, strict=True)
+    cache = ArtifactCache(tmp_path/'cache', compiler_tag='weak-object-source')
+    cache.store(function)
+    _entry_native.forget_compilation(function)
+    loaded = cache.load(function)
+    assert loaded is not None
+    owner = loaded['_owner']
+    certificate = owner.emission_certificate
+    assert certificate is not None and certificate.code() is function.__code__
+    assert certificate.module is None and not certificate.matches(function.__code__,None)
+    wrong = types.FunctionType(peek.__code__.replace(), {})
+    with pytest.raises(ValueError, match='execution owner'):
+        FramelessCandidate(wrong,wrong.__code__,owner,None).install()
+    candidate = compiler._frameless_candidates[function]
+    with pytest.raises(UnportableBody, match='source certificate'):
+        build_native_dll({'peek':(function,candidate)},tmp_path/'invalid.dll')
+    function_ref, code_ref = weakref.ref(function), weakref.ref(function.__code__)
+    del loaded
+    _entry_native.forget_compilation(function)
+    del function
+    gc.collect()
+    assert function_ref() is None and code_ref() is None
+    assert certificate.code() is None

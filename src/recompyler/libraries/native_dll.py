@@ -19,6 +19,8 @@ def _source_roots(code, descriptors):
     immortals=_immortals();roots=[]
     for descriptor in descriptors:
         kind=descriptor[0]
+        if kind=='immortal' and descriptor[1] in ('None','True','False'):
+            roots.append(descriptor);continue
         if kind in ('code','constant','name'):
             roots.append(descriptor);continue
         if kind=='small_int':value=descriptor[1]
@@ -44,6 +46,10 @@ def _root_loads(roots, datum, layout):
         kind=descriptor[0]
         if kind=='code':lines.append(f'  %rpl_object_{i} = getelementptr i8, i8* %rpl_code, i64 0')
         elif kind in ('constant','name'):load('rpl_object_'+str(i),'%rpl_'+kind+'s',layout['tuple_items']+8*descriptor[1])
+        elif kind=='immortal':
+            symbol={'None':'_Py_NoneStruct','True':'_Py_TrueStruct','False':'_Py_FalseStruct'}[descriptor[1]]
+            declarations.add(f'@"{symbol}" = external global i8')
+            lines.append(f'  %rpl_object_{i} = getelementptr i8, i8* @"{symbol}", i64 0')
         else:
             declarations.add('declare i8* @"PyLong_FromLong"(i32)')
             lines.append(f'  %rpl_object_{i} = call i8* @"PyLong_FromLong"(i32 {descriptor[1]})')

@@ -45,9 +45,17 @@ class EmissionCertificate:
         import hashlib
         return cls(ref(code),ref(module),hashlib.sha256(str(module).encode()).digest())
 
+    @classmethod
+    def from_verified_object(cls, code, object_digest):
+        """Bind a checked cached object to source without claiming emitted IR."""
+        from weakref import ref
+        if type(object_digest) is not bytes or len(object_digest) != 32:
+            raise ValueError('verified native object digest required')
+        return cls(ref(code),None,object_digest)
+
     def matches(self, code, module, *, text=None):
         import hashlib
-        return (self.code() is code and self.module() is module and
+        return (self.module is not None and self.code() is code and self.module() is module and
                 self.text_digest==hashlib.sha256((str(module) if text is None else text).encode()).digest())
 
 
