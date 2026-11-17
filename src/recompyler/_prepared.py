@@ -949,6 +949,8 @@ def open_index(section, function_row, *, plan_snapshot, module=None):
         if len(blob)!=artifact['length'] or hashlib.sha256(blob).hexdigest()!=artifact['sha256']:
             raise PreparedArtifactMismatch('artifact bytes')
         if _manifest_rows(section)!=data['manifest']['functions']: raise PreparedArtifactMismatch('export manifest')
+        if section.get('buffer_abi')!=data['manifest'].get('buffer_abi'):
+            raise PreparedArtifactMismatch('buffer ABI manifest')
         if function_row not in section['functions']: raise PreparedArtifactMismatch('foreign function row')
         payload={k:data[k] for k in ('schema','cores','manifest','build_key')}
         if digest(payload)!=data['bundle_seal']:
