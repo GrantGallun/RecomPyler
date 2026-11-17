@@ -82,7 +82,7 @@ def get_instructions(value, *, adaptive=False):
         opcode=original[offset]
         if opcode>128 or _NAMES[opcode] is None or opcode==0 or offset+1>=len(original):
             raise UnsupportedBytecode('invalid original opcode at '+str(offset))
-        name=_NAMES[opcode];arg=(extended|original[offset+1]) if opcode>=43 else None
+        name=_NAMES[opcode];arg=(extended|original[offset+1]) if opcode>=44 else None
         count=_CACHES.get(name,0);end=offset+2+2*count
         if end>len(original):raise UnsupportedBytecode('truncated inline cache')
         target=None;argval=arg
@@ -94,7 +94,7 @@ def get_instructions(value, *, adaptive=False):
             elif name in _LOCAL_ARGS:argval=code._varname_from_oparg(arg)
             elif name in _PAIR_ARGS:argval=(code._varname_from_oparg(arg>>4),code._varname_from_oparg(arg&15))
             elif name in _JUMPS:
-                target=end+(-arg if 'BACKWARD' in name else arg)*2;argval=target
+                target=end+(-arg if 'BACKWARD' in name or name=='END_ASYNC_FOR' else arg)*2;argval=target
             elif name=='COMPARE_OP':argval=('<','<=','==','!=','>','>=')[arg>>5]
         except (IndexError,ValueError) as error:
             raise UnsupportedBytecode('invalid opcode argument at '+str(offset)) from error

@@ -114,3 +114,16 @@ def test_compilation_does_not_format_application_constants():
         assert function() is value
         assert candidate.native_calls==1
     finally:candidate.close()
+
+
+def test_async_for_backward_target_and_with_exception_opcode_match_cpython():
+    import dis
+    from recompyler.ir.bytecode import get_instructions
+    async def asynchronous(values):
+        async for value in values:pass
+    def protected(context):
+        with context:pass
+    for function in (asynchronous,protected):
+        expected=list(dis.get_instructions(function));actual=list(get_instructions(function))
+        fields=('opname','opcode','arg','argval','offset','jump_target')
+        assert [[getattr(i,f) for f in fields] for i in actual]==[[getattr(i,f) for f in fields] for i in expected]
