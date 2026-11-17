@@ -172,3 +172,57 @@ def test_argument_limit_fails_closed_without_heap_scratch():
     from recompyler.ir.native_calls import prepare_native_child
     def child(a,b,c,d,e,f,g,h,i):return a
     assert prepare_native_child(child.__code__,frameless=True) is None
+
+
+def test_public_frameless_install_refuses_another_source_owner():
+    from recompyler.ir.frameless import prepare_frameless
+    def identity(value):return value
+    def other(value):return None
+    function=types.FunctionType(identity.__code__.replace(),{})
+    candidate=prepare_frameless(function,counted=True)
+    candidate.owner=prepare_frameless(other).owner
+    try:
+        try:candidate.install()
+        except ValueError:pass
+        else:
+            token=object()
+            assert function(token) is token,'installed another source execution owner'
+    finally:candidate.close()
+
+
+@pytest.mark.parametrize('frameless',[False,True])
+def test_retained_candidate_does_not_keep_ephemeral_source_constants_alive(frameless):
+    from recompyler.ir.native_calls import prepare_native_child
+    events=[]
+    class Value:
+        def __del__(self):events.append('drop')
+    value=Value();reference=weakref.ref(value)
+    def template():return 'placeholder'
+    code=template.__code__.replace(co_consts=tuple(value if type(item) is str else item for item in template.__code__.co_consts))
+    candidate=prepare_native_child(code,frameless=frameless,counted=frameless)
+    assert candidate is not None
+    def parent(make):return make()()
+    sites={i.offset:candidate for i in dis.get_instructions(parent) if i.opname=='CALL'}
+    entry,lowered,_=frame_entry(parent,lowering_options={'native_calls':sites})
+    holder=[code]
+    def make():return types.FunctionType(holder.pop(),{})
+    del code,value
+    result=entry(make)
+    assert result is reference()
+    if frameless:assert candidate.native_calls==1
+    del result
+    assert reference() is None and events==['drop'],'candidate retained the source constant'
+    assert candidate.code is None
+
+
+def test_dead_source_witness_declines_without_dereferencing_a_stale_code_address():
+    from recompyler.ir.native_calls import prepare_native_child
+    def source(value):return value
+    code=source.__code__.replace()
+    candidate=prepare_native_child(code,frameless=True,counted=True)
+    entry,_,_=frame_entry(invoke,lowering_options={'native_calls':{
+        i.offset:candidate for i in dis.get_instructions(invoke) if i.opname=='CALL'}})
+    del code
+    assert candidate.code is None
+    def replacement(value):return ('new-source',value)
+    assert entry(replacement,17)==('new-source',17) and candidate.native_calls==0

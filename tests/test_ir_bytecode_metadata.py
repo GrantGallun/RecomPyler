@@ -127,3 +127,34 @@ def test_async_for_backward_target_and_with_exception_opcode_match_cpython():
         expected=list(dis.get_instructions(function));actual=list(get_instructions(function))
         fields=('opname','opcode','arg','argval','offset','jump_target')
         assert [[getattr(i,f) for f in fields] for i in actual]==[[getattr(i,f) for f in fields] for i in expected]
+
+
+def test_audit_code_swap_cannot_certify_a_different_public_frameless_body():
+    script="""import ctypes,sys,types
+ctypes.windll.kernel32.SetPriorityClass(ctypes.windll.kernel32.GetCurrentProcess(),0x4000)
+from recompyler.ir.frameless import prepare_frameless
+def identity(value):return value
+def other(value):return None
+function=types.FunctionType(identity.__code__.replace(),{})
+original=identity.__code__.replace();function.__code__=original
+state={'reads':0,'active':True}
+def audit(event,args):
+ if state['active'] and event=='object.__getattr__' and args[0] is function and args[1]=='__code__':
+  state['reads']+=1
+  function.__code__=other.__code__ if state['reads']==2 else original
+sys.addaudithook(audit)
+candidate=prepare_frameless(function,counted=True)
+state['active']=False
+function.__code__=original
+assert function.__code__ is original
+if candidate is not None:
+ candidate.install()
+ try:
+  token=object()
+  assert function(token) is token,'certified another source code body'
+  assert candidate.native_calls==1
+ finally:candidate.close()
+"""
+    result=subprocess.run([sys.executable,'-P','-c',script],capture_output=True,text=True,
+        timeout=30,creationflags=0x08004000,env=dict(os.environ,PYTHON_JIT='0'))
+    assert result.returncode==0,result.stdout+result.stderr

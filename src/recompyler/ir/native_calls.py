@@ -2,14 +2,27 @@
 from dataclasses import dataclass
 import dis,inspect,types
 
-@dataclass(frozen=True)
+@dataclass(frozen=True,init=False)
 class NativeCandidate:
-    code:types.CodeType
+    _source:object
     body_address:int
     entry_offset:int
     owner:object
     abi:str='frame'
     counter:object=None
+
+    def __init__(self,code=None,body_address=0,entry_offset=0,owner=None,abi='frame',counter=None,*,_source=None):
+        from weakref import ref,ReferenceType
+        if code is not None:
+            if type(code) is not types.CodeType:raise TypeError('original child code required')
+            _source=ref(code)
+        if type(_source) is not ReferenceType:raise TypeError('weak child code witness required')
+        for name,value in (('_source',_source),('body_address',body_address),('entry_offset',entry_offset),
+                           ('owner',owner),('abi',abi),('counter',counter)):
+            object.__setattr__(self,name,value)
+
+    @property
+    def code(self):return self._source()
 
     @property
     def native_calls(self):return None if self.counter is None else self.counter.value

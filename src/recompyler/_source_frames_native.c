@@ -778,6 +778,14 @@ static void native_child_unwind(_PyInterpreterFrame *child) {
     pop_frame(child);
     if(error)PyErr_SetRaisedException(error);
 }
+/* A prepared child never owns application code/constants. Its weak witness
+ * remains pinned by the caller's execution owner; read it without a new strong
+ * reference, and validate it again after method-retirement callbacks. */
+static PyObject *native_child_source(PyObject *source) {
+    if(!source || !PyWeakref_CheckRef(source))return NULL;
+    PyObject *code=PyWeakref_GET_OBJECT(source);
+    return PyCode_Check(code)?code:NULL;
+}
 /* Fixed positional children that never retire an argument before RETURN.
  * The caller already owns these stackrefs. Consume them in the same order as
  * the unlinked source child frame, including cached-bound-self conversion.
@@ -786,11 +794,13 @@ typedef PyObject *(*FramelessChildBody)(PyObject *,PyObject *const *,size_t,PyOb
 static PyObject *call_frameless_owned(_PyInterpreterFrame *frame,_PyStackRef *base,
         Py_ssize_t nargs,int keywords,int *check_pending,PyObject *expected,
         void *body,Py_ssize_t entry_offset,PyObject *owner) {
+    PyObject *source=expected;
+    expected=native_child_source(source);
     PyThreadState *thread=PyThreadState_Get();
     PyObject *function=PyStackRef_AsPyObjectBorrow(base[0]);
     if(Py_TYPE(function)==&PyMethod_Type && PyStackRef_IsNull(base[1]))
         function=((PyMethodObject *)function)->im_func;
-    if(!body || !owner || keywords || !PyCode_Check(expected) || !PyFunction_Check(function) ||
+    if(!body || !owner || keywords || !expected || !PyFunction_Check(function) ||
        PyFunction_GetCode(function)!=expected || ((PyFunctionObject *)function)->vectorcall!=standard_function_vectorcall)
         return call_owned(frame,base,nargs,keywords,check_pending);
     PyCodeObject *code=(PyCodeObject *)expected;
@@ -818,7 +828,7 @@ static PyObject *call_frameless_owned(_PyInterpreterFrame *frame,_PyStackRef *ba
         PyStackRef_CLOSE(previous);
     }
     function=PyStackRef_AsPyObjectBorrow(base[0]);
-    if(PyFunction_GetCode(function)!=expected || observed(thread,code) ||
+    if(native_child_source(source)!=expected || PyFunction_GetCode(function)!=expected || observed(thread,code) ||
        ((PyFunctionObject *)function)->vectorcall!=standard_function_vectorcall) {
         PyObject *result=call_owned(frame,base,nargs,keywords,check_pending);Py_DECREF(owner);return result;
     }
@@ -839,11 +849,13 @@ static PyObject *call_frameless_owned(_PyInterpreterFrame *frame,_PyStackRef *ba
 static PyObject *call_native_owned(_PyInterpreterFrame *frame,_PyStackRef *base,
         Py_ssize_t nargs,int keywords,int *check_pending,PyObject *expected,
         void *body,Py_ssize_t entry_offset,PyObject *owner) {
+    PyObject *source=expected;
+    expected=native_child_source(source);
     PyThreadState *thread=PyThreadState_Get();
     PyObject *function=PyStackRef_AsPyObjectBorrow(base[0]);
     if(Py_TYPE(function)==&PyMethod_Type && PyStackRef_IsNull(base[1]))
         function=((PyMethodObject *)function)->im_func;
-    if(!body || !owner || !PyCode_Check(expected) || !PyFunction_Check(function) ||
+    if(!body || !owner || !expected || !PyFunction_Check(function) ||
        PyFunction_GetCode(function)!=expected || ((PyFunctionObject *)function)->vectorcall!=standard_function_vectorcall)
         return call_owned(frame,base,nargs,keywords,check_pending);
     PyCodeObject *code=(PyCodeObject *)expected;
@@ -873,7 +885,7 @@ static PyObject *call_native_owned(_PyInterpreterFrame *frame,_PyStackRef *base,
         PyStackRef_CLOSE(previous);
     }
     function=PyStackRef_AsPyObjectBorrow(base[0]);
-    if(PyFunction_GetCode(function)!=expected || observed(thread,code) ||
+    if(native_child_source(source)!=expected || PyFunction_GetCode(function)!=expected || observed(thread,code) ||
        ((PyFunctionObject *)function)->vectorcall!=standard_function_vectorcall) {
         PyObject *result=call_owned(frame,base,nargs,keywords,check_pending);Py_DECREF(owner);return result;
     }

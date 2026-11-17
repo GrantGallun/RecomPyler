@@ -66,6 +66,9 @@ class FramelessCandidate:
         function = self._function()
         if function is None or function.__code__ is not self._code():
             raise ValueError('frameless source expired or changed')
+        certificate=self.owner.emission_certificate
+        if certificate is None or certificate.code() is not self._code():
+            raise ValueError('frameless execution owner does not match its source')
         if self.active: return self._handle
         self.close()
         self._handle = _entry_native._install_callback_free_entry(function, self.body_address, self.owner, self._code(), self.owner.cold_address)
@@ -130,6 +133,7 @@ def prepare_frameless(function, *, counted=False):
     if not _source_scope(code):return None
     try:graph=build(function)
     except UnsupportedBytecode:return None
+    if graph.code is not code:return None
     result=_prepare_frameless_graph(graph,counted=counted)
     if result is None or function.__code__ is not code:return None
     owner,counter=result
