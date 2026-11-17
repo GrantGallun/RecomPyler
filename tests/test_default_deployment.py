@@ -23,7 +23,7 @@ def test_published_winner_installs_through_public_default_policy():
         candidate.close();_entry_native.forget_compilation(getter)
 
 
-def test_hook_declines_live_frameless_owner_without_artifact_provenance(tmp_path):
+def test_hook_requires_portable_artifact_for_prepared_frameless_handle(tmp_path):
     import types
     from recompyler.ir import compile_function,compilation_info,_entry_native
     from recompyler.ir.compiler import _frameless_candidates,_record_measurement
@@ -41,10 +41,8 @@ def test_hook_declines_live_frameless_owner_without_artifact_provenance(tmp_path
         cache.record(module.getter,calls=100,cpython_ns=2,native_ns=1,verified=True)
         session=enable(packages=(module.__name__,),cache=cache)
         assert not compilation_info(module.getter)['installed']
-        assert session.report['installed']==0
-        assert session.handles==[]
-        assert any('verified native artifact required' in row['reason']
-                   for row in session.report['declined'])
+        assert session.report['installed']==0 and session.handles==[]
+        assert 'prepare offline' in session.report['declined'][0]['reason']
         disable()
         assert not candidate.active, 'library close left its ordinary slot installed'
     finally:

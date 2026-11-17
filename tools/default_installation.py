@@ -9,6 +9,7 @@ import random
 from statistics import median
 from types import FunctionType
 import weakref
+from time import perf_counter
 
 
 class Selection:
@@ -40,7 +41,25 @@ def _upper_ratio(python,native):
     return estimates[1950]
 
 
-def select_workload(*,run,functions,measure,digest,prepare=None,minimum_calls=100,pairs=5,publish=None):
+def payback_bound(*, self_seconds, profile_runs, expected_runs, compile_seconds):
+    """Reject hopeless compilation using the optimistic removal of all self time.
+
+    Passing this bound is only permission to measure a candidate offline. Actual
+    speed, output and artifact checks still decide whether it can be installed.
+    """
+    if (type(self_seconds) not in (int,float) or not math.isfinite(self_seconds) or self_seconds < 0
+        or type(profile_runs) is not int or profile_runs < 1
+        or type(expected_runs) is not int or expected_runs < 0 or not _positive(compile_seconds)):
+        raise ValueError('finite self time, positive profile runs/cost and nonnegative future runs required')
+    try: saved = self_seconds * expected_runs / profile_runs
+    except OverflowError: raise ValueError('finite projected saving required') from None
+    if not math.isfinite(saved): raise ValueError('finite projected saving required')
+    return dict(eligible=saved > compile_seconds, projected_saved_seconds=saved,
+                compile_seconds=float(compile_seconds), expected_runs=expected_runs,
+                profile_runs=profile_runs, profile_self_seconds=float(self_seconds))
+
+
+def select_workload(*,run,functions,measure,digest,prepare=None,minimum_calls=100,pairs=5,publish=None,compile_admission=None,expected_runs=None):
     """Select hot, exercised winners in this process; return a closable session.
 
     functions contains (function or weakref, profiled call count) pairs, with an
@@ -51,6 +70,8 @@ def select_workload(*,run,functions,measure,digest,prepare=None,minimum_calls=10
     """
     if type(minimum_calls) is not int or minimum_calls<1: raise ValueError('positive hotness threshold required')
     if type(pairs) is not int or pairs<3: raise ValueError('at least three alternating pairs required')
+    if expected_runs is not None and (type(expected_runs) is not int or expected_runs < 0):
+        raise ValueError('nonnegative future workload runs required')
     if prepare is None:
         from recompyler.ir.frameless import prepare_frameless
         prepare=prepare_frameless
@@ -81,6 +102,11 @@ def select_workload(*,run,functions,measure,digest,prepare=None,minimum_calls=10
             selection._report['rows'].append(row)
             if calls<minimum_calls: continue
             if not current(reference,code): row['status']='changed';continue
+            if compile_admission is not None:
+                decision=compile_admission(reference(),calls)
+                row['compile_cost_bound']=decision
+                if not decision['eligible']: row['status']='compile-cost-not-repaid';continue
+                if not current(reference,code): row['status']='changed';continue
             counted=prepare(reference(),counted=True)
             if counted is None: row['status']='declined';continue
             touched.append(counted)
@@ -92,7 +118,9 @@ def select_workload(*,run,functions,measure,digest,prepare=None,minimum_calls=10
             counted.close();row['native_hits']=hits
             if not hits: row['status']='not-exercised';continue
             if not current(reference,code): row['status']='changed';continue
+            started=perf_counter()
             candidate=prepare(reference(),counted=False)
+            row['compile_seconds']=perf_counter()-started
             if candidate is None: row['status']='declined';continue
             touched.append(candidate)
             address=candidate.body_address
@@ -116,6 +144,10 @@ def select_workload(*,run,functions,measure,digest,prepare=None,minimum_calls=10
                        ratio=median(native)/median(python),ratio_ci_high=_upper_ratio(python,native))
             if row['ratio']>=1: row['status']='slower';continue
             if row['ratio_ci_high']>=1: row['status']='unresolved';continue
+            if expected_runs is not None:
+                row['projected_saved_seconds']=(median(python)-median(native))*expected_runs
+                if row['projected_saved_seconds']<=row['compile_seconds']:
+                    row['status']='compile-cost-not-repaid';continue
             row['status']='selected'
             winners.append((candidate,reference,code,row))
         for candidate,reference,code,row in winners:
@@ -172,28 +204,48 @@ def workload_timer(lock,run_name,*,minimum_seconds=0.03):
 
 
 def select_profiled_workload(run,package,*,lock,run_name='wave18-lift',repeats=64,pairs=5,
-                             minimum_calls=100,include_driver=False,prepare=None):
+                             minimum_calls=100,include_driver=False,prepare=None,expected_runs=64,
+                             compile_estimate_seconds=.1,bytecode_limit=512):
     """Explicit TRAIN fixture replay, never an automatic replay of application calls."""
     from bench.libs.diagnose import collect_calls,public_row
     canonical=prepare is None
     if canonical:prepare=canonical_prepare
     from bench.libs.workloads import output_digest
     if type(repeats) is not int or repeats<1:raise ValueError('positive profile repeats required')
+    if type(expected_runs) is not int or expected_runs<0:raise ValueError('nonnegative future runs required')
+    if not _positive(compile_estimate_seconds):raise ValueError('positive compile estimate required')
+    if type(bytecode_limit) is not int or bytecode_limit<1:raise ValueError('positive T2 bytecode limit required')
+    from pathlib import Path
+    import dis
+    owner=Path(lock)/'owner.txt'
+    def require_lock():
+        if owner.read_text().splitlines()[0]!=run_name:raise RuntimeError('offline profile requires this run timing lock')
+    require_lock()
     expected=output_digest(run());observed={}
     for _ in range(repeats):
-        value,rows=collect_calls(run,package,include_driver=include_driver)
+        value,rows=collect_calls(run,package,include_driver=include_driver,clock=perf_counter)
         if output_digest(value)!=expected:raise AssertionError('profile workload output changed')
         for row in rows:
             key=(row['function_id'],row['code_id'])
             prior=observed.get(key)
             if prior is not None and prior['function']() is row['function']() and prior['code']() is row['code']():
                 prior['calls']+=row['calls']
+                prior['self_seconds']+=row['self_seconds']
             else:observed[key]=dict(row)
+    require_lock()
     functions=[(row['function'],row['calls'],row['code']) for row in sorted(observed.values(),key=lambda row:-row['calls'])]
+    def admit(function,calls):
+        profile=observed[(id(function),id(function.__code__))]
+        result=payback_bound(self_seconds=profile['self_seconds'],profile_runs=repeats,
+            expected_runs=expected_runs,compile_seconds=compile_estimate_seconds)
+        result.update(tier='T2',bytecodes=sum(1 for _ in dis.get_instructions(function)),bytecode_limit=bytecode_limit)
+        if result['bytecodes']>bytecode_limit:result.update(eligible=False,reason='T2 size budget exceeded')
+        return result
     selected=select_workload(run=run,functions=functions,prepare=prepare,
         measure=workload_timer(lock,run_name),digest=output_digest,minimum_calls=minimum_calls,pairs=pairs,
-        publish=publish_canonical_measurement if canonical else None)
-    selected._report.update(profile_repeats=repeats,profile=[public_row(row) for row in observed.values()])
+        publish=publish_canonical_measurement if canonical else None,compile_admission=admit,expected_runs=expected_runs)
+    selected._report.update(profile_repeats=repeats,expected_future_runs=expected_runs,tier='offline-T2',
+        compile_estimate_seconds=compile_estimate_seconds,profile=[public_row(row) for row in observed.values()])
     return selected
 
 

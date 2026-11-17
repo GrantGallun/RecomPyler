@@ -9,11 +9,24 @@ import weakref
 from pathlib import Path
 
 
-def collect_calls(run, package, *, include_driver=False):
+def collect_calls(run, package, *, include_driver=False, clock=None):
     from bench.libs._frame_function_native import function as frame_function
     rows, by_identity = [], {}
+    stack = []
     driver_code = run.__code__
     def called(frame, event, argument):
+        if clock is not None:
+            now = clock()
+            if event in ('return', 'c_return', 'c_exception'):
+                kind = 'python' if event == 'return' else 'c'
+                if stack and stack[-1][0:2] == [id(frame), kind]:
+                    _, _, start, children, row = stack.pop()
+                    elapsed = now - start
+                    if row is not None: row['self_seconds'] += max(0.0, elapsed - children)
+                    if stack: stack[-1][3] += elapsed
+                return
+            if event in ('call', 'c_call'):
+                stack.append([id(frame), 'python' if event == 'call' else 'c', now, 0.0, None])
         if event != 'call': return
         code = frame.f_code
         module = frame.f_globals.get('__name__')
@@ -33,8 +46,10 @@ def collect_calls(run, package, *, include_driver=False):
                        name=(module if type(module) is str else '<generated>') + '.' + code.co_qualname,
                        filename=code.co_filename, line=code.co_firstlineno, origin=origin,
                        function_id=id(target), code_id=id(code))
+            if clock is not None: row['self_seconds'] = 0.0
             rows.append(row); by_identity[key] = row
         row['calls'] += 1
+        if clock is not None: stack[-1][4] = row
     previous = sys.getprofile()
     sys.setprofile(called)
     try: value = run()

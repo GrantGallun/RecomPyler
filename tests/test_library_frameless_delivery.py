@@ -4,7 +4,7 @@ import pytest
 
 
 @pytest.mark.parametrize('measured', [False, True])
-def test_receipt_only_never_installs_a_live_frameless_owner(tmp_path, measured):
+def test_artifactless_frameless_measurement_requires_offline_artifact(tmp_path, measured):
     from recompyler.ir import compile_function, compilation_info, _entry_native
     from recompyler.ir.compiler import _record_measurement, _frameless_candidates
     from recompyler.libraries.cache import DecisionCache
@@ -29,6 +29,8 @@ def test_receipt_only_never_installs_a_live_frameless_owner(tmp_path, measured):
         assert not candidate.active
         assert not compilation_info(function)['installed']
         assert session.report['installed'] == 0
+        assert session.handles == []
+        assert 'prepare offline' in session.report['declined'][0]['reason']
         assert function(marker) is marker
         assert session.report['declined']
         session.process_module(module)
