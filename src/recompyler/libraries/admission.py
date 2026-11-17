@@ -7,6 +7,7 @@ loader's own source/ABI checks must all agree before installation.
 import hashlib
 import json
 import math
+import marshal
 from pathlib import Path
 import re
 
@@ -27,11 +28,23 @@ def script_context(path,arguments=(),*,source=None):
 
 
 def member_identity(function,stamp):
-    from .cache import function_identity
-    return dict(module=function.__module__,qualname=function.__qualname__,firstlineno=function.__code__.co_firstlineno,
-        identity=function.__module__+':'+function.__qualname__+':'+str(function.__code__.co_firstlineno),
-        key=function_identity(function,stamp),source_path=str(Path(function.__code__.co_filename).resolve()),
-        source_sha256=hashlib.sha256(Path(function.__code__.co_filename).read_bytes()).hexdigest())
+    from recompyler import _rploader
+    code=function.__code__
+    # Reuse the loader's bounded constant-tree validation before the unshared
+    # encoding; a small shared DAG must not expand without its existing limit.
+    _rploader.code_digest(code)
+    source=Path(code.co_filename)
+    source_bytes=source.read_bytes()
+    # Format 3+ includes refcount-dependent sharing flags. The compiler holding
+    # co_consts must not invalidate a program receipt. Format 2 retains code,
+    # nested constants and observer metadata without encoding reference counts.
+    # This key only identifies program membership; native source/alias guards
+    # and the legacy object-cache key remain independent admission checks.
+    key=hashlib.sha256(b'recompyler-program-member-v1\0'+marshal.dumps((stamp,code,source_bytes),2)).hexdigest()
+    return dict(module=function.__module__,qualname=function.__qualname__,firstlineno=code.co_firstlineno,
+        identity=function.__module__+':'+function.__qualname__+':'+str(code.co_firstlineno),
+        key=key,source_path=str(source.resolve()),
+        source_sha256=hashlib.sha256(source_bytes).hexdigest())
 
 
 def policy_stamp(cache):

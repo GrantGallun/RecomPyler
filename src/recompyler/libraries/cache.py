@@ -113,9 +113,10 @@ class DecisionCache:
 
     def eligible(self,function,*,program_context=None):
         if program_context is None:return False
-        from .admission import policy_stamp
+        from .admission import member_identity, policy_stamp
         row=self.program_receipt(program_context)
         if row is None:return False
-        key=function_identity(function,policy_stamp(self))
+        try:key=member_identity(function,policy_stamp(self))['key']
+        except (OSError,ValueError):return False
         return any(member['key']==key and member['module']==function.__module__
                    and member['qualname']==function.__qualname__ for member in row['members'])
