@@ -137,7 +137,7 @@ def test_nbody_raw_dll_runs_fresh_with_only_native_loader_buffers(nbody_dll,nbod
     path,symbol=nbody_dll;fn,_=nbody_kernel
     expected=[[struct.pack('=d',v).hex() for v in row] for row in fn()]
     script=textwrap.dedent('''
-        import ctypes,json,struct,sys
+        import json,struct,sys
         sys.path.insert(0,sys.argv[1])
         forbidden={'numpy','numba','llvmlite','recompyler.heap','recompyler.lift','recompyler.ir'}
         class Block:
@@ -149,16 +149,14 @@ def test_nbody_raw_dll_runs_fresh_with_only_native_loader_buffers(nbody_dll,nbod
             if event=='compile':compiles.append(str(args[1]))
         sys.addaudithook(audit)
         from recompyler import _rploader
-        library=ctypes.PyDLL(sys.argv[2]);call=getattr(library,sys.argv[3])
-        word=ctypes.c_int64;double=ctypes.c_double;byte=ctypes.c_uint8
-        call.argtypes=[ctypes.POINTER(double),word,ctypes.POINTER(word),word,ctypes.POINTER(word),word,ctypes.POINTER(byte),word]
-        call.restype=word
+        call=_rploader.load_heap_kernel(sys.argv[2],sys.argv[3],bytes.fromhex(sys.argv[5]))
+        assert call is not None
+        before=_rploader.loader_snapshot()['buffer_kernel_calls']
         expected=json.loads(sys.argv[4])
         complete=0
         for count in (8,1<<18,1<<18,1<<18):
             F,I,top,st=_rploader.heap_buffers(count)
-            arrays=[(kind*len(view)).from_buffer(view) for kind,view in [(double,F),(word,I),(word,top),(byte,st)]]
-            handle=call(*[part for pair in zip(arrays,map(len,(F,I,top,st))) for part in pair])
+            handle=call(F,I,top,st)
             if count==8:
                 assert st[0]==2;continue
             assert st[0]==0 and handle>=0
@@ -168,11 +166,13 @@ def test_nbody_raw_dll_runs_fresh_with_only_native_loader_buffers(nbody_dll,nbod
             actual=[[struct.pack('=d',v).hex() for v in row] for row in rows]
             assert actual==expected
             complete+=1
+        assert _rploader.loader_snapshot()['buffer_kernel_calls']==before+4
+        assert 'ctypes' not in sys.modules
         assert not compiles,compiles
         assert not forbidden.intersection(sys.modules)
         print(json.dumps(dict(native_completions=complete,compile_calls=0,forbidden_imports=[])))
     ''')
-    child=subprocess.run([sys.executable,'-I','-S','-c',script,str(ROOT/'src'),str(path),symbol,json.dumps(expected)],capture_output=True,text=True,timeout=30,creationflags=0x08004000 if os.name=='nt' else 0)
+    child=subprocess.run([sys.executable,'-I','-S','-c',script,str(ROOT/'src'),str(path),symbol,json.dumps(expected),nbody_kernel[1].source_digest],capture_output=True,text=True,timeout=30,creationflags=0x08004000 if os.name=='nt' else 0)
     assert child.returncode==0,child.stdout+child.stderr
     assert json.loads(child.stdout)==dict(native_completions=3,compile_calls=0,forbidden_imports=[])
 
@@ -322,3 +322,118 @@ def test_native_image_requires_canonical_raw_kernel_records(tmp_path,kernels):
     from recompyler.libraries.native_dll import build_native_dll
     with pytest.raises(TypeError):build_native_dll({},tmp_path/'bad.dll',buffer_kernels=kernels)
     assert not (tmp_path/'bad.dll').exists()
+
+
+def test_canonical_raw_kernel_slot_validates_digest_and_owns_image(nbody_dll,nbody_kernel):
+    import gc
+    from recompyler import _rploader
+    path,symbol=nbody_dll;digest=bytes.fromhex(nbody_kernel[1].source_digest)
+    before=_rploader.loader_snapshot()
+    assert _rploader.load_heap_kernel(path,symbol,bytes(32)) is None
+    assert _rploader.load_heap_kernel(path,'missing',digest) is None
+    rejected=_rploader.loader_snapshot()
+    assert rejected['artifact_load_calls']==before['artifact_load_calls']+2
+    assert rejected['artifact_unload_calls']==before['artifact_unload_calls']+2
+    call=_rploader.load_heap_kernel(path,symbol,digest)
+    assert call is not None
+    loaded=_rploader.loader_snapshot()
+    assert loaded['artifact_owners_live']==before['artifact_owners_live']+1
+    F,I,top,st=_rploader.heap_buffers(8)
+    assert call(F,I,top,st)==-1 and st[0]==2
+    assert _rploader.loader_snapshot()['buffer_kernel_calls']==before['buffer_kernel_calls']+1
+    del call;gc.collect()
+    after=_rploader.loader_snapshot()
+    assert after['artifact_owners_live']==before['artifact_owners_live']
+    assert after['artifact_unload_calls']==before['artifact_unload_calls']+3
+
+
+def test_raw_slot_invalid_buffers_invoke_no_hooks_or_body(nbody_dll,nbody_kernel):
+    from recompyler import _rploader
+    path,symbol=nbody_dll
+    call=_rploader.load_heap_kernel(path,symbol,bytes.fromhex(nbody_kernel[1].source_digest))
+    F,I,top,st=_rploader.heap_buffers(8);events=[]
+    class Buffer:
+        def __buffer__(self,flags):events.append(flags);return memoryview(b'fake')
+    before=_rploader.loader_snapshot()['buffer_kernel_calls']
+    for args in [(Buffer(),I,top,st),(F,I,Buffer(),st),(F,I,top,Buffer()),
+                 (F.toreadonly(),I,top,st),(F,I,top.toreadonly(),st),(F,I,top,st.toreadonly()),
+                 (F,I,st,top),(F,I,top[:2],st)]:
+        with pytest.raises((TypeError,ValueError,BufferError)):call(*args)
+    assert events==[] and _rploader.loader_snapshot()['buffer_kernel_calls']==before
+
+@pytest.mark.parametrize('field',['stamp','size','version','body'])
+def test_raw_slot_declines_stale_or_malformed_descriptor(nbody_dll,nbody_kernel,tmp_path,field):
+    from recompyler import _rploader
+    path,symbol=nbody_dll;digest=bytes.fromhex(nbody_kernel[1].source_digest)
+    data=bytearray(path.read_bytes())
+    if field=='stamp':
+        old=_rploader.build_stamp().encode();assert old in data;data=data.replace(old,b'0'*64)
+    else:
+        at=data.find(digest);assert at>=16
+        if field=='size':
+            assert int.from_bytes(data[at-16:at-12],'little')==56;data[at-16:at-12]=bytes(4)
+        elif field=='version':
+            assert int.from_bytes(data[at-12:at-8],'little')==1;data[at-12:at-8]=bytes(4)
+        else:data[at+32:at+40]=bytes(8)
+    target=tmp_path/('raw-'+field+'.dll');target.write_bytes(data)
+    before=_rploader.loader_snapshot()
+    assert _rploader.load_heap_kernel(target,symbol,digest) is None
+    after=_rploader.loader_snapshot()
+    assert after['artifact_load_calls']==before['artifact_load_calls']+1
+    assert after['artifact_unload_calls']==before['artifact_unload_calls']+1
+    assert after['artifact_owners_live']==before['artifact_owners_live']
+    assert after['buffer_kernel_calls']==before['buffer_kernel_calls']
+
+
+def test_raw_slot_without_descriptor_declines_without_imports(nbody_kernel):
+    from recompyler import _rploader
+    before=_rploader.loader_snapshot()
+    assert _rploader.load_heap_kernel(_rploader.__file__,'absent',bytes(32)) is None
+    after=_rploader.loader_snapshot()
+    assert after['artifact_load_calls']==before['artifact_load_calls']+1
+    assert after['artifact_unload_calls']==before['artifact_unload_calls']+1
+    assert after['artifact_owners_live']==before['artifact_owners_live']
+
+
+@pytest.mark.parametrize('field',['name','digest'])
+def test_raw_slot_requires_literal_name_and_digest_before_loading(nbody_dll,field):
+    from recompyler import _rploader
+    path,symbol=nbody_dll;before=_rploader.loader_snapshot()
+    class Name(str):pass
+    class Digest(bytes):pass
+    args=(path,Name(symbol),bytes(32)) if field=='name' else (path,symbol,Digest(bytes(32)))
+    with pytest.raises(TypeError):_rploader.load_heap_kernel(*args)
+    assert _rploader.loader_snapshot()==before
+
+from test_native_materialize import fault_loader
+
+
+def test_raw_slot_payload_allocation_failure_balances_image_and_retry(fault_loader,nbody_dll,nbody_kernel):
+    import gc
+    path,symbol=nbody_dll;digest=bytes.fromhex(nbody_kernel[1].source_digest)
+    before=fault_loader.loader_snapshot()
+    # First local malloc is the absolute filename, second is the native slot.
+    fault_loader.arm(1,1)
+    with pytest.raises(MemoryError):fault_loader.load_heap_kernel(path,symbol,digest)
+    failed=fault_loader.loader_snapshot()
+    assert failed['artifact_load_calls']==before['artifact_load_calls']+1
+    assert failed['artifact_unload_calls']==before['artifact_unload_calls']+1
+    assert failed['artifact_owners_live']==before['artifact_owners_live']
+    call=fault_loader.load_heap_kernel(path,symbol,digest)
+    assert call is not None
+    F,I,top,st=fault_loader.heap_buffers(8)
+    assert call(F,I,top,st)==-1 and st[0]==2
+    del call;gc.collect()
+    assert fault_loader.loader_snapshot()['artifact_owners_live']==before['artifact_owners_live']
+
+def test_raw_descriptor_export_refuses_mismatched_machine_signature(nbody_kernel,tmp_path):
+    from dataclasses import replace
+    from llvmlite import ir
+    from recompyler.libraries.native_dll import build_native_dll
+    from recompyler.libraries.artifacts import UnportableBody
+    kernel=nbody_kernel[1];module=ir.Module()
+    function=ir.Function(module,ir.FunctionType(ir.IntType(64),[]),kernel.symbol)
+    ir.IRBuilder(function.append_basic_block('entry')).ret(ir.Constant(ir.IntType(64),0))
+    with pytest.raises(UnportableBody,match='ABI'):
+        build_native_dll({},tmp_path/'bad-abi.dll',buffer_kernels=(replace(kernel,module=module),))
+    assert not (tmp_path/'bad-abi.dll').exists()

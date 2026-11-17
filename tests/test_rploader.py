@@ -287,7 +287,7 @@ def test_loader_snapshot_empty_path_and_exact_buffer_filter_lifetimes():
             'artifact_load_calls':0,'artifact_unload_calls':0,
             'artifact_owners_live':0,'artifact_attach_successes':0,
             'arena_backing_allocations':0,'arena_backing_frees':0,
-            'arena_backing_bytes_live':0,'module_filters_live':0,
+            'arena_backing_bytes_live':0,'module_filters_live':0,'buffer_kernel_calls':0,
         }
         assert loader.loader_snapshot()==expected
         assert recompyler.loader_snapshot()==expected

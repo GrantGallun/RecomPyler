@@ -375,6 +375,15 @@ def _certified_owner(function, compiled, code):
     raise UnportableBody('current source certificate required; use the candidate or lowered function')
 
 
+def _buffer_shim(kernels,stamp):
+    declarations=[];rows=[]
+    for symbol,record in kernels.items():
+        declarations.append(f'extern int64_t {symbol}(double*,int64_t,int64_t*,int64_t,int64_t*,int64_t,uint8_t*,int64_t);')
+        digest=','.join(map(str,bytes.fromhex(record['source_digest'])))
+        rows.append('{sizeof(RecompylerBufferEntryV1),1,'+json.dumps(symbol)+',{'+digest+'},'+symbol+'}')
+    return '\n'+'\n'.join(declarations)+'\nstatic const RecompylerBufferEntryV1 buffer_entries[]={'+','.join(rows)+'};\n'+f'static const RecompylerBufferArtifactV1 buffer_manifest={{sizeof(RecompylerBufferArtifactV1),1,"{stamp}",{len(rows)},buffer_entries}};\n'+'__declspec(dllexport) const RecompylerBufferArtifactV1 *Recompyler_BufferKernelsV1(void){return &buffer_manifest;}\n'
+
+
 def build_native_dll(entries, output, *, counted=False, buffer_kernels=()):
     """Link name -> (function, FramelessCandidate/LoweredFunction), offline only.
 
@@ -385,7 +394,7 @@ def build_native_dll(entries, output, *, counted=False, buffer_kernels=()):
     the native caller. An image containing only leaves installs nothing.
     """
     if type(counted) is not bool:raise TypeError('counted must be bool')
-    from llvmlite import binding
+    from llvmlite import binding, ir
     from recompyler import _rploader
     from recompyler.ir.llvm_semantics import optimize_module
     if sys.platform!='win32':raise UnportableBody('Windows DLL toolchain required')
@@ -437,7 +446,17 @@ def build_native_dll(entries, output, *, counted=False, buffer_kernels=()):
         from recompyler.ir.heap_buffers import BufferKernel
         for i,kernel in enumerate(buffer_kernels):
             if type(kernel) is not BufferKernel:raise TypeError('canonical raw buffer kernel required')
+            if type(kernel.symbol) is not str or re.fullmatch(r'[A-Za-z_][A-Za-z_0-9]*',kernel.symbol) is None:
+                raise UnportableBody('invalid raw kernel symbol')
+            if type(kernel.source_digest) is not str or re.fullmatch(r'[0-9a-f]{64}',kernel.source_digest) is None:
+                raise UnportableBody('invalid raw source digest')
             if kernel.symbol in kernel_reports:raise ValueError('duplicate raw kernel symbol')
+            word=ir.IntType(64)
+            prototype=ir.FunctionType(word,[ir.DoubleType().as_pointer(),word,word.as_pointer(),word,
+                                            word.as_pointer(),word,ir.IntType(8).as_pointer(),word])
+            function=kernel.module.globals.get(kernel.symbol)
+            if not isinstance(function,ir.Function) or function.is_declaration or function.function_type!=prototype:
+                raise UnportableBody('raw kernel ABI mismatch')
             native=binding.parse_assembly(str(kernel.module));native.verify()
             function=native.get_function(kernel.symbol)
             if function.is_declaration:raise UnportableBody('raw kernel body missing')
@@ -446,7 +465,9 @@ def build_native_dll(entries, output, *, counted=False, buffer_kernels=()):
             target=folder/f'buffer_{i}.obj';target.write_bytes(machine.emit_object(native));objects.append(str(target))
             kernel_reports[kernel.symbol]={'abi':'heap-buffers-v1','source_digest':kernel.source_digest,
                                            'functions':kernel.function_count}
-    source=folder/'artifact.c';source.write_text(_shim(items,helpers,_rploader.build_stamp(),counted=counted,entry_helpers=entry_helpers,root_entries=root_entries),encoding='utf-8')
+    shim=_shim(items,helpers,_rploader.build_stamp(),counted=counted,entry_helpers=entry_helpers,root_entries=root_entries)
+    if kernel_reports:shim+=_buffer_shim(kernel_reports,_rploader.build_stamp())
+    source=folder/'artifact.c';source.write_text(shim,encoding='utf-8')
     from setuptools._distutils.ccompiler import new_compiler
     from setuptools._distutils.sysconfig import customize_compiler
     import sysconfig

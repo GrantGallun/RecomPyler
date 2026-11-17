@@ -30,6 +30,24 @@ typedef struct {
     const RecompylerEntryV1 *entries;
 } RecompylerArtifactV1;
 typedef const RecompylerArtifactV1 *(*RecompylerArtifactGetterV1)(void);
+/* Raw leaves share the image/stamp/owner, but have no Python source entry.
+ * A process-local slot binds a descriptor after checking its expected digest.
+ * The code pages remain untouched; these leaves cannot authorize installation. */
+typedef int64_t (*RecompylerBufferBodyV1)(double*,int64_t,int64_t*,int64_t,int64_t*,int64_t,uint8_t*,int64_t);
+typedef struct {
+    uint32_t struct_size,version;
+    const char *name;
+    unsigned char source_digest[32];
+    RecompylerBufferBodyV1 body;
+} RecompylerBufferEntryV1;
+typedef struct {
+    uint32_t struct_size,version;
+    const char *runtime_stamp;
+    size_t entry_count;
+    const RecompylerBufferEntryV1 *entries;
+} RecompylerBufferArtifactV1;
+typedef const RecompylerBufferArtifactV1 *(*RecompylerBufferGetterV1)(void);
+
 /* Canonical callback_free_owner returns this loader-owned object for ABI4.
  * The borrowed resources field is valid until entry retirement; tail-transfer
  * to the canonical pinned cold helper before callbacks/owner retirement. */

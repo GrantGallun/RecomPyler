@@ -12,13 +12,14 @@
 #include "opcode_ids.h"
 #include "native_artifact.h"
 #include "native_fingerprint.h"
-/* GIL-held lifecycle events only: never updated by a program call, operation,
- * guard or unrelated import. C-image scope, shared by package/loader aliases. */
+/* GIL-held C-image events, shared by package/loader aliases. Lifecycle fields
+ * never change on source operations or unrelated imports. buffer_kernel_calls
+ * increments only when an explicitly bound raw slot actually invokes its body. */
 static struct {
     unsigned long long artifact_load_calls, artifact_unload_calls;
     unsigned long long artifact_owners_live, artifact_attach_successes;
     unsigned long long arena_backing_allocations, arena_backing_frees;
-    unsigned long long arena_backing_bytes_live, module_filters_live;
+    unsigned long long arena_backing_bytes_live, module_filters_live, buffer_kernel_calls;
 } rploader_events;
 static void rploader_release_image(HMODULE image){
     if(FreeLibrary(image))++rploader_events.artifact_unload_calls;
@@ -210,6 +211,7 @@ static HMODULE load_image(PyObject *filename){
     if(image)++rploader_events.artifact_load_calls;
     return image;
 }
+#include "native_buffer_slots.h"
 static PyObject *build_stamp(PyObject *module,PyObject *unused){return PyUnicode_FromString(RECOMPYLER_RUNTIME_STAMP);}
 static PyObject *code_digest(PyObject *module,PyObject *code){
     if(!PyCode_Check(code)){PyErr_SetString(PyExc_TypeError,"code object required");return NULL;}
@@ -322,7 +324,7 @@ done:
  * module name or path. Existing weak-plan and native registry ABIs are reused. */
 static PyObject *load_deopt_native(PyObject *module,PyObject *unused){return canonical_native("_deopt_native");}
 static PyObject *loader_snapshot(PyObject *module,PyObject *unused){
-    return Py_BuildValue("{s:i,s:K,s:K,s:K,s:K,s:K,s:K,s:K,s:K}",
+    return Py_BuildValue("{s:i,s:K,s:K,s:K,s:K,s:K,s:K,s:K,s:K,s:K}",
         "schema_version",1,
         "artifact_load_calls",rploader_events.artifact_load_calls,
         "artifact_unload_calls",rploader_events.artifact_unload_calls,
@@ -331,7 +333,8 @@ static PyObject *loader_snapshot(PyObject *module,PyObject *unused){
         "arena_backing_allocations",rploader_events.arena_backing_allocations,
         "arena_backing_frees",rploader_events.arena_backing_frees,
         "arena_backing_bytes_live",rploader_events.arena_backing_bytes_live,
-        "module_filters_live",rploader_events.module_filters_live);
+        "module_filters_live",rploader_events.module_filters_live,
+        "buffer_kernel_calls",rploader_events.buffer_kernel_calls);
 }
 static PyMethodDef methods[]={
     {"loader_snapshot",loader_snapshot,METH_NOARGS,
@@ -340,11 +343,13 @@ static PyMethodDef methods[]={
      "attach successes count completed active attaches, not default approvals.\n"
      "Arena counts cover backing storage only, not total Python allocations.\n"
      "Live owner/filter/arena byte counts reflect retained native resources.\n"
-     "No reset, program crossing/guard/deopt counts, or DLL body extents."},
+     "buffer_kernel_calls counts raw native invocations, including status exits.\n"
+     "No reset, source-entry crossing/guard/deopt counts, or DLL body extents."},
     {"module_filter",rploader_module_filter,METH_VARARGS,NULL},
     {"approved_modules",rploader_approved_modules,METH_O,NULL},
     {"_load_deopt_native",load_deopt_native,METH_NOARGS,NULL},
     {"heap_buffers",rploader_heap_buffers,METH_O,NULL},
+    {"load_heap_kernel",rploader_load_heap_kernel,METH_VARARGS,NULL},
     {"materialize_heap",rploader_materialize_heap,METH_VARARGS,
      "Snapshot paired native arenas into a closed numeric/list result graph. Raw conversion only; no source admission."},
     {"build_stamp",build_stamp,METH_NOARGS,NULL},
