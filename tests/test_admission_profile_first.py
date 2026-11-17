@@ -1,7 +1,7 @@
 """Offline candidate preparation follows actual live calls, before codegen cost."""
 import importlib.util
 import sys
-from types import SimpleNamespace
+from bench.libs.workloads import Workload
 import pytest
 
 
@@ -12,7 +12,7 @@ def program(tmp_path,monkeypatch):
     name='_admission_profile_source'
     spec=importlib.util.spec_from_file_location(name,path)
     module=importlib.util.module_from_spec(spec);monkeypatch.setitem(sys.modules,name,module);spec.loader.exec_module(module)
-    case=SimpleNamespace(package=name,prepare=module.make_run,repeats=64)
+    case=Workload('fixture',name,module.make_run)
     from bench.libs import admit
     from recompyler.ir import frameless
     monkeypatch.setattr(admit,'manifest',lambda split:{'fixture':case})

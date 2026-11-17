@@ -13,6 +13,8 @@ def collect_calls(run, package, *, include_driver=False, clock=None):
     from bench.libs._frame_function_native import function as frame_function
     rows, by_identity = [], {}
     stack = []
+    roots = (package,) if isinstance(package, str) else package
+    prefixes = tuple(root + '.' for root in roots)
     driver_code = run.__code__
     def called(frame, event, argument):
         if clock is not None:
@@ -30,9 +32,9 @@ def collect_calls(run, package, *, include_driver=False, clock=None):
         if event != 'call': return
         code = frame.f_code
         module = frame.f_globals.get('__name__')
-        if type(module) is str and (module == package or module.startswith(package + '.')):
+        if type(module) is str and (module in roots or module.startswith(prefixes)):
             origin = 'package'
-        elif package == 'jinja2' and code.co_filename == '<template>':
+        elif 'jinja2' in roots and code.co_filename == '<template>':
             origin = 'generated template'
         elif include_driver and code is driver_code:
             origin = 'driver'
@@ -101,7 +103,7 @@ def diagnose(name, *, limit=128, journal=None, after_correctness=None, cases=Non
     run = case.prepare()
     expected = output_digest(run())
     for _ in range(8): assert output_digest(run()) == expected
-    output, observed = collect_calls(run, case.package, include_driver=name == 'numpy_loop' or case.package=='bench')
+    output, observed = collect_calls(run, case.package_roots, include_driver=name == 'numpy_loop' or case.package=='bench')
     assert output_digest(output) == expected
     for _ in range(8): assert output_digest(run()) == expected
     selected, excluded = select_targets(observed, limit)

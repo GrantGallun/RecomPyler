@@ -17,6 +17,8 @@ import types
 from .workloads import Workload
 
 ROOT=Path(__file__).resolve().parents[2]
+# Top-level imports owned by the two bots and their hot evaluator/policy helpers.
+POKER_SIBLINGS = ('evaluator', 'legacy_strategy', 'strategy', 'opponent_model', 'equity_caller')
 NAMES=('nbody','spectral_norm','richards','raytrace','chaos','deltablue','go','float','fannkuch','nqueens','poker','scimark')
 REPEATS={'richards':16,'raytrace':8,'chaos':8,'deltablue':16,'go':1,'float':16,'fannkuch':16,'nqueens':8,'poker':1,'scimark':32}
 
@@ -199,4 +201,11 @@ LONG_REPEATS={'nbody':4096,'spectral_norm':2048,'richards':128,'raytrace':512,'c
 
 def cpu_workloads(*,long=False):
     from functools import partial
-    return {name:Workload(name,'benchmark' if name=='poker' else '_recompyler_cpu_'+name,partial(prepare,name),(LONG_REPEATS[name] if long else REPEATS.get(name,64))) for name in NAMES}
+    return {
+        name: Workload(
+            name, 'benchmark' if name == 'poker' else '_recompyler_cpu_' + name,
+            partial(prepare, name), LONG_REPEATS[name] if long else REPEATS.get(name, 64),
+            sibling_packages=POKER_SIBLINGS if name == 'poker' else (),
+        )
+        for name in NAMES
+    }

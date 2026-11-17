@@ -30,6 +30,11 @@ class Workload:
     prepare: object
     repeats: int = 64
     bytecode_imports: tuple = ()
+    sibling_packages: tuple[str, ...] = ()
+
+    @property
+    def package_roots(self) -> tuple[str, ...]:
+        return (self.package, *self.sibling_packages)
 
 
 def _shortest():

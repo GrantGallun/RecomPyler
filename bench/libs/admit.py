@@ -47,7 +47,7 @@ def _profile_functions(run,case,minimum_calls):
     from .workloads import output_digest
     expected=output_digest(run());observed={}
     for _ in range(case.repeats):
-        value,rows=collect_calls(run,case.package,include_driver=True)
+        value,rows=collect_calls(run,case.package_roots,include_driver=True)
         if output_digest(value)!=expected:raise ValueError('profile workload output changed')
         del value
         for row in rows:
