@@ -29,6 +29,7 @@ class Workload:
     package: str
     prepare: object
     repeats: int = 64
+    bytecode_imports: tuple = ()
 
 
 def _shortest():
@@ -156,11 +157,11 @@ def _numpy():
 def workloads():
     rows = [('networkx_shortest_paths','networkx',_shortest), ('networkx_pagerank','networkx',_pagerank),
             ('sympy_expand_simplify','sympy',_sympy), ('jinja2_render','jinja2',_jinja),
-            ('markdown_convert','markdown',_markdown), ('pygments_highlight','pygments',_pygments),
+            ('markdown_convert','markdown',_markdown,64,('markdown.extensions.fenced_code','email','zipfile')), ('pygments_highlight','pygments',_pygments),
             ('pyparsing_parse','pyparsing',_pyparsing), ('dateutil_parse','dateutil',_dates),
             ('yaml_load','yaml',_yaml), ('jsonschema_validate','jsonschema',_schema),
             ('json_encode','json',_json), ('difflib_diff','difflib',_diff),
             ('email_parse','email',_email), ('tomllib_load','tomllib',_toml), ('numpy_loop','numpy',_numpy)]
-    return {name:Workload(name, package, prepare) for name, package, prepare in rows}
+    return {row[0]:Workload(*row) for row in rows}
 
 

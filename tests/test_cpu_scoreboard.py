@@ -121,7 +121,7 @@ def test_completed_scoreboard_resume_refreshes_profiles_without_new_processes(tm
     root=tmp_path/'clone';cache=root/'.cache/s107-default-libraries';cache.mkdir(parents=True)
     output=root/'.cache/score.json';profiles=root/'.cache/profiles.json'
     samples=[{name:dict(status='ok',seconds=value,digest='same',installed=0,installed_ids=[]) for name,value in [('cpython_off',5),('cpython_on',4),('pypy_cold',2),('pypy_warm',1),('c',.5),('us_default',4)]}|{'us_full':dict(status='unavailable',reason='no full worker')} for _ in range(3)]
-    config=dict(pairs=3,pypy=str((root/'pypy.exe').resolve()),python=sys.executable,warmup=5,cache=str(cache.resolve()),cache_sha256=cache_fingerprint(cache),full_worker=None,fixture_sha256='fixtures',bytecode='pyc-fixed checked-hash package precompile; load-only content-addressed fixture code; inherited disable unset')
+    config=dict(counter_backend='python',tier='result',pairs=3,pypy=str((root/'pypy.exe').resolve()),python=sys.executable,warmup=5,cache=str(cache.resolve()),cache_sha256=cache_fingerprint(cache),full_worker=None,fixture_sha256='fixtures',bytecode='pyc-fixed checked-hash package precompile; load-only content-addressed fixture code; inherited disable unset')
     from bench.libs.cpu_c_fixtures import PORTS,PARAMETERS,REPETITIONS
     import hashlib
     config.update(full_cache=None,full_cache_sha256=hashlib.sha256().hexdigest(),port_parameters={name:dict(PARAMETERS[name],repetitions=REPETITIONS[name]) for name in PORTS})
@@ -147,7 +147,7 @@ def test_warm_cache_fingerprint_includes_linked_Dll(tmp_path,monkeypatch):
         return SimpleNamespace(returncode=0,stdout=json.dumps(dict(status='ok',digest='d',installed=0)))
     monkeypatch.setattr(harness.subprocess,'run',run)
     with pytest.raises(ValueError,match='cache changed'):
-        harness.observe('nbody','recompyler',split='cpu_scoreboard',cache_state='warm',library_cache=cache)
+        harness.observe('nbody','recompyler',split='cpu_scoreboard',cache_state='warm',library_cache=cache,worker_arguments=('--program-context','fixture'))
 
 
 def test_full_cache_and_real_lock_reach_only_the_selected_child(tmp_path,monkeypatch):
@@ -160,7 +160,7 @@ def test_full_cache_and_real_lock_reach_only_the_selected_child(tmp_path,monkeyp
         seen.update(kwargs['env'])
         return SimpleNamespace(returncode=0,stdout=json.dumps(dict(status='ok',digest='d',installed=0)))
     monkeypatch.setattr(harness.subprocess,'run',run)
-    harness.observe('nbody','recompyler',prepared_cache=cache,bench_lock=lock)
+    harness.observe('nbody','recompyler',prepared_cache=cache,bench_lock=lock,worker_arguments=('--program-context','fixture'))
     assert seen['RECOMPYLER_PREPARED_CACHE']==seen['RECOMPYLER_FULL_CACHE']==str(cache.resolve())
     assert seen['RECOMPYLER_BENCH_LOCK']==str(lock.resolve())
 
@@ -183,3 +183,72 @@ def test_native_profiles_honor_explicit_shared_lock(tmp_path,monkeypatch):
     monkeypatch.setattr(sys,'argv',['profile','--spy','existing.exe','--only','nbody','--engine','cpython_off','--split','cpu_scoreboard','--samples','1','--output',str(output),'--lock',str(lock),'--ledger',str(ledger)])
     assert profile.main()==0
     assert not lock.exists() and 'TIMING release' in ledger.read_text()
+
+
+def test_c_process_account_does_not_subtract_best_loop_from_whole(tmp_path,monkeypatch):
+    from types import SimpleNamespace
+    from bench.libs import scoreboard_runner as runner
+    (tmp_path/'nbody.exe').write_bytes(b'existing read-only fixture stand-in')
+    monkeypatch.setattr(runner,'c_root',lambda:tmp_path)
+    monkeypatch.setattr(runner.subprocess,'run',lambda *a,**k:SimpleNamespace(
+        returncode=0,stdout='check value 42\nseconds 0.001\n',stderr=''))
+    ticks=iter([10.,12.]);monkeypatch.setattr(runner,'perf_counter',lambda:next(ticks))
+    row=runner.observation('nbody','c',None,pypy=None,library_cache=None)
+    assert row['seconds']==2
+    assert row['time_account']['whole_seconds']==2
+    assert row['time_account']['seconds']['native_work'] is None
+    assert row['time_account']['unexplained_fraction']==1
+    assert row['counters']['allocations'] is None
+
+
+def test_warm_pypy_exposes_process_and_resident_accounts(tmp_path,monkeypatch):
+    import json
+    from types import SimpleNamespace
+    from bench.libs import scoreboard_runner as runner
+    raw=dict(status='ok',digest='d',work_seconds=.25,installed=0,
+        metric='resident work after warmup')
+    monkeypatch.setattr(runner.subprocess,'run',lambda *a,**k:SimpleNamespace(
+        returncode=0,stdout=json.dumps(raw),stderr=''))
+    ticks=iter([10.,12.]);monkeypatch.setattr(runner,'perf_counter',lambda:next(ticks))
+    row=runner.observation('nbody','pypy_warm',SimpleNamespace(repeats=1),pypy='existing.exe',library_cache=None)
+    assert row['seconds']==.25 and row['process_seconds_including_warmup']==2
+    assert row['time_account']['whole_seconds']==2
+    assert row['work_account']['whole_seconds']==.25
+    assert row['counters']['compile_calls_after_bootstrap'] is None
+
+
+def test_warm_sample_preserves_actual_warmup_and_work_boundaries():
+    from bench.libs.pypy_warm_worker import sample
+    ticks=iter([0,1,2,3,4,5,6])
+    row=sample(lambda:42,repeats=2,warmup_seconds=2,clock=lambda:next(ticks))
+    stamps=row['resident_phase_stamps']
+    assert stamps['warmup_begin']==0
+    assert stamps['warmup_end']==3
+    assert stamps['work_begin']==4 and stamps['work_end']==5
+
+
+def test_scoreboard_reports_accounts_missing_from_legacy_samples():
+    from bench.libs.scoreboard_runner import summarize,ENGINES
+    sample={engine:dict(status='ok',digest='same',seconds=1,installed=0,installed_ids=[]) for engine in ENGINES}
+    row=summarize([dict(name='nbody',samples=[sample]*3)],['nbody'])
+    assert row['account_summary']['processes']==21
+    assert row['account_summary']['accounted_processes']==0
+    assert row['account_summary']['missing_accounts']==21
+
+
+def test_scoreboard_import_diagnostics_are_separate_and_tiered(tmp_path,monkeypatch):
+    from contextlib import contextmanager
+    from bench.libs import scoreboard_runner as runner
+    calls=[]
+    @contextmanager
+    def locked(*args,**kwargs):yield
+    monkeypatch.setattr('bench.libs.runner.timing_lock',locked)
+    monkeypatch.setattr(runner,'observation',lambda name,engine,case,**options:
+        calls.append((engine,options)) or dict(status='ok',importtime='import time: 3 | 3 | recompyler'))
+    options=dict(lock=tmp_path/'lock',ledger=tmp_path/'ledger',pypy='existing',library_cache=None)
+    assert runner.diagnostics('nbody',None,tier='inner',**options)=={}
+    assert calls==[]
+    row=runner.diagnostics('nbody',None,tier='result',**options)
+    assert len(calls)==4 and all(options['importtime'] for engine,options in calls)
+    assert row['us_default']['importtime']['ours_self_seconds']==3e-6
+    assert row['c']['status']=='unavailable'
