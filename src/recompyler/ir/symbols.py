@@ -41,6 +41,11 @@ class CPythonSymbols:
             raise ValueError('invalid C symbol name')
         if type(address) is not int or address<=0:
             raise ValueError('nonzero external symbol address required')
+        # CPython owns Py*/_Py* names, including future exports. Use the literal
+        # string type even if builtins.str is rebound: no DLL/audit/subclass
+        # callback may authenticate an interposed API implementation for LLVM.
+        if ''.__class__.startswith(name,('Py','_Py')):
+            raise ValueError('external symbol uses the CPython export namespace')
         old=_external_symbols.get(name)
         if old is not None and old[0]!=address:
             raise ValueError('symbol already registered at a different address: '+name)
