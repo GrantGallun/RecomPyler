@@ -1,4 +1,4 @@
-﻿"""Constant list/tuple indexing is a guarded borrowed read, not a generic call."""
+"""Constant list/tuple indexing is a guarded borrowed read, not a generic call."""
 import subprocess,sys,textwrap
 import pytest
 
@@ -71,12 +71,13 @@ def test_index_then_attribute_preserves_graph_lifetime_and_cold_state():
     subprocess.run([sys.executable,'-c',textwrap.dedent(program)],check=True)
 
 
-def test_dynamic_or_noninteger_index_does_not_enter_constant_index_tier():
+def test_noninteger_constant_index_does_not_enter_constant_index_tier():
     from recompyler.copy_patch_tier import classify,Unsupported
     def dynamic(root,index):return root[index]
     def noninteger(root):return root['name']
     def huge(root):return root[2**100]
-    for function in (dynamic,noninteger,huge):
+    assert [step.name for step in classify(dynamic).operations]==['entry','arg','arg','index','return']
+    for function in (noninteger,huge):
         with pytest.raises(Unsupported):classify(function)
 
 @pytest.mark.slow
@@ -124,3 +125,59 @@ def test_index_plan_copies_signed_bits_and_does_not_retain_source():
     class Integer(int):pass
     code=read.__code__;constants=tuple(Integer(-1) if value==-1 else value for value in code.co_consts)
     with pytest.raises(Unsupported):classify(types.FunctionType(code.replace(co_consts=constants),{}))
+
+@pytest.mark.slow
+def test_dynamic_index_hits_exact_compact_ints_and_preserves_protocol_misses():
+    program=r'''
+        import dis,sys
+        from recompyler.copy_patch_tier import compile_function
+        def read(root,index):return root[index]
+        body=compile_function(read,counted=True);handle=body.install(read)
+        for root in ([object(),object()],(object(),object()),[],()):
+            for index in (0,1,-1,-2,2**29,-2**29,2**200,-2**200,True,False,None,1.0):
+                before=body.native_calls
+                try:expected=root[index]
+                except (IndexError,TypeError) as error:
+                    expected=(type(error),str(error))
+                    try:read(root,index)
+                    except (IndexError,TypeError) as actual:
+                        assert (type(actual),str(actual))==expected
+                        frame=actual.__traceback__.tb_next
+                        assert frame.tb_frame.f_code is read.__code__
+                        assert frame.tb_lasti==next(i.offset for i in dis.get_instructions(read) if i.opname=='BINARY_OP')
+                    else:raise AssertionError('error lost')
+                    assert body.native_calls==before
+                else:
+                    assert read(root,index) is expected
+                    assert body.native_calls==before+(type(index) is int)
+        events=[]
+        class Key:
+            def __index__(self):
+                events.append(('index',sys._getframe(1).f_code is read.__code__))
+                handle.close()
+                return -1
+        root=[object()]
+        assert read(root,Key()) is root[-1] and events==[('index',True)]
+    '''
+    subprocess.run([sys.executable,'-c',textwrap.dedent(program)],check=True)
+
+
+@pytest.mark.slow
+def test_dynamic_index_chain_borrows_roots_and_misses_in_original_frame():
+    program=r'''
+        import sys
+        from recompyler.copy_patch_tier import compile_function
+        def read(root,index):return root[index][index].value
+        class Node:pass
+        node=Node();node.value=object();root=[[node]]
+        body=compile_function(read,counted=True);handle=body.install(read)
+        assert read(root,0) is node.value and body.native_calls==1
+        events=[]
+        class Observe:
+            @property
+            def value(self):events.append(sys._getframe(1).f_code is read.__code__);return 19
+        root[0][0]=Observe()
+        assert read(root,0)==19 and events==[True] and body.native_calls==1
+        handle.close()
+    '''
+    subprocess.run([sys.executable,'-c',textwrap.dedent(program)],check=True)

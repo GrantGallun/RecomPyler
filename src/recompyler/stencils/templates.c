@@ -36,23 +36,31 @@ PyObject *_JIT_ENTRY(PyObject *fn, PyObject *const *args, size_t aux, PyObject *
      * this helper allocates nothing, cannot fail or call application code. */
     PyObject *value = PyLong_FromLong((long)(size_t)&_JIT_OPERAND0);
     __attribute__((musttail)) return _JIT_CONTINUE(fn, args, aux, value);
-#elif defined(RP_INDEX_CONST)
+#elif defined(RP_INDEX_CONST) || defined(RP_INDEX)
     /* No user protocol, allocation, or owned temporary on this borrowed path.
      * The original arguments/constants still root every container in the chain. */
     PyObject *value;
-    Py_ssize_t index = (Py_ssize_t)(uintptr_t)&_JIT_OPERAND0;
+    PyObject *owner = top;
+    Py_ssize_t index;
+#if defined(RP_INDEX)
+    if (!PyLong_CheckExact(top) || !PyUnstable_Long_IsCompact((PyLongObject *)top)) goto index_miss;
+    index = PyUnstable_Long_CompactValue((PyLongObject *)top);
+    owner = (PyObject *)aux;
+#else
+    index = (Py_ssize_t)(uintptr_t)&_JIT_OPERAND0;
+#endif
     Py_ssize_t length;
-    if (PyList_CheckExact(top)) {
-        length = PyList_GET_SIZE(top);
+    if (PyList_CheckExact(owner)) {
+        length = PyList_GET_SIZE(owner);
         if (index < 0) index += length;
         if ((size_t)index >= (size_t)length) goto index_miss;
-        value = PyList_GET_ITEM(top, index);
+        value = PyList_GET_ITEM(owner, index);
     }
-    else if (PyTuple_CheckExact(top)) {
-        length = PyTuple_GET_SIZE(top);
+    else if (PyTuple_CheckExact(owner)) {
+        length = PyTuple_GET_SIZE(owner);
         if (index < 0) index += length;
         if ((size_t)index >= (size_t)length) goto index_miss;
-        value = PyTuple_GET_ITEM(top, index);
+        value = PyTuple_GET_ITEM(owner, index);
     }
     else goto index_miss;
     __attribute__((musttail)) return _JIT_CONTINUE(fn, args, aux, value);

@@ -53,6 +53,7 @@ def classify(function):
     loads[opmap['LOAD_SMALL_INT']] = 'small_int'
     ret, attr = (opmap[n] for n in ('RETURN_VALUE', 'LOAD_ATTR'))
     binary = opmap['BINARY_OP']
+    paired_args = opmap['LOAD_FAST_BORROW_LOAD_FAST_BORROW']
     attr_cache_body = index_cache_body = None
     body = code.co_code
     operations = [Step('entry', code.co_argcount)]
@@ -83,6 +84,13 @@ def classify(function):
             started = True
         elif opcode == nop and not argument:
             pass
+        elif opcode == paired_args and not value_loaded:
+            first, second = argument >> 4, argument & 15
+            if argument > 255 or first >= code.co_argcount or second >= code.co_argcount:
+                raise Unsupported('paired argument outside source')
+            operations.extend((Step('arg', first), Step('arg', second)))
+            value_loaded = True
+            pending_index = True
         elif opcode in loads and not value_loaded:
             name = loads[opcode]
             bound = code.co_argcount if name == 'arg' else 256 if name == 'small_int' else len(code.co_consts)
@@ -91,6 +99,12 @@ def classify(function):
             value_loaded = True
         elif opcode in loads and value_loaded and pending_index is None:
             name = loads[opcode]
+            if name == 'arg':
+                if argument >= code.co_argcount: raise Unsupported('argument outside source')
+                operations.append(Step('arg', argument))
+                pending_index = True
+                argument = extra_words = 0
+                continue
             if name == 'small_int' and 0 <= argument < 256:
                 key = argument
             elif name == 'const' and argument < len(code.co_consts):
@@ -102,7 +116,7 @@ def classify(function):
             # Copy bits: a compilation must not extend the source constant's life.
             pending_index = struct.unpack('<Q', struct.pack('<q', key))[0]
         elif opcode == binary and argument == 26 and pending_index is not None:
-            operations.append(Step('index_const', pending_index))
+            operations.append(Step('index') if pending_index is True else Step('index_const', pending_index))
             pending_index = None
             if index_cache_body is None: index_cache_body = bytes(2 * _inline_cache_entries['BINARY_OP'])
             cache_body = index_cache_body
@@ -148,7 +162,7 @@ def load_pack(path=None):
     if hashlib.sha256(body).hexdigest() != digest:
         raise ValueError('stencil digest mismatch')
     stencils = {}
-    if set(document['stencils']) != {'entry', 'arg', 'const', 'small_int', 'attr', 'index_const', 'return', 'counted_return'}:
+    if set(document['stencils']) != {'entry', 'arg', 'const', 'small_int', 'attr', 'index_const', 'index', 'return', 'counted_return'}:
         raise ValueError('stencil operation set mismatch')
     for name, record in document['stencils'].items():
         stencils[name] = Stencil(bytes.fromhex(record['code']), bytes.fromhex(record['data']),
@@ -237,9 +251,9 @@ def compile_function(function, *, pack=None, counted=False):
     if any(step.name == 'small_int' for step in plan.operations):
         import ctypes
         symbols['PyLong_FromLong'] = ctypes.cast(ctypes.pythonapi.PyLong_FromLong, ctypes.c_void_p).value
-    if any(step.name == 'index_const' for step in plan.operations):
+    if any(step.name in ('index_const', 'index') for step in plan.operations):
         import ctypes
-        for name in ('PyList_Type', 'PyTuple_Type'):
+        for name in ('PyList_Type', 'PyTuple_Type') + (('PyLong_Type',) if any(step.name == 'index' for step in plan.operations) else ()):
             symbols[name] = ctypes.addressof(ctypes.c_char.in_dll(ctypes.pythonapi, name))
     resources = []; operations = []
     support = _structure_support() if any(step.name == 'attr' for step in plan.operations) else None
