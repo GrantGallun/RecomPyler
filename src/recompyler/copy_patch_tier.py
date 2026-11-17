@@ -212,7 +212,7 @@ def load_pack(path=None):
     if hashlib.sha256(body).hexdigest() != digest:
         raise ValueError('stencil digest mismatch')
     stencils = {}
-    if set(document['stencils']) != {'entry', 'entry_arg', 'arg', 'const', 'small_int', 'cached_add', 'cached_sub', 'cached_mul', 'attr', 'global', 'index_const', 'index', 'return', 'counted_return', 'pass', 'compare', 'is', 'truth', 'jump', 'jump_false', 'jump_true', 'jump_none', 'jump_not_none'}:
+    if set(document['stencils']) != {'entry', 'entry_arg', 'arg', 'const', 'small_int', 'cached_add', 'cached_sub', 'cached_mul', 'attr', 'global', 'index_const', 'index', 'return', 'counted_return', 'pass', 'compare', 'is', 'truth', 'jump', 'jump_false', 'jump_true', 'jump_none', 'jump_not_none', 'copy', 'pop', 'pop_keep', 'unary_not', 'jump_false_keep', 'jump_true_keep'}:
         raise ValueError('stencil operation set mismatch')
     for name, record in document['stencils'].items():
         stencils[name] = Stencil(bytes.fromhex(record['code']), bytes.fromhex(record['data']),
@@ -315,7 +315,7 @@ def compile_function(function, *, pack=None, counted=False):
     if any(step.name in ('index_const', 'index') for step in plan.operations):
         for name in ('PyList_Type', 'PyTuple_Type') + (('PyLong_Type',) if any(step.name == 'index' for step in plan.operations) else ()):
             symbols[name] = _python_address(name)
-    branch_operations = any(step.name in ('compare','is','truth','jump_false','jump_true','jump_none','jump_not_none') for step in plan.operations)
+    branch_operations = any(step.name in ('compare','is','truth','unary_not','jump_false','jump_true','jump_none','jump_not_none','jump_false_keep','jump_true_keep') for step in plan.operations)
     if branch_operations:
         for name in ('PyLong_Type','_Py_NoneStruct','_Py_TrueStruct','_Py_FalseStruct'):
             symbols[name] = _python_address(name)
