@@ -361,3 +361,42 @@ def test_loader_snapshot_counts_real_dll_lifecycle_without_per_call_updates(arti
         print('native-loader-counter-dll-exact')
     """,artifact)
     assert 'native-loader-counter-dll-exact' in out
+
+
+def test_native_loader_rejects_same_module_installer_alias_before_attachment(artifact):
+    out=run_isolated("""
+        import sys
+        sys.path.insert(0,sys.argv[1])
+        def identity(value):return value
+        from recompyler import _rploader
+        first=_rploader.attach(identity,sys.argv[2],'identity')
+        assert first is not None and first.active
+        first.close()
+        native=sys.modules['recompyler.ir._entry_native']
+        original=native.install_vectorcall_entry
+        native.install_vectorcall_entry=native._install_callback_free_entry
+        before=_rploader.loader_snapshot()
+        unexpected=None
+        try:
+            try:unexpected=_rploader.attach(identity,sys.argv[2],'identity')
+            except RuntimeError as error:
+                assert 'canonical native entry method' in str(error)
+            else:raise AssertionError('same-module installer alias accepted an incompatible body ABI')
+        finally:
+            if unexpected is not None:unexpected.close()
+            native.install_vectorcall_entry=original
+        after=_rploader.loader_snapshot()
+        assert after['artifact_owners_live']==before['artifact_owners_live']
+        assert after['artifact_attach_successes']==before['artifact_attach_successes']
+        assert after['artifact_load_calls']==before['artifact_load_calls']+1
+        assert after['artifact_unload_calls']==before['artifact_unload_calls']+1
+        retry=_rploader.attach(identity,sys.argv[2],'identity')
+        try:
+            assert retry is not None and retry.active
+            marker=object()
+            assert identity(marker) is marker
+            assert identity(value=marker) is marker
+        finally:retry.close()
+        print('canonical-method-alias-refused-retry-exact')
+    """,artifact)
+    assert 'canonical-method-alias-refused-retry-exact' in out

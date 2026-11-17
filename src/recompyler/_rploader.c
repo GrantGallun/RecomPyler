@@ -117,9 +117,15 @@ done:
 }
 static PyObject *native_method_flags(PyObject *module,const char *name,int flags){
     if(!PyModule_CheckExact(module)){PyErr_SetString(PyExc_ImportError,"canonical native module required");return NULL;}
+    PyModuleDef *definition=PyModule_GetDef(module);
+    PyMethodDef *declared=definition?definition->m_methods:NULL;
+    while(declared && declared->ml_name && strcmp(declared->ml_name,name))++declared;
     PyObject *method=PyDict_GetItemString(PyModule_GetDict(module),name);
-    if(!method || !Py_IS_TYPE(method,&PyCFunction_Type) || PyCFunction_GET_SELF(method)!=module ||
-       PyCFunction_GET_FLAGS(method)!=flags){
+    /* Module dictionaries are mutable. Same-self/same-flags aliases can select
+     * an installer with a different native body ABI; trust the C method table. */
+    if(!declared || !declared->ml_name || declared->ml_flags!=flags ||
+       !method || !Py_IS_TYPE(method,&PyCFunction_Type) || PyCFunction_GET_SELF(method)!=module ||
+       PyCFunction_GET_FLAGS(method)!=flags || PyCFunction_GET_FUNCTION(method)!=declared->ml_meth){
         PyErr_SetString(PyExc_RuntimeError,"canonical native entry method unavailable");return NULL;
     }
     return Py_NewRef(method);
