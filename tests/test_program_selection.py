@@ -73,7 +73,7 @@ def test_preparation_records_canonical_declines_without_crashing(tmp_path,monkey
     from types import SimpleNamespace
     from bench.libs import admit
     from recompyler.ir import frameless
-    monkeypatch.setattr(admit,'manifest',lambda split:{'fixture':SimpleNamespace(package='not_a_loaded_package',prepare=lambda:lambda:None)})
+    monkeypatch.setattr(admit,'manifest',lambda split:{'fixture':SimpleNamespace(package='not_a_loaded_package',prepare=lambda:lambda:None,repeats=1)})
     monkeypatch.setattr(frameless,'prepare_frameless',lambda fn:None)
     row=admit.prepare_program('fixture','cpu',tmp_path)
     assert row['status']=='no-portable-candidates' and not row['members']

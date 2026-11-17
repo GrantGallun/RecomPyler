@@ -38,6 +38,7 @@ def record(command,*,env,timeout=90):
 def main():
     p=argparse.ArgumentParser(description=__doc__);p.add_argument('--spy',type=Path,required=True)
     p.add_argument('--lock',type=Path,default=ROOT.parent/'TIMING.lock');p.add_argument('--ledger',type=Path,default=ROOT.parent/'WAVE21-LIBS-PLAN.md')
+    p.add_argument('--run-name',default='wave21-libs')
     p.add_argument('--only',nargs='+');p.add_argument('--output',type=Path,required=True)
     p.add_argument('--engine',choices=['cpython_off','cpython_on','recompyler'],default='recompyler')
     p.add_argument('--split',choices=['train','heldout','libraries','cpu','cpu_long','cpu_scoreboard'],default='train')
@@ -63,7 +64,7 @@ def main():
             observations=[];counts=Counter();failed=False;before=test_processes()
             if source_fingerprint()!=frozen:raise ValueError('source changed during profile')
             if fixture_hash is not None and fixture_identity(args.split)!=fixture_hash:raise ValueError('CPU fixture changed during profile')
-            with timing_lock(args.lock,args.ledger,purpose='native '+args.engine+' '+args.split+':'+name+' attempt'+str(attempt+1),expected=90):
+            with timing_lock(args.lock,args.ledger,purpose='native '+args.engine+' '+args.split+':'+name+' attempt'+str(attempt+1),expected=90,run_name=args.run_name):
                 for sample in range(args.samples):
                     dest=args.output/(name+f'-{attempt}-{sample}.speedscope.json')
                     mapping=args.output/(name+f'-{attempt}-{sample}.bodies.json')
@@ -73,7 +74,7 @@ def main():
                     if args.engine=='recompyler':
                         from .admit import benchmark_context
                         command+=['--program-context',benchmark_context(name,args.split)]
-                    env=environment(args.engine);env.update(RECOMPYLER_BENCH_LOAD_ONLY='1',RECOMPYLER_BENCH_LOCK=str(args.lock),RECOMPYLER_BENCH_RUN_NAME='wave21-libs');env.update(_NT_SYMBOL_PATH='',_NT_ALTERNATE_SYMBOL_PATH='')
+                    env=environment(args.engine);env.update(RECOMPYLER_BENCH_LOAD_ONLY='1',RECOMPYLER_BENCH_LOCK=str(args.lock),RECOMPYLER_BENCH_RUN_NAME=args.run_name,RECOMPYLER_TIMING_RUN=args.run_name);env.update(_NT_SYMBOL_PATH='',_NT_ALTERNATE_SYMBOL_PATH='')
                     completed=record(command,env=env,timeout=args.timeout)
                     child=workload_result(completed.stdout)
                     observation=dict(command=command,returncode=completed.returncode,workload=child,stderr=completed.stderr[-3000:])

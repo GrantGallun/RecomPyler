@@ -31,21 +31,57 @@ def benchmark_context(name,split):
     return hashlib.sha256(json.dumps(payload,sort_keys=True).encode()).hexdigest()
 
 
-def prepare_program(name,split,cache_dir,*,budget=120):
+def _profile_functions(run,case,minimum_calls):
+    # Explicit fixed TRAIN replay, not automatic replay of application calls.
+    # No clock or retained arguments/frames are introduced by this census.
+    try:
+        from . import _frame_function_native
+    except ImportError:
+        import importlib,subprocess
+        done=subprocess.run([sys.executable,'-m','bench.libs.build_profile_probe','build_ext','--inplace'],
+            cwd=ROOT,capture_output=True,text=True,creationflags=0x08004000 if sys.platform=='win32' else 0)
+        if done.returncode:raise ValueError('local profile probe build failed; no download attempted: '+done.stderr[-2000:])
+        importlib.invalidate_caches()
+        from . import _frame_function_native
+    from .diagnose import collect_calls,select_targets
+    from .workloads import output_digest
+    expected=output_digest(run());observed={}
+    for _ in range(case.repeats):
+        value,rows=collect_calls(run,case.package,include_driver=True)
+        if output_digest(value)!=expected:raise ValueError('profile workload output changed')
+        del value
+        for row in rows:
+            key=(row['function_id'],row['code_id']);old=observed.get(key)
+            if old is not None and old['function']() is row['function']() and old['code']() is row['code']():
+                old['calls']+=row['calls']
+            else:observed[key]=dict(row)
+    selected,_=select_targets(observed.values(),len(observed))
+    selected=[row for row in selected if row['calls']>=minimum_calls]
+    stable=[];public=[]
+    for row in selected:
+        fn=row['function']();code=row['code']()
+        if fn is None or code is None or fn.__code__ is not code:continue
+        stable.append(row);public.append(dict(qualname=code.co_qualname,module=fn.__module__,
+            line=row['line'],calls=row['calls']))
+    return stable,dict(runs=case.repeats,minimum_calls=minimum_calls,digest=expected,
+        observed_functions=len(observed),functions=public)
+
+
+def prepare_program(name,split,cache_dir,*,budget=120,minimum_calls=1):
     if split in ('heldout','components'):raise ValueError('held-out workloads and components cannot drive admission')
     import sys,time
     from recompyler import _rploader
     from recompyler.ir.frameless import prepare_frameless
-    from recompyler.libraries.hook import _functions
     from recompyler.libraries.native_dll import build_native_dll
     from recompyler.libraries.artifacts import _normalise
-    case=manifest(split)[name];run=case.prepare();functions=[run]
-    for module_name,module in tuple(sys.modules.items()):
-        if module_name==case.package or module_name.startswith(case.package+'.'):
-            if module is not None:functions.extend(_functions(module))
+    if type(minimum_calls) is not int or minimum_calls<1:raise ValueError('positive profile call minimum required')
+    case=manifest(split)[name];run=case.prepare()
+    profiled,profile=_profile_functions(run,case,minimum_calls)
     folder=Path(cache_dir).resolve();folder.mkdir(parents=True,exist_ok=True)
     stamp=_rploader.build_stamp();entries={};members=[];declined=[];seen=set();start=time.monotonic()
-    for fn in functions:
+    for row in profiled:
+        fn=row['function']();code=row['code']()
+        if fn is None or code is None or fn.__code__ is not code:continue
         if id(fn) in seen:continue
         seen.add(id(fn))
         if time.monotonic()-start>budget:break
@@ -59,19 +95,19 @@ def prepare_program(name,split,cache_dir,*,budget=120):
             entry='entry'+str(len(entries))
             member=dict(member_identity(fn,stamp),entry=entry,counter_index=len(entries))
             entries[entry]=(fn,candidate);members.append(member)
-        except (ValueError,TypeError,NotImplementedError) as error:
+        except (OSError,ValueError,TypeError,NotImplementedError) as error:
             declined.append(dict(function=fn.__qualname__,reason=str(error)))
-    if not entries:return dict(status='no-portable-candidates',declined=declined,members=[])
+    if not entries:return dict(status='no-portable-candidates',declined=declined,members=[],profile=profile)
     reports={key:build_native_dll(entries,folder/(key+'.dll'),counted=key=='proof') for key in ('program','proof')}
     def artifact(key):
         row=reports[key]
         return dict(kind='native-dll',path=row['path'],sha256=row['object_digest'],runtime_stamp=row['runtime_stamp'])
-    spec=dict(members=members,artifact=artifact('program'),proof_artifact=artifact('proof'),declined=declined)
+    spec=dict(members=members,artifact=artifact('program'),proof_artifact=artifact('proof'),declined=declined,profile=profile)
     (folder/'prepared-program.json').write_text(json.dumps(spec,indent=2),encoding='utf-8')
     return spec
 
 
-def measure_program(name,split,cache_dir,spec,*,pairs=3,lock=None,ledger=None,cache_state='warm',pypy=None,tier='result'):
+def measure_program(name,split,cache_dir,spec,*,pairs=3,lock=None,ledger=None,cache_state='warm',pypy=None,tier='result',run_name='wave21-libs'):
     """Account explicit trials, then validate actual default delivery from cache.
 
     cache_state describes the trial decision cache, never the OS file cache.
@@ -102,13 +138,13 @@ def measure_program(name,split,cache_dir,spec,*,pairs=3,lock=None,ledger=None,ca
         before=test_processes()
         accounted=run_accounts(name,split,pairs=pairs,cache_state=cache_state,
             library_cache=folder if cache_state=='warm' else None,folder=folder,lock=lock,ledger=ledger,
-            pypy=pypy,tier=tier,worker_arguments=['--program-context',context,'--admission-spec',str(trial_path)])
+            pypy=pypy,tier=tier,run_name=run_name,worker_arguments=['--program-context',context,'--admission-spec',str(trial_path)])
         samples=accounted['samples']
         # The canonical account cohort primes bytecode before any worker runs.
         # Diagnostic counter-DLL execution follows in its own protected cohort.
-        with timing_lock(lock,ledger,purpose='S108 native proof '+name+' subset '+key,expected=120):
+        with timing_lock(lock,ledger,purpose='S108 native proof '+name+' subset '+key,expected=120,run_name=run_name):
             native=observe(name,'recompyler',repeats=repeats,split=split,cache_state='warm',library_cache=folder,
-                worker_arguments=['--admission-spec',str(path),'--native-proof'],bench_lock=lock)
+                worker_arguments=['--admission-spec',str(path),'--native-proof'],bench_lock=lock,run_name=run_name)
         hits=native.get('native_entries',{})
         try:
             result=verdict(members,samples,hits,spec['artifact'],prediction=prediction_for(members))
@@ -136,7 +172,7 @@ def measure_program(name,split,cache_dir,spec,*,pairs=3,lock=None,ledger=None,ca
         validation.record_program(context,members=members,observations=result['observations'],native_entries=result['native_entries'],artifact=spec['artifact'],prediction=prediction_for(members))
         try:
             final=run_accounts(name,split,pairs=pairs,cache_state='warm',library_cache=validation.directory,
-                folder=folder,lock=lock,ledger=ledger,pypy=pypy,tier=tier)
+                folder=folder,lock=lock,ledger=ledger,pypy=pypy,tier=tier,run_name=run_name)
             samples=final['samples']
         finally:
             (validation.program_directory/(context+'.json')).unlink(missing_ok=True)
@@ -163,10 +199,15 @@ def main():
     p.add_argument('--cache-state',choices=('cold','warm'),default='warm',help='trial decision cache; final default validation always uses its explicit warm cache')
     p.add_argument('--pypy',type=Path);p.add_argument('--tier',choices=('inner','result'),default='result')
     p.add_argument('--pairs',type=int,default=3);p.add_argument('--budget',type=int,default=120);p.add_argument('--spec',type=Path);p.add_argument('--predictions',type=Path,help='independent saving model per exact comma-joined member set')
+    p.add_argument('--run-name',default='wave21-libs');p.add_argument('--lock',type=Path);p.add_argument('--ledger',type=Path)
     args=p.parse_args()
     spec=json.loads(args.spec.read_text()) if args.spec else prepare_program(args.name,args.split,args.cache,budget=args.budget)
     if args.predictions:spec['predictions']=json.loads(args.predictions.read_text(encoding='utf-8'))
-    report=measure_program(args.name,args.split,args.cache,spec,pairs=args.pairs,cache_state=args.cache_state,pypy=args.pypy,tier=args.tier) if spec.get('members') else spec
+    context={}
+    if args.run_name!='wave21-libs':context['run_name']=args.run_name
+    if args.lock is not None:context['lock']=args.lock
+    if args.ledger is not None:context['ledger']=args.ledger
+    report=measure_program(args.name,args.split,args.cache,spec,pairs=args.pairs,cache_state=args.cache_state,pypy=args.pypy,tier=args.tier,**context) if spec.get('members') else spec
     print(json.dumps(report))
 
 
