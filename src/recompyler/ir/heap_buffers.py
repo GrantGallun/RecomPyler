@@ -159,11 +159,15 @@ class _Function:
 
 
 class _Compiler:
-    def __init__(self,source,schema_code,float_domain_proved):
+    def __init__(self,source,schema_code,float_domain_proved,fixed_matrix_capacity):
         self.module=ir.Module(name='checked_heap_buffers')
         self.digest=hashlib.sha256(source.encode()+(b'\0result-schema-v1:'+schema_code.encode() if schema_code else b'')).hexdigest()
         self.float_domain_proved=float_domain_proved
         if float_domain_proved:self.digest=hashlib.sha256(bytes.fromhex(self.digest)+b'finite-domain-v1').hexdigest()
+        self.fixed_matrix_capacity = fixed_matrix_capacity
+        if fixed_matrix_capacity is not None:
+            proof_key = f'fixed-float-arena-v1:{fixed_matrix_capacity}'.encode()
+            self.digest = hashlib.sha256(bytes.fromhex(self.digest) + proof_key).hexdigest()
         self.prefix='rph_'+self.digest[:16]+'_'
         tree=ast.parse(source)
         self.nodes={}
@@ -231,8 +235,13 @@ class _Emitter:
         self.builder.cbranch(condition,good,self.failure);self.builder.position_at_end(good)
 
     def at(self,node):
-        array=self.expression(node.value);pointer=self.builder.extract_value(array,0);length=self.builder.extract_value(array,1)
+        array=self.expression(node.value);pointer=self.builder.extract_value(array,0)
         index=self.expression(node.slice)
+        # The fixed-matrix frontend emits absolute cell and header offsets
+        # within the checked extent. Its Python row/column checks still run.
+        if self.compiler.fixed_matrix_capacity is not None and self.info.expression(node.value) in ('F', 'I'):
+            return self.builder.gep(pointer,[index])
+        length=self.builder.extract_value(array,1)
         if self.info.expression(node.slice)!='u':
             index=self.builder.select(self.builder.icmp_signed('<',index,self.word(0)),self.builder.add(index,length),index)
         self.checked(self.builder.icmp_unsigned('<',index,length))
@@ -372,11 +381,17 @@ def lower_buffer_kernel(source,entry,*,_result_schema_code='',_float_domain_prov
     The caller pins all buffers and holds the GIL. Status 0 is success; 1 declines
     and 2 requests arena growth. Partially written private arenas are discarded.
     """
+    return _lower_buffer_kernel(source, entry, _result_schema_code, _float_domain_proved)
+
+
+def _lower_buffer_kernel(source, entry, schema_code, float_domain_proved, *, fixed_matrix_capacity=None):
+    # Only the fixed-matrix frontend supplies capacity. That frontend proves
+    # each generated F/I offset is in [0, capacity), before calling this emitter.
     if type(source) is not str or type(entry) is not str:raise TypeError('literal source and entry strings required')
-    if type(_result_schema_code) is not str or len(_result_schema_code)>32 or (_result_schema_code and (not _result_schema_code.startswith('L') or any(c!='L' for c in _result_schema_code[:-1]) or _result_schema_code[-1] not in 'fib')):
+    if type(schema_code) is not str or len(schema_code)>32 or (schema_code and (not schema_code.startswith('L') or any(c!='L' for c in schema_code[:-1]) or schema_code[-1] not in 'fib')):
         raise UnsupportedBufferKernel('closed list result schema required')
-    if type(_float_domain_proved) is not bool:raise TypeError('literal float-domain proof flag required')
-    compiler=_Compiler(source,_result_schema_code,_float_domain_proved);info=compiler.analyse(entry,('F','I','top','st'))
+    if type(float_domain_proved) is not bool:raise TypeError('literal float-domain proof flag required')
+    compiler=_Compiler(source,schema_code,float_domain_proved,fixed_matrix_capacity);info=compiler.analyse(entry,('F','I','top','st'))
     if info.result not in ('i','u'):raise UnsupportedBufferKernel('integer handle result required')
     for item in compiler.functions.values():_Emitter(item)
     arguments=[]
@@ -407,6 +422,17 @@ def lower_buffer_kernel(source,entry,*,_result_schema_code='',_float_domain_prov
         valid=builder.and_(valid,builder.or_(builder.icmp_unsigned('<=',ae,b),builder.icmp_unsigned('<=',be,a)))
     ready=wrapper.append_basic_block('buffers.valid');bad=wrapper.append_basic_block('buffers.invalid')
     builder.cbranch(valid,ready,bad);builder.position_at_end(bad);builder.ret(ir.Constant(_WORD,-1));builder.position_at_end(ready)
+    if fixed_matrix_capacity is not None:
+        # Validate pointer spans, aliasing and status length before writing a
+        # growth status. The private fixed-matrix body is dominated by this test.
+        enough = builder.icmp_signed('>=', wrapper.args[1], ir.Constant(_WORD, fixed_matrix_capacity))
+        ready = wrapper.append_basic_block('matrix.arena.ready')
+        grow = wrapper.append_basic_block('matrix.arena.grow')
+        builder.cbranch(enough, ready, grow)
+        builder.position_at_end(grow)
+        builder.store(ir.Constant(ir.IntType(8), 2), wrapper.args[6])
+        builder.ret(ir.Constant(_WORD, -1))
+        builder.position_at_end(ready)
     scope=ir.Function(compiler.module,wrapper.function_type,symbol+'_checked')
     scope.linkage='internal'
     for index in (0,2,4,6):scope.args[index].attributes.add('nonnull')
@@ -418,7 +444,7 @@ def lower_buffer_kernel(source,entry,*,_result_schema_code='',_float_domain_prov
         value=builder.insert_value(value,scope.args[2*number],0);value=builder.insert_value(value,scope.args[2*number+1],1);values.append(value)
     builder.ret(builder.call(info.function,values))
     binding.parse_assembly(str(compiler.module)).verify()
-    return BufferKernel(compiler.module,symbol,len(compiler.functions),compiler.digest,_result_schema_code,float_domain_proved=_float_domain_proved)
+    return BufferKernel(compiler.module,symbol,len(compiler.functions),compiler.digest,schema_code,float_domain_proved=float_domain_proved)
 
 
 def _check_source_constants(node):

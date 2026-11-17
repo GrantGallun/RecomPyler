@@ -7,7 +7,7 @@ This backend constructs explicit raw programs, never admits Python functions.
 """
 import ast
 from dataclasses import dataclass,replace
-from .heap_buffers import UnsupportedBufferKernel,lower_buffer_kernel,_check_source_constants
+from .heap_buffers import UnsupportedBufferKernel,_lower_buffer_kernel,_check_source_constants
 
 
 @dataclass(frozen=True)
@@ -35,8 +35,6 @@ class _Matrix:
         self.root=first.targets[0].id
         if not isinstance(body[-1],ast.Return) or not isinstance(body[-1].value,ast.Name) or body[-1].value.id!=self.root:self.reject()
         self.total=3+self.rows+self.rows*(3+self.cols)
-        self.emit('if len(F) < '+str(self.total)+':');self.indent+=1
-        self.emit('st[0] = 2');self.emit('return -1');self.indent-=1
         # Every cell access uses this same compile-time layout. No header loads
         # or temporary heap lists are needed while the region is running.
         index=self.fresh();self.bind_integer(gen.target.id,index,0,self.rows-1)
@@ -49,6 +47,8 @@ class _Matrix:
         # A comprehension variable does not escape its Python scope.
         del self.env[gen.target.id]
         self.statements(body[1:-1])
+        # All I writes are header stores at fixed offsets or from this bounded
+        # row counter. They share the same arena capacity as the F cells.
         self.emit(f'I[0] = {self.rows}');self.emit(f'I[1] = {self.rows}');self.emit('I[2] = 3')
         index=self.fresh();header=self.fresh()
         self.emit(f'for {index} in range({self.rows}):');self.indent+=1
@@ -63,7 +63,11 @@ class _Matrix:
     def call(node,name):return isinstance(node,ast.Call) and isinstance(node.func,ast.Name) and node.func.id==name and not node.keywords
     def fresh(self):self.serial+=1;return 'm'+str(self.serial)
     def emit(self,line):self.lines.append('    '*self.indent+line)
-    def offset(self,row,col):return f'({3+self.rows+3} + ({row}) * {3+self.cols} + ({col}))'
+    def offset(self,row,col):
+        # Initialization uses bounded induction variables. Later row and column
+        # indices are normalized and checked, or are bounded row-loop counters.
+        # Thus every generated F offset lies inside the checked arena extent.
+        return f'({3+self.rows+3} + ({row}) * {3+self.cols} + ({col}))'
     def bind_integer(self,name,code,low,high):
         if name==self.root:self.reject()
         old=self.env.get(name)
@@ -203,4 +207,5 @@ def lower_fixed_float_matrix(program):
     source='def run(F, I, top, st):\n'+'\n'.join(matrix.lines)+'\n'
     from .fixed_float_domain import prove_float_domain
     proved=prove_float_domain(matrix,program.entry.node)
-    return replace(lower_buffer_kernel(source,'run',_result_schema_code='LLf',_float_domain_proved=proved),representation='fixed-float-matrix-v1')
+    kernel = _lower_buffer_kernel(source, 'run', 'LLf', proved, fixed_matrix_capacity=matrix.total)
+    return replace(kernel, representation='fixed-float-matrix-v1')
