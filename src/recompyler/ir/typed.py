@@ -58,6 +58,45 @@ GENERIC_OPS = {'call', 'call_kw', 'load_attr', 'store_attr', 'binary', 'compare'
 RELEASES_INPUTS = {'binary', 'compare', 'to_bool', 'unary', 'contains', 'is', 'store_subscr'}
 _BINARY_API = {0: 'Add', 1: 'And', 2: 'FloorDivide', 3: 'Lshift', 4: 'MatrixMultiply', 5: 'Multiply',
                6: 'Remainder', 7: 'Or', 8: 'Power', 9: 'Rshift', 10: 'Subtract', 11: 'TrueDivide', 12: 'Xor'}
+import ctypes as _ct
+import math as _math
+_NONE_TYPE = type(None)
+_SCALARS = (int, float, str, bool, _NONE_TYPE, bytes)
+# Builtins that run no Python code when every argument has one of the given exact types.
+_SAFE_BUILTINS = {
+    len: (1, 1, (str, bytes, list, tuple, dict, set, frozenset)),
+    abs: (1, 1, (int, float, bool)),
+    min: (2, 4, (int, float, bool)), max: (2, 4, (int, float, bool)),
+    int: (1, 1, (int, float, bool, str)), float: (1, 1, (int, float, bool, str)),
+    str: (1, 1, (int, float, bool, str, _NONE_TYPE)), bool: (1, 1, (int, float, bool, str, _NONE_TYPE, list, tuple, dict)),
+    ord: (1, 1, (str,)), chr: (1, 1, (int,)), round: (1, 2, (int, float)),
+    _math.sqrt: (1, 1, (int, float)), _math.floor: (1, 1, (int, float)), _math.fabs: (1, 1, (int, float)),
+    _math.exp: (1, 1, (int, float)), _math.log: (1, 2, (int, float)), _math.sin: (1, 1, (int, float)),
+    _math.cos: (1, 1, (int, float)), _math.atan2: (2, 2, (int, float)), _math.hypot: (2, 3, (int, float)),
+}
+# Bound methods of exact builtin receivers that run no Python code and release nothing,
+# given exact scalar/list/tuple arguments.
+_SAFE_METHODS = {
+    str: ('join', 'split', 'rsplit', 'strip', 'lstrip', 'rstrip', 'startswith', 'endswith', 'find', 'rfind',
+          'replace', 'lower', 'upper', 'isdigit', 'isalpha', 'isspace', 'isalnum', 'partition', 'rpartition',
+          'expandtabs', 'splitlines', 'count', 'center', 'ljust', 'rjust', 'zfill', 'translate'),
+    list: ('append', 'copy', 'reverse', 'extend'),
+    dict: ('get', 'keys', 'values', 'items', 'copy', 'setdefault', '__contains__'),
+}
+
+
+def _method_defs():
+    defs = []
+    for typ, names in _SAFE_METHODS.items():
+        sample = typ()
+        for name in names:
+            bound = getattr(sample, name)
+            if type(bound) is type([].append):
+                defs.append(_ct.c_void_p.from_address(id(bound) + 16).value)
+    return tuple(sorted(set(defs)))
+
+
+_SAFE_METHOD_DEFS = _method_defs()
 LOOP_ENTRIES = True
 ENTRY_BUDGET = 32          # exits without native progress before an entry stops entering        # native entry at loop back-jumps (fork only)
 _DEOPT_TRACE = None          # set by trace_deopts(): a Counter of exit pcs (debugging only)
@@ -855,9 +894,9 @@ class _Body:
         b.cbranch(ok, cont, exit_block)
         if self.rewind is not None:
             caller_pc, caller_stack, caller = self.rewind
-            root.pending.append((exit_block, caller_pc, caller_stack, caller, dict(getattr(caller, 'iter_state', {}))))
+            root.pending.append((exit_block, caller_pc, caller_stack, caller, dict(getattr(caller, 'iter_state', {})), dict(caller.vals)))
         else:
-            root.pending.append((exit_block, pc, list(stack), self, dict(getattr(self, 'iter_state', {}))))
+            root.pending.append((exit_block, pc, list(stack), self, dict(getattr(self, 'iter_state', {})), dict(self.vals)))
         b.position_at_end(cont)
 
     # ---- conversions --------------------------------------------------------
@@ -985,10 +1024,10 @@ class _Body:
         b.branch(exit_block)
         if self.rewind is not None:
             caller_pc, caller_stack, caller = self.rewind
-            root.pending.append((exit_block, caller_pc, caller_stack, caller, dict(getattr(caller, 'iter_state', {}))))
+            root.pending.append((exit_block, caller_pc, caller_stack, caller, dict(getattr(caller, 'iter_state', {})), dict(caller.vals)))
         else:
             root.pending.append((exit_block, pc, [self.plan.alias.get(i, i) for i in stack_ids], self,
-                                 dict(self.iter_state)))
+                                 dict(self.iter_state), dict(self.vals)))
 
     def op(self, op, stack, block):
         root, b, plan = self.root, self.root.b, self.plan
@@ -1273,7 +1312,7 @@ class _Body:
                 exit_block = b.append_basic_block('events_%d' % pc)
                 cont = b.append_basic_block('loop_%d' % pc)
                 b.cbranch(root.events_pending(), exit_block, cont)
-                root.pending.append((exit_block, pc, list(before), self, dict(self.iter_state)))
+                root.pending.append((exit_block, pc, list(before), self, dict(self.iter_state), dict(self.vals)))
                 b.position_at_end(cont)
             elif op.instruction.opname == 'JUMP_BACKWARD':
                 raise UnsupportedBytecode('typed tier: loops in inlined callees')
@@ -1324,27 +1363,192 @@ class _Body:
                 operands.append((b.select(value, root.addr(True), root.addr(False)), False))
             else:
                 operands.append((root.box(kind, value), True))
-        self.sync_out(pc, prefix)
-        result, failed, kind, keep = self.c_api(op, operands)
-        for (value, release), kept in zip(operands, keep):
-            if release and not kept:
-                root.decref(value)                 # CPython's op consumed its inputs
-        failure = b.append_basic_block('generic_error_%d' % pc)
-        success = b.append_basic_block('generic_ok_%d' % pc)
-        b.cbranch(failed, failure, success)
-        b.position_at_end(failure)
-        self.error_exit(pc, prefix)
-        b.position_at_end(success)
         after = prefix + res
+        safe = self.sync_free(op, operands, args)
+        fast_block = b.append_basic_block('nosync_%d' % pc)
+        slow_block = b.append_basic_block('sync_%d' % pc)
+        joined = b.append_basic_block('generic_done_%d' % pc)
+        if safe is None:
+            b.branch(slow_block)
+        else:
+            b.cbranch(safe, fast_block, slow_block).set_weights([100, 1])
+        merges = []
+        saved_state = dict(self.iter_state)
+        for path in ('fast', 'slow'):
+            b.position_at_end(fast_block if path == 'fast' else slow_block)
+            if path == 'fast' and safe is None:
+                b.unreachable()
+                continue
+            self.iter_state = dict(saved_state)
+            if path == 'slow':
+                self.sync_out(pc, prefix)
+            result, failed, kind, keep = self.c_api(op, operands)
+            for (value, release), kept in zip(operands, keep):
+                if release and not kept:
+                    root.decref(value)             # CPython's op consumed its inputs (fast: provably safe)
+            failure = b.append_basic_block('generic_error_%s_%d' % (path, pc))
+            success = b.append_basic_block('generic_ok_%s_%d' % (path, pc))
+            b.cbranch(failed, failure, success)
+            b.position_at_end(failure)
+            if path == 'fast':
+                self.sync_out(pc, prefix)          # no Python ran: our state is current; sync, then raise
+            self.error_exit(pc, prefix)
+            b.position_at_end(success)
+            if kind is not None:
+                self.vals[res[0]] = (kind, result)
+                if name == 'load_attr' and len(res) == 2:
+                    self.vals[res[1]] = (NULLK, ir.Constant(root.p, None))
+            if path == 'slow':
+                self.sync_in(root.next_pc[pc], after)
+            merges.append((result if kind is not None else None, b.block, dict(self.iter_state)))
+            b.branch(joined)
+        b.position_at_end(joined)
         if kind is not None:
-            self.vals[res[0]] = (kind, result)
-            if name == 'load_attr' and len(res) == 2:
-                self.vals[res[1]] = (NULLK, ir.Constant(root.p, None))
-        self.sync_in(root.next_pc[pc], after)
+            phi = b.phi(root.ltype(kind))
+            for value, block_end, _ in merges:
+                phi.add_incoming(value, block_end)
+            self.vals[res[0]] = (kind, phi)
+        # Iterator positions may differ per path (the slow path reloads them).
+        if len(merges) == 2:
+            for value_id in list(self.iter_state):
+                first, second = merges[0][2].get(value_id), merges[1][2].get(value_id)
+                if first is None or second is None:
+                    continue
+                if any(x is not y for x, y in zip(first, second)):
+                    phis = []
+                    for x, y in zip(first, second):
+                        phi = b.phi(x.type)
+                        phi.add_incoming(x, merges[0][1]); phi.add_incoming(y, merges[1][1])
+                        phis.append(phi)
+                    self.iter_state[value_id] = phis
+                else:
+                    self.iter_state[value_id] = list(first)
+        else:
+            self.iter_state = merges[-1][2]
         if last:
             self.branch_edges(block)
             return None
         return after
+
+    def sync_free(self, op, operands, arg_ids):
+        """i1: this op calls no Python code and releases nothing with a finalizer, so it
+        can run without syncing the frame. None when it never qualifies."""
+        root, b = self.root, self.root.b
+        name, arg = op.name, op.attributes.get('oparg')
+        objs = [value for value, _ in operands]
+        true = ir.Constant(ir.IntType(1), 1)
+
+        def exact(obj, types):
+            result = ir.Constant(ir.IntType(1), 0)
+            for t in types:
+                result = b.or_(result, root.type_is(obj, t))
+            return result
+
+        def all_exact(values, types):
+            result = true
+            for v in values:
+                result = b.and_(result, exact(v, types))
+            return result
+        # owned inputs are released by the op: each must be provably finalizer-free
+        owned_ok = true
+        for index, (value_id, (value, release)) in enumerate(zip(arg_ids, operands)):
+            if self.get(value_id)[0] != OWN or (name == 'call' and index == 0):
+                continue
+            owned_ok = b.and_(owned_ok, root.safe_release(value))   # finalizer-free release only
+        if name in ('build_tuple', 'build_list'):
+            return true
+        if name in ('binary', 'compare'):
+            if name == 'binary' and arg == SUBSCR:
+                key_ok = exact(objs[1], (int, str, float, bool))
+                container = b.or_(exact(objs[0], (dict,)), b.and_(exact(objs[0], (str, tuple)), exact(objs[1], (int,))))
+                return b.and_(owned_ok, b.and_(container, key_ok))
+            return b.and_(owned_ok, all_exact(objs[:2], (int, float, str, bool)))
+        if name == 'to_bool':
+            return b.and_(owned_ok, exact(objs[0], _SCALARS + (list, tuple, dict)))
+        if name == 'contains':
+            item_ok = exact(objs[0], (int, str, float, bool))
+            container = b.or_(exact(objs[1], (dict, set, frozenset)), b.and_(exact(objs[1], (str,)), exact(objs[0], (str,))))
+            return b.and_(owned_ok, b.and_(item_ok, container))
+        if name in ('format_simple', 'convert'):
+            return b.and_(owned_ok, exact(objs[0], (int, float, str, bool)))
+        if name == 'build_string':
+            return b.and_(owned_ok, all_exact(objs, (str,)))
+        if name == 'load_attr':
+            attribute = op.attributes['argval']
+            if attribute.startswith('__'):
+                return None
+            receiver = objs[0]
+            module_ok = root.type_is(receiver, types.ModuleType)
+            builtin_ok = exact(receiver, tuple(_SAFE_METHODS))
+            ok = b.or_(module_ok, builtin_ok)
+            if attribute not in {n for names in _SAFE_METHODS.values() for n in names}:
+                ok = module_ok
+            # a module attribute must already be in the module dict (no __getattr__ hook runs)
+            mod_block = b.append_basic_block('mod_attr_check')
+            done = b.append_basic_block('mod_attr_done')
+            origin = b.block
+            b.cbranch(module_ok, mod_block, done)
+            b.position_at_end(mod_block)
+            module_dict = root.load(receiver, 16, root.p)        # PyModuleObject.md_dict
+            found = root.call('PyDict_GetItemWithError', root.p, [module_dict, root.addr(attribute)])
+            present = b.icmp_unsigned('!=', found, ir.Constant(root.p, None))
+            mod_end = b.block
+            b.branch(done)
+            b.position_at_end(done)
+            in_dict = b.phi(ir.IntType(1))
+            in_dict.add_incoming(true, origin); in_dict.add_incoming(present, mod_end)
+            return b.and_(owned_ok, b.and_(ok, in_dict))
+        if name == 'store_subscr':
+            value, container, key = objs
+            ok = b.and_(exact(container, (dict,)), exact(key, (int, str, float, bool)))
+            check = b.append_basic_block('dict_old_check')
+            done = b.append_basic_block('dict_old_done')
+            origin = b.block
+            b.cbranch(ok, check, done)
+            b.position_at_end(check)
+            old = root.call('PyDict_GetItemWithError', root.p, [container, key])
+            fresh = b.icmp_unsigned('==', old, ir.Constant(root.p, None))
+            replace_ok = b.or_(fresh, exact(b.select(fresh, root.addr(0), old), _SCALARS))
+            check_end = b.block
+            b.branch(done)
+            b.position_at_end(done)
+            result = b.phi(ir.IntType(1))
+            result.add_incoming(ir.Constant(ir.IntType(1), 0), origin); result.add_incoming(replace_ok, check_end)
+            return b.and_(owned_ok, result)
+        if name == 'call':
+            callee, self_or_null = objs[0], objs[1]
+            rest = objs[2:]
+            ok = ir.Constant(ir.IntType(1), 0)
+            for function, (low, high, accepted) in _SAFE_BUILTINS.items():
+                if low <= len(rest) <= high:
+                    this = b.and_(b.icmp_unsigned('==', callee, root.addr(function)), all_exact(rest, accepted))
+                    ok = b.or_(ok, this)
+            # bound method of an exact str/list/dict whose C method is whitelisted
+            is_method = root.type_is(callee, type([].append))
+            mcheck = b.append_basic_block('method_check')
+            mdone = b.append_basic_block('method_done')
+            origin = b.block
+            b.cbranch(is_method, mcheck, mdone)
+            b.position_at_end(mcheck)
+            ml = root.load(callee, 16)
+            known = ir.Constant(ir.IntType(1), 0)
+            for address in _SAFE_METHOD_DEFS:
+                known = b.or_(known, b.icmp_unsigned('==', ml, root.const(address)))
+            receiver = root.load(callee, 24, root.p)
+            known = b.and_(known, exact(receiver, tuple(_SAFE_METHODS)))
+            if self.get(arg_ids[0])[0] == OWN:
+                # releasing the bound method releases its receiver: keep that finalizer-free too
+                shared = b.icmp_signed('!=', root.load(receiver, 0, root.i32), ir.Constant(root.i32, 1))
+                known = b.and_(known, b.or_(shared, root.type_is(receiver, str)))
+            known = b.and_(known, all_exact(rest, _SCALARS + (list, tuple)))
+            mend = b.block
+            b.branch(mdone)
+            b.position_at_end(mdone)
+            method_ok = b.phi(ir.IntType(1))
+            method_ok.add_incoming(ir.Constant(ir.IntType(1), 0), origin); method_ok.add_incoming(known, mend)
+            ok = b.or_(ok, method_ok)
+            return b.and_(owned_ok, b.and_(ok, b.icmp_unsigned('==', self_or_null, ir.Constant(root.p, None))))
+        return None
 
     def c_api(self, op, operands):
         """Emit the op through the C API. Returns (result, failed i1, result kind,
@@ -3411,8 +3615,9 @@ class _Root:
         with b.goto_block(tail):
             destination = b.phi(p, name='exit_pc')
             depth = b.phi(word, name='exit_depth')
-        for exit_block, pc, stack_ids, owner, iterators in self.pending:
+        for exit_block, pc, stack_ids, owner, iterators, values in self.pending:
             owner.iter_state = iterators          # positions as they were at this guard
+            owner.vals = values                   # values as they were at this guard (paths may rejoin later)
             b.position_at_end(exit_block)
             if _DEOPT_TRACE is not None:          # debugging only: record the exit pc
                 fnty = ir.FunctionType(ir.VoidType(), [self.word])
