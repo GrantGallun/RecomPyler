@@ -48,6 +48,8 @@ LOAD_OPS = ('frame.borrow', 'frame.load', 'frame.load_check', 'frame.borrow_borr
 _ucrt = ctypes.CDLL('ucrtbase')
 _POW_ADDRESS = ctypes.cast(_ucrt.pow, ctypes.c_void_p).value
 _KEEP = []
+import collections as _collections
+DECLINES = _collections.Counter()   # reason -> count, for the decline histogram
 _CELL_TYPE = type((lambda: _KEEP).__closure__[0]) if False else type((lambda x: (lambda: x))(0).__closure__[0])
 GENERIC_OPS = {'call', 'call_kw', 'load_attr', 'store_attr', 'binary', 'compare', 'to_bool',
                'contains', 'build_tuple', 'build_list', 'store_subscr', 'unary', 'format_simple',
@@ -60,6 +62,25 @@ LOOP_ENTRIES = True
 ENTRY_BUDGET = 32          # exits without native progress before an entry stops entering        # native entry at loop back-jumps (fork only)
 _DEOPT_TRACE = None          # set by trace_deopts(): a Counter of exit pcs (debugging only)
 _DEOPT_TRACE_ADDRESS = 0
+
+
+_SYNC_TRACE = None           # set by trace_syncs(): per-pc [count, boxed, objects] (debugging only)
+_SYNC_TRACE_ADDRESS = 0
+
+
+def trace_syncs():
+    """Debugging aid: functions compiled afterwards count each executed sync point and how
+    many locals it wrote back (numbers boxed, object references handed to the frame)."""
+    global _SYNC_TRACE, _SYNC_TRACE_ADDRESS
+    _SYNC_TRACE = {}
+
+    def record(pc, boxed, objects):
+        entry = _SYNC_TRACE.setdefault(pc, [0, 0, 0])
+        entry[0] += 1; entry[1] += boxed; entry[2] += objects
+    callback = ctypes.CFUNCTYPE(None, ctypes.c_longlong, ctypes.c_longlong, ctypes.c_longlong)(record)
+    _KEEP.append(callback)
+    _SYNC_TRACE_ADDRESS = ctypes.cast(callback, ctypes.c_void_p).value
+    return _SYNC_TRACE
 
 
 def trace_deopts():
@@ -662,24 +683,42 @@ def compile_typed(function, *, install=True, seed=None):
     start_has_loop = any(target in start_region and src in start_region for _, target, src in loops)
     start_whole = not any(op.offset in plan.unsupported for o in start_region for op in graph.blocks[o].operations)
     if start_region:      # exits (raise, rare paths) are fine: the thrash guard bounds misses
-        try:
-            entries.append((1, None, _Root(plan, graph.entry, 1).emit()))
-        except UnsupportedBytecode:
-            pass
+        lowered = _emit_with_feedback(plan, graph.entry, 1)
+        if lowered is not None:
+            entries.append((1, None, lowered))
     if _on_fork() and LOOP_ENTRIES:
         for jump_pc, target, src in loops:
             region = plan.region(target)
             if src not in region or any(op.offset in plan.unsupported for op in graph.blocks[src].operations):
                 continue        # the loop cannot finish an iteration natively: no entry
-            try:
-                entries.append((4, jump_pc, _Root(plan, target, 4).emit()))
-            except UnsupportedBytecode:
+            if src not in plan.region(target):
                 continue
+            lowered = _emit_with_feedback(plan, target, 4)
+            if lowered is not None:
+                entries.append((4, jump_pc, lowered))
     if not entries:
         raise UnsupportedBytecode('typed tier: no native region')
     if install:
         _install(function, plan, entries)
     return entries
+
+
+def _emit_with_feedback(plan, entry, event, attempts=12):
+    """Emit one entry. An op the emitter declines becomes an unsupported op in the plan
+    (the region exits there) and the entry is regenerated: planner and emitter can't drift."""
+    for _ in range(attempts):
+        try:
+            return _Root(plan, entry, event).emit()
+        except UnsupportedBytecode as error:
+            pc = getattr(error, 'pc', None)
+            if pc is None or pc in plan.unsupported:
+                DECLINES[str(error)[12:70]] += 1
+                return None
+            DECLINES['emit: ' + str(error)[12:60]] += 1
+            plan.unsupported.add(pc)
+            if not plan.region(entry):
+                return None
+    return None
 
 
 def _install(function, plan, entries):
@@ -928,7 +967,14 @@ class _Body:
                 if op.offset in self.plan.unsupported:
                     self.exit_to(op.offset, stack)       # the interpreter runs this op
                     break
-                stack = self.op(op, stack, block)
+                try:
+                    stack = self.op(op, stack, block)
+                except UnsupportedBytecode as error:
+                    if self.rewind is not None:
+                        raise                            # the caller blames its call op
+                    if getattr(error, 'pc', None) is None:
+                        error.pc = op.offset
+                    raise
                 if stack is None:
                     break
 
@@ -1443,6 +1489,15 @@ class _Body:
         """Make the real frame exact before Python code can run: adopted lists restored,
         live iterators written back, locals in the frame, PC at the op."""
         root, b = self.root, self.root.b
+        if _SYNC_TRACE is not None:
+            boxed = root.const(0); objects = root.const(0)
+            for slot, (kind, storage, flag) in self.slots.items():
+                if kind == OWN:
+                    objects = b.add(objects, b.zext(b.load(flag), root.word))
+                elif slot in self.dirty:
+                    boxed = b.add(boxed, b.zext(b.load(self.dirty[slot]), root.word))
+            fnty = ir.FunctionType(ir.VoidType(), [root.word] * 3)
+            b.call(b.inttoptr(root.const(_SYNC_TRACE_ADDRESS), fnty.as_pointer()), [root.const(pc), boxed, objects])
         root.restore_shadows()
         for value_id in live:
             if value_id in self.iter_state and self.get(value_id)[0] == OWN:
@@ -1748,8 +1803,16 @@ class _Body:
             elif kind == I64:
                 callee_args[slot] = (I64, self.as_i64(value_id, pc, before))
             else:
-                callee_args[slot] = (OBJ, self.as_obj(value_id))
+                arg_kind, arg_value = self.get(value_id)
+                if arg_kind in (I64, F64, NUM):
+                    callee_args[slot] = (arg_kind, arg_value)    # pure callee: its arithmetic takes numbers
+                else:
+                    callee_args[slot] = (OBJ, self.as_obj(value_id))
         body = _Body(root, sub, args=callee_args, rewind=(pc, list(before), self))
+        try:
+            pass
+        finally:
+            pass
         result_kind = next(iter(sub.return_kinds))
         cont = b.append_basic_block('return_%d' % pc)
         incoming = []
@@ -1760,7 +1823,11 @@ class _Body:
                 raise UnsupportedBytecode('typed tier: callee return kind mismatch')
             incoming.append((value, callee_body.b.block))
             callee_body.b.branch(cont)
-        body.emit_blocks(on_return)
+        try:
+            body.emit_blocks(on_return)
+        except UnsupportedBytecode as error:
+            error.pc = pc                                # the whole inlined call stays in the interpreter
+            raise
         b.position_at_end(cont)
         phi = b.phi(root.ltype(result_kind))
         for value, block in incoming:
@@ -2199,6 +2266,9 @@ class _Body:
             self.exit_to(edge.target, [a.id for a in edge.arguments])   # outside the region
             return
         params = self.graph.blocks[edge.target].parameters
+        # First every conversion (increfs may open blocks), then all phi incomings from
+        # the one block that actually branches to the target.
+        incoming = []
         for param, argument in zip(params, edge.arguments):
             kind, phi = self.vals[param.id]
             akind, value = self.get(argument.id)
@@ -2212,11 +2282,13 @@ class _Body:
                 akind = kind
             if akind != kind:
                 raise UnsupportedBytecode('typed tier: edge kind mismatch %s->%s' % (akind, kind))
+            incoming.append((param, argument, phi, value))
+        for param, argument, phi, value in incoming:
             phi.add_incoming(value, b.block)
             if param.id in self.iter_phis:
                 source = self.iter_state[self.plan.alias.get(argument.id, argument.id)]
-                for target_phi, value in zip(self.iter_phis[param.id], source):
-                    target_phi.add_incoming(value, b.block)
+                for target_phi, state_value in zip(self.iter_phis[param.id], source):
+                    target_phi.add_incoming(state_value, b.block)
         b.branch(self.llvm_blocks[edge.target])
 
     def branch_edges(self, block):
