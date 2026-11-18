@@ -203,3 +203,55 @@ def test_fannkuch_list_builtin_replaced():
         ns['list'] = lambda it: [x for x in it]
         results.append(outcome(ns['fannkuch'], 6))
     assert results[0] == results[1]
+
+
+SCALE = '''
+def scale(xs, ys, k, n):
+    for i in range(n):
+        for j in range(3):
+            xs[j] = xs[j] * k + ys[j]
+'''
+
+
+def scale_ns(compiled):
+    ns = {}
+    exec(compile(SCALE, '<scale>', 'exec'), ns)
+    ns['scale']([1.0, 2.0, 3.0], [0.5, 0.25, 0.125], 1.5, 3)
+    if compiled:
+        from recompyler.ir.typed import compile_typed
+        compile_typed(ns['scale'])
+    return ns
+
+
+def shared():
+    a = 2.5
+    return [a, a, a]
+
+
+@pytest.mark.parametrize('make', [
+    lambda: ([1.0, 2.0, 3.0], [0.5, 0.25, 0.125]),
+    lambda: ([float('nan'), -0.0, 3.0], [0.0, -0.0, float('inf')]),
+    lambda: (shared(), shared()),
+    lambda: ([1.0, 2, 3.0], [0.5, 0.25, 0.125]),                 # int: boxed path / deopt
+    lambda: ([1.0] * 40, [0.5] * 40),                            # too long to adopt
+    lambda: ([1.0, 2.0], [0.5, 0.25, 0.125]),                     # IndexError from the interpreter
+])
+def test_adopted_lists_match_cpython(make):
+    results = []
+    for compiled in (True, False):
+        xs, ys = make()
+        same = make()
+        if make is not None and len(xs) == 3 and xs[0] == 1.0 and xs[1] == 2.0:
+            pass
+        out = outcome(scale_ns(compiled)['scale'], xs, ys, 1.0000001, 50)
+        results.append((out, repr(xs), repr(ys), [type(x) for x in xs]))
+    assert results[0] == results[1]
+
+
+def test_same_list_twice_matches_cpython():
+    results = []
+    for compiled in (True, False):
+        xs = [1.0, 2.0, 3.0]
+        out = outcome(scale_ns(compiled)['scale'], xs, xs, 0.5, 20)
+        results.append((out, repr(xs)))
+    assert results[0] == results[1]

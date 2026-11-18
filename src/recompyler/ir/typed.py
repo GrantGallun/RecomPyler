@@ -47,6 +47,19 @@ LOAD_OPS = ('frame.borrow', 'frame.load', 'frame.load_check', 'frame.borrow_borr
 _ucrt = ctypes.CDLL('ucrtbase')
 _POW_ADDRESS = ctypes.cast(_ucrt.pow, ctypes.c_void_p).value
 _KEEP = []
+
+
+class _ShadowFloatList:
+    """Sentinel type pointer marking a list adopted by a running typed region.
+
+    While adopted, the list's ob_item points at raw doubles. Every ordinary list guard
+    in the tier compares ob_type against `list` and so fails on an adopted list (deopt
+    restores it first); only float-aware sites accept this sentinel."""
+
+
+SHADOW_MAX_LISTS = 32
+SHADOW_MAX_ITEMS = 32
+SHADOW_ARENA = SHADOW_MAX_LISTS * (SHADOW_MAX_ITEMS + 2)
 import weakref
 _HANDLES = weakref.WeakKeyDictionary()
 
@@ -111,6 +124,7 @@ class Plan:
             if (self.values, self.locals, self.return_kinds) == before:
                 if len(self.return_kinds) > 1:
                     raise UnsupportedBytecode('typed tier: mixed return kinds')
+                self._mark_float_sites()
                 return
         raise UnsupportedBytecode('typed tier: kinds did not converge')
 
@@ -255,6 +269,48 @@ class Plan:
             pass
         else:
             raise UnsupportedBytecode('typed tier: op ' + name)
+
+    def _mark_float_sites(self):
+        """List element reads whose only consumer wants a double: they may read an
+        adopted (unboxed) list directly and produce F64 instead of a boxed object."""
+        self.float_sites = set()
+        if self.depth:
+            return
+        uses = {}
+        for block in self.graph.blocks.values():
+            for op in block.operations:
+                for index, a in enumerate(op.arguments):
+                    uses.setdefault(self.alias.get(a.id, a.id), []).append((op, index))
+            for edge in block.edges:
+                for a in edge.arguments:
+                    uses.setdefault(self.alias.get(a.id, a.id), []).append((None, -1))
+
+        def stores_f64(value_id):
+            u = uses.get(value_id, [])
+            if len(u) != 1 or u[0][0] is None:
+                return False
+            consumer, index = u[0]
+            if consumer.name == 'frame.store':
+                return self.locals.get(consumer.attributes['oparg']) == F64
+            if consumer.name == 'frame.store_store':
+                first, second = consumer.attributes['slots']
+                slot = first if index == 1 else second
+                return self.locals.get(slot) == F64
+            if consumer.name == 'binary' and consumer.attributes['oparg'] in ARITH:
+                return (self.values.get(consumer.results[0].id) == F64
+                        and ARITH[consumer.attributes['oparg']] in ('+', '-', '*', '/', '**'))
+            return False
+        for block in self.graph.blocks.values():
+            for op in block.operations:
+                if op.name == 'unpack' and self.kind(op.arguments[0]) != VTUP:
+                    if all(stores_f64(r.id) for r in op.results):
+                        self.float_sites.add(op.offset)
+                        for r in op.results:
+                            self.values[r.id] = F64
+                elif (op.name == 'binary' and op.attributes['oparg'] == SUBSCR
+                      and self.values.get(op.results[0].id) == OBJ and stores_f64(op.results[0].id)):
+                    self.float_sites.add(op.offset)
+                    self.values[op.results[0].id] = F64
 
     def _param_source(self, value):
         for block in self.graph.blocks.values():
@@ -612,6 +668,8 @@ class _Body:
             if kind == VTUP:
                 index, item = obj
                 out = [(OBJ, item), (I64, index)]
+            elif pc in plan.float_sites:
+                out = self.unpack_floats(obj, arg, pc, before)
             else:
                 if kind == OWN:
                     raise UnsupportedBytecode('typed tier: unpack of owned value')
@@ -968,6 +1026,8 @@ class _Body:
             if ikind == OWN:
                 root.decref(piece)
             return (OWN, result)
+        if arg == SUBSCR and kind == F64:
+            return (F64, self.read_float_item(self.as_obj(args[0]), self.as_i64(args[1], pc, before), pc, before))
         if arg == SUBSCR:
             container = self.as_obj(args[0])
             index = self.as_i64(args[1], pc, before)
@@ -1071,6 +1131,29 @@ class _Body:
         value_id, container_id, index_id = args
         container = self.as_obj(container_id)
         index = self.as_i64(index_id, pc, before)
+        if self.get(value_id)[0] == F64 and self.rewind is None:
+            # Adopted (or adoptable) float list: store the double, nothing else to check.
+            shadow = root.shadow_of(container, adopt=True)
+            hit = b.append_basic_block('shadow_store_%d' % pc)
+            plain = b.append_basic_block('plain_store_%d' % pc)
+            joined = b.append_basic_block('stored_shadow_%d' % pc)
+            b.cbranch(b.icmp_unsigned('!=', shadow, ir.Constant(root.dbl.as_pointer(), None)), hit, plain)
+            b.position_at_end(hit)
+            size = root.load(container, 16)
+            at = b.select(b.icmp_signed('<', index, root.const(0)), b.add(index, size), index)
+            self.guard(b.icmp_unsigned('<', at, size), pc, before)
+            b.store(self.get(value_id)[1], b.gep(shadow, [at]))
+            b.branch(joined)
+            b.position_at_end(plain)
+            self._store_subscr_plain(op, before, args, container, index)
+            b.branch(joined)
+            b.position_at_end(joined)
+            return
+        self._store_subscr_plain(op, before, args, container, index)
+
+    def _store_subscr_plain(self, op, before, args, container, index):
+        root, b, pc = self.root, self.root.b, op.offset
+        value_id, container_id, index_id = args
         self.guard(root.type_is(container, list), pc, before)
         size = root.load(container, 16)
         index = b.select(b.icmp_signed('<', index, root.const(0)), b.add(index, size), index)
@@ -1263,6 +1346,8 @@ class _Body:
         check_block = b.block
         b.cbranch(b.icmp_unsigned('!=', seq, ir.Constant(root.p, None)), go, stop)
         b.position_at_end(go)
+        # An adopted list's items are doubles: leave the loop to the interpreter first.
+        self.guard(b.icmp_unsigned('!=', root.load(seq, 8, root.p), root.addr(_ShadowFloatList)), pc, before)
         size = root.load(seq, 16)
         take = b.append_basic_block('seq_take_%d' % pc)
         finish = b.append_basic_block('seq_finish_%d' % pc)
@@ -1481,6 +1566,71 @@ class _Body:
         b.branch(head)
         b.position_at_end(done)
 
+    def read_float_item(self, container, index, pc, before):
+        """container[index] as a double: adopted list -> one load; else boxed exact float."""
+        root, b = self.root, self.root.b
+        shadow = root.shadow_of(container, adopt=True)
+        hit = b.append_basic_block('shadow_read_%d' % pc)
+        plain = b.append_basic_block('plain_read_%d' % pc)
+        joined = b.append_basic_block('read_done_%d' % pc)
+        b.cbranch(b.icmp_unsigned('!=', shadow, ir.Constant(root.dbl.as_pointer(), None)), hit, plain)
+        b.position_at_end(hit)
+        size = root.load(container, 16)
+        at = b.select(b.icmp_signed('<', index, root.const(0)), b.add(index, size), index)
+        self.guard(b.icmp_unsigned('<', at, size), pc, before)
+        fast = b.load(b.gep(shadow, [at]))
+        hit_end = b.block
+        b.branch(joined)
+        b.position_at_end(plain)
+        is_list = root.type_is(container, list)
+        is_tuple = root.type_is(container, tuple)
+        self.guard(b.or_(is_list, is_tuple), pc, before)
+        size = root.load(container, 16)
+        at = b.select(b.icmp_signed('<', index, root.const(0)), b.add(index, size), index)
+        self.guard(b.icmp_unsigned('<', at, size), pc, before)
+        items = b.bitcast(b.select(is_tuple, b.gep(container, [root.const(32)]), root.load(container, 24, root.p)), root.p.as_pointer())
+        item = b.load(b.gep(items, [at]))
+        self.vals['__item_%d' % pc] = (OBJ, item)
+        slow = self.as_f64('__item_%d' % pc, pc, before)
+        plain_end = b.block
+        b.branch(joined)
+        b.position_at_end(joined)
+        value = b.phi(root.dbl)
+        value.add_incoming(fast, hit_end); value.add_incoming(slow, plain_end)
+        return value
+
+    def unpack_floats(self, obj, n, pc, before):
+        """UNPACK_SEQUENCE straight into float locals: adopted list -> n loads."""
+        root, b = self.root, self.root.b
+        shadow = root.shadow_of(obj, adopt=True)
+        hit = b.append_basic_block('shadow_unpack_%d' % pc)
+        plain = b.append_basic_block('plain_unpack_%d' % pc)
+        joined = b.append_basic_block('unpacked_%d' % pc)
+        b.cbranch(b.icmp_unsigned('!=', shadow, ir.Constant(root.dbl.as_pointer(), None)), hit, plain)
+        b.position_at_end(hit)
+        self.guard(b.icmp_unsigned('==', root.load(obj, 16), root.const(n)), pc, before)
+        fast = [b.load(b.gep(shadow, [root.const(n - 1 - i)])) for i in range(n)]
+        hit_end = b.block
+        b.branch(joined)
+        b.position_at_end(plain)
+        is_tuple = root.type_is(obj, tuple)
+        is_list = root.type_is(obj, list)
+        self.guard(b.and_(b.or_(is_tuple, is_list), b.icmp_unsigned('==', root.load(obj, 16), root.const(n))), pc, before)
+        items = b.bitcast(b.select(is_tuple, b.gep(obj, [root.const(32)]), root.load(obj, 24, root.p)), root.p.as_pointer())
+        slow = []
+        for i in range(n):
+            self.vals['__unpack_%d_%d' % (pc, i)] = (OBJ, b.load(b.gep(items, [root.const(n - 1 - i)])))
+            slow.append(self.as_f64('__unpack_%d_%d' % (pc, i), pc, before, ints=False))
+        plain_end = b.block
+        b.branch(joined)
+        b.position_at_end(joined)
+        out = []
+        for f, sl in zip(fast, slow):
+            phi = b.phi(root.dbl)
+            phi.add_incoming(f, hit_end); phi.add_incoming(sl, plain_end)
+            out.append((F64, phi))
+        return out
+
     def boxed_borrow(self, value_id, pc, before):
         """(object pointer, owned?) for passing a value to C code."""
         kind, v = self.get(value_id)
@@ -1670,6 +1820,147 @@ class _Root:
         self.check_alloc(piece)
         return piece
 
+    def shadow_of(self, obj, adopt):
+        """double* items of obj if it is (or now becomes) an adopted float list, else NULL."""
+        b = self.b
+        dptr = self.dbl.as_pointer()
+        adopted = b.icmp_unsigned('==', self.load(obj, 8, self.p), self.addr(_ShadowFloatList))
+        hit = b.append_basic_block('shadow_hit')
+        try_adopt = b.append_basic_block('try_adopt')
+        done = b.append_basic_block('shadow_known')
+        b.cbranch(adopted, hit, try_adopt).set_weights([1000, 1])
+        b.position_at_end(hit)
+        items = b.bitcast(self.load(obj, 24, self.p), dptr)
+        hit_end = b.block
+        b.branch(done)
+        b.position_at_end(try_adopt)
+        made = b.call(self.adopt_fn, [obj, self.shadow_ctx]) if adopt else ir.Constant(dptr, None)
+        adopt_end = b.block
+        b.branch(done)
+        b.position_at_end(done)
+        result = b.phi(dptr)
+        result.add_incoming(items, hit_end)
+        result.add_incoming(made, adopt_end)
+        return result
+
+    def emit_shadow_support(self, module):
+        """Context (stack arena) plus the adopt / restore_all helper functions."""
+        p, word, dbl = self.p, self.word, self.dbl
+        dptr = dbl.as_pointer()
+        self.ctx_type = ir.LiteralStructType([word, ir.ArrayType(p, SHADOW_MAX_LISTS), word,
+                                              ir.ArrayType(word, SHADOW_ARENA)])
+        ctx_ptr = self.ctx_type.as_pointer()
+        self.adopt_fn = ir.Function(module, ir.FunctionType(dptr, [p, ctx_ptr]), name='typed_adopt')
+        self.restore_fn = ir.Function(module, ir.FunctionType(ir.VoidType(), [ctx_ptr]), name='typed_restore_all')
+        for fn in (self.adopt_fn, self.restore_fn):
+            fn.linkage = 'internal'
+        saved = getattr(self, 'b', None)
+        # ---- adopt(list, ctx): exact list of 1..32 exact floats, room left -> double*
+        fn = self.adopt_fn
+        L, ctx = fn.args
+        b = self.b = ir.IRBuilder(fn.append_basic_block('entry'))
+        fail = fn.append_basic_block('fail')
+        null = ir.Constant(dptr, None)
+        count_ptr = b.gep(ctx, [self.const(0, ir.IntType(32)), self.const(0, ir.IntType(32))])
+        used_ptr = b.gep(ctx, [self.const(0, ir.IntType(32)), self.const(2, ir.IntType(32))])
+        count, used = b.load(count_ptr), b.load(used_ptr)
+        n = self.load(L, 16)
+        ok = b.and_(self.type_is(L, list), b.and_(b.icmp_signed('>', n, self.const(0)),
+                                                   b.icmp_signed('<=', n, self.const(SHADOW_MAX_ITEMS))))
+        ok = b.and_(ok, b.icmp_signed('<', count, self.const(SHADOW_MAX_LISTS)))
+        ok = b.and_(ok, b.icmp_signed('<=', b.add(used, b.add(n, self.const(2))), self.const(SHADOW_ARENA)))
+        scan = fn.append_basic_block('scan')
+        b.cbranch(ok, scan, fail)
+        b.position_at_end(scan)
+        items = b.bitcast(self.load(L, 24, self.p), p.as_pointer())
+        base = b.gep(ctx, [self.const(0, ir.IntType(32)), self.const(3, ir.IntType(32)), used])
+        shadow = b.bitcast(b.gep(base, [self.const(2)]), dptr)
+        head = fn.append_basic_block('head'); body = fn.append_basic_block('body'); commit = fn.append_basic_block('commit')
+        b.branch(head)
+        b.position_at_end(head)
+        i = b.phi(word); i.add_incoming(self.const(0), scan)
+        b.cbranch(b.icmp_signed('<', i, n), body, commit)
+        b.position_at_end(body)
+        item = b.load(b.gep(items, [i]))
+        is_float = self.type_is(item, float)
+        copy = fn.append_basic_block('copy')
+        b.cbranch(is_float, copy, fail)
+        b.position_at_end(copy)
+        b.store(self.load(item, FLOAT_VALUE, dbl), b.gep(shadow, [i]))
+        i.add_incoming(b.add(i, self.const(1)), copy)
+        b.branch(head)
+        b.position_at_end(commit)
+        b.store(b.ptrtoint(items, word), base)                      # original item array
+        b.store(b.ptrtoint(L, word), b.gep(base, [self.const(1)]))  # owner (sanity)
+        b.store(b.bitcast(shadow, p), self.field(L, 24, p))
+        b.store(self.addr(_ShadowFloatList), self.field(L, 8, p))
+        lists = b.gep(ctx, [self.const(0, ir.IntType(32)), self.const(1, ir.IntType(32)), count])
+        b.store(L, lists)
+        b.store(b.add(count, self.const(1)), count_ptr)
+        b.store(b.add(used, b.add(n, self.const(2))), used_ptr)
+        b.ret(shadow)
+        b.position_at_end(fail)
+        b.ret(null)
+        # ---- restore_all(ctx): doubles back into float objects, lists back to normal
+        fn = self.restore_fn
+        ctx = fn.args[0]
+        b = self.b = ir.IRBuilder(fn.append_basic_block('entry'))
+        count_ptr = b.gep(ctx, [self.const(0, ir.IntType(32)), self.const(0, ir.IntType(32))])
+        used_ptr = b.gep(ctx, [self.const(0, ir.IntType(32)), self.const(2, ir.IntType(32))])
+        count = b.load(count_ptr)
+        outer = fn.append_basic_block('outer'); one = fn.append_basic_block('one'); finished = fn.append_basic_block('finished')
+        entry = b.block
+        b.branch(outer)
+        b.position_at_end(outer)
+        k = b.phi(word); k.add_incoming(self.const(0), entry)
+        b.cbranch(b.icmp_signed('<', k, count), one, finished)
+        b.position_at_end(one)
+        L = b.load(b.gep(ctx, [self.const(0, ir.IntType(32)), self.const(1, ir.IntType(32)), k]))
+        shadow = b.bitcast(self.load(L, 24, p), dptr)
+        base = b.bitcast(b.gep(b.bitcast(shadow, word.as_pointer()), [self.const(-2)]), word.as_pointer())
+        items = b.inttoptr(b.load(base), p.as_pointer())
+        n = self.load(L, 16)
+        inner = fn.append_basic_block('inner'); ibody = fn.append_basic_block('ibody'); idone = fn.append_basic_block('idone')
+        start = b.block
+        b.branch(inner)
+        b.position_at_end(inner)
+        i = b.phi(word); i.add_incoming(self.const(0), start)
+        b.cbranch(b.icmp_signed('<', i, n), ibody, idone)
+        b.position_at_end(ibody)
+        slot = b.gep(items, [i])
+        obj = b.load(slot)
+        value = b.load(b.gep(shadow, [i]))
+        same = b.icmp_unsigned('==', b.bitcast(self.load(obj, FLOAT_VALUE, dbl), word), b.bitcast(value, word))
+        changed = fn.append_basic_block('changed'); next_item = fn.append_basic_block('next_item')
+        b.cbranch(same, next_item, changed)
+        b.position_at_end(changed)
+        sole = b.icmp_signed('==', self.load(obj, 0, self.i32), ir.Constant(self.i32, 1))
+        with b.if_else(sole) as (reuse, fresh):
+            with reuse:
+                b.store(value, self.field(obj, FLOAT_VALUE, dbl))   # number identity is exempt
+            with fresh:
+                new = self.call('PyFloat_FromDouble', p, [value])
+                self.check_alloc(new)
+                b.store(new, slot)
+                self.decref(obj)                                   # exact float: no Python code
+        b.branch(next_item)
+        b.position_at_end(next_item)
+        i.add_incoming(b.add(i, self.const(1)), next_item)
+        b.branch(inner)
+        b.position_at_end(idone)
+        b.store(b.bitcast(items, p), self.field(L, 24, p))
+        b.store(self.addr(list), self.field(L, 8, p))
+        k.add_incoming(b.add(k, self.const(1)), idone)
+        b.branch(outer)
+        b.position_at_end(finished)
+        b.store(self.const(0), count_ptr)
+        b.store(self.const(0), used_ptr)
+        b.ret_void()
+        self.b = saved
+
+    def restore_shadows(self):
+        self.b.call(self.restore_fn, [self.shadow_ctx])
+
     def safe_release(self, obj):
         """i1: dropping one reference to obj cannot run Python code."""
         b = self.b
@@ -1856,7 +2147,10 @@ class _Root:
         self.frame, self.thread = frame, thread
         entry = body.append_basic_block('entry')
         start = body.append_basic_block('start')
+        self.emit_shadow_support(module)
         b = self.b = ir.IRBuilder(start)
+        with b.goto_block(entry):
+            self.shadow_ctx = b.alloca(self.ctx_type, name='shadow_ctx')
         nlocals = provider.localsplus_count(code)
         self.locals_pointer = b.bitcast(b.gep(frame, [self.const(layout['locals_offset'])]), word.as_pointer())
         self.stack_base = b.gep(self.locals_pointer, [self.const(nlocals)])
@@ -1891,6 +2185,7 @@ class _Root:
 
         def on_return(body_, value_id, pc, stack):
             # RETURN_VALUE owns frame cleanup; unboxed locals simply vanish.
+            self.restore_shadows()
             words = [body_.materialize(i) for i in stack]
             body_.hand_owned_locals_to_frame()
             self.leave(pc, words)
@@ -1898,11 +2193,15 @@ class _Root:
         for exit_block, pc, stack_ids, owner, iterators in self.pending:
             owner.iter_state = iterators          # positions as they were at this guard
             b.position_at_end(exit_block)
+            self.restore_shadows()                # adopted lists become ordinary lists again
             main.materialize_locals()
             self.leave(pc, [owner.materialize(i) for i in stack_ids])
         b.position_at_end(entry)
         for cache in self.null_at_entry:
             b.store(ir.Constant(p, None), cache)
+        zero32 = ir.Constant(ir.IntType(32), 0)
+        b.store(self.const(0), b.gep(self.shadow_ctx, [zero32, zero32]))
+        b.store(self.const(0), b.gep(self.shadow_ctx, [zero32, ir.Constant(ir.IntType(32), 2)]))
         b.branch(start)
         self.emit_trampoline(module, body, resume.offset)
         return _finish(plan.graph, module, None, self.symbols, frame_entry=True, entry_offset=resume.offset,
