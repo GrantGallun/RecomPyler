@@ -475,12 +475,27 @@ class Plan:
             raise UnsupportedBytecode('typed tier: untyped arithmetic at %d' % op.offset)
 
 
+def _on_fork():
+    import sys
+    return bool(getattr(ctypes.pythonapi, 'PyUnstable_RPCode_SetNative', None)) and not sys._jit.is_enabled()
+
+
 def compile_typed(function, *, install=True, seed=None):
     """Compile and (by default) install the typed body; returns the LoweredFunction."""
     if type(function) is not types.FunctionType:
         raise UnsupportedBytecode('a Python function is required')
     plan = Plan(function)
     lowered = _Root(plan).emit()
+    if install and _on_fork():
+        # Fork: the interpreter itself dispatches into native bodies at function start
+        # (and at loop back-jumps); no trampoline, no second frame.
+        from . import _fork_entry_native
+        from .. import _source_frames_native as frames
+        owner = lowered.execution_owner
+        entries = ((owner.entry_offset, owner.body_address, owner, 1),)
+        _HANDLES[function] = _fork_entry_native.install(function, plan.code, entries,
+                                                         frames.addresses()['observers_active'], frames, False, False)
+        return lowered
     if install:
         from .entry import install_vectorcall_entry
         address = lowered.engine.get_function_address('trampoline')
