@@ -29,12 +29,14 @@ from .lower_llvm import provider, _finish
 # Value kinds. OBJ = borrowed object, OWN = owned object, NUM = int-or-float
 # local (flag, i64, f64), VTUP = virtual (index, item) pair from enumerate.
 F64, I64, OBJ, OWN, NUM, BOOL, VTUP, NULLK = 'f64', 'i64', 'obj', 'own', 'num', 'bool', 'vtup', 'null'
-VSLICE, VSUB = 'vslice', 'vsub'   # virtual slice object; virtual list[slice] awaiting its consumer
+VSLICE, VSUB, VCOPY = 'vslice', 'vsub', 'vcopy'   # VCOPY: list[:] about to be stored to a local   # virtual slice object; virtual list[slice] awaiting its consumer
 ARITH = {0: '+', 13: '+', 10: '-', 23: '-', 5: '*', 18: '*', 11: '/', 24: '/',
          8: '**', 21: '**', 2: '//', 15: '//', 6: '%', 19: '%'}
 SUBSCR = 26
 LIST_METHODS = {'insert': 2, 'pop': 1, 'append': 1}   # name -> positional arity we accept
 EXACT53 = 1 << 53
+SMALL_INT_STRIDE = id(1) - id(0)
+assert all(id(i) == id(0) + i * SMALL_INT_STRIDE for i in range(-5, 257)), 'small ints not contiguous'
 FLOAT_VALUE = 16
 FUNC_CODE = 48
 PURE_OPS = {'resume', 'nop', 'constant', 'small_int', 'copy', 'swap', 'binary', 'compare', 'branch',
@@ -134,6 +136,8 @@ class Plan:
                 continue
             if VTUP in kinds or BOOL in kinds:
                 raise UnsupportedBytecode('typed tier: unsupported value stored to a local')
+            if VCOPY in kinds:
+                kinds = (kinds - {VCOPY}) | {OWN}
             if OWN in kinds:
                 if kinds != {OWN}:
                     raise UnsupportedBytecode('typed tier: local mixes owned objects and other values')
@@ -299,6 +303,22 @@ class Plan:
         else:
             raise UnsupportedBytecode('typed tier: call to %r' % (callee,))
 
+    def _copy_into_local(self, op):
+        """seq[:] with a constant full slice whose result goes straight into STORE_FAST."""
+        index = op.arguments[1]
+        constant = next((o for blk in self.graph.blocks.values() for o in blk.operations
+                         if o.name == 'constant' and o.results and o.results[0].id == index.id), None)
+        if constant is None or constant.attributes['argval'] != slice(None, None, None):
+            return False
+        for block in self.graph.blocks.values():
+            ops = block.operations
+            if op in ops:
+                position = ops.index(op)
+                following = ops[position + 1] if position + 1 < len(ops) else None
+                return (following is not None and following.name == 'frame.store'
+                        and following.arguments[0].id == op.results[0].id)
+        return False
+
     def _fusable(self, op):
         """list[slice] whose only use is a STORE_SLICE later in the same block, with no list
         mutation or call in between: it can stay virtual until that store."""
@@ -326,6 +346,9 @@ class Plan:
         left, right = (self.kind(a) for a in op.arguments)
         fb = self.feedback.get(op.offset, '')
         v = self.values
+        if arg == SUBSCR and self._copy_into_local(op):
+            v[r[0].id] = VCOPY
+            return
         if arg == SUBSCR:
             sliced = right in (OWN, VSLICE) or fb == 'BINARY_OP_SUBSCR_LIST_SLICE'
             v[r[0].id] = VSUB if sliced and right == VSLICE and self._fusable(op) else OWN if sliced else OBJ
@@ -411,9 +434,9 @@ class _Body:
         b.cbranch(ok, cont, exit_block)
         if self.rewind is not None:
             caller_pc, caller_stack, caller = self.rewind
-            root.pending.append((exit_block, caller_pc, caller_stack, caller))
+            root.pending.append((exit_block, caller_pc, caller_stack, caller, dict(getattr(caller, 'iter_state', {}))))
         else:
-            root.pending.append((exit_block, pc, list(stack), self))
+            root.pending.append((exit_block, pc, list(stack), self, dict(getattr(self, 'iter_state', {}))))
         b.position_at_end(cont)
 
     # ---- conversions --------------------------------------------------------
@@ -471,11 +494,18 @@ class _Body:
         root, b, graph = self.root, self.root.b, self.graph
         self.on_return = on_return
         self.llvm_blocks = {o: b.append_basic_block('bc%d_%d' % (self.plan.depth, o)) for o in graph.blocks}
+        self.classify_iterators()
+        self.iter_state = {}
+        self.iter_phis = {}
         for offset, block in graph.blocks.items():
             with b.goto_block(self.llvm_blocks[offset]):
                 for param in block.parameters:
                     kind = self.plan.values.get(param.id)
                     self.vals[param.id] = (kind, b.phi(root.ltype(kind), name='s%d' % param.id))
+                    if param.id in self.iter_kind:
+                        phis = [b.phi(t) for t in self.state_types(self.iter_kind[param.id])]
+                        self.iter_phis[param.id] = phis
+                        self.iter_state[param.id] = list(phis)
         b.branch(self.llvm_blocks[graph.entry])
         for offset, block in graph.blocks.items():
             b.position_at_end(self.llvm_blocks[offset])
@@ -545,6 +575,17 @@ class _Body:
                 self.guard(b.icmp_unsigned('!=', it, ir.Constant(root.p, None)), pc, before)
                 if plan.values.get(args[0]) == OWN:
                     root.decref(obj)   # exact range/list/tuple: no Python code on release
+            kind = self.iter_kind.get(res[0])
+            if kind is not None:
+                # The iterator is ours alone (refcount 1, no Python code runs): its position
+                # lives in registers and is written back on exits and deopts. An unexpected
+                # iterator type resumes the interpreter right after GET_ITER, iterator on the stack.
+                if not last:
+                    raise UnsupportedBytecode('typed tier: GET_ITER must end its block')
+                edge = next(e for e in block.edges if e.kind != 'exception')
+                self.vals[res[0]] = (OWN, it)
+                self.guard(self.iter_type_ok(kind, it), edge.target, [plan.alias.get(a.id, a.id) for a in edge.arguments])
+                self.iter_state[res[0]] = self.load_state(kind, it)
             out = [(OWN, it)]
         elif name == 'for_iter':
             self.for_iter(op, stack, block)
@@ -656,7 +697,7 @@ class _Body:
                 exit_block = b.append_basic_block('events_%d' % pc)
                 cont = b.append_basic_block('loop_%d' % pc)
                 b.cbranch(root.events_pending(), exit_block, cont)
-                root.pending.append((exit_block, pc, list(before), self))
+                root.pending.append((exit_block, pc, list(before), self, dict(self.iter_state)))
                 b.position_at_end(cont)
             elif op.instruction.opname == 'JUMP_BACKWARD':
                 raise UnsupportedBytecode('typed tier: loops in inlined callees')
@@ -691,6 +732,10 @@ class _Body:
                     b.store(x, s)
             else:
                 raise UnsupportedBytecode('typed tier: object stored to a number local')
+        elif kind == OWN and self.get(value_id)[0] == VCOPY:
+            self.store_copy(slot, storage, flag, self.get(value_id)[1], pc, before)
+            b.store(ir.Constant(ir.IntType(1), 1), flag)
+            return
         elif kind == OWN:
             vkind, value = self.get(value_id)
             if vkind != OWN:
@@ -773,11 +818,23 @@ class _Body:
                 index, ok = root.unbox_int(parts[0][0])
                 index = b.select(b.icmp_signed('<', index, root.const(0)), b.add(index, size), index)
                 self.guard(b.and_(ok, b.icmp_unsigned('<', index, size)), pc, before)   # IndexError -> interpreter
+            native_value = self.native_list_method(method, receiver, args[2:], pc, before)
             argv = root.entry_alloca(ir.ArrayType(root.p, 2))
             for n, (value, _) in enumerate(parts):
                 b.store(value, b.gep(argv, [root.const(0), root.const(n)]))
-            result = root.call('PyObject_Vectorcall', root.p, [callee, b.bitcast(argv, root.p.as_pointer()),
+            native_ok, native_result, native_block = native_value
+            slow = b.block
+            called = root.call('PyObject_Vectorcall', root.p, [callee, b.bitcast(argv, root.p.as_pointer()),
                                                                root.const(len(parts)), ir.Constant(root.p, None)])
+            slow_end = b.block
+            joined = b.append_basic_block('method_done_%d' % pc)
+            b.branch(joined)
+            b.position_at_end(native_block)
+            b.branch(joined)
+            b.position_at_end(joined)
+            result = b.phi(root.p)
+            result.add_incoming(native_result, native_block)
+            result.add_incoming(called, slow_end)
             for value, owned in parts:
                 if owned:
                     root.decref(value)
@@ -872,6 +929,10 @@ class _Body:
     def binary(self, op, before, args):
         root, b, pc, arg = self.root, self.root.b, op.offset, op.attributes['oparg']
         kind = self.plan.values[op.results[0].id]
+        if arg == SUBSCR and kind == VCOPY:
+            container = self.as_obj(args[0])
+            self.guard(root.type_is(container, list), pc, before)
+            return (VCOPY, container)
         if arg == SUBSCR and kind in (OWN, VSUB):
             container = self.as_obj(args[0])
             ikind, piece = self.get(args[1])
@@ -923,6 +984,8 @@ class _Body:
                 ok = b.and_(b.fcmp_ordered('>', x, ir.Constant(root.dbl, 0.0)), b.and_(finite(x), finite(y)))
                 self.guard(ok, pc, before)
                 result = root.call('rc_typed_pow', root.dbl, [x, y])
+                b.module.globals['rc_typed_pow'].attributes.add('readnone')
+                b.module.globals['rc_typed_pow'].attributes.add('nounwind')
                 self.guard(finite(result), pc, before)
                 return (F64, result)
             raise UnsupportedBytecode('typed tier: float op ' + symbol)
@@ -1022,7 +1085,7 @@ class _Body:
             b.position_at_end(joined)
             return
         if kind == I64:
-            new = root.call('PyLong_FromLongLong', root.p, [v])
+            new = root.box_int(v)
         elif kind == OBJ:
             # Only exact numbers move between lists: no ownership surprises.
             self.guard(b.or_(root.type_is(v, float), root.type_is(v, int)), pc, before)
@@ -1034,61 +1097,153 @@ class _Body:
         b.store(new, slot)
         root.decref(old)
 
+    def classify_iterators(self):
+        """Iterator values (get_iter results and the block parameters carrying them) with
+        the kind their FOR_ITER needs: 'range', 'seq' (list/tuple) or 'enum'."""
+        plan, graph = self.plan, self.graph
+        parent = {}
+
+        def find(x):
+            while parent.get(x, x) != x:
+                x = parent[x]
+            return x
+        made = set()
+        for block in graph.blocks.values():
+            for op in block.operations:
+                if op.name == 'get_iter':
+                    made.add(op.results[0].id)
+        params = set()
+        for block in graph.blocks.values():
+            for edge in block.edges:
+                if edge.kind == 'exception':
+                    continue
+                for param, argument in zip(graph.blocks[edge.target].parameters, edge.arguments):
+                    if plan.values.get(param.id) == OWN:
+                        a = plan.alias.get(argument.id, argument.id)
+                        parent[find(param.id)] = find(a)
+                        params.add(param.id)
+        kinds = {}
+        for block in graph.blocks.values():
+            for op in block.operations:
+                if op.name == 'for_iter':
+                    k = plan.values.get(op.results[0].id)
+                    kinds[find(op.arguments[0].id)] = 'range' if k == I64 else 'enum' if k == VTUP else 'seq'
+        members = {}
+        for x in made | params:
+            members.setdefault(find(x), set()).add(x)
+        self.iter_kind = {}
+        for rootid, group in members.items():
+            kind = kinds.get(rootid)
+            if kind is None or not (group & made):
+                continue
+            for x in group:
+                self.iter_kind[x] = kind
+
+    def state_types(self, kind):
+        root = self.root
+        lt = ir.IntType(ctypes.sizeof(ctypes.c_long) * 8)
+        if kind == 'range':
+            return [lt, lt, lt]                         # start, len, step
+        if kind == 'seq':
+            return [root.word, root.p, ir.IntType(1)]   # index, sequence, is_list
+        return [root.word, root.word, root.p, root.p]   # en_index, inner index, inner iterator, list
+
+    def iter_type_ok(self, kind, it):
+        root, b = self.root, self.root.b
+        if kind == 'range':
+            return root.type_is(it, type(iter(range(0))))
+        if kind == 'seq':
+            return b.or_(root.type_is(it, type(iter([]))), root.type_is(it, type(iter(()))))
+        ok = root.type_is(it, enumerate)
+        origin = b.block
+        more = b.append_basic_block('enum_check'); done = b.append_basic_block('enum_checked')
+        b.cbranch(ok, more, done)
+        b.position_at_end(more)
+        inner = root.load(it, 24, root.p)
+        inner_ok = b.and_(root.type_is(inner, type(iter([]))),
+                          b.icmp_unsigned('==', root.load(it, 40, root.p), ir.Constant(root.p, None)))
+        inner_ok = b.and_(inner_ok, b.icmp_unsigned('!=', root.load(inner, 24, root.p), ir.Constant(root.p, None)))
+        more_end = b.block
+        b.branch(done)
+        b.position_at_end(done)
+        result = b.phi(ir.IntType(1))
+        result.add_incoming(ok, origin); result.add_incoming(inner_ok, more_end)
+        return result
+
+    def range_offsets(self):
+        lt = ir.IntType(ctypes.sizeof(ctypes.c_long) * 8)
+        return lt, {'start': 16, 'step': 16 + lt.width // 8, 'len': 16 + 2 * lt.width // 8}
+
+    def load_state(self, kind, it):
+        root, b = self.root, self.root.b
+        if kind == 'range':
+            lt, off = self.range_offsets()
+            return [root.load(it, off['start'], lt), root.load(it, off['len'], lt), root.load(it, off['step'], lt)]
+        if kind == 'seq':
+            return [root.load(it, 16), root.load(it, 24, root.p), root.type_is(it, type(iter([])))]
+        inner = root.load(it, 24, root.p)
+        return [root.load(it, 16), root.load(inner, 16), inner, root.load(inner, 24, root.p)]
+
+    def write_state(self, kind, it, state):
+        root, b = self.root, self.root.b
+        if kind == 'range':
+            lt, off = self.range_offsets()
+            b.store(state[0], root.field(it, off['start'], lt))
+            b.store(state[1], root.field(it, off['len'], lt))
+        elif kind == 'seq':
+            b.store(state[0], root.field(it, 16, root.word))
+        else:
+            b.store(state[0], root.field(it, 16, root.word))
+            b.store(state[1], root.field(state[2], 16, root.word))
+
     def for_iter(self, op, stack, block):
         root, b, pc = self.root, self.root.b, op.offset
-        it_kind, it = self.get(op.arguments[0].id)
-        result_kind = self.plan.values[op.results[0].id]
-        before = list(stack)
+        it_id = self.plan.alias.get(op.arguments[0].id, op.arguments[0].id)
+        it_kind, it = self.get(it_id)
+        kind = self.iter_kind.get(it_id)
+        if kind is None:
+            raise UnsupportedBytecode('typed tier: loop iterator not created in this function')
+        state = self.iter_state[it_id]
         edges = {edge.kind: edge for edge in block.edges}
         exhausted, nxt = edges['exhausted'], edges['next']
-        if result_kind == I64:
-            self.guard(root.type_is(it, type(iter(range(0)))), pc, before)
-            # _PyRangeIterObject fields are C long: 32-bit on Windows (LLP64).
-            lt = ir.IntType(ctypes.sizeof(ctypes.c_long) * 8)
-            off = {'start': 16, 'step': 16 + lt.width // 8, 'len': 16 + 2 * lt.width // 8}
-            length = root.load(it, off['len'], lt)
-            start = root.load(it, off['start'], lt)
+        if kind == 'range':
+            start, length, step = state
+            lt = start.type
             go = b.append_basic_block('range_next_%d' % pc)
             stop = b.append_basic_block('range_stop_%d' % pc)
             b.cbranch(b.icmp_signed('>', length, ir.Constant(lt, 0)), go, stop)
             b.position_at_end(stop)
+            self.write_state(kind, it, state)
             self.jump(exhausted)
             b.position_at_end(go)
-            step = root.load(it, off['step'], lt)
-            b.store(b.add(start, step), root.field(it, off['start'], lt))
-            b.store(b.sub(length, ir.Constant(lt, 1)), root.field(it, off['len'], lt))
+            self.iter_state[it_id] = [b.add(start, step), b.sub(length, ir.Constant(lt, 1)), step]
             self.vals[op.results[0].id] = (I64, b.sext(start, root.word))
             self.jump(nxt)
             return
-        if result_kind == VTUP:
-            # enumerate over an exact list iterator; the (index, item) tuple stays virtual.
-            enum = it
-            self.guard(root.type_is(enum, enumerate), pc, before)
-            self.guard(b.icmp_unsigned('==', root.load(enum, 40, root.p), ir.Constant(root.p, None)), pc, before)
-            inner = root.load(enum, 24, root.p)
-            self.guard(root.type_is(inner, type(iter([]))), pc, before)
-            item, take_block = self.seq_step(inner, True, pc, before, exhausted)
-            index = root.load(enum, 16)
-            self.guard(b.icmp_signed('<', index, root.const((1 << 62))), pc, before)
-            b.store(b.add(index, root.const(1)), root.field(enum, 16, root.word))
-            self.vals[op.results[0].id] = (VTUP, (index, item))
+        if kind == 'seq':
+            index, seq, is_list = state
+            item, done_state, next_index = self.seq_step(it, index, seq, is_list, pc, list(stack), exhausted, it_id, kind, state,
+                                                         lambda i: [i, seq, is_list])
+            self.iter_state[it_id] = [next_index, seq, is_list]
+            self.vals[op.results[0].id] = (OBJ, item)
             self.jump(nxt)
             return
-        list_iter, tuple_iter = type(iter([])), type(iter(()))
-        is_list = root.type_is(it, list_iter)
-        self.guard(b.or_(is_list, root.type_is(it, tuple_iter)), pc, before)
-        item, _ = self.seq_step(it, is_list, pc, before, exhausted)
-        self.vals[op.results[0].id] = (OBJ, item)
+        en_index, inner_index, inner, seq = state
+        item, done_state, next_index = self.seq_step(inner, inner_index, seq, ir.Constant(ir.IntType(1), 1), pc,
+                                                     list(stack), exhausted, it_id, kind, state,
+                                                     lambda i: [en_index, i, inner, seq])
+        self.guard(b.icmp_signed('<', en_index, root.const(1 << 62)), pc, list(stack))
+        self.iter_state[it_id] = [b.add(en_index, root.const(1)), next_index, inner, seq]
+        self.vals[op.results[0].id] = (VTUP, (en_index, item))
         self.jump(nxt)
 
-    def seq_step(self, it, is_list, pc, before, exhausted):
-        """list/tuple iterator step; on exhaustion jumps to the exhausted edge."""
+    def seq_step(self, it, index, seq, is_list, pc, before, exhausted, it_id, kind, state, with_index):
+        """One list/tuple iterator step on register state; exhaustion writes the object back
+        exactly like _ITER_JUMP_LIST (index -1, sequence released) and leaves the loop."""
         root, b = self.root, self.root.b
-        is_list = is_list if not isinstance(is_list, bool) else ir.Constant(ir.IntType(1), int(is_list))
-        index = root.load(it, 16)
-        seq = root.load(it, 24, root.p)
         go = b.append_basic_block('seq_check_%d' % pc)
         stop = b.append_basic_block('seq_stop_%d' % pc)
+        check_block = b.block
         b.cbranch(b.icmp_unsigned('!=', seq, ir.Constant(root.p, None)), go, stop)
         b.position_at_end(go)
         size = root.load(seq, 16)
@@ -1096,21 +1251,31 @@ class _Body:
         finish = b.append_basic_block('seq_finish_%d' % pc)
         b.cbranch(b.icmp_unsigned('<', index, size), take, finish)
         b.position_at_end(finish)
-        # Exhaust like _ITER_JUMP_LIST unless dropping the sequence could free it.
+        # Releasing the sequence must not free it (that could run finalizers).
         rc = root.load(seq, 0, root.i32)
         self.guard(b.icmp_signed('!=', rc, ir.Constant(root.i32, 1)), pc, before)
-        b.store(root.const(-1), root.field(it, 16, root.word))
+        done_state = with_index(root.const(-1))
+        self.write_state(kind, self.get(it_id)[1], done_state)
         b.store(ir.Constant(root.p, None), root.field(it, 24, root.p))
         root.decref(seq)
+        finish_end = b.block
         b.branch(stop)
         b.position_at_end(stop)
+        # Already exhausted (sequence NULL) keeps its state; just exhausted carries done_state.
+        exhausted_state = []
+        for before_value, after_value in zip(state, done_state):
+            phi = b.phi(before_value.type)
+            phi.add_incoming(before_value, check_block)
+            phi.add_incoming(after_value, finish_end)
+            exhausted_state.append(phi)
+        self.iter_state[it_id] = exhausted_state
         self.jump(exhausted)
+        self.iter_state[it_id] = state          # the continuing path has not stepped yet
         b.position_at_end(take)
         items = b.select(is_list, root.load(seq, 24, root.p), b.gep(seq, [root.const(32)]))
         items = b.bitcast(items, root.p.as_pointer())
         item = b.load(b.gep(items, [index]))
-        b.store(b.add(index, root.const(1)), root.field(it, 16, root.word))
-        return item, take
+        return item, done_state, b.add(index, root.const(1))
 
     def jump(self, edge):
         b = self.b
@@ -1124,6 +1289,10 @@ class _Body:
             if akind != kind:
                 raise UnsupportedBytecode('typed tier: edge kind mismatch %s->%s' % (akind, kind))
             phi.add_incoming(value, b.block)
+            if param.id in self.iter_phis:
+                source = self.iter_state[self.plan.alias.get(argument.id, argument.id)]
+                for target_phi, value in zip(self.iter_phis[param.id], source):
+                    target_phi.add_incoming(value, b.block)
         b.branch(self.llvm_blocks[edge.target])
 
     def branch_edges(self, block):
@@ -1133,6 +1302,57 @@ class _Body:
         if len(normal) != 1:
             raise UnsupportedBytecode('typed tier: unexpected two-way block end')
         self.jump(normal[0])
+
+    def store_copy(self, slot, storage, flag, source, pc, before):
+        """x = source[:]. If x's old list is dead (refcount 1), exact, the same capacity and
+        holds only safe items, copy into it: no allocation and no free. Otherwise copy normally."""
+        root, b = self.root, self.root.b
+        size = root.load(source, 16)
+        old = b.load(storage)
+        was_set = b.load(flag)
+        origin = b.block
+        check = b.append_basic_block('copy_check_%d' % pc)
+        reuse = b.append_basic_block('copy_reuse_%d' % pc)
+        fresh = b.append_basic_block('copy_fresh_%d' % pc)
+        done = b.append_basic_block('copy_done_%d' % pc)
+        b.cbranch(was_set, check, fresh)
+        b.position_at_end(check)
+        ok = b.and_(root.type_is(old, list), b.icmp_signed('==', root.load(old, 0, root.i32), ir.Constant(root.i32, 1)))
+        ok = b.and_(ok, b.and_(b.icmp_signed('==', root.load(old, 32), size), b.icmp_unsigned('!=', old, source)))
+        ok = b.and_(ok, b.icmp_signed('==', root.load(old, 16), size))
+        check_items = b.append_basic_block('copy_items_%d' % pc)
+        b.cbranch(ok, check_items, fresh)
+        b.position_at_end(check_items)
+        safe = root.items_safe(old)
+        b.cbranch(safe, reuse, fresh)
+        b.position_at_end(reuse)
+        src = b.bitcast(root.load(source, 24, root.p), root.p.as_pointer())
+        dst = b.bitcast(root.load(old, 24, root.p), root.p.as_pointer())
+        start = b.block
+        head = b.append_basic_block('copy_head_%d' % pc)
+        body = b.append_basic_block('copy_body_%d' % pc)
+        b.branch(head)
+        b.position_at_end(head)
+        i = b.phi(root.word); i.add_incoming(root.const(0), start)
+        b.cbranch(b.icmp_signed('<', i, size), body, done)
+        b.position_at_end(body)
+        item = b.load(b.gep(src, [i]))
+        root.incref(item)
+        previous = b.load(b.gep(dst, [i]))
+        b.store(item, b.gep(dst, [i]))
+        root.decref(previous)
+        i.add_incoming(b.add(i, root.const(1)), b.block)
+        b.branch(head)
+        b.position_at_end(fresh)
+        new = root.call('PyList_GetSlice', root.p, [source, root.const(0), size])
+        self.guard(b.icmp_unsigned('!=', new, ir.Constant(root.p, None)), pc, before)
+        safe_old = b.or_(b.not_(was_set), root.safe_release(old))
+        self.guard(safe_old, pc, before)
+        b.store(new, storage)
+        with b.if_then(was_set):
+            root.decref(old)
+        b.branch(done)
+        b.position_at_end(done)
 
     def store_reversed_prefix(self, op, before, args):
         """seq[:k+1] = seq[k::-1] on one exact list: reverse items 0..k in place.
@@ -1175,6 +1395,75 @@ class _Body:
         b.branch(head)
         b.position_at_end(done)
 
+    def native_list_method(self, method, receiver, arg_ids, pc, before):
+        """Emit list.pop/insert/append inline when CPython would not resize the storage.
+
+        Leaves the builder in the slow (real call) block and returns
+        (condition, result, native end block); the caller joins both paths."""
+        root, b = self.root, self.root.b
+        size = root.load(receiver, 16)
+        allocated = root.load(receiver, 32)
+        items = b.bitcast(root.load(receiver, 24, root.p), root.p.as_pointer())
+        if method == 'pop':
+            index = self.as_i64(arg_ids[0], pc, before)
+            index = b.select(b.icmp_signed('<', index, root.const(0)), b.add(index, size), index)
+            newsize = b.sub(size, root.const(1))
+            fits = b.icmp_signed('>=', newsize, b.ashr(allocated, root.const(1)))
+        else:
+            fits = b.icmp_signed('>', allocated, size)
+            if method == 'insert':
+                where = self.as_i64(arg_ids[0], pc, before)
+                where = b.select(b.icmp_signed('<', where, root.const(0)), b.add(where, size), where)
+                where = b.select(b.icmp_signed('<', where, root.const(0)), root.const(0), where)
+                where = b.select(b.icmp_signed('>', where, size), size, where)
+        native = b.append_basic_block('method_native_%d' % pc)
+        slow = b.append_basic_block('method_slow_%d' % pc)
+        b.cbranch(fits, native, slow)
+        b.position_at_end(native)
+        if method == 'pop':
+            result = b.load(b.gep(items, [index]))      # ownership moves to the caller
+            self.shift(items, index, newsize, +1)
+            b.store(newsize, root.field(receiver, 16, root.word))
+        else:
+            kind, value = self.get(arg_ids[-1])
+            value = self.boxed_borrow(arg_ids[-1], pc, before)[0] if kind not in (OBJ, OWN) else value
+            if kind not in (OBJ, OWN):
+                raise UnsupportedBytecode('typed tier: native list store of %s' % kind)
+            root.incref(value)
+            position = size if method == 'append' else where
+            if method == 'insert':
+                self.shift(items, position, size, -1)
+            b.store(value, b.gep(items, [position]))
+            b.store(b.add(size, root.const(1)), root.field(receiver, 16, root.word))
+            result = root.addr(None)
+        native_end = b.block
+        b.position_at_end(slow)
+        return fits, result, native_end
+
+    def shift(self, items, start, end, direction):
+        """direction +1: items[i] = items[i+1] for i in [start, end) (close a gap);
+        direction -1: items[i] = items[i-1] for i from end down to start+1 (open a gap)."""
+        root, b = self.root, self.root.b
+        origin = b.block
+        head = b.append_basic_block('shift_head'); body = b.append_basic_block('shift_body'); done = b.append_basic_block('shift_done')
+        b.branch(head)
+        b.position_at_end(head)
+        i = b.phi(root.word)
+        if direction > 0:
+            i.add_incoming(start, origin)
+            b.cbranch(b.icmp_signed('<', i, end), body, done)
+            b.position_at_end(body)
+            b.store(b.load(b.gep(items, [b.add(i, root.const(1))])), b.gep(items, [i]))
+            i.add_incoming(b.add(i, root.const(1)), b.block)
+        else:
+            i.add_incoming(end, origin)
+            b.cbranch(b.icmp_signed('>', i, start), body, done)
+            b.position_at_end(body)
+            b.store(b.load(b.gep(items, [b.sub(i, root.const(1))])), b.gep(items, [i]))
+            i.add_incoming(b.sub(i, root.const(1)), b.block)
+        b.branch(head)
+        b.position_at_end(done)
+
     def boxed_borrow(self, value_id, pc, before):
         """(object pointer, owned?) for passing a value to C code."""
         kind, v = self.get(value_id)
@@ -1191,6 +1480,9 @@ class _Body:
         """Owned stack word for a value (cold path)."""
         root, b = self.root, self.root.b
         kind, v = self.get(value_id)
+        resolved = self.plan.alias.get(value_id, value_id)
+        if kind == OWN and resolved in getattr(self, 'iter_state', {}):
+            self.write_state(self.iter_kind[resolved], v, self.iter_state[resolved])
         if kind == OWN:
             return b.ptrtoint(v, root.word)
         if kind == NULLK:
@@ -1202,6 +1494,10 @@ class _Body:
             return b.select(v, root.const(id(True) | 1), root.const(id(False) | 1))
         if kind == VSLICE:
             return b.ptrtoint(root.slice_object(v), root.word)
+        if kind == VCOPY:
+            copied = root.call('PyList_GetSlice', root.p, [v, root.const(0), root.load(v, 16)])
+            root.check_alloc(copied)
+            return b.ptrtoint(copied, root.word)
         if kind == VSUB:
             container, parts = v
             piece = root.slice_object(parts)
@@ -1296,7 +1592,7 @@ class _Root:
         if kind == I64: return self.word
         if kind == BOOL: return ir.IntType(1)
         if kind == VTUP: return ir.LiteralStructType([self.word, self.p])
-        if kind in (VSLICE, VSUB): raise UnsupportedBytecode('typed tier: virtual slice across blocks')
+        if kind in (VSLICE, VSUB, VCOPY): raise UnsupportedBytecode('typed tier: virtual slice across blocks')
         return self.p
 
     def cstring(self, data):
@@ -1416,6 +1712,23 @@ class _Root:
         result.add_incoming(ir.Constant(ir.IntType(1), 0), body_end)
         return result
 
+    def box_int(self, v):
+        """New reference to int(v): -5..256 are CPython's immortal cached ints (no call)."""
+        b = self.b
+        small = b.icmp_unsigned('<=', b.add(v, self.const(5)), self.const(261))
+        origin = b.block
+        big = b.append_basic_block('box_big'); done = b.append_basic_block('box_int_done')
+        cached = b.inttoptr(b.add(self.const(id(0)), b.mul(v, self.const(SMALL_INT_STRIDE))), self.p)
+        b.cbranch(small, done, big)
+        b.position_at_end(big)
+        made = self.call('PyLong_FromLongLong', self.p, [v])
+        big_end = b.block
+        b.branch(done)
+        b.position_at_end(done)
+        obj = b.phi(self.p)
+        obj.add_incoming(cached, origin); obj.add_incoming(made, big_end)
+        return obj
+
     def check_alloc(self, obj):
         b = self.b
         with b.if_then(b.icmp_unsigned('==', obj, ir.Constant(self.p, None)), likely=False):
@@ -1426,13 +1739,13 @@ class _Root:
         if kind == F64:
             obj = self.call('PyFloat_FromDouble', self.p, [v])
         elif kind == I64:
-            obj = self.call('PyLong_FromLongLong', self.p, [v])
+            obj = self.box_int(v)
         elif kind == NUM:
             isf, i, f = v
             as_float = b.append_basic_block('box_f'); as_int = b.append_basic_block('box_i'); done = b.append_basic_block('box_done')
             b.cbranch(isf, as_float, as_int)
             b.position_at_end(as_float); fo = self.call('PyFloat_FromDouble', self.p, [f]); fb = b.block; b.branch(done)
-            b.position_at_end(as_int); io = self.call('PyLong_FromLongLong', self.p, [i]); ib = b.block; b.branch(done)
+            b.position_at_end(as_int); io = self.box_int(i); ib = b.block; b.branch(done)
             b.position_at_end(done)
             obj = b.phi(self.p); obj.add_incoming(fo, fb); obj.add_incoming(io, ib)
         else:
@@ -1565,7 +1878,8 @@ class _Root:
             body_.hand_owned_locals_to_frame()
             self.leave(pc, words)
         main.emit_blocks(on_return)
-        for exit_block, pc, stack_ids, owner in self.pending:
+        for exit_block, pc, stack_ids, owner, iterators in self.pending:
+            owner.iter_state = iterators          # positions as they were at this guard
             b.position_at_end(exit_block)
             main.materialize_locals()
             self.leave(pc, [owner.materialize(i) for i in stack_ids])
