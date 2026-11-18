@@ -490,3 +490,87 @@ def sync_ns(compiled):
 ])
 def test_sync_points_match_cpython(call):
     assert call(sync_ns(True)) == call(sync_ns(False))
+
+
+COVER = '''
+from fractions import Fraction
+
+def c1(n):
+    k = 3
+    def add(x):
+        return x + k
+    total = 0
+    for i in range(n):
+        total += add(i)
+        if i == 5:
+            k = 10          # cell rebinding seen by the closure
+    return total, k
+
+def c2(items, width):
+    out = []
+    for name, value in items.items():
+        out.append(f"{name!r:>{width}}={value:.3f}|{value}")
+    return "".join(out)
+
+def gen(n, bad):
+    for i in range(n):
+        if i == bad:
+            raise KeyError(i)
+        yield i * i
+
+def c3(n, bad):
+    s = 0
+    try:
+        for v in gen(n, bad):
+            s += v
+    except KeyError as e:
+        return 'err', e.args, s
+    return s
+
+def pair(i):
+    return i, -i
+
+def c4(xs, ys):
+    t = 0
+    for a, b in zip(xs, ys):
+        p, q = pair(a)
+        t += p * b + q
+    return t, -Fraction(t, 7)
+
+def c5(*args, **kw):
+    def inner(*a, **k):
+        return len(a), sorted(k)
+    r = inner(*args, **kw)
+    first = args[0] if args else None
+    return r, first
+'''
+
+
+def cover_ns(compiled):
+    ns = {'__name__': 'covermod'}
+    exec(compile(COVER, '<cover>', 'exec'), ns)
+    ns['c1'](3); ns['c2']({'a': 1.0}, 3); ns['c3'](3, 99); ns['c4']([1], [2]); ns['c5'](1, x=2)
+    if compiled:
+        from recompyler.ir.typed import compile_typed
+        from recompyler.ir.builder import UnsupportedBytecode
+        for name in ('c1', 'c2', 'c3', 'c4', 'c5'):
+            try:
+                compile_typed(ns[name])
+            except UnsupportedBytecode:
+                pass
+    return ns
+
+
+@pytest.mark.parametrize('call', [
+    lambda ns: outcome(ns['c1'], 12),
+    lambda ns: outcome(ns['c2'], {'alpha': 1.5, 'b': -2.25, 'gamma': 1e300}, 8),
+    lambda ns: outcome(ns['c2'], {'x': 'notnum'}, 3),
+    lambda ns: outcome(ns['c3'], 50, 99),
+    lambda ns: outcome(ns['c3'], 50, 17),
+    lambda ns: outcome(ns['c4'], list(range(100)), list(range(100, 0, -1))),
+    lambda ns: outcome(ns['c4'], [1, 2.5, 'x'], [1, 2, 3]),
+    lambda ns: outcome(lambda: ns['c5'](1, 2, 3, z=1, a=2)),
+    lambda ns: outcome(ns['c5']),
+])
+def test_coverage_matches_cpython(call):
+    assert call(cover_ns(True)) == call(cover_ns(False))

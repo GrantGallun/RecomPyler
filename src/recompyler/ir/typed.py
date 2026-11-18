@@ -47,8 +47,10 @@ LOAD_OPS = ('frame.borrow', 'frame.load', 'frame.load_check', 'frame.borrow_borr
 _ucrt = ctypes.CDLL('ucrtbase')
 _POW_ADDRESS = ctypes.cast(_ucrt.pow, ctypes.c_void_p).value
 _KEEP = []
+_CELL_TYPE = type((lambda: _KEEP).__closure__[0]) if False else type((lambda x: (lambda: x))(0).__closure__[0])
 GENERIC_OPS = {'call', 'call_kw', 'load_attr', 'store_attr', 'binary', 'compare', 'to_bool',
-               'contains', 'build_tuple', 'build_list', 'store_subscr', 'unary'}
+               'contains', 'build_tuple', 'build_list', 'store_subscr', 'unary', 'format_simple',
+               'format_spec', 'convert', 'build_string', 'call_ex', 'intrinsic_unary', 'for_iter'}
 # Typed ops that may consume an owned temporary without taking its reference.
 RELEASES_INPUTS = {'binary', 'compare', 'to_bool', 'unary', 'contains', 'is', 'store_subscr'}
 _BINARY_API = {0: 'Add', 1: 'And', 2: 'FloorDivide', 3: 'Lshift', 4: 'MatrixMultiply', 5: 'Multiply',
@@ -247,6 +249,12 @@ class Plan:
             return False
         if name == 'unary' and op.instruction.opname not in ('UNARY_NEGATIVE', 'UNARY_INVERT'):
             return False
+        if name == 'intrinsic_unary' and arg not in (5, 6):      # UNARY_POSITIVE, LIST_TO_TUPLE
+            return False
+        if name == 'for_iter':
+            self.generic.add(op.offset)
+            self.values[r[0].id] = OWN
+            return True
         self.generic.add(op.offset)
         for result in r:
             self.values[result.id] = OWN
@@ -309,14 +317,22 @@ class Plan:
         elif name == 'small_int':
             v[r[0].id] = I64
         elif name == 'copy':
+            if self.kind(op.arguments[0]) == OWN:
+                raise UnsupportedBytecode('typed tier: copy of an owned value')   # two releases otherwise
             self.alias[r[0].id] = self.alias.get(op.arguments[0].id, op.arguments[0].id)
+        elif name == 'cell.get':
+            v[r[0].id] = OWN
+        elif name in ('cell.set',):
+            pass
+        elif name in ('cell.copy_free', 'cell.new'):
+            if op.offset > min(i.offset for i in dis.get_instructions(self.code) if i.opname == 'RESUME'):
+                raise UnsupportedBytecode('typed tier: cell created after RESUME')
         elif name in LOAD_OPS:
             for slot, result in zip(op.attributes.get('slots', (arg,)), r):
                 kind = self.locals.get(slot)
                 if kind == OWN:
-                    if name in ('frame.load', 'frame.load_load', 'frame.load_check'):
-                        raise UnsupportedBytecode('typed tier: strong load of an owned local')
-                    kind = OBJ
+                    # A strong LOAD_FAST takes its own reference; a borrow does not.
+                    kind = OWN if name in ('frame.load', 'frame.load_load', 'frame.load_check') else OBJ
                 v[result.id] = kind
                 if slot in self.local_method:
                     self.method_of[result.id] = self.local_method[slot]
@@ -361,8 +377,9 @@ class Plan:
                     raise UnsupportedBytecode('typed tier: enumerate pair unpack')
                 v[r[0].id], v[r[1].id] = OBJ, I64
             else:
+                owned = self.kind(op.arguments[0]) == OWN
                 for result in r:
-                    v[result.id] = OBJ
+                    v[result.id] = OWN if owned else OBJ
         elif name == 'binary':
             self._binary(op)
         elif name == 'compare':
@@ -382,8 +399,10 @@ class Plan:
         elif name == 'unary':
             if op.instruction.opname == 'UNARY_NOT':
                 v[r[0].id] = BOOL
-            else:
+            elif self.kind(op.arguments[0]) in (I64, F64):
                 v[r[0].id] = self.kind(op.arguments[0])
+            else:
+                raise UnsupportedBytecode('typed tier: unary op on an object')
         elif name == 'return':
             kind = self.kind(op.arguments[0])
             if kind is not None:
@@ -495,6 +514,8 @@ class Plan:
         args = op.arguments[2:]
         if op.attributes.get('argument_count', arg) != len(args):
             raise UnsupportedBytecode('typed tier: call shape')
+        if not self.depth and any(self.kind(a) == OWN for a in args):
+            raise UnsupportedBytecode('typed tier: owned argument to a typed call')
         method = self.method_of.get(self.alias.get(callee_id, callee_id))
         if method is not None:
             if len(args) != LIST_METHODS[method]:
@@ -622,7 +643,7 @@ def compile_typed(function, *, install=True, seed=None):
                 loops.append((op.offset, op.attributes['argval'], offset))
     start_has_loop = any(target in start_region and src in start_region for _, target, src in loops)
     start_whole = not any(op.offset in plan.unsupported for o in start_region for op in graph.blocks[o].operations)
-    if start_region and (start_whole or start_has_loop):
+    if start_region:      # exits (raise, rare paths) are fine: the thrash guard bounds misses
         try:
             entries.append((1, None, _Root(plan, graph.entry, 1).emit()))
         except UnsupportedBytecode:
@@ -920,7 +941,7 @@ class _Body:
         consumed = contract(op.instruction)[0] if name not in ('copy', 'swap') else 0
         out = []
         last = op is block.operations[-1]
-        if pc in plan.generic:
+        if pc in plan.generic and name != 'for_iter':
             return self.generic_op(op, stack, block)
         # Owned temporaries consumed by typed ops are released afterwards: only when that
         # provably runs no Python code (checked before the op has any effect).
@@ -949,6 +970,10 @@ class _Body:
                 self.guard(b.load(flag), pc, before)   # unbound -> interpreter raises
                 if kind == NUM:
                     out.append((NUM, tuple(b.load(s) for s in storage)))
+                elif kind == OWN and name in ('frame.load', 'frame.load_load', 'frame.load_check'):
+                    value = b.load(storage)
+                    root.incref(value)                     # LOAD_FAST: a reference of its own
+                    out.append((OWN, value))
                 elif kind == OWN:
                     out.append((OBJ, b.load(storage)))     # the local keeps ownership
                 else:
@@ -1004,6 +1029,20 @@ class _Body:
                 out = [(OBJ, item), (I64, index)]
             elif pc in plan.float_sites:
                 out = self.unpack_floats(obj, arg, pc, before)
+            elif kind == OWN:
+                # Unpack an owned tuple/list: every item gets its own reference, then the
+                # container is released (exact tuple/list whose items are all shared).
+                n = arg
+                is_tuple = root.type_is(obj, tuple)
+                self.guard(b.or_(is_tuple, root.type_is(obj, list)), pc, before)
+                self.guard(b.icmp_unsigned('==', root.load(obj, 16), root.const(n)), pc, before)
+                items = b.bitcast(b.select(is_tuple, b.gep(obj, [root.const(32)]), root.load(obj, 24, root.p)), root.p.as_pointer())
+                out = []
+                for i in range(n):
+                    item = b.load(b.gep(items, [root.const(n - 1 - i)]))
+                    root.incref(item)
+                    out.append((OWN, item))
+                root.decref(obj)
             else:
                 if kind == OWN:
                     raise UnsupportedBytecode('typed tier: unpack of owned value')
@@ -1053,6 +1092,30 @@ class _Body:
             self.store_subscr(op, before, args)
         elif name == 'null':
             out = [(NULLK, ir.Constant(root.p, None))]
+        elif name in ('cell.copy_free', 'cell.new'):
+            pass                                           # prelude before RESUME: already done
+        elif name == 'cell.get':
+            cell = root.raw(b.load(b.gep(root.locals_pointer, [root.const(arg)])))
+            self.guard(root.type_is(cell, type((lambda: cell).__closure__[0]) if False else _CELL_TYPE), pc, before)
+            value = root.load(cell, 16, root.p)
+            self.guard(b.icmp_unsigned('!=', value, ir.Constant(root.p, None)), pc, before)   # unbound: interpreter raises
+            root.incref(value)
+            out = [(OWN, value)]
+        elif name == 'cell.set':
+            cell = root.raw(b.load(b.gep(root.locals_pointer, [root.const(arg)])))
+            self.guard(root.type_is(cell, _CELL_TYPE), pc, before)
+            old = root.load(cell, 16, root.p)
+            has_old = b.icmp_unsigned('!=', old, ir.Constant(root.p, None))
+            self.guard(self.release_ok(has_old, old), pc, before)
+            kind, value = self.get(args[0])
+            if kind == OBJ:
+                root.incref(value)
+            elif kind != OWN:
+                value = self.boxed_borrow(args[0], pc, before)[0] if kind not in (I64, F64, NUM, BOOL) else (
+                    b.select(value, root.addr(True), root.addr(False)) if kind == BOOL else root.box(kind, value))
+            b.store(value, root.field(cell, 16, root.p))
+            with b.if_then(has_old):
+                root.decref(old)
         elif name in ('pop_top', 'pop'):
             kind, value = self.get(args[0])
             if kind == OWN:
@@ -1285,6 +1348,42 @@ class _Body:
                     if release:
                         root.decref(value)
             return result, failed, OWN, keep
+        if name == 'format_simple':
+            result = root.call('PyObject_Format', root.p, [objs[0], ir.Constant(root.p, None)])
+            return result, is_null(result), OWN, keep
+        if name == 'format_spec':
+            result = root.call('PyObject_Format', root.p, [objs[0], objs[1]])
+            return result, is_null(result), OWN, keep
+        if name == 'convert':
+            api = {1: 'PyObject_Str', 2: 'PyObject_Repr', 3: 'PyObject_ASCII'}[arg]
+            result = root.call(api, root.p, [objs[0]])
+            return result, is_null(result), OWN, keep
+        if name == 'build_string':
+            parts = root.call('PyList_New', root.p, [root.const(len(objs))])
+            ok_block = b.append_basic_block('string_parts'); done = b.append_basic_block('string_done')
+            origin = b.block
+            b.cbranch(is_null(parts), done, ok_block)
+            b.position_at_end(ok_block)
+            items = b.bitcast(root.load(parts, 24, root.p), root.p.as_pointer())
+            for n, value in enumerate(objs):
+                root.incref(value)
+                b.store(value, b.gep(items, [root.const(n)]))
+            joined = root.call('PyUnicode_Join', root.p, [root.addr(''), parts])
+            root.decref(parts)
+            ok_end = b.block
+            b.branch(done)
+            b.position_at_end(done)
+            result = b.phi(root.p)
+            result.add_incoming(ir.Constant(root.p, None), origin); result.add_incoming(joined, ok_end)
+            return result, is_null(result), OWN, keep
+        if name == 'call_ex':
+            kwargs = objs[3] if len(objs) > 3 else null
+            result = root.call('PyObject_Call', root.p, [objs[0], objs[2], kwargs])
+            return result, is_null(result), OWN, keep
+        if name == 'intrinsic_unary':
+            api = 'PyNumber_Positive' if arg == 5 else 'PyList_AsTuple'
+            result = root.call(api, root.p, [objs[0]])
+            return result, is_null(result), OWN, keep
         raise UnsupportedBytecode('typed tier: no C API form for ' + name)
 
     def sync_out(self, pc, live):
@@ -1386,9 +1485,14 @@ class _Body:
             with b.if_then(was_set):
                 root.decref(old)
         else:
+            source_kind, source = self.get(value_id)
+            if source_kind == OWN:
+                self.guard(root.safe_release(source), pc, before)
             value = (self.as_f64(value_id, pc, before) if kind == F64 else
                      self.as_i64(value_id, pc, before) if kind == I64 else self.as_obj(value_id))
             b.store(value, storage)
+            if source_kind == OWN:
+                root.decref(source)
         b.store(ir.Constant(ir.IntType(1), 1), flag)
         if slot in self.dirty:
             b.store(ir.Constant(ir.IntType(1), 1), self.dirty[slot])
@@ -1834,7 +1938,7 @@ class _Body:
         kinds = {}
         for block in graph.blocks.values():
             for op in block.operations:
-                if op.name == 'for_iter':
+                if op.name == 'for_iter' and op.offset not in plan.generic:
                     k = plan.values.get(op.results[0].id)
                     kinds[find(op.arguments[0].id)] = 'range' if k == I64 else 'enum' if k == VTUP else 'seq'
         members = {}
@@ -1905,11 +2009,43 @@ class _Body:
             b.store(state[0], root.field(it, 16, root.word))
             b.store(state[1], root.field(state[2], 16, root.word))
 
+    def generic_for_iter(self, op, stack, block):
+        """FOR_ITER over any iterator: PyIter_Next at a sync point (generators may run)."""
+        root, b, pc = self.root, self.root.b, op.offset
+        before = list(stack)
+        if any(self.get(i)[0] in (OBJ, VSLICE, VSUB, VCOPY, VTUP) for i in before) or self.rewind is not None:
+            self.exit_to(pc, before)
+            return
+        it = self.get(op.arguments[0].id)[1]
+        edges = {edge.kind: edge for edge in block.edges}
+        exhausted, nxt = edges['exhausted'], edges['next']
+        self.sync_out(pc, before)
+        item = root.call('PyIter_Next', root.p, [it])
+        got = b.append_basic_block('iter_item_%d' % pc)
+        none = b.append_basic_block('iter_none_%d' % pc)
+        b.cbranch(b.icmp_unsigned('!=', item, ir.Constant(root.p, None)), got, none)
+        b.position_at_end(none)
+        failed = b.icmp_unsigned('!=', root.call('PyErr_Occurred', root.p, []), ir.Constant(root.p, None))
+        error = b.append_basic_block('iter_error_%d' % pc)
+        done = b.append_basic_block('iter_done_%d' % pc)
+        b.cbranch(failed, error, done)
+        b.position_at_end(error)
+        self.error_exit(pc, before)
+        b.position_at_end(done)
+        self.sync_in(exhausted.target, [a.id for a in exhausted.arguments])
+        self.jump(exhausted)
+        b.position_at_end(got)
+        self.vals[op.results[0].id] = (OWN, item)
+        self.sync_in(nxt.target, [a.id for a in nxt.arguments])
+        self.jump(nxt)
+
     def for_iter(self, op, stack, block):
         root, b, pc = self.root, self.root.b, op.offset
         it_id = self.plan.alias.get(op.arguments[0].id, op.arguments[0].id)
         it_kind, it = self.get(it_id)
         kind = self.iter_kind.get(it_id)
+        if pc in self.plan.generic:
+            return self.generic_for_iter(op, stack, block)
         if kind is None:
             raise UnsupportedBytecode('typed tier: loop iterator not created in this function')
         state = self.iter_state[it_id]
