@@ -29,7 +29,8 @@ from .lower_llvm import provider, _finish
 # Value kinds. OBJ = borrowed object, OWN = owned object, NUM = int-or-float
 # local (flag, i64, f64), VTUP = virtual (index, item) pair from enumerate.
 F64, I64, OBJ, OWN, NUM, BOOL, VTUP, NULLK = 'f64', 'i64', 'obj', 'own', 'num', 'bool', 'vtup', 'null'
-VSLICE, VSUB, VCOPY = 'vslice', 'vsub', 'vcopy'   # VCOPY: list[:] about to be stored to a local   # virtual slice object; virtual list[slice] awaiting its consumer
+VSLICE, VSUB, VCOPY = 'vslice', 'vsub', 'vcopy'
+MAYBE = 'maybe'      # owned object or NULL (LOAD_FAST_AND_CLEAR of a possibly unbound local)   # VCOPY: list[:] about to be stored to a local   # virtual slice object; virtual list[slice] awaiting its consumer
 ARITH = {0: '+', 13: '+', 10: '-', 23: '-', 5: '*', 18: '*', 11: '/', 24: '/',
          8: '**', 21: '**', 2: '//', 15: '//', 6: '%', 19: '%'}
 SUBSCR = 26
@@ -178,6 +179,8 @@ class Plan:
                 incoming = [self.kind(edge.arguments[index]) for b in graph.blocks.values()
                             for edge in b.edges if edge.target == offset and edge.kind != 'exception']
                 known = {k for k in incoming if k is not None}
+                if known and known <= {OBJ, OWN, MAYBE} and len(known) > 1:
+                    known = {MAYBE} if MAYBE in known else {OWN}   # borrowed arguments are increfed on the edge
                 if len(known) > 1:
                     if self.depth:
                         raise UnsupportedBytecode('typed tier: mixed kinds in a stack parameter')
@@ -210,6 +213,8 @@ class Plan:
                 continue
             if VCOPY in kinds:
                 kinds = (kinds - {VCOPY}) | {OWN}
+            if MAYBE in kinds:
+                kinds = (kinds - {MAYBE}) | {OWN}
             if VTUP in kinds or BOOL in kinds or (OWN in kinds and not kinds <= {OWN, OBJ}):
                 if self.depth:
                     raise UnsupportedBytecode('typed tier: unsupported value stored to a local')
@@ -336,6 +341,19 @@ class Plan:
                 v[result.id] = kind
                 if slot in self.local_method:
                     self.method_of[result.id] = self.local_method[slot]
+        elif name == 'frame.take':
+            if self.depth:
+                raise UnsupportedBytecode('typed tier: take in a callee')
+            stores.setdefault(arg, set()).add(MAYBE)          # forces a boxed local
+            v[r[0].id] = MAYBE
+        elif name == 'frame.store_load':
+            stored, loaded = op.attributes['slots']
+            stores.setdefault(stored, set()).add(self.kind(op.arguments[0]))
+            kind = self.locals.get(loaded)
+            v[r[0].id] = OWN if kind == OWN else kind
+        elif name == 'list_append':
+            if self.kind(op.arguments[1]) in (VTUP, VSLICE, VSUB, VCOPY, None):
+                raise UnsupportedBytecode('typed tier: append of a virtual value')
         elif name == 'frame.store':
             stores.setdefault(arg, set()).add(self.kind(op.arguments[0]))
             if op.arguments[0].id in self.method_of:
@@ -1092,6 +1110,41 @@ class _Body:
             self.store_subscr(op, before, args)
         elif name == 'null':
             out = [(NULLK, ir.Constant(root.p, None))]
+        elif name == 'frame.take':
+            kind, storage, flag = self.slots[arg]
+            if kind != OWN:
+                raise UnsupportedBytecode('typed tier: take of an unboxed local')
+            value = b.select(b.load(flag), b.load(storage), ir.Constant(root.p, None))
+            b.store(ir.Constant(ir.IntType(1), 0), flag)          # the stack owns it now
+            out = [(MAYBE, value)]
+        elif name == 'frame.store_load':
+            stored, loaded = op.attributes['slots']
+            self.store_local(stored, args[0], pc, before)
+            kind, storage, flag = self.slots[loaded]
+            self.guard(b.load(flag), pc, before)
+            if kind == OWN:
+                value = b.load(storage)
+                root.incref(value)
+                out = [(OWN, value)]
+            elif kind == NUM:
+                out = [(NUM, tuple(b.load(x) for x in storage))]
+            else:
+                out = [(kind, b.load(storage))]
+        elif name == 'list_append':
+            container = self.as_obj(args[0])
+            self.guard(root.type_is(container, list), pc, before)
+            kind, value = self.get(args[1])
+            if kind == OWN:
+                item, release = value, True
+            elif kind == OBJ:
+                item, release = value, False
+            else:
+                item, release = self.boxed_borrow(args[1], pc, before)
+            status = root.call('PyList_Append', root.i32, [container, item])   # C only; nothing released
+            if release:
+                root.decref(item)
+            with b.if_then(b.icmp_signed('<', status, ir.Constant(root.i32, 0)), likely=False):
+                root.call('Py_FatalError', ir.VoidType(), [root.cstring(b'typed tier: list append failed')])
         elif name in ('cell.copy_free', 'cell.new'):
             pass                                           # prelude before RESUME: already done
         elif name == 'cell.get':
@@ -1468,6 +1521,17 @@ class _Body:
             b.store(new, storage)
             with b.if_then(was_set):
                 root.decref(old)
+        elif kind == OWN and self.get(value_id)[0] == MAYBE:
+            value = self.get(value_id)[1]
+            old = b.load(storage)
+            was_set = b.load(flag)
+            self.guard(self.release_ok(was_set, old), pc, before)
+            present = b.icmp_unsigned('!=', value, ir.Constant(root.p, None))
+            b.store(value, storage)
+            with b.if_then(was_set):
+                root.decref(old)
+            b.store(present, flag)
+            return
         elif kind == OWN and self.get(value_id)[0] == VCOPY:
             self.store_copy(slot, storage, flag, self.get(value_id)[1], pc, before)
             b.store(ir.Constant(ir.IntType(1), 1), flag)
@@ -1823,6 +1887,9 @@ class _Body:
                 condition = b.not_(condition)
         else:
             kind, obj = self.get(args[0])
+            if kind in (I64, F64, NUM, BOOL):
+                obj = root.addr(0)            # a number is never None (any non-None pointer will do)
+                kind = OBJ
             if kind == OWN:
                 self.guard(root.safe_release(obj), pc, before)
             condition = b.icmp_unsigned('==', obj, root.addr(None))
@@ -2032,8 +2099,10 @@ class _Body:
         b.position_at_end(error)
         self.error_exit(pc, before)
         b.position_at_end(done)
+        saved_state = dict(self.iter_state)
         self.sync_in(exhausted.target, [a.id for a in exhausted.arguments])
         self.jump(exhausted)
+        self.iter_state = saved_state          # the other edge must not see this path's reloads
         b.position_at_end(got)
         self.vals[op.results[0].id] = (OWN, item)
         self.sync_in(nxt.target, [a.id for a in nxt.arguments])
@@ -2136,6 +2205,11 @@ class _Body:
             if akind == VTUP:
                 pair = ir.Constant(self.root.ltype(VTUP), ir.Undefined)
                 value = b.insert_value(b.insert_value(pair, value[0], 0), value[1], 1)
+            if akind == OBJ and kind in (OWN, MAYBE):
+                self.root.incref(value)
+                akind = kind
+            elif akind == OWN and kind == MAYBE:
+                akind = kind
             if akind != kind:
                 raise UnsupportedBytecode('typed tier: edge kind mismatch %s->%s' % (akind, kind))
             phi.add_incoming(value, b.block)
@@ -2550,6 +2624,9 @@ class _Body:
             self.write_state(self.iter_kind[resolved], v, self.iter_state[resolved])
         if kind == OWN:
             return b.ptrtoint(v, root.word)
+        if kind == MAYBE:
+            return b.select(b.icmp_unsigned('==', v, ir.Constant(root.p, None)),
+                            root.const(root.layout['null_bits']), b.ptrtoint(v, root.word))
         if kind == NULLK:
             return root.const(root.layout['null_bits'])
         if kind == OBJ:
@@ -2676,6 +2753,7 @@ class _Root:
         if kind == I64: return self.word
         if kind == BOOL: return ir.IntType(1)
         if kind == VTUP: return ir.LiteralStructType([self.word, self.p])
+        if kind == MAYBE: return self.p
         if kind in (VSLICE, VSUB, VCOPY): raise UnsupportedBytecode('typed tier: virtual slice across blocks')
         return self.p
 
@@ -3217,9 +3295,22 @@ class _Root:
         main.entry_iterators = [param.id for param in entry_block.parameters]
         main.classify_iterators()
         entry_values, entry_states = {}, {}
+        deferred_owned = []
         for param, slot_word in zip(entry_block.parameters, stack_words):
             kind = main.iter_kind.get(param.id)
-            if plan.values.get(param.id) != OWN or kind is None:
+            pkind = plan.values.get(param.id)
+            if kind is None and pkind in (OWN, MAYBE):
+                # e.g. the list a comprehension is building: owned by the stack word.
+                obj = self.raw(slot_word)
+                null = b.icmp_unsigned('==', slot_word, self.const(layout['null_bits']))
+                if pkind == OWN:
+                    with b.if_then(null, likely=False):
+                        self.leave(fail_pc, stack_words)
+                tagged = b.icmp_unsigned('!=', b.and_(slot_word, self.const(1)), self.const(0))
+                deferred_owned.append((b.and_(tagged, b.not_(null)), obj))
+                entry_values[param.id] = b.select(null, ir.Constant(p, None), obj)
+                continue
+            if pkind != OWN or kind is None:
                 raise UnsupportedBytecode('typed tier: loop entry carries a non-iterator stack value')
             obj = self.raw(slot_word)
             owned = b.icmp_unsigned('==', b.and_(slot_word, self.const(1)), self.const(0))
@@ -3228,6 +3319,9 @@ class _Root:
             entry_values[param.id] = obj
             entry_states[param.id] = main.load_state(kind, obj)
         main.load_frame(lambda: self.leave(fail_pc, stack_words))
+        for borrowed, obj in deferred_owned:
+            with b.if_then(borrowed):
+                self.incref(obj)              # a borrowed stack word: take a reference
         # The region now owns the loop's stack values; exits publish them again.
         b.store(self.stack_base, b.bitcast(b.gep(frame, [self.const(layout['stackpointer_offset'])]), word.as_pointer().as_pointer()))
 
