@@ -255,3 +255,47 @@ def test_same_list_twice_matches_cpython():
         out = outcome(scale_ns(compiled)['scale'], xs, xs, 0.5, 20)
         results.append((out, repr(xs)))
     assert results[0] == results[1]
+
+
+ROTATE = '''
+def rotate(xs, k, n):
+    pop = xs.pop
+    ins = xs.insert
+    total = 0
+    for i in range(n):
+        ins(k, pop(0))
+        xs[0] = xs[0] + 1
+        total += xs[k]
+        if xs[1] > 100:
+            xs[1] = 0
+    return total
+'''
+
+
+def rotate_ns(compiled):
+    ns = {}
+    exec(compile(ROTATE, '<rotate>', 'exec'), ns)
+    ns['rotate']([1, 2, 3, 4], 2, 5)
+    if compiled:
+        from recompyler.ir.typed import compile_typed
+        compile_typed(ns['rotate'])
+    return ns
+
+
+@pytest.mark.parametrize('make,k', [
+    (lambda: [1, 2, 3, 4, 5], 3),
+    (lambda: [1, 2, 3, 4, 5], -2),
+    (lambda: [2 ** 40, -7, 3, 2 ** 61, 5], 2),       # big but compact-or-not ints
+    (lambda: [2 ** 70, 1, 2, 3], 1),                  # non-compact: not adopted
+    (lambda: [1, 2.5, 3, 4], 2),                      # float inside: not adopted
+    (lambda: list(range(40)), 7),                     # capacity too large to adopt
+    (lambda: [1, 2], 9),                              # insert past the end
+    (lambda: [255, 256, 257, -5, -6], 2),             # around the small-int cache edges
+])
+def test_int_lists_match_cpython(make, k):
+    results = []
+    for compiled in (True, False):
+        xs = make()
+        out = outcome(rotate_ns(compiled)['rotate'], xs, k, 300)
+        results.append((out, repr(xs), [type(x) for x in xs]))
+    assert results[0] == results[1]
