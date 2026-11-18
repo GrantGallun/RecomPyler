@@ -101,6 +101,9 @@ def _method_defs():
 
 _SAFE_METHOD_DEFS = _method_defs()
 LOOP_ENTRIES = True
+# A function-start entry costs a fixed toll per call (dispatch plus entry checks, ~15 ns on
+# the fork). A start region without a loop must run at least this many native ops to repay it.
+START_MIN_OPS = 0           # off: 12 measured no better on the everyday set
 ENTRY_BUDGET = 32          # exits without native progress before an entry stops entering        # native entry at loop back-jumps (fork only)
 _DEOPT_TRACE = None          # set by trace_deopts(): a Counter of exit pcs (debugging only)
 _DEOPT_TRACE_ADDRESS = 0
@@ -724,6 +727,11 @@ def compile_typed(function, *, install=True, seed=None):
                 loops.append((op.offset, op.attributes['argval'], offset))
     start_has_loop = any(target in start_region and src in start_region for _, target, src in loops)
     start_whole = not any(op.offset in plan.unsupported for o in start_region for op in graph.blocks[o].operations)
+    start_ops = sum(1 for o in start_region for op in graph.blocks[o].operations
+                    if op.offset not in plan.unsupported and op.name not in ('resume', 'nop'))
+    if start_region and not start_has_loop and start_ops < START_MIN_OPS:
+        DECLINES['start entry too small to repay its toll'] += 1
+        start_region = None
     if start_region:      # exits (raise, rare paths) are fine: the thrash guard bounds misses
         lowered = _emit_with_feedback(plan, graph.entry, 1)
         if lowered is not None:
@@ -3162,6 +3170,8 @@ class _Root:
         hit_end = b.block
         b.branch(done)
         b.position_at_end(try_adopt)
+        if adopt:
+            self.shadows_used = True
         made = b.call(adopt_fn, [obj, self.shadow_ctx]) if adopt else ir.Constant(dptr, None)
         adopt_end = b.block
         b.branch(done)
@@ -3182,7 +3192,11 @@ class _Root:
         self.restore_fn = ir.Function(module, ir.FunctionType(ir.VoidType(), [ctx_ptr]), name='typed_restore_all')
         iptr = word.as_pointer()
         self.adopt_int_fn = ir.Function(module, ir.FunctionType(iptr, [p, ctx_ptr]), name='typed_adopt_int')
-        for fn in (self.adopt_fn, self.restore_fn, self.adopt_int_fn):
+        # Exits call the thunk; its body (restore_all, or nothing) is emitted at the end, so a
+        # function that never adopts a list keeps no arena alive and pays no stack probe.
+        self.restore_thunk = ir.Function(module, ir.FunctionType(ir.VoidType(), [ctx_ptr]), name='typed_restore_maybe')
+        self.shadows_used = False
+        for fn in (self.adopt_fn, self.restore_fn, self.adopt_int_fn, self.restore_thunk):
             fn.linkage = 'internal'
         saved = getattr(self, 'b', None)
         # ---- adopt(list, ctx): exact list of 1..32 exact floats, room left -> double*
@@ -3383,7 +3397,7 @@ class _Root:
         b.store(self.addr(list), self.field(L, 8, p))
 
     def restore_shadows(self):
-        self.b.call(self.restore_fn, [self.shadow_ctx])
+        self.b.call(self.restore_thunk, [self.shadow_ctx])
 
     def safe_release(self, obj):
         """i1: dropping one reference to obj cannot run Python code."""
@@ -3699,6 +3713,10 @@ class _Root:
         b.position_at_end(entry)
         for cache in self.null_at_entry:
             b.store(ir.Constant(p, None), cache)
+        thunk = ir.IRBuilder(self.restore_thunk.append_basic_block('entry'))
+        if self.shadows_used:
+            thunk.call(self.restore_fn, [self.restore_thunk.args[0]])
+        thunk.ret_void()
         zero32 = ir.Constant(ir.IntType(32), 0)
         b.store(self.const(0), b.gep(self.shadow_ctx, [zero32, zero32]))
         b.store(self.const(0), b.gep(self.shadow_ctx, [zero32, ir.Constant(ir.IntType(32), 2)]))
