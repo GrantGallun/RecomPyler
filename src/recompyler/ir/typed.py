@@ -775,6 +775,15 @@ def _install(function, plan, entries):
     if _on_fork():
         # The interpreter itself dispatches into native bodies at function start and at
         # loop back-jumps; no trampoline, no second frame.
+        if len(entries) == 1 and entries[0][0] == 1:
+            lowered = entries[0][2]
+            address = lowered.engine.get_function_address('typed_leaf_entry')
+            if address:
+                register = ctypes.pythonapi.PyUnstable_RPFunction_SetNative
+                register.argtypes = (ctypes.py_object, ctypes.py_object, ctypes.c_void_p, ctypes.py_object)
+                register.restype = ctypes.py_object
+                _HANDLES[function] = register(function, plan.code, address, lowered.execution_owner)
+                return
         from . import _fork_entry_native
         from .. import _source_frames_native as frames
         table = []
@@ -782,7 +791,7 @@ def _install(function, plan, entries):
             owner = lowered.execution_owner
             table.append((owner.entry_offset if event == 1 else pc, owner.body_address, owner, event))
         _HANDLES[function] = _fork_entry_native.install(function, plan.code, tuple(table),
-                                                         frames.addresses()['observers_active'], frames, False, False)
+                                                         frames.addresses()['observers_active'], frames, False, True)
         return
     starts = [lowered for event, _, lowered in entries if event == 1]
     if not starts:
@@ -3541,8 +3550,47 @@ class _Root:
         self.clear_executor()
         b.ret(destination)
 
+    def emit_leaf_entry(self, module):
+        """Return a bound local or constant without changing any frame-owned reference."""
+        code = self.plan.code
+        if code.co_exceptiontable or not getattr(ctypes.pythonapi, 'PyUnstable_RPFunction_SetNative', None):
+            return
+        instructions = tuple(dis.get_instructions(code))
+        if len(instructions) != 3:
+            return
+        start, load, done = instructions
+        if start.opname != 'RESUME' or start.arg != 0 or done.opname != 'RETURN_VALUE':
+            return
+        from_local = load.opname in ('LOAD_FAST', 'LOAD_FAST_BORROW', 'LOAD_FAST_CHECK')
+        if from_local:
+            if not 0 <= load.arg < code.co_argcount + code.co_kwonlyargcount:
+                return
+        elif load.opname != 'LOAD_CONST':
+            return
+
+        # The fork has already bound arguments, checked observers and pinned
+        # this executable. Between entry and return there is no reentrant work.
+        p = self.p
+        signature = ir.FunctionType(self.i32, [p, p, self.i32, p, p.as_pointer()])
+        entry = ir.Function(module, signature, name='typed_leaf_entry')
+        _, frame, _, _, result = entry.args
+        b = self.b = ir.IRBuilder(entry.append_basic_block('entry'))
+        if from_local:
+            offset = self.layout['locals_offset'] + load.arg * (self.word.width // 8)
+            value = self.raw(self.load(frame, offset))
+        else:
+            value = self.const(id(load.argval)).inttoptr(p)  # Owned by the frame's code.
+        self.incref(value)
+        b.store(value, result)
+        # A pending callback before entry may already have saved this frame.
+        return_offset = self.layout['code_data_offset'] + done.offset
+        return_pc = self.const(id(code) + return_offset).inttoptr(p)
+        b.store(return_pc, self.field(frame, self.layout['instrptr_offset'], p))
+        b.ret(self.const(2, self.i32))  # Py_RP_RETURN: CPython clears and pops the frame.
+
     def emit_trampoline(self, module, body, resume_offset):
         """Vectorcall entry: bind a real frame, run the body, let CPython finish the frame."""
+        self.emit_leaf_entry(module)
         p, word, code = self.p, self.word, self.plan.code
         kind = ir.FunctionType(p, [p, p.as_pointer(), word, p, p])
         tramp = ir.Function(module, kind, name='trampoline')
