@@ -574,3 +574,200 @@ def cover_ns(compiled):
 ])
 def test_coverage_matches_cpython(call):
     assert call(cover_ns(True)) == call(cover_ns(False))
+
+
+def test_typed_generator_publishes_frame_and_resumes():
+    import dis
+    import sys
+    from recompyler.ir import typed
+
+    if not typed._on_fork():
+        pytest.skip('requires fork native generator entries')
+
+    def exchange(value):
+        sent = yield value
+        try:
+            yield sent
+        except LookupError:
+            yield sys.exception()
+        finally:
+            closed.append('closed')
+
+    closed = []
+    marker = float('123.25')
+    with pytest.raises(typed.UnsupportedBytecode, match='generator installation is opt-in'):
+        typed.compile_typed(exchange)
+    entries = typed.compile_typed(exchange, generators=True)
+    assert {event for event, _, _ in entries} == {1, 2}
+    gen = exchange(marker)
+    assert next(gen) is marker
+    expected = next(i.offset for i in dis.get_instructions(exchange) if i.opname == 'YIELD_VALUE')
+    assert gen.gi_frame.f_lasti == expected + 2
+    assert gen.gi_frame.f_locals['value'] is marker
+
+    sent = object()
+    assert gen.send(sent) is sent
+    assert gen.gi_frame.f_locals['sent'] is sent
+    thrown = LookupError('injected')
+    assert gen.throw(thrown) is thrown
+    gen.close()
+    assert closed == ['closed']
+
+
+def test_typed_generator_yield_from_preserves_delegate_and_return_value():
+    from recompyler.ir import typed
+
+    if not typed._on_fork():
+        pytest.skip('requires fork native generator entries')
+
+    def delegate(source):
+        return (yield from source)
+
+    class Source:
+        def __iter__(self):
+            return self
+
+        def __next__(self):
+            return self.send(None)
+
+        def send(self, value):
+            if value is None:
+                return 'ready'
+            raise StopIteration(value)
+
+    typed.compile_typed(delegate, generators=True)
+    source = Source()
+    gen = delegate(source)
+    assert next(gen) == 'ready'
+    assert gen.gi_yieldfrom is source
+    value = object()
+    with pytest.raises(StopIteration) as stopped:
+        gen.send(value)
+    assert stopped.value.value is value
+    assert gen.gi_yieldfrom is None
+
+
+def test_typed_generator_expression_uses_live_closure_and_matching_globals(monkeypatch):
+    import types
+    from recompyler.ir import typed
+
+    if not typed._on_fork():
+        pytest.skip('requires fork native generator entries')
+
+    from recompyler.ir import _fork_entry_native, fork_entry
+
+    namespace = {'offset': 2.5}
+    exec('def make(values, scale): return (x * scale + offset for x in values)', namespace)
+    make = namespace['make']
+    assert list(make([2.0, 4.0], 0.5)) == [3.5, 4.5]
+
+    handles = []
+    install = _fork_entry_native.install
+
+    def count_entries(function, code, entries, observed, provider, count, *options):
+        handle = install(function, code, entries, observed, provider, True, *options)
+        handles.append((code, handle))
+        return handle
+
+    monkeypatch.setattr(_fork_entry_native, 'install', count_entries)
+    typed.compile_typed(make, generators=True)
+    nested = next(handle for code, handle in handles if code.co_name == '<genexpr>')
+    other = types.FunctionType(make.__code__, {'offset': 100.0})
+    assert list(other([2.0, 4.0], 0.5)) == [101.0, 102.0]
+    assert fork_entry.stats(nested)['calls'] == 0
+    assert list(make([2.0, 4.0], 0.5)) == [3.5, 4.5]
+    assert list(make([2.0, 4.0], 1.5)) == [5.5, 8.5]
+    stats = fork_entry.stats(nested)
+    assert (stats['start'], stats['resume'], stats['yield']) == (2, 4, 4)
+
+
+def test_typed_generator_tuple_delegation_suspends_natively(monkeypatch):
+    from recompyler.ir import typed
+
+    if not typed._on_fork():
+        pytest.skip('requires fork native generator entries')
+
+    from recompyler.ir import _fork_entry_native, fork_entry
+
+    def delegate(values):
+        yield from values
+
+    install = _fork_entry_native.install
+
+    def count_entries(function, code, entries, observed, provider, count, *options):
+        return install(function, code, entries, observed, provider, True, *options)
+
+    monkeypatch.setattr(_fork_entry_native, 'install', count_entries)
+    typed.compile_typed(delegate, generators=True)
+    a, b = object(), object()
+    gen = delegate((a, b))
+    assert next(gen) is a
+    assert type(gen.gi_yieldfrom) is type(iter(()))
+    assert next(gen) is b
+    assert list(gen) == []
+    assert fork_entry.stats(typed._HANDLES[delegate])['yield'] == 2
+
+
+def test_typed_generator_preserves_a_captured_argument_cell():
+    from recompyler.ir import typed
+
+    if not typed._on_fork():
+        pytest.skip('requires fork native generator entries')
+
+    def capture(value):
+        yield value
+        value = yield value
+        yield lambda: value
+
+    typed.compile_typed(capture, generators=True)
+    original, replacement = object(), object()
+    gen = capture(original)
+    assert next(gen) is original
+    assert next(gen) is original
+    read = gen.send(replacement)
+    assert read() is replacement
+    assert gen.gi_frame.f_locals['value'] is replacement
+
+
+def test_typed_generator_releases_dynamic_code_and_globals():
+    import gc
+    import weakref
+    from recompyler.ir import typed
+
+    if not typed._on_fork():
+        pytest.skip('requires fork native generator entries')
+
+    def compile_dynamic():
+        namespace = {'marker': object()}
+        exec('def selected(): yield marker', namespace)
+        selected = namespace['selected']
+        assert typed.compile_typed(selected, generators=True)
+        assert next(selected()) is namespace['marker']
+        return weakref.ref(selected), weakref.ref(selected.__code__)
+
+    function_ref, code_ref = compile_dynamic()
+    gc.collect()
+    assert function_ref() is None
+    assert code_ref() is None
+
+
+def test_typed_generator_declines_an_interpreted_method_stack():
+    from recompyler.ir import typed
+
+    if not typed._on_fork():
+        pytest.skip('requires fork native generator entries')
+
+    class Box:
+        def method(self, value):
+            return value
+
+    def selected(box):
+        return box.method((yield 9))
+
+    gen = selected(Box())
+    assert next(gen) == 9
+    typed.compile_typed(selected, generators=True)
+    value = object()
+    with pytest.raises(StopIteration) as done:
+        gen.send(value)
+    assert done.value.value is value

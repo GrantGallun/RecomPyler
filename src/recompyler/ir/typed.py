@@ -21,7 +21,7 @@ import inspect
 import types
 from llvmlite import ir, binding
 from . import bytecode as dis
-from .builder import build, UnsupportedBytecode
+from .builder import build, build_code, UnsupportedBytecode
 from .semantics import contract
 from .symbols import CPythonSymbols
 from .lower_llvm import provider, _finish
@@ -156,6 +156,7 @@ SHADOW_MAX_ITEMS = 32
 SHADOW_ARENA = SHADOW_MAX_LISTS * (SHADOW_MAX_ITEMS + 2)
 import weakref
 _HANDLES = weakref.WeakKeyDictionary()
+_GENERATOR_HANDLES = weakref.WeakKeyDictionary()
 
 
 def _resolve_global(function, name):
@@ -169,9 +170,16 @@ class Plan:
     """Kinds for every SSA value, block parameter and local slot."""
 
     def __init__(self, function, graph=None, *, depth=0):
-        self.function, self.code = function, function.__code__
+        self.function = function
         self.graph = graph = graph or build(function)
+        self.code = graph.code
         self.depth = depth
+        self.generator = bool(self.code.co_flags & inspect.CO_GENERATOR)
+        self.resume_offsets = {}
+        if self.generator:
+            instructions = tuple(dis.get_instructions(self.code))
+            self.resume_offsets = {i.offset: i.arg for i in instructions if i.opname == 'RESUME'}
+            self.cell_slots = {i.arg for i in instructions if i.opname == 'MAKE_CELL'}
         self.feedback = {i.offset: i.opname for i in dis.get_instructions(self.code, adaptive=True)}
         self.values, self.alias, self.locals = {}, {}, {}
         self.calls = {}           # call offset -> ('range'|'enumerate'|'inline', detail)
@@ -195,8 +203,8 @@ class Plan:
 
     def solve(self):
         code, graph = self.code, self.graph
-        if code.co_flags & (inspect.CO_GENERATOR | inspect.CO_COROUTINE | inspect.CO_ASYNC_GENERATOR):
-            raise UnsupportedBytecode('typed tier: generators are not compiled')
+        if code.co_flags & (inspect.CO_COROUTINE | inspect.CO_ASYNC_GENERATOR) or (self.depth and self.generator):
+            raise UnsupportedBytecode('typed tier: unsupported suspended callee')
         if self.depth and (code.co_flags & (inspect.CO_VARARGS | inspect.CO_VARKEYWORDS)
                            or code.co_kwonlyargcount or graph.exceptions or code.co_cellvars or code.co_freevars):
             # Inlined callees run without a frame: plain positional arithmetic only.
@@ -245,6 +253,9 @@ class Plan:
                 incoming = [self.kind(edge.arguments[index]) for b in graph.blocks.values()
                             for edge in b.edges if edge.target == offset and edge.kind != 'exception']
                 known = {k for k in incoming if k is not None}
+                if self.resume_offsets.get(offset):
+                    # The frame has real stackrefs, including the newly sent value.
+                    known = {k if k in (NULLK, MAYBE) else OWN for k in known}
                 if known and known <= {OBJ, OWN, MAYBE} and len(known) > 1:
                     known = {MAYBE} if MAYBE in known else {OWN}   # borrowed arguments are increfed on the edge
                 if len(known) > 1:
@@ -269,6 +280,12 @@ class Plan:
                     self.unsupported.add(op.offset)
                     for result in op.results:
                         self.values.pop(result.id, None)
+        if self.generator:
+            # These objects and their identities are visible through gi_frame and send().
+            # MAKE_CELL already replaced captured arguments with their real cells.
+            slots = set(stores).union(range(self.bound_args)).difference(self.cell_slots)
+            self.locals.update(dict.fromkeys(sorted(slots), OWN))
+            return
         for slot, kinds in stores.items():
             if slot < self.argcount and self.depth:
                 raise UnsupportedBytecode('typed tier: argument reassigned')
@@ -371,7 +388,7 @@ class Plan:
             if any(op.offset in self.unsupported for op in block.operations):
                 continue
             for edge in block.edges:
-                if edge.kind != 'exception' and edge.target in self.graph.blocks:
+                if edge.kind not in ('exception', 'resume') and edge.target in self.graph.blocks:
                     pending.append(edge.target)
         return seen
 
@@ -382,14 +399,18 @@ class Plan:
             return
         if self.depth and name not in PURE_OPS:
             raise UnsupportedBytecode('typed tier: inlined callee is not pure: ' + name)
-        if name == 'constant':
+        if self.generator and name in ('yield', 'send', 'get_yield_from_iter', 'end_send'):
+            v[r[0].id] = OWN
+        elif name == 'constant':
             value = op.attributes['argval']
-            v[r[0].id] = F64 if type(value) is float else I64 if type(value) is int and abs(value) < EXACT53 else OBJ
+            v[r[0].id] = (OBJ if self.generator else F64 if type(value) is float
+                          else I64 if type(value) is int and abs(value) < EXACT53 else OBJ)
         elif name == 'small_int':
             v[r[0].id] = I64
         elif name == 'copy':
-            if self.kind(op.arguments[0]) == OWN:
-                raise UnsupportedBytecode('typed tier: copy of an owned value')   # two releases otherwise
+            kind = self.kind(op.arguments[0])
+            if kind == OWN or (self.generator and kind in (F64, I64, NUM, MAYBE)):
+                raise UnsupportedBytecode('typed tier: copy needs a materialized stack word')
             self.alias[r[0].id] = self.alias.get(op.arguments[0].id, op.arguments[0].id)
         elif name == 'cell.get':
             v[r[0].id] = OWN
@@ -441,6 +462,8 @@ class Plan:
             self.iter_source[r[0].id] = next((detail[0] for offset, detail in self.calls.items()
                                               if detail[1] == source.id and detail[0] in ('range', 'enumerate')), None)
         elif name == 'for_iter':
+            if self.generator:
+                raise UnsupportedBytecode('typed tier: generator iterator')
             fb = self.feedback.get(op.offset)
             source = self.iter_source.get(op.arguments[0].id)
             if source is None:
@@ -615,7 +638,7 @@ class Plan:
         elif callee is list and len(args) == 1:
             self.calls[op.offset] = ('list', r[0].id)
             self.values[r[0].id] = OWN
-        elif type(callee) is types.FunctionType and not self.depth:
+        elif type(callee) is types.FunctionType and not (self.depth or self.generator):
             code = callee.__code__
             if code.co_argcount != len(args) or callee.__defaults__ and code.co_argcount != len(args):
                 raise UnsupportedBytecode('typed tier: callee arity')
@@ -707,16 +730,37 @@ def _on_fork():
     return bool(getattr(ctypes.pythonapi, 'PyUnstable_RPCode_SetNative', None)) and not sys._jit.is_enabled()
 
 
-def compile_typed(function, *, install=True, seed=None):
+def compile_typed(function, *, install=True, seed=None, generators=False):
     """Compile the native entries of a function and (by default) install them.
 
     Partial compilation: any op the tier cannot run natively is left to the interpreter.
     Entries exist at function start and at every loop back-jump whose whole loop runs
     natively, so a loop resumed by the interpreter re-enters native code at its next
-    iteration instead of restarting the function. Returns the list of entries."""
+    iteration instead of restarting the function. Returns the list of entries.
+
+    The experimental fork generator tier uses start and resume entries.
+    Pass generators=True to install a generator or compile nested generator
+    code. Compiling a generator with install=False only emits entries.
+    """
     if type(function) is not types.FunctionType:
         raise UnsupportedBytecode('a Python function is required')
-    plan = Plan(function)
+    fork = _on_fork()
+    if function.__code__.co_flags & inspect.CO_GENERATOR and install and not generators:
+        raise UnsupportedBytecode('typed tier: generator installation is opt-in')
+    nested = _compile_nested_generators(function, install) if fork and generators else []
+    try:
+        plan = Plan(function)
+    except UnsupportedBytecode:
+        if nested:
+            return nested
+        raise
+    if plan.generator:
+        if not fork:
+            raise UnsupportedBytecode('typed tier: generators require fork native frames')
+        entries = _compile_generator_entries(plan)
+        if install:
+            _install_generator(function, plan.code, entries)
+        return entries
     graph = plan.graph
     entries = []
     start_region = plan.region(graph.entry)
@@ -736,7 +780,7 @@ def compile_typed(function, *, install=True, seed=None):
         lowered = _emit_with_feedback(plan, graph.entry, 1)
         if lowered is not None:
             entries.append((1, None, lowered))
-    if _on_fork() and LOOP_ENTRIES:
+    if fork and LOOP_ENTRIES:
         for jump_pc, target, src in loops:
             region = plan.region(target)
             if src not in region or any(op.offset in plan.unsupported for op in graph.blocks[src].operations):
@@ -747,9 +791,70 @@ def compile_typed(function, *, install=True, seed=None):
             if lowered is not None:
                 entries.append((4, jump_pc, lowered))
     if not entries:
+        if nested:
+            return nested
         raise UnsupportedBytecode('typed tier: no native region')
     if install:
         _install(function, plan, entries)
+    return entries
+
+
+def _nested_generator_codes(code):
+    for constant in code.co_consts:
+        if isinstance(constant, types.CodeType):
+            if constant.co_flags & inspect.CO_GENERATOR:
+                yield constant
+            yield from _nested_generator_codes(constant)
+
+
+def _compile_nested_generators(function, install):
+    entries = []
+    for code in _nested_generator_codes(function.__code__):
+        cached = _GENERATOR_HANDLES.get(function, {}).get(id(code))
+        if install and cached is not None and cached[0]() is code and cached[1].active:
+            continue
+        try:
+            lowered = _compile_generator_entries(Plan(function, build_code(code)))
+        except UnsupportedBytecode as error:
+            DECLINES[str(error)] += 1
+            continue
+        if install:
+            try:
+                _install_generator(function, code, lowered)
+            except ValueError as error:
+                if str(error) != 'native entry already installed for code':
+                    raise
+                continue
+        entries.extend(lowered)
+    return entries
+
+
+def _install_generator(function, code, entries):
+    from . import _fork_entry_native
+    from .. import _source_frames_native as frames
+
+    table = tuple((pc, lowered.execution_owner.body_address, lowered.execution_owner, event)
+                  for event, pc, lowered in entries)
+    nested = code is not function.__code__
+    handle = _fork_entry_native.install(function, code, table, frames.addresses()['observers_active'],
+                                        frames, False, True, nested)
+    if nested:
+        _GENERATOR_HANDLES.setdefault(function, {})[id(code)] = (weakref.ref(code), handle)
+    else:
+        _HANDLES[function] = handle
+
+
+def _compile_generator_entries(plan):
+    entries = []
+    for pc, oparg in plan.resume_offsets.items():
+        if not plan.region(pc):
+            continue
+        event = 2 if oparg else 1
+        lowered = _emit_with_feedback(plan, pc, event)
+        if lowered is not None:
+            entries.append((event, pc, lowered))
+    if not entries:
+        raise UnsupportedBytecode('typed tier: no native generator entry')
     return entries
 
 
@@ -1071,7 +1176,8 @@ class _Body:
         elif name == 'constant':
             value = op.attributes['argval']
             kind = plan.values[res[0]]
-            _KEEP.append(value)
+            if not root.plan.generator:
+                _KEEP.append(value)
             out = [(kind, ir.Constant(root.dbl, value) if kind == F64 else root.const(value) if kind == I64 else root.addr(value))]
         elif name == 'small_int':
             out = [(I64, root.const(op.attributes['argval']))]
@@ -1904,7 +2010,6 @@ class _Body:
         """Lookup once per native invocation: nothing in a region can change a dict."""
         root, b = self.root, self.root.b
         key = op.attributes['argval']
-        _KEEP.append(key)
         cache = self.global_cache.get(key)
         if cache is None:
             with b.goto_entry_block():
@@ -3035,6 +3140,117 @@ class _Body:
             # releases those (exact numbers) and the new values are unobservable.
 
 
+class _GeneratorBody(_Body):
+    def op(self, op, stack, block):
+        if op.name == 'yield':
+            self.suspend(op.offset, stack)
+            return None
+        if op.name in ('get_yield_from_iter', 'send', 'end_send'):
+            self.delegate(op, stack, block)
+            return None
+        if op.name == 'for_iter':
+            feedback = self.plan.feedback.get(op.offset)
+            if feedback in ('FOR_ITER_LIST', 'FOR_ITER_TUPLE'):
+                self.sequence_next(op, stack, block, feedback == 'FOR_ITER_LIST')
+                return None
+        if op.name == 'pop_iter':
+            self.guard(self.root.safe_release(self.get(stack[-1])[1]), op.offset, stack)
+        return super().op(op, stack, block)
+
+    def sequence_next(self, op, stack, block, is_list):
+        # Publish the iterator index immediately: it can also be held by the caller.
+        root, b, pc = self.root, self.b, op.offset
+        it = self.get(stack[-1])[1]
+        seq_type = list if is_list else tuple
+        self.guard(root.type_is(it, type(iter(seq_type()))), pc, stack)
+        index = root.load(it, 16)
+        seq = root.load(it, 24, root.p)
+        self.guard(b.icmp_unsigned('!=', seq, ir.Constant(root.p, None)), pc, stack)
+        # Keep an adopted list's alternate layout and exhaustion cleanup in Tier 1.
+        self.guard(root.type_is(seq, seq_type), pc, stack)
+        self.guard(b.icmp_unsigned('<', index, root.load(seq, 16)), pc, stack)
+        items = root.load(seq, 24, root.p) if is_list else b.gep(seq, [root.const(32)])
+        item = b.load(b.gep(b.bitcast(items, root.p.as_pointer()), [index]))
+        b.store(b.add(index, root.const(1)), root.field(it, 16, root.word))
+        root.incref(item)
+        self.vals[op.results[0].id] = (OWN, item)
+        self.jump(next(edge for edge in block.edges if edge.kind == 'next'))
+
+    def suspend(self, pc, stack):
+        # The fork adapter takes the top word as the yielded result and advances
+        # instr_ptr to the original RESUME. The remaining words stay in the frame.
+        root = self.root
+        root.restore_shadows()
+        words = [self.materialize(i) for i in stack]
+        self.materialize_locals()
+        root.leave(pc, words)
+
+    def delegate(self, op, stack, block):
+        root, b, pc = self.root, self.b, op.offset
+        name = op.name
+        prefix, value_id = stack[:-1], stack[-1]
+        kind, value = self.get(value_id)
+        edges = {edge.kind: edge for edge in block.edges if edge.kind != 'exception'}
+        if name == 'end_send':
+            receiver_kind, receiver = self.get(prefix[-1])
+            if receiver_kind != OWN or kind != OWN:
+                self.exit_to(pc, stack)
+                return
+            self.guard(root.safe_release(receiver), pc, stack)
+            root.decref(receiver)
+            self.vals[op.results[0].id] = (OWN, value)
+            self.jump(next(iter(edges.values())))
+            return
+        if kind not in (OBJ, OWN):
+            self.exit_to(pc, stack)
+            return
+        if name == 'get_yield_from_iter':
+            # Arbitrary __iter__ and coroutine admission stay in Tier 1.
+            exact_generator = root.type_is(value, types.GeneratorType)
+            exact_sequence = b.or_(root.type_is(value, tuple), root.type_is(value, range))
+            exact_sequence = b.or_(exact_sequence, root.type_is(value, list))
+            self.guard(b.or_(exact_generator, exact_sequence), pc, stack)
+            if kind == OWN:
+                self.guard(root.safe_release(value), pc, stack)
+            result = root.call('PyObject_GetIter', root.p, [value])
+            with b.if_then(b.icmp_unsigned('==', result, ir.Constant(root.p, None)), likely=False):
+                self.sync_out(pc, stack)
+                self.error_exit(pc, stack)
+            if kind == OWN:
+                root.decref(value)
+            self.vals[op.results[0].id] = (OWN, result)
+            self.jump(next(iter(edges.values())))
+            return
+
+        receiver_kind, receiver = self.get(prefix[-1])
+        # Exhausting an iterator can release its source and run finalizers.
+        if receiver_kind != OWN or any(self.get(i)[0] in (OBJ, VSLICE, VSUB, VCOPY, VTUP) for i in prefix):
+            self.exit_to(pc, stack)
+            return
+        # PyIter_Send can use extension am_send slots that SEND would bypass.
+        # Limit it to known iterator implementations and None sends.
+        supported = b.or_(root.type_is(receiver, type(iter(()))), root.type_is(receiver, type(iter([]))))
+        supported = b.or_(supported, root.type_is(receiver, type(iter(range(0)))))
+        self.guard(b.and_(supported, b.icmp_unsigned('==', value, root.addr(None))), pc, stack)
+        with b.goto_entry_block():
+            result_slot = b.alloca(root.p, name='send_result')
+        self.sync_out(pc, prefix)
+        status = root.call('PyIter_Send', root.i32, [receiver, value, result_slot])
+        if kind == OWN:
+            root.decref(value)
+        with b.if_then(b.icmp_signed('<', status, ir.Constant(root.i32, 0)), likely=False):
+            self.error_exit(pc, prefix)
+        self.vals[op.results[0].id] = (OWN, b.load(result_slot))
+        yielded = b.icmp_signed('>', status, ir.Constant(root.i32, 0))
+        more = b.append_basic_block('send_yield')
+        done = b.append_basic_block('send_return')
+        b.cbranch(yielded, more, done)
+        for branch, edge in ((more, edges['send_yield']), (done, edges['send_return'])):
+            b.position_at_end(branch)
+            self.sync_in(edge.target, [a.id for a in edge.arguments])
+            self.jump(edge)
+
+
 class _Root:
     def __init__(self, plan, entry=None, event=1):
         self.plan = plan
@@ -3048,7 +3264,11 @@ class _Root:
         return ir.Constant(kind or self.word, value)
 
     def addr(self, obj):
-        _KEEP.append(obj)
+        if self.plan.generator:
+            if id(obj) not in self.frame_addresses:
+                self.address_owners[id(obj)] = obj
+        else:
+            _KEEP.append(obj)
         return self.const(id(obj)).inttoptr(self.p)
 
     def field(self, base, offset, kind):
@@ -3579,6 +3799,12 @@ class _Root:
     def emit(self):
         binding.initialize_native_target(); binding.initialize_native_asmprinter()
         plan, code = self.plan, self.plan.code
+        self.address_owners = {}
+        if plan.generator:
+            # Dispatch verifies the original code and scope. Those objects are
+            # kept alive by the executing frame, so the handle can stay weak.
+            self.frame_addresses = {id(obj) for obj in (
+                code, *code.co_consts, plan.function.__globals__, plan.function.__builtins__)}
         self.symbols = CPythonSymbols()
         for name, address in provider.addresses().items():
             self.symbols.register_external('rc_ir_frame_' + name, address, provider)
@@ -3604,7 +3830,6 @@ class _Root:
         self.stack_base = b.gep(self.locals_pointer, [self.const(nlocals)])
         b.store(incoming_stack, b.bitcast(b.gep(frame, [self.const(layout['stackpointer_offset'])]), word.as_pointer().as_pointer()))
         resume = next(i for i in dis.get_instructions(code) if i.opname == 'RESUME')
-        after_resume = next(i.offset for i in dis.get_instructions(code) if i.offset > resume.offset)
         ordered = [i.offset for i in dis.get_instructions(code)]
         self.next_pc = dict(zip(ordered, ordered[1:]))
         entry_block = plan.graph.blocks[self.entry]
@@ -3618,7 +3843,9 @@ class _Root:
             self.clear_executor(); b.ret(ir.Constant(p, None))
         # A failed entry check continues in the interpreter with nothing changed: after
         # RESUME for a function start, at the loop header for a back-jump entry.
-        fail_pc = after_resume if self.event == 1 else self.entry
+        fail_pc = self.next_pc[resume.offset] if self.event == 1 else self.entry
+        if self.event == 2:
+            fail_pc = self.next_pc[self.entry]
         stack_words = [b.load(b.gep(self.stack_base, [self.const(i)])) for i in range(nparams)]
         with b.if_then(b.not_(self.quiet()), likely=False):
             self.leave(fail_pc, stack_words)
@@ -3632,7 +3859,8 @@ class _Root:
         with b.goto_entry_block():
             self.progress = b.alloca(word, name='progress')
         b.store(self.const(0), self.progress)
-        main = _Body(self, plan, args={}, frame_backed=True)
+        body_type = _GeneratorBody if plan.generator else _Body
+        main = body_type(self, plan, args={}, frame_backed=True)
         region = plan.region(self.entry)
         if not region:
             raise UnsupportedBytecode('typed tier: empty region')
@@ -3644,6 +3872,13 @@ class _Root:
         for param, slot_word in zip(entry_block.parameters, stack_words):
             kind = main.iter_kind.get(param.id)
             pkind = plan.values.get(param.id)
+            if plan.generator and pkind == NULLK:
+                # An interpreted LOAD_ATTR may leave a method receiver here.
+                null = b.icmp_unsigned('==', slot_word, self.const(layout['null_bits']))
+                with b.if_then(b.not_(null), likely=False):
+                    self.leave(fail_pc, stack_words)
+                entry_values[param.id] = ir.Constant(p, None)
+                continue
             if kind is None and pkind in (OWN, MAYBE):
                 # e.g. the list a comprehension is building: owned by the stack word.
                 obj = self.raw(slot_word)
@@ -3721,8 +3956,9 @@ class _Root:
         b.store(self.const(0), b.gep(self.shadow_ctx, [zero32, zero32]))
         b.store(self.const(0), b.gep(self.shadow_ctx, [zero32, ir.Constant(ir.IntType(32), 2)]))
         b.branch(start)
-        if self.event == 1:
+        if self.event == 1 and not plan.generator:
             self.emit_trampoline(module, body, resume.offset)
         return _finish(plan.graph, module, None, self.symbols, frame_entry=True,
                        entry_offset=resume.offset if self.event == 1 else self.entry,
-                       abi='frame', compile_options=(('typed_tier', 2),))
+                       abi='frame', execution_owners=tuple(self.address_owners.values()),
+                       compile_options=(('typed_tier', 2),))

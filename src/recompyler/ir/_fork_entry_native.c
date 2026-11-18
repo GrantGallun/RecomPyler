@@ -24,7 +24,7 @@ typedef struct {
     ForkEntry *entries;
     Py_ssize_t size;
     Observers observed;
-    int count, borrow_guards;
+    int count, borrow_guards, generator_scope;
     unsigned long long calls, start, resume, backedge, yields, returns, declines;
 } ForkOwner;
 static PyTypeObject ForkOwner_Type;
@@ -70,10 +70,17 @@ static int dispatch(PyThreadState *thread, _PyInterpreterFrame *frame, int event
         if (PyWeakref_GetRef(self->code_ref, &code_object)<0) { Py_XDECREF(function); return Py_RP_ERROR; }
     }
     PyCodeObject *code=_PyFrame_GetCode(frame);
-    int valid=function && code_object && code_object==(PyObject *)code &&
-        PyFunction_GET_CODE(function)==(PyObject *)code &&
-        PyStackRef_AsPyObjectBorrow(frame->f_funcobj)==function &&
-        thread->current_frame==frame;
+    int valid=function && code_object==(PyObject *)code && thread->current_frame==frame;
+    if (valid && self->generator_scope) {
+        /* Each execution loads its original cells. The compiler may still embed
+           the anchor's global and builtin dictionaries, so guard both identities. */
+        PyFunctionObject *anchor=(PyFunctionObject *)function;
+        valid=frame->f_globals==anchor->func_globals && frame->f_builtins==anchor->func_builtins;
+    }
+    else if (valid) {
+        valid=PyFunction_GET_CODE(function)==(PyObject *)code &&
+            PyStackRef_AsPyObjectBorrow(frame->f_funcobj)==function;
+    }
     if (!self->borrow_guards) { Py_XDECREF(function); Py_XDECREF(code_object); }
     if (!valid) return decline(self);
     Py_ssize_t pc=(frame->instr_ptr-_PyCode_CODE(code))*2;
@@ -126,11 +133,13 @@ static int dispatch(PyThreadState *thread, _PyInterpreterFrame *frame, int event
 
 static PyObject *install(PyObject *module, PyObject *args) {
     PyObject *function, *code_object, *entries, *observer_address, *provider;
-    int count, borrow_guards=0;
-    if (!PyArg_ParseTuple(args,"OOOOOp|p",&function,&code_object,&entries,
-                          &observer_address,&provider,&count,&borrow_guards)) return NULL;
+    int count, borrow_guards=0, generator_scope=0;
+    if (!PyArg_ParseTuple(args,"OOOOOp|pp",&function,&code_object,&entries,
+                          &observer_address,&provider,&count,&borrow_guards,&generator_scope)) return NULL;
     if (!PyFunction_Check(function) || !PyCode_Check(code_object) || !PyTuple_CheckExact(entries) ||
-        PyTuple_GET_SIZE(entries)==0 || PyFunction_GET_CODE(function)!=code_object) {
+        PyTuple_GET_SIZE(entries)==0 ||
+        (generator_scope ? !(((PyCodeObject *)code_object)->co_flags & CO_GENERATOR)
+                         : PyFunction_GET_CODE(function)!=code_object)) {
         PyErr_SetString(PyExc_ValueError,"unchanged function/code and native entries required"); return NULL;
     }
     if (PyType_Ready(&ForkOwner_Type)<0) return NULL;
@@ -138,7 +147,8 @@ static PyObject *install(PyObject *module, PyObject *args) {
     if (!self) return NULL;
     self->function_ref=self->code_ref=self->owners=self->bytecode=self->provider=NULL;
     self->entries=NULL; self->size=PyTuple_GET_SIZE(entries); self->observed=NULL;
-    self->count=count; self->borrow_guards=borrow_guards; self->calls=self->start=self->resume=self->backedge=0;
+    self->count=count; self->borrow_guards=borrow_guards; self->generator_scope=generator_scope;
+    self->calls=self->start=self->resume=self->backedge=0;
     self->yields=self->returns=self->declines=0;
     self->function_ref=PyWeakref_NewRef(function,NULL);
     self->code_ref=PyWeakref_NewRef(code_object,NULL);
@@ -175,7 +185,7 @@ static PyObject *install(PyObject *module, PyObject *args) {
     PyObject_GC_Track(self);
     PyObject *handle=PyUnstable_RPCode_SetNative((PyCodeObject *)code_object,dispatch,(PyObject *)self,events);
     Py_DECREF(self);
-    if (handle && PyFunction_GET_CODE(function)!=code_object) {
+    if (handle && !generator_scope && PyFunction_GET_CODE(function)!=code_object) {
         PyUnstable_RPNative_Close(handle); Py_DECREF(handle);
         PyErr_SetString(PyExc_RuntimeError,"source code changed during fork installation"); return NULL;
     }
