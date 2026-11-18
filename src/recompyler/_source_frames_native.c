@@ -5,6 +5,7 @@
 #define Py_BUILD_CORE_MODULE
 #include <Python.h>
 #include <stdint.h>
+#include <string.h>
 #if PY_VERSION_HEX != 0x030e04f0 || defined(Py_GIL_DISABLED) || defined(Py_DEBUG) || defined(Py_TRACE_REFS)
 #error Source activations require CPython 3.14.4 release GIL ABI
 #endif
@@ -968,11 +969,21 @@ static int observers_active(_PyInterpreterFrame *frame) {
     if(thread->c_tracefunc || thread->c_profilefunc)return 1;
     _PyFrameEvalFunction eval=thread->interp->eval_frame;
     if(eval && eval!=_PyEval_EvalFrameDefault)return 1;
-    for(int i=0;i<_PY_MONITORING_UNGROUPED_EVENTS;i++)
-        if(thread->interp->monitors.tools[i])return 1;
-    PyCodeObject *code=_PyFrame_GetCode(frame);
-    if(code->_co_monitoring)for(int i=0;i<_PY_MONITORING_LOCAL_EVENTS;i++)
-        if(code->_co_monitoring->local_monitors.tools[i])return 1;
+    Py_BUILD_ASSERT(_PY_MONITORING_UNGROUPED_EVENTS == 16);
+    Py_BUILD_ASSERT(_PY_MONITORING_LOCAL_EVENTS == 11);
+    uint64_t first, second;
+    const uint8_t *global_tools = thread->interp->monitors.tools;
+    memcpy(&first, global_tools, sizeof(first));
+    memcpy(&second, global_tools + 8, sizeof(second));
+    if ((first | second) != 0) return 1;
+    PyCodeObject *code = _PyFrame_GetCode(frame);
+    if (code->_co_monitoring) {
+        const uint8_t *local_tools = code->_co_monitoring->local_monitors.tools;
+        uint16_t tail;
+        memcpy(&first, local_tools, sizeof(first));
+        memcpy(&tail, local_tools + 8, sizeof(tail));
+        return (first | tail | local_tools[10]) != 0;
+    }
     return 0;
 }
 
