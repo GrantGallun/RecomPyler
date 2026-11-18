@@ -47,6 +47,7 @@ LOAD_OPS = ('frame.borrow', 'frame.load', 'frame.load_check', 'frame.borrow_borr
 _ucrt = ctypes.CDLL('ucrtbase')
 _POW_ADDRESS = ctypes.cast(_ucrt.pow, ctypes.c_void_p).value
 _KEEP = []
+LOOP_ENTRIES = True        # native entry at loop back-jumps (fork only)
 _DEOPT_TRACE = None          # set by trace_deopts(): a Counter of exit pcs (debugging only)
 _DEOPT_TRACE_ADDRESS = 0
 
@@ -101,6 +102,8 @@ class Plan:
         self.globals = {}         # global.load result id -> resolved object
         self.iter_source = {}     # get_iter result id -> 'range'|'enumerate'|None
         self.return_kinds = set()
+        self.unsupported = set()  # op offsets the region leaves to the interpreter (root only)
+        self.bad_blocks = set()   # blocks that cannot be entered natively
         self.method_of = {}       # value id -> list method name (bound method objects)
         self.local_method = {}    # slot -> list method name
         self.argcount = self.code.co_argcount
@@ -111,11 +114,14 @@ class Plan:
 
     def solve(self):
         code, graph = self.code, self.graph
-        if code.co_flags & (inspect.CO_GENERATOR | inspect.CO_COROUTINE | inspect.CO_ASYNC_GENERATOR
-                            | inspect.CO_VARARGS | inspect.CO_VARKEYWORDS) or code.co_kwonlyargcount:
-            raise UnsupportedBytecode('typed tier: plain positional functions only')
-        if graph.exceptions or code.co_cellvars or code.co_freevars:
-            raise UnsupportedBytecode('typed tier: no exception handlers or cells yet')
+        if code.co_flags & (inspect.CO_GENERATOR | inspect.CO_COROUTINE | inspect.CO_ASYNC_GENERATOR):
+            raise UnsupportedBytecode('typed tier: generators are not compiled')
+        if self.depth and (code.co_flags & (inspect.CO_VARARGS | inspect.CO_VARKEYWORDS)
+                           or code.co_kwonlyargcount or graph.exceptions or code.co_cellvars or code.co_freevars):
+            # Inlined callees run without a frame: plain positional arithmetic only.
+            raise UnsupportedBytecode('typed tier: inlined callee shape')
+        # Root functions keep their real frame: CPython binds every argument form,
+        # handlers run in the interpreter after a deopt, cells stay in the frame.
         loads = {}
         for block in graph.blocks.values():
             for op in block.operations:
@@ -136,11 +142,13 @@ class Plan:
                             demand.setdefault(loads[arg.id], set()).add(want)
         self.demand = demand
         for _ in range(12):
-            before = (dict(self.values), dict(self.locals), set(self.return_kinds))
+            before = (dict(self.values), dict(self.locals), set(self.return_kinds), set(self.unsupported))
             self._pass()
-            if (self.values, self.locals, self.return_kinds) == before:
-                if len(self.return_kinds) > 1:
+            if (self.values, self.locals, self.return_kinds, self.unsupported) == before:
+                if len(self.return_kinds) > 1 and self.depth:
                     raise UnsupportedBytecode('typed tier: mixed return kinds')
+                if not self.depth:
+                    self._validate()
                 self._mark_float_sites()
                 return
         raise UnsupportedBytecode('typed tier: kinds did not converge')
@@ -148,29 +156,45 @@ class Plan:
     def _pass(self):
         graph = self.graph
         stores = {}
+        self.unsupported = set()
+        self.bad_blocks = set()
         for offset, block in graph.blocks.items():
             for index, param in enumerate(block.parameters):
                 incoming = [self.kind(edge.arguments[index]) for b in graph.blocks.values()
                             for edge in b.edges if edge.target == offset and edge.kind != 'exception']
                 known = {k for k in incoming if k is not None}
                 if len(known) > 1:
-                    raise UnsupportedBytecode('typed tier: mixed kinds in a stack parameter')
+                    if self.depth:
+                        raise UnsupportedBytecode('typed tier: mixed kinds in a stack parameter')
+                    self.bad_blocks.add(offset)
+                    self.values.pop(param.id, None)
+                    continue
                 if known:
                     self.values[param.id] = known.pop()
             for op in block.operations:
-                self._op(op, stores)
+                if self.depth:
+                    self._op(op, stores)
+                    continue
+                try:
+                    self._op(op, stores)
+                except UnsupportedBytecode:
+                    # Partial compilation: this op is left to the interpreter.
+                    self.unsupported.add(op.offset)
         for slot, kinds in stores.items():
-            if slot < self.argcount:
+            if slot < self.argcount and self.depth:
                 raise UnsupportedBytecode('typed tier: argument reassigned')
             kinds = {k for k in kinds if k is not None}
             if not kinds:
                 continue
-            if VTUP in kinds or BOOL in kinds:
-                raise UnsupportedBytecode('typed tier: unsupported value stored to a local')
             if VCOPY in kinds:
                 kinds = (kinds - {VCOPY}) | {OWN}
+            if VTUP in kinds or BOOL in kinds or (OWN in kinds and not kinds <= {OWN, OBJ}):
+                if self.depth:
+                    raise UnsupportedBytecode('typed tier: unsupported value stored to a local')
+                self.locals[slot] = None      # untracked: its loads and stores stay in the interpreter
+                continue
             if OWN in kinds:
-                if kinds != {OWN}:
+                if OBJ in kinds and self.depth:
                     raise UnsupportedBytecode('typed tier: local mixes owned objects and other values')
                 self.locals[slot] = OWN
                 continue
@@ -188,8 +212,45 @@ class Plan:
             if self.locals[slot] in (F64, I64) and OBJ in kinds and NUM != self.locals[slot]:
                 pass   # stored objects are guard-unboxed at the store
         for slot in range(self.argcount):
+            if slot in stores and not self.depth:
+                continue
             want = self.demand.get(slot)
             self.locals[slot] = F64 if want == {F64} else I64 if want == {I64} else OBJ
+
+    def _validate(self):
+        """Ops whose inputs have no known kind, or that touch an untracked local, stay in
+        the interpreter; so do blocks with unknown stack parameters."""
+        for offset, block in self.graph.blocks.items():
+            if any(self.values.get(p.id) is None for p in block.parameters):
+                self.bad_blocks.add(offset)
+            for op in block.operations:
+                if op.offset in self.unsupported:
+                    continue
+                slots = ()
+                if op.name in LOAD_OPS or op.name in ('frame.store', 'frame.store_store'):
+                    slots = op.attributes.get('slots', (op.attributes['oparg'],))
+                if (any(self.kind(a) is None for a in op.arguments)
+                        or any(self.locals.get(slot) is None for slot in slots)):
+                    self.unsupported.add(op.offset)
+
+    def region(self, start):
+        """Blocks natively reachable from start: stop at blocks holding an unsupported op
+        (the region exits there) and never enter bad blocks."""
+        if start in self.bad_blocks:
+            return set()
+        seen, pending = set(), [start]
+        while pending:
+            offset = pending.pop()
+            if offset in seen or offset in self.bad_blocks:
+                continue
+            seen.add(offset)
+            block = self.graph.blocks[offset]
+            if any(op.offset in self.unsupported for op in block.operations):
+                continue
+            for edge in block.edges:
+                if edge.kind != 'exception' and edge.target in self.graph.blocks:
+                    pending.append(edge.target)
+        return seen
 
     def _op(self, op, stores):
         name, arg, r = op.name, op.attributes['oparg'], op.results
@@ -481,55 +542,160 @@ def _on_fork():
 
 
 def compile_typed(function, *, install=True, seed=None):
-    """Compile and (by default) install the typed body; returns the LoweredFunction."""
+    """Compile the native entries of a function and (by default) install them.
+
+    Partial compilation: any op the tier cannot run natively is left to the interpreter.
+    Entries exist at function start and at every loop back-jump whose whole loop runs
+    natively, so a loop resumed by the interpreter re-enters native code at its next
+    iteration instead of restarting the function. Returns the list of entries."""
     if type(function) is not types.FunctionType:
         raise UnsupportedBytecode('a Python function is required')
     plan = Plan(function)
-    lowered = _Root(plan).emit()
-    if install and _on_fork():
-        # Fork: the interpreter itself dispatches into native bodies at function start
-        # (and at loop back-jumps); no trampoline, no second frame.
+    graph = plan.graph
+    entries = []
+    start_region = plan.region(graph.entry)
+    loops = []
+    for offset, block in graph.blocks.items():
+        for op in block.operations:
+            if op.name == 'jump' and op.instruction.opname == 'JUMP_BACKWARD':
+                loops.append((op.offset, op.attributes['argval'], offset))
+    start_has_loop = any(target in start_region and src in start_region for _, target, src in loops)
+    start_whole = not any(op.offset in plan.unsupported for o in start_region for op in graph.blocks[o].operations)
+    if start_region and (start_whole or start_has_loop):
+        try:
+            entries.append((1, None, _Root(plan, graph.entry, 1).emit()))
+        except UnsupportedBytecode:
+            pass
+    if _on_fork() and LOOP_ENTRIES:
+        for jump_pc, target, src in loops:
+            region = plan.region(target)
+            if src not in region:
+                continue        # the loop cannot finish an iteration natively: no entry
+            try:
+                entries.append((4, jump_pc, _Root(plan, target, 4).emit()))
+            except UnsupportedBytecode:
+                continue
+    if not entries:
+        raise UnsupportedBytecode('typed tier: no native region')
+    if install:
+        _install(function, plan, entries)
+    return entries
+
+
+def _install(function, plan, entries):
+    if _on_fork():
+        # The interpreter itself dispatches into native bodies at function start and at
+        # loop back-jumps; no trampoline, no second frame.
         from . import _fork_entry_native
         from .. import _source_frames_native as frames
-        owner = lowered.execution_owner
-        entries = ((owner.entry_offset, owner.body_address, owner, 1),)
-        _HANDLES[function] = _fork_entry_native.install(function, plan.code, entries,
+        table = []
+        for event, pc, lowered in entries:
+            owner = lowered.execution_owner
+            table.append((owner.entry_offset if event == 1 else pc, owner.body_address, owner, event))
+        _HANDLES[function] = _fork_entry_native.install(function, plan.code, tuple(table),
                                                          frames.addresses()['observers_active'], frames, False, False)
-        return lowered
-    if install:
-        from .entry import install_vectorcall_entry
-        address = lowered.engine.get_function_address('trampoline')
-        handle = install_vectorcall_entry(function, address, lowered.execution_owner)
-        _HANDLES[function] = handle
-        if not getattr(handle, 'active', True):
-            raise RuntimeError('typed body did not install (observers active?)')
-    return lowered
+        return
+    starts = [lowered for event, _, lowered in entries if event == 1]
+    if not starts:
+        raise UnsupportedBytecode('typed tier: loop entries need the fork')
+    from .entry import install_vectorcall_entry
+    lowered = starts[0]
+    address = lowered.engine.get_function_address('trampoline')
+    handle = install_vectorcall_entry(function, address, lowered.execution_owner)
+    _HANDLES[function] = handle
+    if not getattr(handle, 'active', True):
+        raise RuntimeError('typed body did not install (observers active?)')
 
 
 class _Body:
     """Emits one function's blocks into the shared LLVM function."""
 
-    def __init__(self, root, plan, *, args, rewind=None):
+    def __init__(self, root, plan, *, args, rewind=None, frame_backed=False):
         self.root, self.plan, self.graph, self.code = root, plan, plan.graph, plan.code
         self.args = args               # slot -> (kind, value)
         self.rewind = rewind           # (pc, stack ids, caller body) for inlined callees
+        # frame_backed: locals start from the real frame at entry and every object local
+        # owns its reference (the frame slot is cleared while the region runs).
+        self.frame_backed = frame_backed
         self.vals = {}
         self.slots = {}
+        self.dirty = {}
         self.global_cache = {}
         b = root.b
         with b.goto_entry_block():
             for slot, kind in plan.locals.items():
-                if slot < plan.argcount:
+                if kind is None or (slot < plan.argcount and not frame_backed):
                     continue
+                if frame_backed and kind == OBJ:
+                    kind = OWN
                 flag = b.alloca(ir.IntType(1), name='set_%d' % slot)
                 if kind == NUM:
                     storage = (b.alloca(ir.IntType(1)), b.alloca(root.word), b.alloca(root.dbl))
                 else:
                     storage = b.alloca(root.ltype(kind), name='local_%d' % slot)
                 self.slots[slot] = (kind, storage, flag)
-        # Flags start false at the point this body is entered.
-        for kind, storage, flag in self.slots.values():
-            b.store(ir.Constant(ir.IntType(1), 0), flag)
+                if frame_backed and kind in (F64, I64, NUM):
+                    self.dirty[slot] = b.alloca(ir.IntType(1), name='dirty_%d' % slot)
+        if not frame_backed:
+            # Inlined callee: locals start unbound where the call happens.
+            for kind, storage, flag in self.slots.values():
+                b.store(ir.Constant(ir.IntType(1), 0), flag)
+
+    def load_frame(self, fail_pc, stack_words):
+        """Read the frame's locals into the region. Every check happens before any change,
+        so a failed check simply resumes the interpreter at fail_pc with nothing touched."""
+        root, b = self.root, self.root.b
+        takes = []
+        for slot, (kind, storage, flag) in self.slots.items():
+            word = b.load(b.gep(root.locals_pointer, [root.const(slot)]))
+            bound = b.icmp_unsigned('!=', word, root.const(root.layout['null_bits']))
+            obj = root.raw(word)
+            if kind == OWN:
+                takes.append((slot, storage, flag, word, bound, obj))
+                continue
+            origin = b.block
+            check = b.append_basic_block('local_check_%d' % slot)
+            done = b.append_basic_block('local_done_%d' % slot)
+            b.cbranch(bound, check, done)
+            b.position_at_end(check)
+            if kind == F64:
+                ok = root.type_is(obj, float)
+                with b.if_then(b.not_(ok), likely=False):
+                    root.leave(fail_pc, stack_words)
+                values = [root.load(obj, FLOAT_VALUE, root.dbl)]
+            elif kind == I64:
+                value, ok = root.unbox_int(obj)
+                with b.if_then(b.not_(ok), likely=False):
+                    root.leave(fail_pc, stack_words)
+                values = [value]
+            else:   # NUM
+                is_float = root.type_is(obj, float)
+                ival, iok = root.unbox_int(obj)
+                with b.if_then(b.not_(b.or_(is_float, iok)), likely=False):
+                    root.leave(fail_pc, stack_words)
+                values = [is_float, ival, root.load(obj, FLOAT_VALUE, root.dbl)]
+            check_end = b.block
+            b.branch(done)
+            b.position_at_end(done)
+            stores = storage if kind == NUM else (storage,)
+            phis = []
+            for value in values:
+                phi = b.phi(value.type)
+                phi.add_incoming(value, check_end)
+                phi.add_incoming(ir.Constant(value.type, ir.Undefined), origin)
+                phis.append(phi)
+            for target, phi in zip(stores, phis):
+                b.store(phi, target)
+            b.store(bound, flag)
+            b.store(ir.Constant(ir.IntType(1), 0), self.dirty[slot])
+        # All checks passed: take ownership of object locals (frame slots cleared).
+        for slot, storage, flag, word, bound, obj in takes:
+            with b.if_then(bound):
+                with b.if_then(b.icmp_unsigned('!=', b.and_(word, root.const(1)), root.const(0))):
+                    root.incref(obj)               # a deferred/borrowed word: own a reference
+                b.store(root.const(root.layout['null_bits']), b.gep(root.locals_pointer, [root.const(slot)]))
+            b.store(obj, storage)
+            b.store(bound, flag)
 
     # shorthand
     @property
@@ -623,14 +789,19 @@ class _Body:
         raise UnsupportedBytecode('typed tier: bool wanted, have %s' % kind)
 
     # ---- emission -------------------------------------------------------------
-    def emit_blocks(self, on_return):
+    def emit_blocks(self, on_return, entry=None, region=None, entry_values=None, entry_states=None):
         root, b, graph = self.root, self.root.b, self.graph
         self.on_return = on_return
-        self.llvm_blocks = {o: b.append_basic_block('bc%d_%d' % (self.plan.depth, o)) for o in graph.blocks}
-        self.classify_iterators()
+        entry = graph.entry if entry is None else entry
+        region = set(graph.blocks) if region is None else region
+        self.llvm_blocks = {o: b.append_basic_block('bc%d_%d' % (self.plan.depth, o)) for o in graph.blocks if o in region}
+        if not hasattr(self, 'iter_kind'):
+            self.classify_iterators()
         self.iter_state = {}
         self.iter_phis = {}
         for offset, block in graph.blocks.items():
+            if offset not in region:
+                continue
             with b.goto_block(self.llvm_blocks[offset]):
                 for param in block.parameters:
                     kind = self.plan.values.get(param.id)
@@ -639,14 +810,36 @@ class _Body:
                         phis = [b.phi(t) for t in self.state_types(self.iter_kind[param.id])]
                         self.iter_phis[param.id] = phis
                         self.iter_state[param.id] = list(phis)
-        b.branch(self.llvm_blocks[graph.entry])
+        origin = b.block
+        for param in graph.blocks[entry].parameters:
+            self.vals[param.id][1].add_incoming(entry_values[param.id], origin)
+            for phi, value in zip(self.iter_phis.get(param.id, ()), (entry_states or {}).get(param.id, ())):
+                phi.add_incoming(value, origin)
+        b.branch(self.llvm_blocks[entry])
         for offset, block in graph.blocks.items():
+            if offset not in region:
+                continue
             b.position_at_end(self.llvm_blocks[offset])
             stack = [param.id for param in block.parameters]
             for op in block.operations:
+                if op.offset in self.plan.unsupported:
+                    self.exit_to(op.offset, stack)       # the interpreter runs this op
+                    break
                 stack = self.op(op, stack, block)
                 if stack is None:
                     break
+
+    def exit_to(self, pc, stack_ids):
+        """Leave the region: box live state into the frame and continue at pc."""
+        root, b = self.root, self.root.b
+        exit_block = b.append_basic_block('exit_%d' % pc)
+        b.branch(exit_block)
+        if self.rewind is not None:
+            caller_pc, caller_stack, caller = self.rewind
+            root.pending.append((exit_block, caller_pc, caller_stack, caller, dict(getattr(caller, 'iter_state', {}))))
+        else:
+            root.pending.append((exit_block, pc, [self.plan.alias.get(i, i) for i in stack_ids], self,
+                                 dict(self.iter_state)))
 
     def op(self, op, stack, block):
         root, b, plan = self.root, self.root.b, self.plan
@@ -858,6 +1051,8 @@ class _Body:
         if kind == NUM:
             vkind, v = self.get(value_id)
             isf, ival, fval = storage
+            if slot in self.dirty:
+                b.store(ir.Constant(ir.IntType(1), 1), self.dirty[slot])
             if vkind == F64:
                 b.store(ir.Constant(ir.IntType(1), 1), isf); b.store(v, fval)
             elif vkind == I64:
@@ -867,6 +1062,21 @@ class _Body:
                     b.store(x, s)
             else:
                 raise UnsupportedBytecode('typed tier: object stored to a number local')
+        elif kind == OWN and self.frame_backed and self.get(value_id)[0] in (OBJ, NULLK, F64, I64, NUM):
+            vkind, value = self.get(value_id)
+            old = b.load(storage)
+            was_set = b.load(flag)
+            self.guard(self.release_ok(was_set, old), pc, before)
+            if vkind == OBJ:
+                root.incref(value)
+                new = value
+            elif vkind == NULLK:
+                new = root.addr(None)
+            else:
+                new = root.box(vkind, value)
+            b.store(new, storage)
+            with b.if_then(was_set):
+                root.decref(old)
         elif kind == OWN and self.get(value_id)[0] == VCOPY:
             self.store_copy(slot, storage, flag, self.get(value_id)[1], pc, before)
             b.store(ir.Constant(ir.IntType(1), 1), flag)
@@ -878,7 +1088,7 @@ class _Body:
             # STORE_FAST releases the old value: only when that cannot run Python code.
             old = b.load(storage)
             was_set = b.load(flag)
-            safe = b.or_(b.not_(was_set), root.safe_release(old))
+            safe = self.release_ok(was_set, old)
             self.guard(safe, pc, before)
             b.store(value, storage)
             with b.if_then(was_set):
@@ -888,6 +1098,26 @@ class _Body:
                      self.as_i64(value_id, pc, before) if kind == I64 else self.as_obj(value_id))
             b.store(value, storage)
         b.store(ir.Constant(ir.IntType(1), 1), flag)
+        if slot in self.dirty:
+            b.store(ir.Constant(ir.IntType(1), 1), self.dirty[slot])
+
+    def release_ok(self, was_set, old):
+        """i1: the local is unbound, or dropping its old value runs no Python code.
+        The old value is only inspected when the local is bound."""
+        root, b = self.root, self.root.b
+        origin = b.block
+        check = b.append_basic_block('release_check')
+        done = b.append_basic_block('release_known')
+        b.cbranch(was_set, check, done)
+        b.position_at_end(check)
+        ok = root.safe_release(old)
+        check_end = b.block
+        b.branch(done)
+        b.position_at_end(done)
+        result = b.phi(ir.IntType(1))
+        result.add_incoming(ir.Constant(ir.IntType(1), 1), origin)
+        result.add_incoming(ok, check_end)
+        return result
 
     def global_load(self, op, pc, before):
         """Lookup once per native invocation: nothing in a region can change a dict."""
@@ -1290,7 +1520,7 @@ class _Body:
             while parent.get(x, x) != x:
                 x = parent[x]
             return x
-        made = set()
+        made = set(getattr(self, 'entry_iterators', ()))
         for block in graph.blocks.values():
             for op in block.operations:
                 if op.name == 'get_iter':
@@ -1464,6 +1694,9 @@ class _Body:
 
     def jump(self, edge):
         b = self.b
+        if edge.target not in self.llvm_blocks:
+            self.exit_to(edge.target, [a.id for a in edge.arguments])   # outside the region
+            return
         params = self.graph.blocks[edge.target].parameters
         for param, argument in zip(params, edge.arguments):
             kind, phi = self.vals[param.id]
@@ -1573,7 +1806,7 @@ class _Body:
         b.position_at_end(fresh)
         new = self.fresh_copy(source, size, src_shadow, pc, before)
         self.guard(b.icmp_unsigned('!=', new, ir.Constant(root.p, None)), pc, before)
-        safe_old = b.or_(b.not_(was_set), root.safe_release(old))
+        safe_old = self.release_ok(was_set, old)
         self.guard(safe_old, pc, before)
         b.store(new, storage)
         with b.if_then(was_set):
@@ -1909,6 +2142,21 @@ class _Body:
 
     def materialize_locals(self):
         root, b = self.root, self.root.b
+        if self.frame_backed:
+            for slot, (kind, storage, flag) in self.slots.items():
+                place = b.gep(root.locals_pointer, [root.const(slot)])
+                if kind == OWN:
+                    with b.if_then(b.load(flag)):
+                        b.store(b.ptrtoint(b.load(storage), root.word), place)   # slot was cleared at entry
+                    continue
+                with b.if_then(b.load(self.dirty[slot])):
+                    value = tuple(b.load(x) for x in storage) if kind == NUM else b.load(storage)
+                    new = root.box(kind, value)
+                    old = b.load(place)
+                    b.store(b.ptrtoint(new, root.word), place)
+                    with b.if_then(b.icmp_unsigned('!=', old, root.const(root.layout['null_bits']))):
+                        root.decref(root.raw(old))         # the entry check proved an exact number
+            return
         for slot, (kind, storage, flag) in self.slots.items():
             with b.if_then(b.load(flag)):
                 if kind == NUM:
@@ -1929,11 +2177,15 @@ class _Body:
             if kind == OWN:
                 with b.if_then(b.load(flag)):
                     b.store(b.ptrtoint(b.load(storage), root.word), b.gep(root.locals_pointer, [root.const(slot)]))
+            # Unboxed locals: the frame still holds their entry objects; RETURN_VALUE
+            # releases those (exact numbers) and the new values are unobservable.
 
 
 class _Root:
-    def __init__(self, plan):
+    def __init__(self, plan, entry=None, event=1):
         self.plan = plan
+        self.entry = plan.graph.entry if entry is None else entry
+        self.event = event          # 1: function start (RESUME), 4: loop back-jump
         self.pending = []
         self.null_at_entry = []
 
@@ -2482,31 +2734,42 @@ class _Root:
         b.store(incoming_stack, b.bitcast(b.gep(frame, [self.const(layout['stackpointer_offset'])]), word.as_pointer().as_pointer()))
         resume = next(i for i in dis.get_instructions(code) if i.opname == 'RESUME')
         after_resume = next(i.offset for i in dis.get_instructions(code) if i.offset > resume.offset)
+        entry_block = plan.graph.blocks[self.entry]
+        nparams = len(entry_block.parameters)
         executable = self.load(frame, layout['frame_executable_offset'])
         active = self.load(thread, layout['thread_frame_offset'], p)
         valid = b.and_(b.icmp_unsigned('==', self.raw(executable), self.addr(code)), b.icmp_unsigned('==', active, frame))
-        valid = b.and_(valid, b.icmp_unsigned('==', incoming_stack, self.stack_base))
+        valid = b.and_(valid, b.icmp_unsigned('==', incoming_stack, b.gep(self.stack_base, [self.const(nparams)])))
         with b.if_then(b.not_(valid), likely=False):
             self.call('PyErr_SetString', ir.VoidType(), [self.addr(SystemError), self.cstring(b'invalid typed frame')])
             self.clear_executor(); b.ret(ir.Constant(p, None))
+        # A failed entry check continues in the interpreter with nothing changed: after
+        # RESUME for a function start, at the loop header for a back-jump entry.
+        fail_pc = after_resume if self.event == 1 else self.entry
+        stack_words = [b.load(b.gep(self.stack_base, [self.const(i)])) for i in range(nparams)]
         with b.if_then(b.not_(self.quiet()), likely=False):
-            self.leave(after_resume, [])
-        args = {}
-        for slot in range(plan.argcount):
-            obj = self.raw(b.load(b.gep(self.locals_pointer, [self.const(slot)])))
-            kind = plan.locals.get(slot, OBJ)
-            if kind == F64:
-                with b.if_then(b.not_(self.type_is(obj, float)), likely=False):
-                    self.leave(after_resume, [])
-                args[slot] = (F64, self.load(obj, FLOAT_VALUE, self.dbl))
-            elif kind == I64:
-                value, ok = self.unbox_int(obj)
-                with b.if_then(b.not_(ok), likely=False):
-                    self.leave(after_resume, [])
-                args[slot] = (I64, value)
-            else:
-                args[slot] = (OBJ, obj)
-        main = _Body(self, plan, args=args)
+            self.leave(fail_pc, stack_words)
+        main = _Body(self, plan, args={}, frame_backed=True)
+        region = plan.region(self.entry)
+        if not region:
+            raise UnsupportedBytecode('typed tier: empty region')
+        # Loop-header stack values: only iterators, owned by the frame stack.
+        main.entry_iterators = [param.id for param in entry_block.parameters]
+        main.classify_iterators()
+        entry_values, entry_states = {}, {}
+        for param, slot_word in zip(entry_block.parameters, stack_words):
+            kind = main.iter_kind.get(param.id)
+            if plan.values.get(param.id) != OWN or kind is None:
+                raise UnsupportedBytecode('typed tier: loop entry carries a non-iterator stack value')
+            obj = self.raw(slot_word)
+            owned = b.icmp_unsigned('==', b.and_(slot_word, self.const(1)), self.const(0))
+            with b.if_then(b.not_(b.and_(owned, main.iter_type_ok(kind, obj))), likely=False):
+                self.leave(fail_pc, stack_words)
+            entry_values[param.id] = obj
+            entry_states[param.id] = main.load_state(kind, obj)
+        main.load_frame(fail_pc, stack_words)
+        # The region now owns the loop's stack values; exits publish them again.
+        b.store(self.stack_base, b.bitcast(b.gep(frame, [self.const(layout['stackpointer_offset'])]), word.as_pointer().as_pointer()))
 
         def on_return(body_, value_id, pc, stack):
             # RETURN_VALUE owns frame cleanup; unboxed locals simply vanish.
@@ -2514,7 +2777,14 @@ class _Root:
             words = [body_.materialize(i) for i in stack]
             body_.hand_owned_locals_to_frame()
             self.leave(pc, words)
-        main.emit_blocks(on_return)
+        main.emit_blocks(on_return, entry=self.entry, region=region,
+                         entry_values=entry_values, entry_states=entry_states)
+        # Every exit writes its own stack values, then shares one tail that writes the
+        # locals back once (keeps code size linear in exits + locals).
+        tail = body.append_basic_block('exit_tail')
+        with b.goto_block(tail):
+            destination = b.phi(p, name='exit_pc')
+            depth = b.phi(word, name='exit_depth')
         for exit_block, pc, stack_ids, owner, iterators in self.pending:
             owner.iter_state = iterators          # positions as they were at this guard
             b.position_at_end(exit_block)
@@ -2522,8 +2792,22 @@ class _Root:
                 fnty = ir.FunctionType(ir.VoidType(), [self.word])
                 b.call(b.inttoptr(self.const(_DEOPT_TRACE_ADDRESS), fnty.as_pointer()), [self.const(pc)])
             self.restore_shadows()                # adopted lists become ordinary lists again
+            words = [owner.materialize(i) for i in stack_ids]
+            for n, w in enumerate(words):
+                b.store(w, b.gep(self.stack_base, [self.const(n)]))
+            destination.add_incoming(b.gep(self.addr(code), [self.const(layout['code_data_offset'] + pc)]), b.block)
+            depth.add_incoming(self.const(len(words)), b.block)
+            b.branch(tail)
+        b.position_at_end(tail)
+        if self.pending:
             main.materialize_locals()
-            self.leave(pc, [owner.materialize(i) for i in stack_ids])
+            b.store(b.gep(self.stack_base, [depth]),
+                    b.bitcast(b.gep(frame, [self.const(layout['stackpointer_offset'])]), word.as_pointer().as_pointer()))
+            b.store(destination, self.field(frame, layout['instrptr_offset'], p))
+            self.clear_executor()
+            b.ret(destination)
+        else:
+            b.unreachable()
         b.position_at_end(entry)
         for cache in self.null_at_entry:
             b.store(ir.Constant(p, None), cache)
@@ -2531,6 +2815,8 @@ class _Root:
         b.store(self.const(0), b.gep(self.shadow_ctx, [zero32, zero32]))
         b.store(self.const(0), b.gep(self.shadow_ctx, [zero32, ir.Constant(ir.IntType(32), 2)]))
         b.branch(start)
-        self.emit_trampoline(module, body, resume.offset)
-        return _finish(plan.graph, module, None, self.symbols, frame_entry=True, entry_offset=resume.offset,
+        if self.event == 1:
+            self.emit_trampoline(module, body, resume.offset)
+        return _finish(plan.graph, module, None, self.symbols, frame_entry=True,
+                       entry_offset=resume.offset if self.event == 1 else self.entry,
                        abi='frame', compile_options=(('typed_tier', 2),))
