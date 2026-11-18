@@ -29,9 +29,11 @@ from .lower_llvm import provider, _finish
 # Value kinds. OBJ = borrowed object, OWN = owned object, NUM = int-or-float
 # local (flag, i64, f64), VTUP = virtual (index, item) pair from enumerate.
 F64, I64, OBJ, OWN, NUM, BOOL, VTUP, NULLK = 'f64', 'i64', 'obj', 'own', 'num', 'bool', 'vtup', 'null'
+VSLICE, VSUB = 'vslice', 'vsub'   # virtual slice object; virtual list[slice] awaiting its consumer
 ARITH = {0: '+', 13: '+', 10: '-', 23: '-', 5: '*', 18: '*', 11: '/', 24: '/',
          8: '**', 21: '**', 2: '//', 15: '//', 6: '%', 19: '%'}
 SUBSCR = 26
+LIST_METHODS = {'insert': 2, 'pop': 1, 'append': 1}   # name -> positional arity we accept
 EXACT53 = 1 << 53
 FLOAT_VALUE = 16
 FUNC_CODE = 48
@@ -67,6 +69,8 @@ class Plan:
         self.globals = {}         # global.load result id -> resolved object
         self.iter_source = {}     # get_iter result id -> 'range'|'enumerate'|None
         self.return_kinds = set()
+        self.method_of = {}       # value id -> list method name (bound method objects)
+        self.local_method = {}    # slot -> list method name
         self.argcount = self.code.co_argcount
         self.solve()
 
@@ -128,8 +132,13 @@ class Plan:
             kinds = {k for k in kinds if k is not None}
             if not kinds:
                 continue
-            if OWN in kinds or VTUP in kinds or BOOL in kinds:
+            if VTUP in kinds or BOOL in kinds:
                 raise UnsupportedBytecode('typed tier: unsupported value stored to a local')
+            if OWN in kinds:
+                if kinds != {OWN}:
+                    raise UnsupportedBytecode('typed tier: local mixes owned objects and other values')
+                self.locals[slot] = OWN
+                continue
             numeric = kinds & {F64, I64, NUM}
             if len(numeric) > 1 or NUM in numeric:
                 self.locals[slot] = NUM
@@ -161,9 +170,18 @@ class Plan:
             self.alias[r[0].id] = self.alias.get(op.arguments[0].id, op.arguments[0].id)
         elif name in LOAD_OPS:
             for slot, result in zip(op.attributes.get('slots', (arg,)), r):
-                v[result.id] = self.locals.get(slot)
+                kind = self.locals.get(slot)
+                if kind == OWN:
+                    if name in ('frame.load', 'frame.load_load', 'frame.load_check'):
+                        raise UnsupportedBytecode('typed tier: strong load of an owned local')
+                    kind = OBJ
+                v[result.id] = kind
+                if slot in self.local_method:
+                    self.method_of[result.id] = self.local_method[slot]
         elif name == 'frame.store':
             stores.setdefault(arg, set()).add(self.kind(op.arguments[0]))
+            if op.arguments[0].id in self.method_of:
+                self.local_method[arg] = self.method_of[op.arguments[0].id]
         elif name == 'frame.store_store':
             first, second = op.attributes['slots']
             stores.setdefault(first, set()).add(self.kind(op.arguments[1]))
@@ -218,7 +236,18 @@ class Plan:
             kind = self.kind(op.arguments[0])
             if kind is not None:
                 self.return_kinds.add(kind)
-        elif name in ('resume', 'nop', 'jump', 'swap', 'store_subscr', 'pop_iter', 'branch', 'pop_top'):
+        elif name == 'null':
+            v[r[0].id] = NULLK
+        elif name == 'load_attr':
+            attribute = op.attributes['argval']
+            if arg & 1 or attribute not in LIST_METHODS:
+                raise UnsupportedBytecode('typed tier: attribute ' + str(attribute))
+            v[r[0].id] = OWN
+            self.method_of[r[0].id] = attribute
+        elif name == 'build_slice':
+            v[r[0].id] = VSLICE
+        elif name in ('resume', 'nop', 'jump', 'swap', 'store_subscr', 'pop_iter', 'branch', 'pop_top', 'pop',
+                      'store_slice'):
             pass
         else:
             raise UnsupportedBytecode('typed tier: op ' + name)
@@ -242,11 +271,20 @@ class Plan:
         args = op.arguments[2:]
         if op.attributes.get('argument_count', arg) != len(args):
             raise UnsupportedBytecode('typed tier: call shape')
-        if callee is range and len(args) == 1:
+        method = self.method_of.get(self.alias.get(callee_id, callee_id))
+        if method is not None:
+            if len(args) != LIST_METHODS[method]:
+                raise UnsupportedBytecode('typed tier: list.%s arity' % method)
+            self.calls[op.offset] = ('method', r[0].id, method)
+            self.values[r[0].id] = OWN
+        elif callee is range and 1 <= len(args) <= 3:
             self.calls[op.offset] = ('range', r[0].id)
             self.values[r[0].id] = OWN
         elif callee is enumerate and len(args) == 1:
             self.calls[op.offset] = ('enumerate', r[0].id)
+            self.values[r[0].id] = OWN
+        elif callee is list and len(args) == 1:
+            self.calls[op.offset] = ('list', r[0].id)
             self.values[r[0].id] = OWN
         elif type(callee) is types.FunctionType and not self.depth:
             code = callee.__code__
@@ -261,13 +299,36 @@ class Plan:
         else:
             raise UnsupportedBytecode('typed tier: call to %r' % (callee,))
 
+    def _fusable(self, op):
+        """list[slice] whose only use is a STORE_SLICE later in the same block, with no list
+        mutation or call in between: it can stay virtual until that store."""
+        result = op.results[0].id
+        for block in self.graph.blocks.values():
+            if op not in block.operations:
+                continue
+            seen = False
+            for later in block.operations:
+                if later is op:
+                    seen = True
+                    continue
+                if not seen:
+                    continue
+                if later.name == 'store_slice':
+                    return later.arguments[0].id == result
+                if any(a.id == result for a in later.arguments) or later.name in (
+                        'store_subscr', 'call', 'load_attr', 'pop', 'pop_top'):
+                    return False
+            return False
+        return False
+
     def _binary(self, op):
         arg, r = op.attributes['oparg'], op.results
         left, right = (self.kind(a) for a in op.arguments)
         fb = self.feedback.get(op.offset, '')
         v = self.values
         if arg == SUBSCR:
-            v[r[0].id] = OBJ
+            sliced = right in (OWN, VSLICE) or fb == 'BINARY_OP_SUBSCR_LIST_SLICE'
+            v[r[0].id] = VSUB if sliced and right == VSLICE and self._fusable(op) else OWN if sliced else OBJ
             return
         symbol = ARITH.get(arg)
         if symbol is None:
@@ -451,6 +512,8 @@ class _Body:
                 self.guard(b.load(flag), pc, before)   # unbound -> interpreter raises
                 if kind == NUM:
                     out.append((NUM, tuple(b.load(s) for s in storage)))
+                elif kind == OWN:
+                    out.append((OBJ, b.load(storage)))     # the local keeps ownership
                 else:
                     out.append((kind, b.load(storage)))
         elif name in ('frame.store', 'frame.store_store'):
@@ -534,6 +597,57 @@ class _Body:
             return None
         elif name == 'store_subscr':
             self.store_subscr(op, before, args)
+        elif name == 'null':
+            out = [(NULLK, ir.Constant(root.p, None))]
+        elif name in ('pop_top', 'pop'):
+            kind, value = self.get(args[0])
+            if kind == OWN:
+                self.guard(root.safe_release(value), pc, before)
+                root.decref(value)
+        elif name == 'load_attr':
+            obj = self.as_obj(args[0])
+            if plan.values.get(args[0]) == OWN:
+                raise UnsupportedBytecode('typed tier: attribute of an owned temporary')
+            self.guard(root.type_is(obj, list), pc, before)
+            method = root.call('PyObject_GetAttr', root.p, [obj, root.addr(op.attributes['argval'])])
+            self.guard(b.icmp_unsigned('!=', method, ir.Constant(root.p, None)), pc, before)
+            out = [(OWN, method)]
+        elif name == 'build_slice':
+            parts = [self.get(value_id) for value_id in args]
+            if arg == 2:
+                parts.append((OBJ, root.addr(None)))
+            for kind, value in parts:
+                if kind not in (I64, OBJ):
+                    raise UnsupportedBytecode('typed tier: slice part %s' % kind)
+                if kind == OBJ:   # only None or exact ints: building the slice runs no Python code
+                    self.guard(b.or_(root.type_is(value, int), b.icmp_unsigned('==', value, root.addr(None))), pc, before)
+            out = [(VSLICE, tuple(parts))]
+        elif name == 'store_slice' and self.get(args[0])[0] == VSUB:
+            self.store_reversed_prefix(op, before, args)
+        elif name == 'store_slice':
+            value_id, container_id, start_id, stop_id = args
+            container = self.as_obj(container_id)
+            vkind, value = self.get(value_id)
+            self.guard(root.type_is(container, list), pc, before)
+            self.guard(b.or_(root.type_is(value, list), root.type_is(value, tuple)), pc, before)
+            # Replaced items are released: every item must be safe to release.
+            self.guard(root.items_safe(container), pc, before)
+            start, start_owned = self.boxed_borrow(start_id, pc, before)
+            stop, stop_owned = self.boxed_borrow(stop_id, pc, before)
+            for bound in (start, stop):
+                self.guard(b.or_(root.type_is(bound, int), b.icmp_unsigned('==', bound, root.addr(None))), pc, before)
+            piece = root.call('PySlice_New', root.p, [start, stop, root.addr(None)])
+            for bound, owned in ((start, start_owned), (stop, stop_owned)):
+                if owned:
+                    root.decref(bound)
+            root.check_alloc(piece)
+            status = root.call('PyObject_SetItem', root.i32, [container, piece, value])
+            root.decref(piece)
+            with b.if_then(b.icmp_signed('<', status, ir.Constant(root.i32, 0)), likely=False):
+                root.call('Py_FatalError', ir.VoidType(), [root.cstring(b'typed tier: slice store failed')])
+            if vkind == OWN:
+                self.guard(root.safe_release(value), pc, before)   # items now also held by container
+                root.decref(value)
         elif name == 'pop_iter':
             kind, it = self.get(args[0])
             root.decref(it)   # exhausted list/range/enumerate iterators: no Python code on release
@@ -577,6 +691,18 @@ class _Body:
                     b.store(x, s)
             else:
                 raise UnsupportedBytecode('typed tier: object stored to a number local')
+        elif kind == OWN:
+            vkind, value = self.get(value_id)
+            if vkind != OWN:
+                raise UnsupportedBytecode('typed tier: owned local needs an owned value')
+            # STORE_FAST releases the old value: only when that cannot run Python code.
+            old = b.load(storage)
+            was_set = b.load(flag)
+            safe = b.or_(b.not_(was_set), root.safe_release(old))
+            self.guard(safe, pc, before)
+            b.store(value, storage)
+            with b.if_then(was_set):
+                root.decref(old)
         else:
             value = (self.as_f64(value_id, pc, before) if kind == F64 else
                      self.as_i64(value_id, pc, before) if kind == I64 else self.as_obj(value_id))
@@ -630,6 +756,63 @@ class _Body:
         root, b, plan = self.root, self.root.b, self.plan
         detail = plan.calls[pc]
         callee = self.as_obj(args[0])
+        if detail[0] == 'method':
+            method = detail[2]
+            # Bound list method created by load_attr: same C method def, exact list receiver.
+            sample = getattr([], method)
+            ml = ctypes.c_void_p.from_address(id(sample) + 16).value
+            self.guard(root.type_is(callee, type(sample)), pc, before)
+            self.guard(b.icmp_unsigned('==', root.load(callee, 16), root.const(ml)), pc, before)
+            receiver = root.load(callee, 24, root.p)
+            self.guard(root.type_is(receiver, list), pc, before)
+            parts = [self.boxed_borrow(value_id, pc, before) for value_id in args[2:]]
+            if method in ('insert', 'pop'):
+                self.guard(root.type_is(parts[0][0], int), pc, before)
+            if method == 'pop':
+                size = root.load(receiver, 16)
+                index, ok = root.unbox_int(parts[0][0])
+                index = b.select(b.icmp_signed('<', index, root.const(0)), b.add(index, size), index)
+                self.guard(b.and_(ok, b.icmp_unsigned('<', index, size)), pc, before)   # IndexError -> interpreter
+            argv = root.entry_alloca(ir.ArrayType(root.p, 2))
+            for n, (value, _) in enumerate(parts):
+                b.store(value, b.gep(argv, [root.const(0), root.const(n)]))
+            result = root.call('PyObject_Vectorcall', root.p, [callee, b.bitcast(argv, root.p.as_pointer()),
+                                                               root.const(len(parts)), ir.Constant(root.p, None)])
+            for value, owned in parts:
+                if owned:
+                    root.decref(value)
+            for value_id in args[2:]:
+                kind, value = self.get(value_id)
+                if kind == OWN:
+                    self.guard(root.safe_release(value), pc, before)
+                    root.decref(value)
+            root.check_alloc(result)
+            return (OWN, result)
+        if detail[0] == 'list':
+            self.guard(b.icmp_unsigned('==', callee, root.addr(list)), pc, before)
+            source_kind, source = self.get(args[2])
+            ok = b.or_(b.or_(root.type_is(source, range), root.type_is(source, list)), root.type_is(source, tuple))
+            self.guard(ok, pc, before)
+            result = root.call('PySequence_List', root.p, [source])
+            self.guard(b.icmp_unsigned('!=', result, ir.Constant(root.p, None)), pc, before)
+            if source_kind == OWN:
+                root.decref(source)
+            return (OWN, result)
+        if detail[0] == 'range' and len(args) > 3:
+            self.guard(b.icmp_unsigned('==', callee, root.addr(range)), pc, before)
+            parts = [self.boxed_borrow(value_id, pc, before) for value_id in args[2:]]
+            for value, _ in parts:
+                self.guard(root.type_is(value, int), pc, before)
+            argv = root.entry_alloca(ir.ArrayType(root.p, 3))
+            for n, (value, _) in enumerate(parts):
+                b.store(value, b.gep(argv, [root.const(0), root.const(n)]))
+            result = root.call('PyObject_Vectorcall', root.p, [root.addr(range), b.bitcast(argv, root.p.as_pointer()),
+                                                               root.const(len(parts)), ir.Constant(root.p, None)])
+            for value, owned in parts:
+                if owned:
+                    root.decref(value)
+            self.guard(b.icmp_unsigned('!=', result, ir.Constant(root.p, None)), pc, before)
+            return (OWN, result)
         if detail[0] in ('range', 'enumerate'):
             target = range if detail[0] == 'range' else enumerate
             self.guard(b.icmp_unsigned('==', callee, root.addr(target)), pc, before)
@@ -689,6 +872,24 @@ class _Body:
     def binary(self, op, before, args):
         root, b, pc, arg = self.root, self.root.b, op.offset, op.attributes['oparg']
         kind = self.plan.values[op.results[0].id]
+        if arg == SUBSCR and kind in (OWN, VSUB):
+            container = self.as_obj(args[0])
+            ikind, piece = self.get(args[1])
+            self.guard(root.type_is(container, list), pc, before)
+            if kind == VSUB:
+                return (VSUB, (container, piece))
+            if ikind == VSLICE:
+                piece_obj = root.slice_object(piece)
+            else:
+                self.guard(root.type_is(piece, slice), pc, before)
+                piece_obj = piece
+            result = root.call('PyObject_GetItem', root.p, [container, piece_obj])
+            if ikind == VSLICE:
+                root.decref(piece_obj)
+            self.guard(b.icmp_unsigned('!=', result, ir.Constant(root.p, None)), pc, before)
+            if ikind == OWN:
+                root.decref(piece)
+            return (OWN, result)
         if arg == SUBSCR:
             container = self.as_obj(args[0])
             index = self.as_i64(args[1], pc, before)
@@ -933,6 +1134,58 @@ class _Body:
             raise UnsupportedBytecode('typed tier: unexpected two-way block end')
         self.jump(normal[0])
 
+    def store_reversed_prefix(self, op, before, args):
+        """seq[:k+1] = seq[k::-1] on one exact list: reverse items 0..k in place.
+
+        Every item moves once, so reference counts end where CPython leaves them; the
+        temporary list and both slices are never observable. Any other shape builds the
+        real objects and assigns through CPython."""
+        root, b, pc = self.root, self.root.b, op.offset
+        value_id, container_id, start_id, stop_id = args
+        (source, parts) = self.get(value_id)[1]
+        container = self.as_obj(container_id)
+        start_kind, start = self.get(start_id)
+        stop_kind, stop = self.get(stop_id)
+        (k_kind, k), (end_kind, end), (step_kind, step) = parts
+        shape = (start_kind == OBJ and k_kind == I64 and stop_kind == I64 and end_kind == OBJ and step_kind == I64)
+        if not shape:
+            raise UnsupportedBytecode('typed tier: slice store shape')
+        size = root.load(container, 16)
+        fused = b.and_(b.icmp_unsigned('==', source, container), root.type_is(container, list))
+        fused = b.and_(fused, b.and_(b.icmp_unsigned('==', start, root.addr(None)), b.icmp_unsigned('==', end, root.addr(None))))
+        fused = b.and_(fused, b.icmp_signed('==', step, root.const(-1)))
+        fused = b.and_(fused, b.and_(b.icmp_signed('>=', k, root.const(0)), b.icmp_signed('<', k, size)))
+        fused = b.and_(fused, b.icmp_signed('==', stop, b.add(k, root.const(1))))
+        self.guard(fused, pc, before)     # other shapes: the interpreter performs the assignment
+        items = b.bitcast(root.load(container, 24, root.p), root.p.as_pointer())
+        origin = b.block
+        head = b.append_basic_block('rev_head_%d' % pc)
+        body = b.append_basic_block('rev_body_%d' % pc)
+        done = b.append_basic_block('rev_done_%d' % pc)
+        b.branch(head)
+        b.position_at_end(head)
+        lo = b.phi(root.word); hi = b.phi(root.word)
+        lo.add_incoming(root.const(0), origin); hi.add_incoming(k, origin)
+        b.cbranch(b.icmp_signed('<', lo, hi), body, done)
+        b.position_at_end(body)
+        left, right = b.gep(items, [lo]), b.gep(items, [hi])
+        a, c = b.load(left), b.load(right)
+        b.store(c, left); b.store(a, right)
+        lo.add_incoming(b.add(lo, root.const(1)), body); hi.add_incoming(b.sub(hi, root.const(1)), body)
+        b.branch(head)
+        b.position_at_end(done)
+
+    def boxed_borrow(self, value_id, pc, before):
+        """(object pointer, owned?) for passing a value to C code."""
+        kind, v = self.get(value_id)
+        if kind in (OBJ, OWN):
+            return v, False
+        if kind == NULLK:
+            return self.root.addr(None), False
+        if kind in (I64, F64, NUM):
+            return self.root.box(kind, v), True
+        raise UnsupportedBytecode('typed tier: cannot pass %s to C' % kind)
+
     # ---- deopt -----------------------------------------------------------------
     def materialize(self, value_id):
         """Owned stack word for a value (cold path)."""
@@ -947,6 +1200,15 @@ class _Body:
             return b.ptrtoint(v, root.word)
         if kind == BOOL:
             return b.select(v, root.const(id(True) | 1), root.const(id(False) | 1))
+        if kind == VSLICE:
+            return b.ptrtoint(root.slice_object(v), root.word)
+        if kind == VSUB:
+            container, parts = v
+            piece = root.slice_object(parts)
+            result = root.call('PyObject_GetItem', root.p, [container, piece])
+            root.decref(piece)
+            root.check_alloc(result)
+            return b.ptrtoint(result, root.word)
         if kind == VTUP:
             index, item = v
             boxed = root.box(I64, index)
@@ -965,9 +1227,19 @@ class _Body:
                 elif kind == OBJ:
                     obj = b.load(storage)
                     root.incref(obj)
+                elif kind == OWN:
+                    obj = b.load(storage)               # ownership moves to the frame
                 else:
                     obj = root.box(kind, b.load(storage))
                 b.store(b.ptrtoint(obj, root.word), b.gep(root.locals_pointer, [root.const(slot)]))
+
+    def hand_owned_locals_to_frame(self):
+        """At RETURN_VALUE: CPython clears frame locals in order, so it releases them exactly."""
+        root, b = self.root, self.root.b
+        for slot, (kind, storage, flag) in self.slots.items():
+            if kind == OWN:
+                with b.if_then(b.load(flag)):
+                    b.store(b.ptrtoint(b.load(storage), root.word), b.gep(root.locals_pointer, [root.const(slot)]))
 
 
 class _Root:
@@ -1024,6 +1296,7 @@ class _Root:
         if kind == I64: return self.word
         if kind == BOOL: return ir.IntType(1)
         if kind == VTUP: return ir.LiteralStructType([self.word, self.p])
+        if kind in (VSLICE, VSUB): raise UnsupportedBytecode('typed tier: virtual slice across blocks')
         return self.p
 
     def cstring(self, data):
@@ -1070,6 +1343,78 @@ class _Root:
             b.store(new, rc_ptr)
             with b.if_then(b.icmp_signed('==', new, ir.Constant(self.i32, 0)), likely=False):
                 self.call('_Py_Dealloc', ir.VoidType(), [obj])
+
+    def slice_object(self, parts):
+        """Owned PySlice for virtual parts (ints boxed, objects borrowed)."""
+        values, owned = [], []
+        for kind, value in parts:
+            if kind == I64:
+                value = self.box(I64, value); owned.append(value)
+            values.append(value)
+        piece = self.call('PySlice_New', self.p, values)
+        for value in owned:
+            self.decref(value)
+        self.check_alloc(piece)
+        return piece
+
+    def safe_release(self, obj):
+        """i1: dropping one reference to obj cannot run Python code."""
+        b = self.b
+        rc = self.load(obj, 0, self.i32)
+        shared = b.icmp_signed('!=', rc, ir.Constant(self.i32, 1))        # >1, or immortal (negative)
+        number = b.or_(self.type_is(obj, int), self.type_is(obj, float))
+        trivial = b.or_(b.icmp_unsigned('==', obj, self.addr(None)),
+                        b.or_(self.type_is(obj, slice), self.type_is(obj, range)))
+        origin = b.block
+        check_method = b.append_basic_block('release_method')
+        check_list = b.append_basic_block('release_list')
+        done = b.append_basic_block('release_done')
+        b.cbranch(b.or_(shared, b.or_(number, trivial)), done, check_method)
+        b.position_at_end(check_method)
+        # A bound list method holds only its list receiver (and no module).
+        method = self.type_is(obj, type([].pop))
+        receiver = self.load(obj, 24, self.p)
+        method_ok = b.and_(method, b.icmp_signed('!=', self.load(receiver, 0, self.i32), ir.Constant(self.i32, 1)))
+        method_end = b.block
+        b.cbranch(method_ok, done, check_list)
+        b.position_at_end(check_list)
+        list_ok = b.and_(self.type_is(obj, list), self.items_safe(obj))
+        list_end = b.block
+        b.branch(done)
+        b.position_at_end(done)
+        result = b.phi(ir.IntType(1))
+        result.add_incoming(ir.Constant(ir.IntType(1), 1), origin)
+        result.add_incoming(ir.Constant(ir.IntType(1), 1), method_end)
+        result.add_incoming(list_ok, list_end)
+        return result
+
+    def items_safe(self, container):
+        """i1: every item of an exact list is shared or an exact number (releasing it runs nothing)."""
+        b = self.b
+        size = self.load(container, 16)
+        items = b.bitcast(self.load(container, 24, self.p), self.p.as_pointer())
+        origin = b.block
+        head = b.append_basic_block('items_head')
+        body = b.append_basic_block('items_body')
+        exit_ = b.append_basic_block('items_exit')
+        b.branch(head)
+        b.position_at_end(head)
+        i = b.phi(self.word)
+        i.add_incoming(self.const(0), origin)
+        b.cbranch(b.icmp_signed('<', i, size), body, exit_)
+        b.position_at_end(body)
+        item = b.load(b.gep(items, [i]))
+        rc = self.load(item, 0, self.i32)
+        ok = b.or_(b.icmp_signed('!=', rc, ir.Constant(self.i32, 1)),
+                   b.or_(self.type_is(item, int), self.type_is(item, float)))
+        body_end = b.block
+        i.add_incoming(b.add(i, self.const(1)), body_end)
+        b.cbranch(ok, head, exit_)
+        b.position_at_end(exit_)
+        result = b.phi(ir.IntType(1))
+        result.add_incoming(ir.Constant(ir.IntType(1), 1), head)
+        result.add_incoming(ir.Constant(ir.IntType(1), 0), body_end)
+        return result
 
     def check_alloc(self, obj):
         b = self.b
@@ -1216,7 +1561,9 @@ class _Root:
 
         def on_return(body_, value_id, pc, stack):
             # RETURN_VALUE owns frame cleanup; unboxed locals simply vanish.
-            self.leave(pc, [body_.materialize(i) for i in stack])
+            words = [body_.materialize(i) for i in stack]
+            body_.hand_owned_locals_to_frame()
+            self.leave(pc, words)
         main.emit_blocks(on_return)
         for exit_block, pc, stack_ids, owner in self.pending:
             b.position_at_end(exit_block)
