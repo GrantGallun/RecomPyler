@@ -47,6 +47,12 @@ LOAD_OPS = ('frame.borrow', 'frame.load', 'frame.load_check', 'frame.borrow_borr
 _ucrt = ctypes.CDLL('ucrtbase')
 _POW_ADDRESS = ctypes.cast(_ucrt.pow, ctypes.c_void_p).value
 _KEEP = []
+GENERIC_OPS = {'call', 'call_kw', 'load_attr', 'store_attr', 'binary', 'compare', 'to_bool',
+               'contains', 'build_tuple', 'build_list', 'store_subscr', 'unary'}
+# Typed ops that may consume an owned temporary without taking its reference.
+RELEASES_INPUTS = {'binary', 'compare', 'to_bool', 'unary', 'contains', 'is', 'store_subscr'}
+_BINARY_API = {0: 'Add', 1: 'And', 2: 'FloorDivide', 3: 'Lshift', 4: 'MatrixMultiply', 5: 'Multiply',
+               6: 'Remainder', 7: 'Or', 8: 'Power', 9: 'Rshift', 10: 'Subtract', 11: 'TrueDivide', 12: 'Xor'}
 LOOP_ENTRIES = True
 ENTRY_BUDGET = 32          # exits without native progress before an entry stops entering        # native entry at loop back-jumps (fork only)
 _DEOPT_TRACE = None          # set by trace_deopts(): a Counter of exit pcs (debugging only)
@@ -104,6 +110,7 @@ class Plan:
         self.iter_source = {}     # get_iter result id -> 'range'|'enumerate'|None
         self.return_kinds = set()
         self.unsupported = set()  # op offsets the region leaves to the interpreter (root only)
+        self.generic = set()      # op offsets run in place through the C API at a sync point
         self.bad_blocks = set()   # blocks that cannot be entered natively
         self.method_of = {}       # value id -> list method name (bound method objects)
         self.local_method = {}    # slot -> list method name
@@ -162,6 +169,7 @@ class Plan:
         graph = self.graph
         stores = {}
         self.unsupported = set()
+        self.generic = set()
         self.bad_blocks = set()
         for offset, block in graph.blocks.items():
             for index, param in enumerate(block.parameters):
@@ -183,6 +191,8 @@ class Plan:
                 try:
                     self._op(op, stores)
                 except UnsupportedBytecode:
+                    if self._generic(op):
+                        continue        # runs in place through the C API (sync point)
                     # Partial compilation: this op is left to the interpreter; its results
                     # have no kind, so nothing downstream relies on them.
                     self.unsupported.add(op.offset)
@@ -193,13 +203,16 @@ class Plan:
                 raise UnsupportedBytecode('typed tier: argument reassigned')
             kinds = {k for k in kinds if k is not None}
             if not kinds:
+                if not self.depth:
+                    self.locals[slot] = OWN     # only assigned outside the region: boxed, from the frame
                 continue
             if VCOPY in kinds:
                 kinds = (kinds - {VCOPY}) | {OWN}
             if VTUP in kinds or BOOL in kinds or (OWN in kinds and not kinds <= {OWN, OBJ}):
                 if self.depth:
                     raise UnsupportedBytecode('typed tier: unsupported value stored to a local')
-                self.locals[slot] = None      # untracked: its loads and stores stay in the interpreter
+                # Mixed values: hold the local boxed (an owned object), numbers boxed on store.
+                self.locals[slot] = None if VTUP in kinds else OWN
                 continue
             if OWN in kinds:
                 if OBJ in kinds and self.depth:
@@ -225,6 +238,24 @@ class Plan:
             want = self.demand.get(slot)
             self.locals[slot] = F64 if want == {F64} else I64 if want == {I64} else OBJ
 
+    def _generic(self, op):
+        """Kinds for an op run through the C API; False if it has no generic form."""
+        name, arg, r = op.name, op.attributes.get('oparg'), op.results
+        if name not in GENERIC_OPS:
+            return False
+        if name == 'binary' and arg not in _BINARY_API and arg - 13 not in _BINARY_API and arg != SUBSCR:
+            return False
+        if name == 'unary' and op.instruction.opname not in ('UNARY_NEGATIVE', 'UNARY_INVERT'):
+            return False
+        self.generic.add(op.offset)
+        for result in r:
+            self.values[result.id] = OWN
+        if name == 'load_attr' and len(r) == 2:
+            self.values[r[1].id] = NULLK
+        if name in ('to_bool', 'contains') or (name == 'compare' and arg & 16):
+            self.values[r[0].id] = BOOL
+        return True
+
     def _validate(self):
         """Ops whose inputs have no known kind, or that touch an untracked local, stay in
         the interpreter; so do blocks with unknown stack parameters."""
@@ -233,6 +264,11 @@ class Plan:
                 self.bad_blocks.add(offset)
             for op in block.operations:
                 if op.offset in self.unsupported:
+                    continue
+                if op.offset in self.generic and any(self.kind(a) in (None, VSLICE, VSUB, VCOPY, VTUP)
+                                                      for a in op.arguments):
+                    self.generic.discard(op.offset)
+                    self.unsupported.add(op.offset)
                     continue
                 slots = ()
                 if op.name in LOAD_OPS or op.name in ('frame.store', 'frame.store_store'):
@@ -330,8 +366,18 @@ class Plan:
         elif name == 'binary':
             self._binary(op)
         elif name == 'compare':
+            if not (set(self.kind(a) for a in op.arguments) <= {I64, F64, NUM, None}
+                    or self.feedback.get(op.offset, '') in ('COMPARE_OP_INT', 'COMPARE_OP_FLOAT')):
+                raise UnsupportedBytecode('typed tier: object comparison')
+            v[r[0].id] = BOOL
+        elif name == 'is':
+            if any(self.kind(a) in (I64, F64, NUM, BOOL) for a in op.arguments):
+                raise UnsupportedBytecode('typed tier: identity of numbers')
             v[r[0].id] = BOOL
         elif name == 'to_bool':
+            kind = self.kind(op.arguments[0])
+            if kind not in (BOOL, I64, F64, None) and self.feedback.get(op.offset) != 'TO_BOOL_INT':
+                raise UnsupportedBytecode('typed tier: truth of an object')
             v[r[0].id] = BOOL
         elif name == 'unary':
             if op.instruction.opname == 'UNARY_NOT':
@@ -352,6 +398,8 @@ class Plan:
             self.method_of[r[0].id] = attribute
         elif name == 'build_slice':
             v[r[0].id] = VSLICE
+        elif name == 'store_subscr' and not self.depth and self.feedback.get(op.offset) != 'STORE_SUBSCR_LIST_INT':
+            raise UnsupportedBytecode('typed tier: store into an unknown container')
         elif name in ('resume', 'nop', 'jump', 'swap', 'store_subscr', 'pop_iter', 'branch', 'pop_top', 'pop',
                       'store_slice'):
             pass
@@ -521,6 +569,9 @@ class Plan:
         if arg == SUBSCR and self._copy_into_local(op):
             v[r[0].id] = VCOPY
             return
+        if arg == SUBSCR and not self.depth and right not in (VSLICE,) and fb not in (
+                'BINARY_OP_SUBSCR_LIST_INT', 'BINARY_OP_SUBSCR_TUPLE_INT', 'BINARY_OP_SUBSCR_LIST_SLICE'):
+            raise UnsupportedBytecode('typed tier: subscript of an unknown container')
         if arg == SUBSCR:
             sliced = right in (OWN, VSLICE) or fb == 'BINARY_OP_SUBSCR_LIST_SLICE'
             v[r[0].id] = VSUB if sliced and right == VSLICE and self._fusable(op) else OWN if sliced else OBJ
@@ -651,7 +702,7 @@ class _Body:
             for kind, storage, flag in self.slots.values():
                 b.store(ir.Constant(ir.IntType(1), 0), flag)
 
-    def load_frame(self, fail_pc, stack_words):
+    def load_frame(self, on_fail):
         """Read the frame's locals into the region. Every check happens before any change,
         so a failed check simply resumes the interpreter at fail_pc with nothing touched."""
         root, b = self.root, self.root.b
@@ -671,18 +722,18 @@ class _Body:
             if kind == F64:
                 ok = root.type_is(obj, float)
                 with b.if_then(b.not_(ok), likely=False):
-                    root.leave(fail_pc, stack_words)
+                    on_fail()
                 values = [root.load(obj, FLOAT_VALUE, root.dbl)]
             elif kind == I64:
                 value, ok = root.unbox_int(obj)
                 with b.if_then(b.not_(ok), likely=False):
-                    root.leave(fail_pc, stack_words)
+                    on_fail()
                 values = [value]
             else:   # NUM
                 is_float = root.type_is(obj, float)
                 ival, iok = root.unbox_int(obj)
                 with b.if_then(b.not_(b.or_(is_float, iok)), likely=False):
-                    root.leave(fail_pc, stack_words)
+                    on_fail()
                 values = [is_float, ival, root.load(obj, FLOAT_VALUE, root.dbl)]
             check_end = b.block
             b.branch(done)
@@ -746,15 +797,18 @@ class _Body:
             if exact:
                 self.guard(b.or_(isf, root.within53(i)), pc, stack)
             return b.select(isf, f, b.sitofp(i, root.dbl))
-        if kind == OBJ:
+        if kind in (OBJ, OWN):
             # Exact float: one load on the hot path. Exact ints convert on a cold branch
             # (kept as a real branch so the float path never pays for int unboxing).
             is_float = root.type_is(v, float)
-            fval = root.load(v, FLOAT_VALUE, root.dbl)    # readable for any object (ob_size/lv_tag otherwise)
-            origin = b.block
+            hot = b.append_basic_block('f64_float_%d' % pc)
             cold = b.append_basic_block('f64_from_int_%d' % pc)
             done = b.append_basic_block('f64_done_%d' % pc)
-            b.cbranch(is_float, done, cold).set_weights([1000, 1])
+            b.cbranch(is_float, hot, cold).set_weights([1000, 1])
+            b.position_at_end(hot)
+            fval = root.load(v, FLOAT_VALUE, root.dbl)      # only once the type is float
+            origin = b.block
+            b.branch(done)
             b.position_at_end(cold)
             if ints is False:
                 self.guard(ir.Constant(ir.IntType(1), 0), pc, stack)
@@ -866,6 +920,17 @@ class _Body:
         consumed = contract(op.instruction)[0] if name not in ('copy', 'swap') else 0
         out = []
         last = op is block.operations[-1]
+        if pc in plan.generic:
+            return self.generic_op(op, stack, block)
+        # Owned temporaries consumed by typed ops are released afterwards: only when that
+        # provably runs no Python code (checked before the op has any effect).
+        owned_inputs = []
+        if name in RELEASES_INPUTS and self.rewind is None:
+            for value_id in dict.fromkeys(args):
+                kind, value = self.get(value_id)
+                if kind == OWN:
+                    self.guard(root.safe_release(value), pc, before)
+                    owned_inputs.append(value)
         if name in ('resume', 'nop', 'copy'):
             pass
         elif name == 'constant':
@@ -945,8 +1010,8 @@ class _Body:
                 n = arg
                 is_tuple = root.type_is(obj, tuple)
                 is_list = root.type_is(obj, list)
-                size = root.load(obj, 16)
-                self.guard(b.and_(b.or_(is_tuple, is_list), b.icmp_unsigned('==', size, root.const(n))), pc, before)
+                self.guard(b.or_(is_tuple, is_list), pc, before)
+                self.guard(b.icmp_unsigned('==', root.load(obj, 16), root.const(n)), pc, before)
                 items = b.select(is_tuple, b.gep(obj, [root.const(32)]), root.load(obj, 24, root.p))
                 items = b.bitcast(items, root.p.as_pointer())
                 out = [(OBJ, b.load(b.gep(items, [root.const(n - 1 - i)]))) for i in range(n)]
@@ -954,6 +1019,10 @@ class _Body:
             out = [self.binary(op, before, args)]
         elif name == 'compare':
             out = [(BOOL, self.compare(op, before, args))]
+        elif name == 'is':
+            left, right = (self.boxed_borrow(i, pc, before)[0] for i in args)
+            same = b.icmp_unsigned('==', left, right)
+            out = [(BOOL, b.not_(same) if arg else same)]
         elif name == 'to_bool':
             kind, v = self.get(args[0])
             if kind == BOOL:
@@ -1051,6 +1120,8 @@ class _Body:
             return None
         else:
             raise UnsupportedBytecode('typed tier: emit ' + name)
+        for value in owned_inputs:
+            root.decref(value)
         for value_id, value in zip(res, out):
             self.vals[value_id] = value
         stack = list(stack)
@@ -1061,6 +1132,208 @@ class _Body:
             self.branch_edges(block)
             return None
         return stack
+
+    # ---- generic ops: run in place through the C API at a sync point ---------------
+    def generic_op(self, op, stack, block):
+        root, b, plan = self.root, self.root.b, self.plan
+        name, arg, pc = op.name, op.attributes.get('oparg'), op.offset
+        before = list(stack)
+        args = [plan.alias.get(a.id, a.id) for a in op.arguments]
+        res = [r.id for r in op.results]
+        consumed = contract(op.instruction)[0]
+        prefix = before[:-consumed] if consumed else before
+        last = op is block.operations[-1]
+        # Python code may run: values left on the stack must not be borrowed or virtual.
+        if any(self.get(i)[0] in (OBJ, VSLICE, VSUB, VCOPY, VTUP) for i in prefix) or self.rewind is not None:
+            self.exit_to(pc, before)
+            return None
+        # Every operand becomes a strong reference for the duration of the op.
+        operands = []      # (object pointer, release after?)
+        for value_id in args:
+            kind, value = self.get(value_id)
+            if kind == OWN:
+                operands.append((value, True))
+            elif kind == OBJ:
+                root.incref(value)
+                operands.append((value, True))
+            elif kind == NULLK:
+                operands.append((ir.Constant(root.p, None), False))
+            elif kind == BOOL:
+                operands.append((b.select(value, root.addr(True), root.addr(False)), False))
+            else:
+                operands.append((root.box(kind, value), True))
+        self.sync_out(pc, prefix)
+        result, failed, kind, keep = self.c_api(op, operands)
+        for (value, release), kept in zip(operands, keep):
+            if release and not kept:
+                root.decref(value)                 # CPython's op consumed its inputs
+        failure = b.append_basic_block('generic_error_%d' % pc)
+        success = b.append_basic_block('generic_ok_%d' % pc)
+        b.cbranch(failed, failure, success)
+        b.position_at_end(failure)
+        self.error_exit(pc, prefix)
+        b.position_at_end(success)
+        after = prefix + res
+        if kind is not None:
+            self.vals[res[0]] = (kind, result)
+            if name == 'load_attr' and len(res) == 2:
+                self.vals[res[1]] = (NULLK, ir.Constant(root.p, None))
+        self.sync_in(root.next_pc[pc], after)
+        if last:
+            self.branch_edges(block)
+            return None
+        return after
+
+    def c_api(self, op, operands):
+        """Emit the op through the C API. Returns (result, failed i1, result kind,
+        per-operand 'reference moved into the result' flags)."""
+        root, b = self.root, self.root.b
+        name, arg = op.name, op.attributes.get('oparg')
+        objs = [value for value, _ in operands]
+        null = ir.Constant(root.p, None)
+        keep = [False] * len(objs)
+
+        def is_null(x):
+            return b.icmp_unsigned('==', x, null)
+        if name in ('call', 'call_kw'):
+            callee, self_or_null = objs[0], objs[1]
+            rest = objs[2:]
+            kwnames = null
+            if name == 'call_kw':
+                kwnames, rest = rest[-1], rest[:-1]
+                keyword_count = len(op.instruction.argval) if isinstance(op.instruction.argval, tuple) else None
+            argv = root.entry_alloca(ir.ArrayType(root.p, len(rest) + 1))
+            b.store(self_or_null, b.gep(argv, [root.const(0), root.const(0)]))
+            for n, value in enumerate(rest):
+                b.store(value, b.gep(argv, [root.const(0), root.const(n + 1)]))
+            has_self = b.icmp_unsigned('!=', self_or_null, null)
+            first = b.select(has_self, b.gep(argv, [root.const(0), root.const(0)]), b.gep(argv, [root.const(0), root.const(1)]))
+            total = b.add(root.const(len(rest)), b.zext(has_self, root.word))
+            if name == 'call_kw':
+                # nargsf counts positional values only; keyword values follow them.
+                total = b.sub(total, root.load(kwnames, 16))
+            result = root.call('PyObject_Vectorcall', root.p, [callee, first, total, kwnames])
+            return result, is_null(result), OWN, keep
+        if name == 'load_attr':
+            result = root.call('PyObject_GetAttr', root.p, [objs[0], root.addr(op.attributes['argval'])])
+            return result, is_null(result), OWN, keep
+        if name == 'store_attr':
+            status = root.call('PyObject_SetAttr', root.i32, [objs[1], root.addr(op.attributes['argval']), objs[0]])
+            return None, b.icmp_signed('<', status, ir.Constant(root.i32, 0)), None, keep
+        if name == 'store_subscr':
+            status = root.call('PyObject_SetItem', root.i32, [objs[1], objs[2], objs[0]])
+            return None, b.icmp_signed('<', status, ir.Constant(root.i32, 0)), None, keep
+        if name == 'binary':
+            if arg == SUBSCR:
+                result = root.call('PyObject_GetItem', root.p, [objs[0], objs[1]])
+            else:
+                base = _BINARY_API.get(arg) or _BINARY_API[arg - 13]
+                api = ('PyNumber_InPlace' if arg >= 13 else 'PyNumber_') + base
+                extra = [root.addr(None)] if base == 'Power' else []
+                result = root.call(api, root.p, [objs[0], objs[1]] + extra)
+            return result, is_null(result), OWN, keep
+        if name == 'unary':
+            api = 'PyNumber_Negative' if op.instruction.opname == 'UNARY_NEGATIVE' else 'PyNumber_Invert'
+            result = root.call(api, root.p, [objs[0]])
+            return result, is_null(result), OWN, keep
+        if name == 'compare':
+            result = root.call('PyObject_RichCompare', root.p, [objs[0], objs[1], ir.Constant(root.i32, arg >> 5)])
+            if not arg & 16:
+                return result, is_null(result), OWN, keep
+            origin = b.block
+            truth_block = b.append_basic_block('compare_truth'); done = b.append_basic_block('compare_done')
+            b.cbranch(is_null(result), done, truth_block)
+            b.position_at_end(truth_block)
+            truth = root.call('PyObject_IsTrue', root.i32, [result])
+            root.decref(result)
+            truth_end = b.block
+            b.branch(done)
+            b.position_at_end(done)
+            status = b.phi(root.i32)
+            status.add_incoming(ir.Constant(root.i32, -1), origin); status.add_incoming(truth, truth_end)
+            return b.icmp_signed('>', status, ir.Constant(root.i32, 0)), b.icmp_signed('<', status, ir.Constant(root.i32, 0)), BOOL, keep
+        if name == 'to_bool':
+            status = root.call('PyObject_IsTrue', root.i32, [objs[0]])
+            return b.icmp_signed('>', status, ir.Constant(root.i32, 0)), b.icmp_signed('<', status, ir.Constant(root.i32, 0)), BOOL, keep
+        if name == 'contains':
+            status = root.call('PySequence_Contains', root.i32, [objs[1], objs[0]])
+            hit = b.icmp_signed('>', status, ir.Constant(root.i32, 0))
+            return (b.not_(hit) if arg else hit), b.icmp_signed('<', status, ir.Constant(root.i32, 0)), BOOL, keep
+        if name in ('build_tuple', 'build_list'):
+            make = 'PyTuple_New' if name == 'build_tuple' else 'PyList_New'
+            result = root.call(make, root.p, [root.const(len(objs))])
+            ok = b.append_basic_block('build_fill'); done = b.append_basic_block('build_done')
+            origin = b.block
+            b.cbranch(is_null(result), done, ok)
+            b.position_at_end(ok)
+            items = b.gep(result, [root.const(32 if name == 'build_tuple' else 0)])
+            if name == 'build_list':
+                items = root.load(result, 24, root.p)
+            items = b.bitcast(items, root.p.as_pointer())
+            for n, (value, release) in enumerate(operands):
+                if not release:
+                    root.incref(value)
+                b.store(value, b.gep(items, [root.const(n)]))
+            ok_end = b.block
+            b.branch(done)
+            b.position_at_end(done)
+            # Failure leaves the inputs with us; success moved them into the container.
+            keep = [True] * len(objs)
+            failed = is_null(result)
+            with b.if_then(failed, likely=False):
+                for value, release in operands:
+                    if release:
+                        root.decref(value)
+            return result, failed, OWN, keep
+        raise UnsupportedBytecode('typed tier: no C API form for ' + name)
+
+    def sync_out(self, pc, live):
+        """Make the real frame exact before Python code can run: adopted lists restored,
+        live iterators written back, locals in the frame, PC at the op."""
+        root, b = self.root, self.root.b
+        root.restore_shadows()
+        for value_id in live:
+            if value_id in self.iter_state and self.get(value_id)[0] == OWN:
+                self.write_state(self.iter_kind[value_id], self.get(value_id)[1], self.iter_state[value_id])
+        self.materialize_locals()
+        for slot, (kind, storage, flag) in self.slots.items():
+            if kind == OWN:
+                b.store(ir.Constant(ir.IntType(1), 0), flag)        # the frame owns it now
+            elif slot in self.dirty:
+                b.store(ir.Constant(ir.IntType(1), 0), self.dirty[slot])
+        b.store(root.stack_base, b.bitcast(b.gep(root.frame, [root.const(root.layout['stackpointer_offset'])]),
+                                           root.word.as_pointer().as_pointer()))
+        b.store(b.gep(root.addr(self.code), [root.const(root.layout['code_data_offset'] + pc)]),
+                root.field(root.frame, root.layout['instrptr_offset'], root.p))
+
+    def sync_in(self, next_pc, after):
+        """Python code may have changed anything: observers, locals (via f_locals), globals,
+        iterator positions. Re-check and reload; anything unexpected leaves at next_pc."""
+        root, b = self.root, self.root.b
+        with b.if_then(b.not_(root.quiet()), likely=False):
+            self.exit_to(next_pc, after)
+        self.load_frame(lambda: self._exit_and_seal(next_pc, after))
+        for value_id in after:
+            if value_id in self.iter_state and self.get(value_id)[0] == OWN:
+                self.iter_state[value_id] = self.load_state(self.iter_kind[value_id], self.get(value_id)[1])
+        for cache in self.global_cache.values():
+            b.store(ir.Constant(root.p, None), cache)
+
+    def _exit_and_seal(self, pc, stack_ids):
+        self.exit_to(pc, stack_ids)
+
+    def error_exit(self, pc, prefix):
+        """The op raised: publish the stack below its inputs and let the interpreter unwind."""
+        root, b = self.root, self.root.b
+        words = [self.materialize(i) for i in prefix]
+        for n, w in enumerate(words):
+            b.store(w, b.gep(root.stack_base, [root.const(n)]))
+        b.store(b.gep(root.stack_base, [root.const(len(words))]),
+                b.bitcast(b.gep(root.frame, [root.const(root.layout['stackpointer_offset'])]), root.word.as_pointer().as_pointer()))
+        b.store(b.gep(root.addr(self.code), [root.const(root.layout['code_data_offset'] + pc)]),
+                root.field(root.frame, root.layout['instrptr_offset'], root.p))
+        root.clear_executor()
+        b.ret(ir.Constant(root.p, None))
 
     def store_local(self, slot, value_id, pc, before):
         root, b = self.root, self.root.b
@@ -1079,7 +1352,7 @@ class _Body:
                     b.store(x, s)
             else:
                 raise UnsupportedBytecode('typed tier: object stored to a number local')
-        elif kind == OWN and self.frame_backed and self.get(value_id)[0] in (OBJ, NULLK, F64, I64, NUM):
+        elif kind == OWN and self.frame_backed and self.get(value_id)[0] in (OBJ, NULLK, F64, I64, NUM, BOOL):
             vkind, value = self.get(value_id)
             old = b.load(storage)
             was_set = b.load(flag)
@@ -1089,6 +1362,8 @@ class _Body:
                 new = value
             elif vkind == NULLK:
                 new = root.addr(None)
+            elif vkind == BOOL:
+                new = b.select(value, root.addr(True), root.addr(False))   # immortal
             else:
                 new = root.box(vkind, value)
             b.store(new, storage)
@@ -1443,8 +1718,12 @@ class _Body:
             if opname == 'POP_JUMP_IF_FALSE':
                 condition = b.not_(condition)
         else:
-            obj = self.as_obj(args[0])
+            kind, obj = self.get(args[0])
+            if kind == OWN:
+                self.guard(root.safe_release(obj), pc, before)
             condition = b.icmp_unsigned('==', obj, root.addr(None))
+            if kind == OWN:
+                root.decref(obj)
             if opname == 'POP_JUMP_IF_NOT_NONE':
                 condition = b.not_(condition)
         yes = b.append_basic_block('taken_%d' % pc)
@@ -1752,7 +2031,10 @@ class _Body:
         boxed = b.append_basic_block('copy_boxed_%d' % pc)
         b.cbranch(b.and_(was_set, src_shadow), both, boxed)
         b.position_at_end(both)
-        same = b.and_(root.type_is(old, _ShadowIntList), b.icmp_signed('==', root.load(old, 0, root.i32), ir.Constant(root.i32, 1)))
+        both_fields = b.append_basic_block('copy_raw_fields_%d' % pc)
+        b.cbranch(root.type_is(old, _ShadowIntList), both_fields, boxed)
+        b.position_at_end(both_fields)
+        same = b.icmp_signed('==', root.load(old, 0, root.i32), ir.Constant(root.i32, 1))
         same = b.and_(same, b.and_(b.icmp_signed('==', root.load(old, 32), size), b.icmp_unsigned('!=', old, source)))
         same = b.and_(same, b.icmp_signed('==', root.load(old, 16), size))
         b.cbranch(same, raw, boxed)
@@ -1779,7 +2061,10 @@ class _Body:
         done = b.append_basic_block('copy_done_%d' % pc)
         b.cbranch(was_set, check, fresh)
         b.position_at_end(check)
-        ok = b.and_(root.type_is(old, list), b.icmp_signed('==', root.load(old, 0, root.i32), ir.Constant(root.i32, 1)))
+        check_fields = b.append_basic_block('copy_fields_%d' % pc)
+        b.cbranch(root.type_is(old, list), check_fields, fresh)
+        b.position_at_end(check_fields)
+        ok = b.icmp_signed('==', root.load(old, 0, root.i32), ir.Constant(root.i32, 1))
         ok = b.and_(ok, b.and_(b.icmp_signed('==', root.load(old, 32), size), b.icmp_unsigned('!=', old, source)))
         ok = b.and_(ok, b.icmp_signed('==', root.load(old, 16), size))
         check_items = b.append_basic_block('copy_items_%d' % pc)
@@ -2091,7 +2376,8 @@ class _Body:
         b.position_at_end(plain)
         is_tuple = root.type_is(obj, tuple)
         is_list = root.type_is(obj, list)
-        self.guard(b.and_(b.or_(is_tuple, is_list), b.icmp_unsigned('==', root.load(obj, 16), root.const(n))), pc, before)
+        self.guard(b.or_(is_tuple, is_list), pc, before)
+        self.guard(b.icmp_unsigned('==', root.load(obj, 16), root.const(n)), pc, before)
         items = b.bitcast(b.select(is_tuple, b.gep(obj, [root.const(32)]), root.load(obj, 24, root.p)), root.p.as_pointer())
         slow = []
         for i in range(n):
@@ -2569,20 +2855,29 @@ class _Root:
         done = b.append_basic_block('release_done')
         b.cbranch(b.or_(shared, b.or_(number, trivial)), done, check_method)
         b.position_at_end(check_method)
-        # A bound list method holds only its list receiver (and no module).
+        # A bound list method holds only its list receiver (and no module). Its receiver
+        # field is only read once the type is known.
         method = self.type_is(obj, type([].pop))
+        receiver_block = b.append_basic_block('release_receiver')
+        b.cbranch(method, receiver_block, check_list)
+        b.position_at_end(receiver_block)
         receiver = self.load(obj, 24, self.p)
-        method_ok = b.and_(method, b.icmp_signed('!=', self.load(receiver, 0, self.i32), ir.Constant(self.i32, 1)))
+        method_ok = b.icmp_signed('!=', self.load(receiver, 0, self.i32), ir.Constant(self.i32, 1))
         method_end = b.block
         b.cbranch(method_ok, done, check_list)
         b.position_at_end(check_list)
-        list_ok = b.and_(self.type_is(obj, list), self.items_safe(obj))
+        scan = b.append_basic_block('release_scan')
+        not_list = b.block
+        b.cbranch(self.type_is(obj, list), scan, done)       # items are read only for a real list
+        b.position_at_end(scan)
+        list_ok = self.items_safe(obj)
         list_end = b.block
         b.branch(done)
         b.position_at_end(done)
         result = b.phi(ir.IntType(1))
         result.add_incoming(ir.Constant(ir.IntType(1), 1), origin)
         result.add_incoming(ir.Constant(ir.IntType(1), 1), method_end)
+        result.add_incoming(ir.Constant(ir.IntType(1), 0), not_list)
         result.add_incoming(list_ok, list_end)
         return result
 
@@ -2751,6 +3046,8 @@ class _Root:
         b.store(incoming_stack, b.bitcast(b.gep(frame, [self.const(layout['stackpointer_offset'])]), word.as_pointer().as_pointer()))
         resume = next(i for i in dis.get_instructions(code) if i.opname == 'RESUME')
         after_resume = next(i.offset for i in dis.get_instructions(code) if i.offset > resume.offset)
+        ordered = [i.offset for i in dis.get_instructions(code)]
+        self.next_pc = dict(zip(ordered, ordered[1:]))
         entry_block = plan.graph.blocks[self.entry]
         nparams = len(entry_block.parameters)
         executable = self.load(frame, layout['frame_executable_offset'])
@@ -2794,7 +3091,7 @@ class _Root:
                 self.leave(fail_pc, stack_words)
             entry_values[param.id] = obj
             entry_states[param.id] = main.load_state(kind, obj)
-        main.load_frame(fail_pc, stack_words)
+        main.load_frame(lambda: self.leave(fail_pc, stack_words))
         # The region now owns the loop's stack values; exits publish them again.
         b.store(self.stack_base, b.bitcast(b.gep(frame, [self.const(layout['stackpointer_offset'])]), word.as_pointer().as_pointer()))
 

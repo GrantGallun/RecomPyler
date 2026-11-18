@@ -367,3 +367,126 @@ def partial_ns(compiled):
 ])
 def test_partial_matches_cpython(call):
     assert call(partial_ns(True)) == call(partial_ns(False))
+
+
+SYNC = '''
+import sys
+LOG = []
+
+def poke(n):
+    if n == 3:
+        sys._getframe(1).f_locals['total'] = 100.0     # PEP 667 write-through into the caller
+    return n
+
+def s1(n):
+    total = 0.0
+    for i in range(n):
+        total += poke(i)
+    return total
+
+def helper(x):
+    return x * 2
+
+def rebinder(x):
+    global helper
+    if x == 5:
+        helper = lambda y: -y
+    return 0
+
+def s2(n):
+    t = 0
+    for i in range(n):
+        t += helper(i) + rebinder(i)
+    return t
+
+def grow(xs, k):
+    if k == 2:
+        xs.append(9.0)
+    return 0.0
+
+def s3(xs, n):
+    for k in range(n):
+        xs[0] = xs[0] * 0.5 + grow(xs, k)
+    return xs
+
+def boom(i):
+    if i == 7:
+        raise ValueError('boom %d' % i)
+    return i
+
+def s4(n):
+    acc = 0
+    try:
+        for i in range(n):
+            acc += boom(i)
+    except ValueError as error:
+        return acc, str(error), error.__traceback__.tb_next.tb_frame.f_code.co_name, error.__traceback__.tb_lineno
+    return acc
+
+class Noisy:
+    def __init__(self, tag): self.tag = tag
+    def __del__(self): LOG.append(self.tag)
+
+def s5(n):
+    keep = None
+    for i in range(n):
+        keep = Noisy(i)
+        LOG.append(('made', i))
+    return len(LOG)
+
+class P:
+    def __init__(self, x): self.x = x; self.hits = 0
+
+def s6(points, label):
+    out = 0.0
+    names = ()
+    for p in points:
+        p.hits += 1
+        out += p.x * 2.0
+        if p.x > 1.5:
+            names = names + (label + str(p.x),)
+        if label in ('a', 'b'):
+            out += 1.0
+    return out, names, [p.hits for p in points], sorted(points, key=lambda q: -q.x)[0].x
+
+def s7(xs):
+    total = 0
+    for x in xs:
+        total += int(x, base=16)
+    return total
+'''
+
+
+def sync_ns(compiled):
+    ns = {'__name__': 'syncmod'}
+    exec(compile(SYNC, '<sync>', 'exec'), ns)
+    for name, call in [('s1', lambda f: f(2)), ('s2', lambda f: f(2)), ('s3', lambda f: f([1.0, 2.0], 1)),
+                       ('s4', lambda f: f(3)), ('s5', lambda f: f(2)), ('s6', lambda f: f([ns['P'](1.0)], 'a')),
+                       ('s7', lambda f: f(['a', 'ff']))]:
+        call(ns[name])
+    del ns['LOG'][:]
+    ns['helper'] = lambda x: x * 2 if False else x * 2
+    if compiled:
+        from recompyler.ir.typed import compile_typed
+        from recompyler.ir.builder import UnsupportedBytecode
+        for name in ('s1', 's2', 's3', 's4', 's5', 's6', 's7'):
+            try:
+                compile_typed(ns[name])
+            except UnsupportedBytecode:
+                pass
+    return ns
+
+
+@pytest.mark.parametrize('call', [
+    lambda ns: outcome(ns['s1'], 10),
+    lambda ns: outcome(ns['s2'], 10),
+    lambda ns: outcome(ns['s3'], [1.0, 2.0, 3.0], 6),
+    lambda ns: outcome(ns['s4'], 20),
+    lambda ns: (outcome(ns['s5'], 5), list(ns['LOG'])),
+    lambda ns: outcome(ns['s6'], [ns['P'](1.0), ns['P'](2.0), ns['P'](3.0)], 'a'),
+    lambda ns: outcome(ns['s6'], [ns['P'](1.0), ns['P'](2.0)], 'z'),
+    lambda ns: outcome(ns['s7'], ['1', 'a', 'ff', '10']),
+    lambda ns: outcome(ns['s7'], ['1', 'zz']),
+])
+def test_sync_points_match_cpython(call):
+    assert call(sync_ns(True)) == call(sync_ns(False))
