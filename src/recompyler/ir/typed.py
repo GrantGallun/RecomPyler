@@ -737,14 +737,16 @@ def compile_typed(function, *, install=True, seed=None):
         if lowered is not None:
             entries.append((1, None, lowered))
     if _on_fork() and LOOP_ENTRIES:
+        def reaches_backedge(target, source):
+            return (source in plan.region(target) and
+                    all(op.offset not in plan.unsupported for op in graph.blocks[source].operations))
+
         for jump_pc, target, src in loops:
-            region = plan.region(target)
-            if src not in region or any(op.offset in plan.unsupported for op in graph.blocks[src].operations):
-                continue        # the loop cannot finish an iteration natively: no entry
-            if src not in plan.region(target):
+            if not reaches_backedge(target, src):
                 continue
             lowered = _emit_with_feedback(plan, target, 4)
-            if lowered is not None:
+            # Lowering can discover a forced exit and cut the path to the latch.
+            if lowered is not None and reaches_backedge(target, src):
                 entries.append((4, jump_pc, lowered))
     if not entries:
         raise UnsupportedBytecode('typed tier: no native region')
@@ -1356,9 +1358,11 @@ class _Body:
         prefix = before[:-consumed] if consumed else before
         last = op is block.operations[-1]
         # Python code may run: values left on the stack must not be borrowed or virtual.
-        if any(self.get(i)[0] in (OBJ, VSLICE, VSUB, VCOPY, VTUP) for i in prefix) or self.rewind is not None:
+        if self.rewind is not None:
             self.exit_to(pc, before)
             return None
+        if any(self.get(i)[0] in (OBJ, VSLICE, VSUB, VCOPY, VTUP) for i in prefix):
+            raise UnsupportedBytecode('typed tier: generic op cannot sync live stack values')
         # Every operand becomes a strong reference for the duration of the op.
         operands = []      # (object pointer, release after?)
         for value_id in args:
