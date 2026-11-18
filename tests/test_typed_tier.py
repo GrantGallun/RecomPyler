@@ -299,3 +299,71 @@ def test_int_lists_match_cpython(make, k):
         out = outcome(rotate_ns(compiled)['rotate'], xs, k, 300)
         results.append((out, repr(xs), [type(x) for x in xs]))
     assert results[0] == results[1]
+
+
+PARTIAL = '''
+def p1(data, *, scale=1.0, **opts):
+    cfg = {'k': 2, **opts}
+    total = 0.0
+    for x in data:
+        total += x * scale
+    label = 'sum=%r' % total
+    return total, cfg['k'], label
+
+def p2(xs):
+    try:
+        s = 0
+        for x in xs:
+            s += x * x
+    except TypeError:
+        return -1
+    return s
+
+def p3(xs):
+    seen = {}
+    s = 0.0
+    for x in xs:
+        s += x
+        seen[x] = 1
+    return s, len(seen)
+
+def p4(xs, limit):
+    out = []
+    t = 0
+    for x in xs:
+        t += x
+        if t > limit:
+            out.append(t)       # rare branch through an unsupported call
+            t = 0
+    return t, out
+'''
+
+
+def partial_ns(compiled):
+    ns = {}
+    exec(compile(PARTIAL, '<partial>', 'exec'), ns)
+    ns['p1']([1.0, 2.0], scale=0.5); ns['p2']([1, 2]); ns['p3']([1.0]); ns['p4']([1, 2, 3], 4)
+    if compiled:
+        from recompyler.ir.typed import compile_typed
+        from recompyler.ir.builder import UnsupportedBytecode
+        for name in ('p1', 'p2', 'p3', 'p4'):
+            try:
+                compile_typed(ns[name])
+            except UnsupportedBytecode:
+                pass
+    return ns
+
+
+@pytest.mark.parametrize('call', [
+    lambda ns: outcome(lambda: ns['p1']([float(i) for i in range(5000)], scale=0.5, extra=1)),
+    lambda ns: outcome(lambda: ns['p1']([1.0, 2, 3.5, -0.0])),
+    lambda ns: outcome(lambda: ns['p1']([1.0, 'x'])),
+    lambda ns: outcome(lambda: ns['p2'](list(range(5000)))),
+    lambda ns: outcome(lambda: ns['p2']([1, 2, 'x'])),
+    lambda ns: outcome(lambda: ns['p2']([2 ** 40, 2 ** 40])),
+    lambda ns: outcome(lambda: ns['p3']([float(i % 7) for i in range(3000)])),
+    lambda ns: outcome(lambda: ns['p4'](list(range(4000)), 1000)),
+    lambda ns: outcome(lambda: ns['p4']([1, 2, 'x'], 1000)),
+])
+def test_partial_matches_cpython(call):
+    assert call(partial_ns(True)) == call(partial_ns(False))

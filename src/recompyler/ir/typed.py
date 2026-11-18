@@ -47,7 +47,8 @@ LOAD_OPS = ('frame.borrow', 'frame.load', 'frame.load_check', 'frame.borrow_borr
 _ucrt = ctypes.CDLL('ucrtbase')
 _POW_ADDRESS = ctypes.cast(_ucrt.pow, ctypes.c_void_p).value
 _KEEP = []
-LOOP_ENTRIES = True        # native entry at loop back-jumps (fork only)
+LOOP_ENTRIES = True
+ENTRY_BUDGET = 32          # exits without native progress before an entry stops entering        # native entry at loop back-jumps (fork only)
 _DEOPT_TRACE = None          # set by trace_deopts(): a Counter of exit pcs (debugging only)
 _DEOPT_TRACE_ADDRESS = 0
 
@@ -107,6 +108,10 @@ class Plan:
         self.method_of = {}       # value id -> list method name (bound method objects)
         self.local_method = {}    # slot -> list method name
         self.argcount = self.code.co_argcount
+        code = self.code
+        # Slots CPython binds before RESUME: positional, keyword-only, *args, **kwargs.
+        self.bound_args = (code.co_argcount + code.co_kwonlyargcount
+                           + bool(code.co_flags & inspect.CO_VARARGS) + bool(code.co_flags & inspect.CO_VARKEYWORDS))
         self.solve()
 
     def kind(self, value):
@@ -126,7 +131,7 @@ class Plan:
         for block in graph.blocks.values():
             for op in block.operations:
                 if op.name in LOAD_OPS:
-                    for slot, result in zip(op.attributes.get('slots', (op.attributes['oparg'],)), op.results):
+                    for slot, result in zip(op.attributes.get('slots', (op.attributes.get('oparg'),)), op.results):
                         loads[result.id] = slot
         self.loads = loads
         demand = {}
@@ -178,8 +183,11 @@ class Plan:
                 try:
                     self._op(op, stores)
                 except UnsupportedBytecode:
-                    # Partial compilation: this op is left to the interpreter.
+                    # Partial compilation: this op is left to the interpreter; its results
+                    # have no kind, so nothing downstream relies on them.
                     self.unsupported.add(op.offset)
+                    for result in op.results:
+                        self.values.pop(result.id, None)
         for slot, kinds in stores.items():
             if slot < self.argcount and self.depth:
                 raise UnsupportedBytecode('typed tier: argument reassigned')
@@ -211,7 +219,7 @@ class Plan:
                 self.locals[slot] = OBJ
             if self.locals[slot] in (F64, I64) and OBJ in kinds and NUM != self.locals[slot]:
                 pass   # stored objects are guard-unboxed at the store
-        for slot in range(self.argcount):
+        for slot in range(self.argcount if self.depth else self.bound_args):
             if slot in stores and not self.depth:
                 continue
             want = self.demand.get(slot)
@@ -228,7 +236,7 @@ class Plan:
                     continue
                 slots = ()
                 if op.name in LOAD_OPS or op.name in ('frame.store', 'frame.store_store'):
-                    slots = op.attributes.get('slots', (op.attributes['oparg'],))
+                    slots = op.attributes.get('slots', (op.attributes.get('oparg'),))
                 if (any(self.kind(a) is None for a in op.arguments)
                         or any(self.locals.get(slot) is None for slot in slots)):
                     self.unsupported.add(op.offset)
@@ -253,8 +261,10 @@ class Plan:
         return seen
 
     def _op(self, op, stores):
-        name, arg, r = op.name, op.attributes['oparg'], op.results
+        name, arg, r = op.name, op.attributes.get('oparg'), op.results
         v = self.values
+        if name == 'exception_state':
+            return
         if self.depth and name not in PURE_OPS:
             raise UnsupportedBytecode('typed tier: inlined callee is not pure: ' + name)
         if name == 'constant':
@@ -370,14 +380,14 @@ class Plan:
                 return False
             consumer, index = u[0]
             if consumer.name == 'frame.store':
-                return self.locals.get(consumer.attributes['oparg']) == F64
+                return self.locals.get(consumer.attributes.get('oparg')) == F64
             if consumer.name == 'frame.store_store':
                 first, second = consumer.attributes['slots']
                 slot = first if index == 1 else second
                 return self.locals.get(slot) == F64
-            if consumer.name == 'binary' and consumer.attributes['oparg'] in ARITH:
+            if consumer.name == 'binary' and consumer.attributes.get('oparg') in ARITH:
                 return (self.values.get(consumer.results[0].id) == F64
-                        and ARITH[consumer.attributes['oparg']] in ('+', '-', '*', '/', '**'))
+                        and ARITH[consumer.attributes.get('oparg')] in ('+', '-', '*', '/', '**'))
             return False
         def wants_i64(value_id):
             u = uses.get(value_id, [])
@@ -386,7 +396,7 @@ class Plan:
             consumer, index = u[0]
             fb = self.feedback.get(consumer.offset, '')
             if consumer.name == 'frame.store':
-                return self.locals.get(consumer.attributes['oparg']) == I64
+                return self.locals.get(consumer.attributes.get('oparg')) == I64
             if consumer.name == 'frame.store_store':
                 first, second = consumer.attributes['slots']
                 return self.locals.get(first if index == 1 else second) == I64
@@ -395,14 +405,14 @@ class Plan:
                 return fb == 'COMPARE_OP_INT' or (other == I64 and fb != 'COMPARE_OP_FLOAT')
             if consumer.name == 'to_bool':
                 return fb == 'TO_BOOL_INT'
-            if consumer.name == 'binary' and consumer.attributes['oparg'] in ARITH:
+            if consumer.name == 'binary' and consumer.attributes.get('oparg') in ARITH:
                 return (self.values.get(consumer.results[0].id) == I64
-                        and ARITH[consumer.attributes['oparg']] in ('+', '-', '*', '//', '%'))
+                        and ARITH[consumer.attributes.get('oparg')] in ('+', '-', '*', '//', '%'))
             return False
         self.int_sites = set()
         for block in self.graph.blocks.values():
             for op in block.operations:
-                if (op.name == 'binary' and op.attributes['oparg'] == SUBSCR
+                if (op.name == 'binary' and op.attributes.get('oparg') == SUBSCR
                         and self.values.get(op.results[0].id) == OBJ and wants_i64(op.results[0].id)):
                     self.int_sites.add(op.offset)
                     self.values[op.results[0].id] = I64
@@ -413,7 +423,7 @@ class Plan:
                         self.float_sites.add(op.offset)
                         for r in op.results:
                             self.values[r.id] = F64
-                elif (op.name == 'binary' and op.attributes['oparg'] == SUBSCR
+                elif (op.name == 'binary' and op.attributes.get('oparg') == SUBSCR
                       and self.values.get(op.results[0].id) == OBJ and stores_f64(op.results[0].id)):
                     self.float_sites.add(op.offset)
                     self.values[op.results[0].id] = F64
@@ -431,7 +441,7 @@ class Plan:
         return None
 
     def _call(self, op):
-        arg, r = op.attributes['oparg'], op.results
+        arg, r = op.attributes.get('oparg'), op.results
         callee_id = op.arguments[0].id
         callee = self.globals.get(self.alias.get(callee_id, callee_id))
         args = op.arguments[2:]
@@ -504,7 +514,7 @@ class Plan:
         return False
 
     def _binary(self, op):
-        arg, r = op.attributes['oparg'], op.results
+        arg, r = op.attributes.get('oparg'), op.results
         left, right = (self.kind(a) for a in op.arguments)
         fb = self.feedback.get(op.offset, '')
         v = self.values
@@ -569,7 +579,7 @@ def compile_typed(function, *, install=True, seed=None):
     if _on_fork() and LOOP_ENTRIES:
         for jump_pc, target, src in loops:
             region = plan.region(target)
-            if src not in region:
+            if src not in region or any(op.offset in plan.unsupported for op in graph.blocks[src].operations):
                 continue        # the loop cannot finish an iteration natively: no entry
             try:
                 entries.append((4, jump_pc, _Root(plan, target, 4).emit()))
@@ -843,7 +853,13 @@ class _Body:
 
     def op(self, op, stack, block):
         root, b, plan = self.root, self.root.b, self.plan
-        name, arg, pc = op.name, op.attributes['oparg'], op.offset
+        name, arg, pc = op.name, op.attributes.get('oparg'), op.offset
+        if name == 'exception_state':
+            # Handlers run in the interpreter: every raising path deopts before effects.
+            if op is block.operations[-1]:
+                self.branch_edges(block)
+                return None
+            return stack
         before = list(stack)
         args = [a.id for a in op.arguments]
         res = [r.id for r in op.results]
@@ -1022,6 +1038,7 @@ class _Body:
             root.decref(it)   # exhausted list/range/enumerate iterators: no Python code on release
         elif name == 'jump':
             if op.instruction.opname == 'JUMP_BACKWARD' and self.rewind is None:
+                b.store(b.add(b.load(root.progress), root.const(1)), root.progress)
                 exit_block = b.append_basic_block('events_%d' % pc)
                 cont = b.append_basic_block('loop_%d' % pc)
                 b.cbranch(root.events_pending(), exit_block, cont)
@@ -1308,7 +1325,7 @@ class _Body:
         return (result_kind, phi)
 
     def binary(self, op, before, args):
-        root, b, pc, arg = self.root, self.root.b, op.offset, op.attributes['oparg']
+        root, b, pc, arg = self.root, self.root.b, op.offset, op.attributes.get('oparg')
         kind = self.plan.values[op.results[0].id]
         if arg == SUBSCR and kind == VCOPY:
             container = self.as_obj(args[0])
@@ -1402,7 +1419,7 @@ class _Body:
 
     def compare(self, op, before, args):
         root, b, pc = self.root, self.root.b, op.offset
-        which = op.attributes['oparg'] >> 5
+        which = op.attributes.get('oparg') >> 5
         kinds = [self.plan.kind(a) for a in op.arguments]
         fb = self.plan.feedback.get(pc, '')
         ints = ('<', '<=', '==', '!=', '>', '>=')[which]
@@ -2749,6 +2766,16 @@ class _Root:
         stack_words = [b.load(b.gep(self.stack_base, [self.const(i)])) for i in range(nparams)]
         with b.if_then(b.not_(self.quiet()), likely=False):
             self.leave(fail_pc, stack_words)
+        # Thrash guard: entries whose runs keep exiting without completing a native loop
+        # iteration spend a small budget; at zero the entry declines at once and the
+        # interpreter keeps running (no restart, no repeated boxing round trips).
+        self.budget = ir.GlobalVariable(module, word, name='entry_budget')
+        self.budget.initializer = self.const(ENTRY_BUDGET)
+        with b.if_then(b.icmp_signed('<=', b.load(self.budget), self.const(0)), likely=False):
+            self.leave(fail_pc, stack_words)
+        with b.goto_entry_block():
+            self.progress = b.alloca(word, name='progress')
+        b.store(self.const(0), self.progress)
         main = _Body(self, plan, args={}, frame_backed=True)
         region = plan.region(self.entry)
         if not region:
@@ -2800,6 +2827,8 @@ class _Root:
             b.branch(tail)
         b.position_at_end(tail)
         if self.pending:
+            progressed = b.icmp_signed('>', b.load(self.progress), self.const(0))
+            b.store(b.select(progressed, self.const(ENTRY_BUDGET), b.sub(b.load(self.budget), self.const(1))), self.budget)
             main.materialize_locals()
             b.store(b.gep(self.stack_base, [depth]),
                     b.bitcast(b.gep(frame, [self.const(layout['stackpointer_offset'])]), word.as_pointer().as_pointer()))
