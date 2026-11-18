@@ -82,6 +82,9 @@ _SAFE_METHODS = {
           'expandtabs', 'splitlines', 'count', 'center', 'ljust', 'rjust', 'zfill', 'translate'),
     list: ('append', 'copy', 'reverse', 'extend'),
     dict: ('get', 'keys', 'values', 'items', 'copy', 'setdefault', '__contains__'),
+    float: ('as_integer_ratio', 'is_integer', 'hex'),
+    int: ('as_integer_ratio', 'bit_length', 'bit_count'),
+    bytes: ('startswith', 'endswith', 'find', 'rfind', 'count', 'strip', 'split', 'join'),
 }
 
 
@@ -1460,9 +1463,23 @@ class _Body:
         if name in ('binary', 'compare'):
             if name == 'binary' and arg == SUBSCR:
                 key_ok = exact(objs[1], (int, str, float, bool))
-                container = b.or_(exact(objs[0], (dict,)), b.and_(exact(objs[0], (str, tuple)), exact(objs[1], (int,))))
-                return b.and_(owned_ok, b.and_(container, key_ok))
-            return b.and_(owned_ok, all_exact(objs[:2], (int, float, str, bool)))
+                container = b.or_(exact(objs[0], (dict,)), b.and_(exact(objs[0], (str, tuple, bytes, list)), exact(objs[1], (int,))))
+                # a defaultdict runs its factory only for a missing key
+                dd = b.and_(root.type_is(objs[0], _collections.defaultdict), key_ok)
+                check = b.append_basic_block('dd_key_check')
+                done = b.append_basic_block('dd_key_done')
+                origin = b.block
+                b.cbranch(dd, check, done)
+                b.position_at_end(check)
+                found = root.call('PyDict_GetItemWithError', root.p, [objs[0], objs[1]])
+                present = b.icmp_unsigned('!=', found, ir.Constant(root.p, None))
+                check_end = b.block
+                b.branch(done)
+                b.position_at_end(done)
+                dd_ok = b.phi(ir.IntType(1))
+                dd_ok.add_incoming(ir.Constant(ir.IntType(1), 0), origin); dd_ok.add_incoming(present, check_end)
+                return b.and_(owned_ok, b.or_(b.and_(container, key_ok), dd_ok))
+            return b.and_(owned_ok, all_exact(objs[:2], (int, float, str, bool, bytes)))
         if name == 'to_bool':
             return b.and_(owned_ok, exact(objs[0], _SCALARS + (list, tuple, dict)))
         if name == 'contains':
@@ -1500,7 +1517,7 @@ class _Body:
             return b.and_(owned_ok, b.and_(ok, in_dict))
         if name == 'store_subscr':
             value, container, key = objs
-            ok = b.and_(exact(container, (dict,)), exact(key, (int, str, float, bool)))
+            ok = b.and_(exact(container, (dict, _collections.defaultdict)), exact(key, (int, str, float, bool)))
             check = b.append_basic_block('dict_old_check')
             done = b.append_basic_block('dict_old_done')
             origin = b.block
@@ -1518,36 +1535,73 @@ class _Body:
         if name == 'call':
             callee, self_or_null = objs[0], objs[1]
             rest = objs[2:]
-            ok = ir.Constant(ir.IntType(1), 0)
+
+            def method_args_ok(receiver):
+                # a dict method hashes its key: a tuple key could run Python __hash__
+                result = all_exact(rest, _SCALARS + (list, tuple))
+                if rest:
+                    result = b.and_(result, b.or_(b.not_(root.type_is(receiver, dict)), exact(rest[0], _SCALARS)))
+                return result
+            # Dispatch on the callee's type, then a switch on its identity: a few compares per call.
+            i1 = ir.IntType(1)
+            false = ir.Constant(i1, 0)
+            done = b.append_basic_block('call_safe_done')
+            incoming = []
+            no_self = b.icmp_unsigned('==', self_or_null, ir.Constant(root.p, None))
+            bm_block = b.append_basic_block('call_builtin')
+            descr_block = b.append_basic_block('call_descr')
+            other = b.block
+            kind_switch = b.switch(root.load(callee, 8), done)
+            incoming.append((false, other))
+            kind_switch.add_case(root.const(id(type(len))), bm_block)
+            kind_switch.add_case(root.const(id(type(str.join))), descr_block)
+            # builtin function or bound C method (both builtin_function_or_method)
+            b.position_at_end(bm_block)
+            method_block = b.append_basic_block('call_bound_method')
+            groups = {}
             for function, (low, high, accepted) in _SAFE_BUILTINS.items():
                 if low <= len(rest) <= high:
-                    this = b.and_(b.icmp_unsigned('==', callee, root.addr(function)), all_exact(rest, accepted))
-                    ok = b.or_(ok, this)
-            # bound method of an exact str/list/dict whose C method is whitelisted
-            is_method = root.type_is(callee, type([].append))
-            mcheck = b.append_basic_block('method_check')
-            mdone = b.append_basic_block('method_done')
-            origin = b.block
-            b.cbranch(is_method, mcheck, mdone)
-            b.position_at_end(mcheck)
-            ml = root.load(callee, 16)
-            known = ir.Constant(ir.IntType(1), 0)
+                    groups.setdefault(accepted, []).append(function)
+            here = b.block
+            fn_switch = b.switch(b.ptrtoint(callee, root.word), method_block)
+            for accepted, functions in groups.items():
+                block = b.append_basic_block('call_builtin_args')
+                for function in functions:
+                    fn_switch.add_case(root.const(id(function)), block)
+                b.position_at_end(block)
+                incoming.append((b.and_(no_self, all_exact(rest, accepted)), b.block))
+                b.branch(done)
+            b.position_at_end(method_block)
+            known_block = b.append_basic_block('call_bound_known')
+            ml_switch = b.switch(root.load(callee, 16), done)
+            incoming.append((false, b.block))
             for address in _SAFE_METHOD_DEFS:
-                known = b.or_(known, b.icmp_unsigned('==', ml, root.const(address)))
+                ml_switch.add_case(root.const(address), known_block)
+            b.position_at_end(known_block)
             receiver = root.load(callee, 24, root.p)
-            known = b.and_(known, exact(receiver, tuple(_SAFE_METHODS)))
+            known = b.and_(no_self, exact(receiver, tuple(_SAFE_METHODS)))
             if self.get(arg_ids[0])[0] == OWN:
                 # releasing the bound method releases its receiver: keep that finalizer-free too
                 shared = b.icmp_signed('!=', root.load(receiver, 0, root.i32), ir.Constant(root.i32, 1))
                 known = b.and_(known, b.or_(shared, root.type_is(receiver, str)))
-            known = b.and_(known, all_exact(rest, _SCALARS + (list, tuple)))
-            mend = b.block
-            b.branch(mdone)
-            b.position_at_end(mdone)
-            method_ok = b.phi(ir.IntType(1))
-            method_ok.add_incoming(ir.Constant(ir.IntType(1), 0), origin); method_ok.add_incoming(known, mend)
-            ok = b.or_(ok, method_ok)
-            return b.and_(owned_ok, b.and_(ok, b.icmp_unsigned('==', self_or_null, ir.Constant(root.p, None))))
+            incoming.append((b.and_(known, method_args_ok(receiver)), b.block))
+            b.branch(done)
+            # LOAD_ATTR method form: a C method descriptor with an exact-builtin receiver
+            b.position_at_end(descr_block)
+            dknown_block = b.append_basic_block('call_descr_known')
+            dl_switch = b.switch(root.load(callee, 40), done)          # PyMethodDescrObject.d_method
+            incoming.append((false, b.block))
+            for address in _SAFE_METHOD_DEFS:
+                dl_switch.add_case(root.const(address), dknown_block)
+            b.position_at_end(dknown_block)
+            dknown = b.and_(b.not_(no_self), exact(self_or_null, tuple(_SAFE_METHODS)))
+            incoming.append((b.and_(dknown, method_args_ok(self_or_null)), b.block))
+            b.branch(done)
+            b.position_at_end(done)
+            safe = b.phi(i1)
+            for value, block in incoming:
+                safe.add_incoming(value, block)
+            return b.and_(owned_ok, safe)
         return None
 
     def c_api(self, op, operands):
@@ -3337,6 +3391,7 @@ class _Root:
         rc = self.load(obj, 0, self.i32)
         shared = b.icmp_signed('!=', rc, ir.Constant(self.i32, 1))        # >1, or immortal (negative)
         number = b.or_(self.type_is(obj, int), self.type_is(obj, float))
+        number = b.or_(number, b.or_(self.type_is(obj, str), self.type_is(obj, bytes)))   # no finalizer, no contents
         trivial = b.or_(b.icmp_unsigned('==', obj, self.addr(None)),
                         b.or_(self.type_is(obj, slice), self.type_is(obj, range)))
         origin = b.block
