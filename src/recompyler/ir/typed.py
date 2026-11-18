@@ -440,7 +440,7 @@ class _Body:
         b.position_at_end(cont)
 
     # ---- conversions --------------------------------------------------------
-    def as_f64(self, value_id, pc, stack, exact=False):
+    def as_f64(self, value_id, pc, stack, exact=False, ints=None):
         root, b = self.root, self.root.b
         kind, v = self.get(value_id)
         if kind == F64:
@@ -455,12 +455,29 @@ class _Body:
                 self.guard(b.or_(isf, root.within53(i)), pc, stack)
             return b.select(isf, f, b.sitofp(i, root.dbl))
         if kind == OBJ:
+            # Exact float: one load on the hot path. Exact ints convert on a cold branch
+            # (kept as a real branch so the float path never pays for int unboxing).
             is_float = root.type_is(v, float)
-            fval = root.load(v, FLOAT_VALUE, root.dbl)
-            ival, int_ok = root.unbox_int(v)
-            ok = b.or_(is_float, b.and_(int_ok, root.within53(ival)))
-            self.guard(ok, pc, stack)
-            return b.select(is_float, fval, b.sitofp(ival, root.dbl))
+            fval = root.load(v, FLOAT_VALUE, root.dbl)    # readable for any object (ob_size/lv_tag otherwise)
+            origin = b.block
+            cold = b.append_basic_block('f64_from_int_%d' % pc)
+            done = b.append_basic_block('f64_done_%d' % pc)
+            b.cbranch(is_float, done, cold).set_weights([1000, 1])
+            b.position_at_end(cold)
+            if ints is False:
+                self.guard(ir.Constant(ir.IntType(1), 0), pc, stack)
+                converted = ir.Constant(root.dbl, 0.0)
+            else:
+                ival, int_ok = root.unbox_int(v)
+                self.guard(b.and_(int_ok, root.within53(ival)), pc, stack)
+                converted = b.sitofp(ival, root.dbl)
+            cold_end = b.block
+            b.branch(done)
+            b.position_at_end(done)
+            result = b.phi(root.dbl)
+            result.add_incoming(fval, origin)
+            result.add_incoming(converted, cold_end)
+            return result
         raise UnsupportedBytecode('typed tier: no float for kind %s' % kind)
 
     def as_i64(self, value_id, pc, stack):
