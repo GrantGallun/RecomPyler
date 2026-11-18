@@ -2,7 +2,7 @@
 import sys
 import pytest
 
-pytestmark = pytest.mark.skipif(not sys._jit.is_enabled(), reason='frame entry needs PYTHON_JIT=1')
+
 
 NBODY = '''
 def combinations(l):
@@ -87,3 +87,60 @@ def test_matches_cpython(name, mutate, dt, n):
             a, b = ns['SYSTEM'][1], ns['SYSTEM'][2]
             b[0][:] = a[0]
     assert run(mutate, True, dt, n) == run(mutate, False, dt, n)
+
+
+SPECTRAL = '''
+def eval_A(i, j):
+    return 1.0 / ((i + j) * (i + j + 1) // 2 + i + 1)
+
+def part_A_times_u(i_u):
+    i, u = i_u
+    partial_sum = 0
+    for j, u_j in enumerate(u):
+        partial_sum += eval_A(i, j) * u_j
+    return partial_sum
+
+def part_At_times_u(i_u):
+    i, u = i_u
+    partial_sum = 0
+    for j, u_j in enumerate(u):
+        partial_sum += eval_A(j, i) * u_j
+    return partial_sum
+'''
+
+
+def spectral(compiled):
+    ns = {}
+    exec(compile(SPECTRAL, '<spectral>', 'exec'), ns)
+    for _ in range(3):
+        ns['part_A_times_u']((1, [1.0, 2, 3.5])); ns['part_At_times_u']((2, [1, 2.5]))
+    if compiled:
+        from recompyler.ir.typed import compile_typed
+        compile_typed(ns['part_A_times_u']); compile_typed(ns['part_At_times_u'])
+    return ns
+
+
+def outcome(f, *args):
+    try:
+        value = f(*args)
+        return ('ok', type(value).__name__, repr(value))
+    except Exception as error:
+        return ('raise', type(error).__name__, str(error))
+
+
+@pytest.mark.parametrize('case', [
+    lambda ns: [outcome(ns['part_A_times_u'], (i, [1.0] * 40)) for i in range(40)],
+    lambda ns: [outcome(ns['part_At_times_u'], (i, [float(k) / 3 for k in range(25)])) for i in range(25)],
+    lambda ns: outcome(ns['part_A_times_u'], (3, [])),                       # stays int 0
+    lambda ns: outcome(ns['part_A_times_u'], (3, [1, 2, 3])),                # int elements
+    lambda ns: outcome(ns['part_A_times_u'], (3, (1.0, 2.0))),               # tuple, not list
+    lambda ns: outcome(ns['part_A_times_u'], (2 ** 40, [1.0, 2.0])),        # int overflow inside eval_A
+    lambda ns: outcome(ns['part_A_times_u'], (2 ** 70, [1.0])),              # non-compact int
+    lambda ns: outcome(ns['part_A_times_u'], (3, [1.0, 'x', 2.0])),          # TypeError from the interpreter
+    lambda ns: outcome(ns['part_A_times_u'], (3, [float('nan'), 1.0])),
+    lambda ns: outcome(ns['part_A_times_u'], (-1, [1.0, 2.0])),              # eval_A(-1, 0) divides by zero
+    lambda ns: (ns.__setitem__('eval_A', lambda i, j: i - j), outcome(ns['part_A_times_u'], (3, [1.0, 2.0])))[1],
+    lambda ns: (setattr(ns['eval_A'], '__code__', (lambda i, j: i * j).__code__), outcome(ns['part_A_times_u'], (3, [1.0, 2.0])))[1],
+])
+def test_spectral_matches_cpython(case):
+    assert case(spectral(True)) == case(spectral(False))
