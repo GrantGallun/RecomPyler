@@ -137,7 +137,9 @@ else:
                                 include_dirs=[numpy.get_include()],optional=True))
 if hasattr(ctypes.pythonapi, 'PyUnstable_RPCode_SetNative'):
     extensions.append(Extension("recompyler.ir._fork_entry_native",
-                                ["src/recompyler/ir/_fork_entry_native.c"], optional=True))
+                                ["src/recompyler/ir/_fork_entry_native.c"],
+                                libraries=["bcrypt"] if sys.platform == "win32" else [],
+                                optional=True))
     for extension in extensions:
         extension.include_dirs.insert(0, str(Path(sys.base_prefix)/'PC'))
         extension.library_dirs.insert(0, str(Path(sys.executable).parent))

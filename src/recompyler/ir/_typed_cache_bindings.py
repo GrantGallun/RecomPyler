@@ -63,16 +63,16 @@ def _resolve_qualified(module, name, kind):
     return obj
 
 
-class _ShadowFloatList:
-    """Sentinel type pointer marking a list adopted by a running typed region.
+# A native warm body and a freshly compiled body must recognize the same
+# sentinel marking a list whose items are temporarily unboxed.
+try:
+    from ._fork_entry_native import _ShadowFloatList, _ShadowIntList
+except ImportError:
+    class _ShadowFloatList:
+        """Sentinel for a list temporarily holding raw doubles."""
 
-    While adopted, the list's ob_item points at raw doubles. Every ordinary list guard
-    in the tier compares ob_type against `list` and so fails on an adopted list (deopt
-    restores it first); only float-aware sites accept this sentinel."""
-
-
-class _ShadowIntList:
-    """Sentinel type pointer for a list adopted as raw int64 values (exact compact ints)."""
+    class _ShadowIntList:
+        """Sentinel for a list temporarily holding raw int64 values."""
 
 
 class Bindings:

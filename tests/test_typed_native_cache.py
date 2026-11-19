@@ -415,6 +415,7 @@ def test_lazy_module_cache_across_processes(tmp_path):
 
 @pytest.mark.skipif(not typed._on_fork(), reason="typed disk cache uses fork native frames")
 def test_training_run_publishes_only_hot_entries_and_guards_types(tmp_path):
+    from hashlib import sha256
     import json
     import marshal
 
@@ -470,7 +471,18 @@ def test_training_run_publishes_only_hot_entries_and_guards_types(tmp_path):
         from decimal import Decimal
         import trained_target as target
 
-        if os.environ['TRAINING_INPUTS'] == '1':
+        inputs = os.environ['TRAINING_INPUTS']
+        if inputs == 'unused':
+            pass
+        elif inputs in ('single', 'replace'):
+            if inputs == 'replace':
+                from pathlib import Path
+                pack, = Path('trained').glob('*.typed-module')
+                replacement = pack.with_suffix('.incoming')
+                replacement.write_bytes(pack.read_bytes())
+                replacement.replace(pack)
+            assert target.hot(0.5, 0.75) == 2.75
+        elif inputs == '1':
             for _ in range(100):
                 assert target.hot(0.5, 0.75) == 2.75
                 assert target.untyped() == 'no adaptive input'
@@ -503,6 +515,12 @@ def test_training_run_publishes_only_hot_entries_and_guards_types(tmp_path):
                 assert str(error) == "unsupported operand type(s) for +: 'float' and 'str'"
             else:
                 raise AssertionError('the cached arithmetic accepted incompatible inputs')
+        if os.environ['NATIVE_WARM'] == '1':
+            import sys
+            assert 'recompyler.ir._fork_entry_native' in sys.modules
+            assert 'recompyler.ir.typed_loader' not in sys.modules
+            assert 'recompyler.ir._typed_cache_bindings' not in sys.modules
+            assert 'llvmlite' not in sys.modules
         os.chdir('after')
         print('exact')
     """), encoding="utf-8")
@@ -517,7 +535,7 @@ def test_training_run_publishes_only_hot_entries_and_guards_types(tmp_path):
         result = subprocess.run(
             [sys.executable, str(launcher), mode, str(script), targets, directory.name],
             cwd=tmp_path,
-            env=dict(env, TRAINING_INPUTS=training_inputs),
+            env=dict(env, TRAINING_INPUTS=training_inputs, NATIVE_WARM="1" if mode == "warm" else "0"),
             capture_output=True, text=True, timeout=90,
         )
         assert result.returncode == 0, result.stdout + result.stderr
@@ -533,7 +551,7 @@ def test_training_run_publishes_only_hot_entries_and_guards_types(tmp_path):
     pack, = directory.glob("*.typed-module")
     data = pack.read_bytes()
     end = 36 + int.from_bytes(data[:4], "little")
-    _, _, _, index = marshal.loads(data[36:end], allow_code=False)
+    signature, module_name, payload_size, index = marshal.loads(data[36:end], allow_code=False)
     records = {qualname: groups for (qualname, _), (_, groups) in index.items()}
     assert {"hot", "add_globals"} <= records.keys()
     assert "never" not in records
@@ -548,6 +566,33 @@ def test_training_run_publishes_only_hot_entries_and_guards_types(tmp_path):
     warm = run("warm", "0", missing=True)
     assert warm["functions_loaded"] >= 2
     assert warm["rejected"] == 0
+
+    unused = run("warm", "unused")
+    assert unused["registered"] == warm["registered"]
+    assert unused["loaded"] == unused["rejected"] == 0
+    assert run("warm", "replace")["loaded"] == 1
+
+    original_source = module.read_text(encoding="utf-8")
+    module.write_text(original_source.replace("c = a + b", "c = b + a", 1), encoding="utf-8")
+    stale_code = run("warm", "single")
+    assert stale_code["registered"] == warm["registered"]
+    assert stale_code["loaded"] == 0 and stale_code["rejected"] == 1
+    module.write_text(original_source, encoding="utf-8")
+
+    offset, _, _ = records["hot"][0][2][0][2]
+    start = end + offset
+    pack.write_bytes(data[:start] + bytes([data[start] ^ 1]) + data[start + 1:])
+    damaged = run("warm", "single")
+    assert damaged["registered"] == warm["registered"]
+    assert damaged["loaded"] == 0 and damaged["rejected"] == 1
+
+    pack.write_bytes(data[:4] + bytes([data[4] ^ 1]) + data[5:])
+    assert run("warm", "single")["registered"] == 0
+    for field in (1, 3):  # Loaded DLL build ID and compiler digest.
+        stale = (*signature[:field], b"wrong fingerprint", *signature[field + 1:])
+        header = marshal.dumps((stale, module_name, payload_size, index))
+        pack.write_bytes(len(header).to_bytes(4, "little") + sha256(header).digest() + header + data[end:])
+        assert run("warm", "single")["registered"] == 0
 
     # Reuse the destination with a workload that has no repeated entries.
     script.write_text("import trained_target\nprint('exact')\n", encoding="utf-8")

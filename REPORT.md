@@ -413,3 +413,8 @@ compiler. [Worker H report](REPORT-H.md)
 
 Training fills the typed cache from live feedback and warm delivery registers
 entries as their modules are imported. [Worker J report](REPORT-J.md)
+
+## Worker K
+
+Worker K moved the trained warm loader and first-use relocation into the
+fork adapter and measured eight fresh-process cohorts. [Worker K report](REPORT-K.md)

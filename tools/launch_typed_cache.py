@@ -11,76 +11,9 @@ from time import perf_counter_ns
 
 started = perf_counter_ns()
 
-from _frozen_importlib_external import PathFinder, SourceFileLoader, SourcelessFileLoader
 import importlib
 import os
 import runpy
-
-
-class _WarmModuleLoader:
-    def __init__(self, original, session):
-        self.original = original
-        self.session = session
-
-    def __getattr__(self, name):
-        return getattr(self.original, name)
-
-    def create_module(self, spec):
-        spec.loader = self.original
-        try:
-            return self.original.create_module(spec)
-        finally:
-            spec.loader = self
-
-    def exec_module(self, module):
-        module.__loader__ = module.__spec__.loader = self.original
-        self.original.exec_module(module)
-        self.session.register(module)
-
-
-class _WarmImports:
-    def __init__(self, names, directory):
-        self.names = frozenset(names)
-        self.directory = directory
-        self.sessions = []
-        self.loader_import_ns = self.setup_ns = 0
-
-    def __enter__(self):
-        start = perf_counter_ns()
-        if self.names and PathFinder in sys.meta_path:
-            sys.meta_path.insert(sys.meta_path.index(PathFinder), self)
-        self.setup_ns += perf_counter_ns() - start
-        try:
-            for name in self.names:
-                module = sys.modules.get(name)
-                if type(module) is type(sys):
-                    self.register(module)
-        except BaseException:
-            self.__exit__()
-            raise
-        return self
-
-    def __exit__(self, *_):
-        if self in sys.meta_path:
-            sys.meta_path.remove(self)
-        for session in reversed(self.sessions):
-            session.close()
-
-    def find_spec(self, fullname, path=None, target=None):
-        if fullname in self.names:
-            spec = PathFinder.find_spec(fullname, path, target)
-            if spec is not None and type(spec.loader) in (SourceFileLoader, SourcelessFileLoader):
-                spec.loader = _WarmModuleLoader(spec.loader, self)
-                return spec
-        return None
-
-    def register(self, module):
-        start = perf_counter_ns()
-        from recompyler.ir.typed_loader import install_module
-        after_import = perf_counter_ns()
-        self.loader_import_ns += after_import - start
-        self.sessions.append(install_module(module, self.directory, trained_only=True))
-        self.setup_ns += perf_counter_ns() - after_import
 
 
 def run_script(script):
@@ -105,8 +38,14 @@ def main():
     if os.path.isfile(script):
         sys.path[0] = os.path.dirname(os.path.abspath(script))
 
+    open_warm_cache = None
     loader_import_start = perf_counter_ns()
-    if mode == 'train':
+    if mode == 'warm' and names:
+        try:
+            from recompyler.ir._fork_entry_native import open_warm_cache
+        except ImportError:
+            pass
+    elif mode == 'train':
         from recompyler.ir.typed_cache import TrainingRun
     elif mode in ('typed', 'prepare'):
         from recompyler.ir import typed
@@ -141,15 +80,19 @@ def main():
         account.update(training.publish(names, directory))
         account['publish_ns'] = perf_counter_ns() - run_end
     elif mode == 'warm':
-        with _WarmImports(names, directory) as warm:
+        warm = open_warm_cache(names, directory) if open_warm_cache is not None else None
+        try:
             run_script(script)
             run_end = perf_counter_ns()
-        for field in ('registered', 'loaded', 'functions_loaded', 'rejected', 'load_ns'):
-            account[field] = sum(session.stats[field] for session in warm.sessions)
-        account['loader_import_ns'] += warm.loader_import_ns
-        account['imports_ns'] += warm.loader_import_ns
-        setup_ns += warm.setup_ns
-        deferred = warm.loader_import_ns + warm.setup_ns
+        finally:
+            if warm is not None:
+                warm.close()
+        if warm is not None:
+            account.update(warm.stats)
+            deferred = account.pop('delivery_ns')
+            setup_ns += deferred
+        else:
+            account.update(registered=0, loaded=0, functions_loaded=0, rejected=0, load_ns=0)
     else:
         if mode != 'prepare':
             run_script(script)

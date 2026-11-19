@@ -5,6 +5,8 @@
 #include <stdint.h>
 #ifdef MS_WINDOWS
 #include <windows.h>
+#include <bcrypt.h>
+#include <marshal.h>
 #endif
 #include "rp_native.h"
 #include "internal/pycore_ceval.h"
@@ -491,9 +493,14 @@ fail:
 }
 #endif
 
+#ifdef MS_WINDOWS
+#include "_typed_warm.h"
+#endif
+
 static PyMethodDef methods[]={
     {"install",install,METH_VARARGS,NULL},{"stats",stats,METH_O,NULL},
 #ifdef MS_WINDOWS
+    {"open_warm_cache",warm_open,METH_VARARGS,NULL},
     {"python_image",python_image,METH_NOARGS,NULL},
     {"cache_builtin_identity",cache_builtin_identity,METH_O,NULL},
     {"cache_export",cache_export,METH_VARARGS,NULL},
@@ -502,4 +509,10 @@ static PyMethodDef methods[]={
     {NULL}
 };
 static struct PyModuleDef module={PyModuleDef_HEAD_INIT,"_fork_entry_native",NULL,-1,methods};
-PyMODINIT_FUNC PyInit__fork_entry_native(void) { return PyModule_Create(&module); }
+PyMODINIT_FUNC PyInit__fork_entry_native(void) {
+    PyObject *result = PyModule_Create(&module);
+#ifdef MS_WINDOWS
+    if (result && warm_init_types(result) < 0) Py_CLEAR(result);
+#endif
+    return result;
+}
