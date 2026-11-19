@@ -457,6 +457,8 @@ class Plan:
                 v[r[1].id] = NULLK
         elif name == 'call':
             self._call(op)
+        elif name == 'build_map' and arg == 0 and not self.generator:
+            v[r[0].id] = OWN
         elif name == 'get_iter':
             v[r[0].id] = OWN
             source = op.arguments[0]
@@ -1227,18 +1229,32 @@ class _Body:
                 out.append((NULLK, ir.Constant(root.p, None)))
         elif name == 'call':
             out = [self.call(op, pc, before, args)]
+        elif name == 'build_map' and arg == 0:
+            value = root.call('PyDict_New', root.p, [])
+            with b.if_then(b.icmp_unsigned('==', value, ir.Constant(root.p, None)), likely=False):
+                self.sync_out(pc, before)
+                self.error_exit(pc, before)
+            out = [(OWN, value)]
         elif name == 'get_iter':
             obj = self.as_obj(args[0])
             ok = b.or_(b.or_(root.type_is(obj, range), root.type_is(obj, list)),
                        b.or_(root.type_is(obj, tuple), root.type_is(obj, enumerate)))
+            if self.iter_kind.get(res[0]) is None:
+                ok = b.or_(ok, root.type_is(obj, type({}.items())))
             self.guard(ok, pc, before)
             if plan.values.get(args[0]) == OWN and plan.iter_source.get(res[0]) == 'enumerate':
                 it = obj      # iter(enumerate) is the object itself; ownership moves
             else:
                 it = root.call('PyObject_GetIter', root.p, [obj])
-                self.guard(b.icmp_unsigned('!=', it, ir.Constant(root.p, None)), pc, before)
-                if plan.values.get(args[0]) == OWN:
-                    root.decref(obj)   # exact range/list/tuple: no Python code on release
+                owned = plan.values.get(args[0]) == OWN
+                with b.if_then(b.icmp_unsigned('==', it, ir.Constant(root.p, None)), likely=False):
+                    prefix = before[:-1]
+                    self.sync_out(pc, prefix)
+                    if owned:
+                        root.decref(obj)
+                    self.error_exit(pc, prefix)
+                if owned:
+                    root.decref(obj)   # a dict item iterator owns the view's dict
             kind = self.iter_kind.get(res[0])
             if kind is not None:
                 # The iterator is ours alone (refcount 1, no Python code runs): its position
@@ -1433,8 +1449,12 @@ class _Body:
                 self.guard(root.safe_release(value), pc, before)   # items now also held by container
                 root.decref(value)
         elif name == 'pop_iter':
-            kind, it = self.get(args[0])
-            root.decref(it)   # exhausted list/range/enumerate iterators: no Python code on release
+            it_id = plan.alias.get(args[0], args[0])
+            kind, it = self.get(it_id)
+            if it_id not in self.iter_kind:
+                with b.if_then(root.type_is(it, type(iter({}.items())))):
+                    self.guard(self.dict_item_iter_safe(it, closing=True), pc, before)
+            root.decref(it)
         elif name == 'jump':
             if op.instruction.opname == 'JUMP_BACKWARD' and self.rewind is None:
                 b.store(b.add(b.load(root.progress), root.const(1)), root.progress)
@@ -1663,11 +1683,16 @@ class _Body:
         if name == 'store_subscr':
             value, container, key = objs
             ok = b.and_(exact(container, (dict, _collections.defaultdict)), exact(key, (int, str, float, bool)))
-            check = b.append_basic_block('dict_old_check')
+            check = b.append_basic_block('dict_key_check')
+            lookup = b.append_basic_block('dict_old_check')
             done = b.append_basic_block('dict_old_done')
             origin = b.block
             b.cbranch(ok, check, done)
             b.position_at_end(check)
+            safe_lookup = root.dict_lookup_safe(container)
+            checked = b.block
+            b.cbranch(safe_lookup, lookup, done)
+            b.position_at_end(lookup)
             old = root.call('PyDict_GetItemWithError', root.p, [container, key])
             fresh = b.icmp_unsigned('==', old, ir.Constant(root.p, None))
             replace_ok = b.or_(fresh, exact(b.select(fresh, root.addr(0), old), _SCALARS))
@@ -1675,18 +1700,34 @@ class _Body:
             b.branch(done)
             b.position_at_end(done)
             result = b.phi(ir.IntType(1))
-            result.add_incoming(ir.Constant(ir.IntType(1), 0), origin); result.add_incoming(replace_ok, check_end)
+            result.add_incoming(ir.Constant(ir.IntType(1), 0), origin)
+            result.add_incoming(ir.Constant(ir.IntType(1), 0), checked)
+            result.add_incoming(replace_ok, check_end)
             return b.and_(owned_ok, result)
         if name == 'call':
             callee, self_or_null = objs[0], objs[1]
             rest = objs[2:]
 
             def method_args_ok(receiver):
-                # a dict method hashes its key: a tuple key could run Python __hash__
                 result = all_exact(rest, _SCALARS + (list, tuple))
-                if rest:
-                    result = b.and_(result, b.or_(b.not_(root.type_is(receiver, dict)), exact(rest[0], _SCALARS)))
-                return result
+                if not rest:
+                    return result
+                # Hashing the argument and comparing resident keys must both be callback-free.
+                is_dict = root.type_is(receiver, dict)
+                check = b.append_basic_block('dict_method_keys')
+                done = b.append_basic_block('dict_method_args')
+                origin = b.block
+                b.cbranch(b.and_(result, is_dict), check, done)
+                b.position_at_end(check)
+                safe_key = exact(rest[0], _SCALARS)
+                safe_lookup = b.and_(safe_key, root.dict_lookup_safe(receiver))
+                checked = b.block
+                b.branch(done)
+                b.position_at_end(done)
+                ok = b.phi(ir.IntType(1))
+                ok.add_incoming(result, origin)
+                ok.add_incoming(safe_lookup, checked)
+                return ok
             # Dispatch on the callee's type, then a switch on its identity: a few compares per call.
             i1 = ir.IntType(1)
             false = ir.Constant(i1, 0)
@@ -1739,8 +1780,10 @@ class _Body:
             for address in _SAFE_METHOD_DEFS:
                 dl_switch.add_case(root.const(address), dknown_block)
             b.position_at_end(dknown_block)
-            dknown = b.and_(b.not_(no_self), exact(self_or_null, tuple(_SAFE_METHODS)))
-            incoming.append((b.and_(dknown, method_args_ok(self_or_null)), b.block))
+            # Calling an unbound descriptor explicitly leaves the self slot NULL.
+            receiver = b.select(no_self, root.addr(None), self_or_null)
+            dknown = b.and_(b.not_(no_self), exact(receiver, tuple(_SAFE_METHODS)))
+            incoming.append((b.and_(dknown, method_args_ok(receiver)), b.block))
             b.branch(done)
             b.position_at_end(done)
             safe = b.phi(i1)
@@ -2066,7 +2109,7 @@ class _Body:
         done = b.append_basic_block('release_known')
         b.cbranch(was_set, check, done)
         b.position_at_end(check)
-        ok = root.safe_release(old)
+        ok = root.safe_release(old, allow_small_int_dict=True)
         check_end = b.block
         b.branch(done)
         b.position_at_end(done)
@@ -2583,6 +2626,35 @@ class _Body:
             b.store(state[0], root.field(it, 16, root.word))
             b.store(state[1], root.field(state[2], 16, root.word))
 
+    def dict_item_iter_safe(self, it, *, closing=False):
+        # Exhaustion can drop di_dict. Reusing di_result (or destroying the
+        # iterator) can drop both of the cached tuple's items.
+        root, b = self.root, self.root.b
+        null = ir.Constant(root.p, None)
+        mapping = root.load(it, 16, root.p)
+        exhausted = b.icmp_unsigned('==', mapping, null)
+        live_mapping = b.select(exhausted, root.addr(None), mapping)
+        one = ir.Constant(root.i32, 1)
+        dict_shared = b.icmp_signed('!=', root.load(live_mapping, 0, root.i32), one)
+        cached = root.load(it, 40, root.p)
+        tuple_shared = b.icmp_signed('!=', root.load(cached, 0, root.i32), one)
+        key = root.load(cached, 32, root.p)
+        value = root.load(cached, 40, root.p)
+        key_refs = root.load(key, 0, root.i32)
+        value_refs = root.load(value, 0, root.i32)
+        same = b.icmp_unsigned('==', key, value)
+        last_key = b.or_(b.icmp_signed('==', key_refs, one),
+                         b.and_(same, b.icmp_signed('==', key_refs, ir.Constant(root.i32, 2))))
+        last_value = b.icmp_signed('==', value_refs, one)
+        last_item = b.or_(last_key, last_value)
+        if closing:
+            # A cached item may itself own the dict. Decline simultaneous
+            # retirement of the dict and its aliases in the tuple.
+            contains_dict = b.or_(b.icmp_unsigned('==', key, mapping),
+                                  b.icmp_unsigned('==', value, mapping))
+            last_item = b.or_(last_item, contains_dict)
+        return b.and_(dict_shared, b.or_(tuple_shared, b.not_(last_item)))
+
     def generic_for_iter(self, op, stack, block):
         """FOR_ITER over any iterator: PyIter_Next at a sync point (generators may run)."""
         root, b, pc = self.root, self.root.b, op.offset
@@ -2593,6 +2665,29 @@ class _Body:
         it = self.get(op.arguments[0].id)[1]
         edges = {edge.kind: edge for edge in block.edges}
         exhausted, nxt = edges['exhausted'], edges['next']
+        check = b.append_basic_block('dict_iter_check_%d' % pc)
+        fast = b.append_basic_block('dict_iter_next_%d' % pc)
+        slow = b.append_basic_block('generic_iter_next_%d' % pc)
+        b.cbranch(root.type_is(it, type(iter({}.items()))), check, slow)
+        b.position_at_end(check)
+        b.cbranch(self.dict_item_iter_safe(it), fast, slow).set_weights([100, 1])
+
+        b.position_at_end(fast)
+        item = root.call('PyIter_Next', root.p, [it])
+        got_item = b.append_basic_block('dict_iter_item_%d' % pc)
+        no_item = b.append_basic_block('dict_iter_none_%d' % pc)
+        b.cbranch(b.icmp_unsigned('!=', item, ir.Constant(root.p, None)), got_item, no_item)
+        b.position_at_end(no_item)
+        error = root.call('PyErr_Occurred', root.p, [])
+        with b.if_then(b.icmp_unsigned('!=', error, ir.Constant(root.p, None)), likely=False):
+            self.sync_out(pc, before)
+            self.error_exit(pc, before)
+        self.jump(exhausted)
+        b.position_at_end(got_item)
+        self.vals[op.results[0].id] = (OWN, item)
+        self.jump(nxt)
+
+        b.position_at_end(slow)
         self.sync_out(pc, before)
         item = root.call('PyIter_Next', root.p, [it])
         got = b.append_basic_block('iter_item_%d' % pc)
@@ -3688,7 +3783,7 @@ class _Root:
     def restore_shadows(self):
         self.b.call(self.restore_thunk, [self.shadow_ctx])
 
-    def safe_release(self, obj):
+    def safe_release(self, obj, *, allow_small_int_dict=False):
         """i1: dropping one reference to obj cannot run Python code."""
         b = self.b
         rc = self.load(obj, 0, self.i32)
@@ -3703,16 +3798,32 @@ class _Root:
         done = b.append_basic_block('release_done')
         b.cbranch(b.or_(shared, b.or_(number, trivial)), done, check_method)
         b.position_at_end(check_method)
-        # A bound list method holds only its list receiver (and no module). Its receiver
-        # field is only read once the type is known.
-        method = self.type_is(obj, type([].pop))
+        method = self.type_is(obj, types.BuiltinMethodType)
+        method_fields = b.append_basic_block('release_method_fields')
         receiver_block = b.append_basic_block('release_receiver')
-        b.cbranch(method, receiver_block, check_list)
+        b.cbranch(method, method_fields, check_list)
+        b.position_at_end(method_fields)
+        null = ir.Constant(self.p, None)
+        receiver = self.load(obj, 24, self.p)                # PyCFunctionObject.m_self
+        no_module = b.icmp_unsigned('==', self.load(obj, 32, self.p), null)
+        no_weakrefs = b.icmp_unsigned('==', self.load(obj, 40, self.p), null)
+        has_receiver = b.icmp_unsigned('!=', receiver, null)
+        b.cbranch(b.and_(has_receiver, b.and_(no_module, no_weakrefs)), receiver_block, check_list)
         b.position_at_end(receiver_block)
-        receiver = self.load(obj, 24, self.p)
-        method_ok = b.icmp_signed('!=', self.load(receiver, 0, self.i32), ir.Constant(self.i32, 1))
+        method_shared = b.icmp_signed('!=', self.load(receiver, 0, self.i32), ir.Constant(self.i32, 1))
         method_end = b.block
-        b.cbranch(method_ok, done, check_list)
+        if allow_small_int_dict:
+            candidate = b.append_basic_block('release_dict_candidate')
+            scan_dict = b.append_basic_block('release_dict_scan')
+            b.cbranch(method_shared, done, candidate)
+            b.position_at_end(candidate)
+            b.cbranch(self.type_is(receiver, dict), scan_dict, check_list)
+            b.position_at_end(scan_dict)
+            dict_ok = self.small_int_dict_safe(receiver)
+            dict_end = b.block
+            b.branch(done)
+        else:
+            b.cbranch(method_shared, done, check_list)
         b.position_at_end(check_list)
         scan = b.append_basic_block('release_scan')
         not_list = b.block
@@ -3725,8 +3836,66 @@ class _Root:
         result = b.phi(ir.IntType(1))
         result.add_incoming(ir.Constant(ir.IntType(1), 1), origin)
         result.add_incoming(ir.Constant(ir.IntType(1), 1), method_end)
+        if allow_small_int_dict:
+            result.add_incoming(dict_ok, dict_end)
         result.add_incoming(ir.Constant(ir.IntType(1), 0), not_list)
         result.add_incoming(list_ok, list_end)
+        return result
+
+    def dict_lookup_safe(self, obj):
+        # Dict comparisons can invoke a resident key's __eq__. Unicode tables
+        # contain exact str keys. Other tables need an explicit key proof.
+        b = self.b
+        keys = self.load(obj, 32, self.p)                    # PyDictObject.ma_keys
+        kind = self.load(keys, 10, ir.IntType(8))             # PyDictKeysObject.dk_kind
+        unicode_keys = b.icmp_unsigned('!=', kind, ir.Constant(kind.type, 0))
+        origin = b.block
+        scan = b.append_basic_block('dict_lookup_scan')
+        done = b.append_basic_block('dict_lookup_done')
+        b.cbranch(unicode_keys, done, scan)
+        b.position_at_end(scan)
+        int_keys = self.small_int_dict_safe(obj, check_values=False)
+        scanned = b.block
+        b.branch(done)
+        b.position_at_end(done)
+        pure_keys = b.phi(ir.IntType(1))
+        pure_keys.add_incoming(ir.Constant(ir.IntType(1), 1), origin)
+        pure_keys.add_incoming(int_keys, scanned)
+        unwatched = b.icmp_unsigned('==', self.load(obj, 24), self.const(0))
+        return b.and_(unwatched, pure_keys)
+
+    def small_int_dict_safe(self, obj, *, check_values=True):
+        # Dropping an exact dict can call a dictionary watcher, or release arbitrary
+        # keys and values. For lookup, only the keys matter.
+        b = self.b
+        checked = b.block
+        head = b.append_basic_block('dict_release_next')
+        item = b.append_basic_block('dict_release_item')
+        done = b.append_basic_block('dict_release_done')
+        pos = self.entry_alloca(self.word)
+        key = self.entry_alloca(self.p)
+        value = self.entry_alloca(self.p) if check_values else ir.Constant(self.p.as_pointer(), None)
+        b.store(self.const(0), pos)
+        keys = self.load(obj, 32, self.p)
+        entries = self.load(keys, 24)                       # dk_nentries includes tombstones
+        small = b.icmp_unsigned('<=', entries, self.const(8))
+        if check_values:
+            unwatched = b.icmp_unsigned('==', self.load(obj, 24), self.const(0))
+            small = b.and_(unwatched, small)
+        b.cbranch(small, head, done)
+        b.position_at_end(head)
+        present = self.call('PyDict_Next', self.i32, [obj, pos, key, value])
+        b.cbranch(b.icmp_unsigned('!=', present, ir.Constant(self.i32, 0)), item, done)
+        b.position_at_end(item)
+        exact_ints = self.type_is(b.load(key), int)
+        if check_values:
+            exact_ints = b.and_(exact_ints, self.type_is(b.load(value), int))
+        b.cbranch(exact_ints, head, done)
+        b.position_at_end(done)
+        result = b.phi(ir.IntType(1))
+        result.add_incoming(ir.Constant(ir.IntType(1), 0), checked)
+        result.add_incoming(ir.Constant(ir.IntType(1), 1), head)
+        result.add_incoming(ir.Constant(ir.IntType(1), 0), item)
         return result
 
     def items_safe(self, container):

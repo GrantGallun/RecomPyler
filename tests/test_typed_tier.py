@@ -771,3 +771,193 @@ def test_typed_generator_declines_an_interpreted_method_stack():
     with pytest.raises(StopIteration) as done:
         gen.send(value)
     assert done.value.value is value
+
+
+def test_typed_difflib_rebind_keeps_small_integer_dicts_native(monkeypatch):
+    import difflib
+    import dis
+    import random
+    from recompyler.ir import typed
+
+    if not typed._on_fork():
+        pytest.skip('requires fork loop entries')
+
+    rng = random.Random(3)
+    words = [''.join(rng.choice('abcdefgh') for _ in range(rng.randint(2, 9)))
+             for _ in range(700)]
+
+    def ratio():
+        return difflib.SequenceMatcher(None, words[:600], words[100:700]).ratio()
+
+    expected = ratio()
+    for _ in range(30):
+        assert ratio() == expected
+    function = difflib.SequenceMatcher.find_longest_match
+    rebind = next(i.offset for i in dis.get_instructions(function)
+                  if i.opname == 'STORE_FAST' and i.argval == 'j2lenget')
+    def with_colliding_key():
+        calls = []
+
+        class Collision:
+            def __hash__(self):
+                return hash('x')
+
+            def __eq__(self, other):
+                caller = sys._getframe(1)
+                calls.append((other, caller.f_locals['i']))
+                return False
+
+        matcher = difflib.SequenceMatcher(None, ['x'] * 20, [Collision()])
+        return matcher.find_longest_match(0, 20, 0, 1), calls
+
+    expected_callbacks = with_colliding_key()
+    monkeypatch.setattr(typed, '_DEOPT_TRACE', None)
+    monkeypatch.setattr(typed, '_DEOPT_TRACE_ADDRESS', 0)
+    trace = typed.trace_deopts()
+    typed.compile_typed(function)
+    try:
+        assert ratio() == expected
+        assert trace[rebind] == 0
+        assert with_colliding_key() == expected_callbacks
+    finally:
+        typed._HANDLES.pop(function).close()
+
+
+def test_typed_dict_item_loop_runs_without_frame_sync(monkeypatch):
+    import dis
+    from recompyler.ir import typed
+
+    def total(mapping):
+        result = 0
+        for key, value in mapping.items():
+            result += key + value
+        return result
+
+    mapping = dict(enumerate(range(40, 60)))
+    del mapping[3]
+    expected = total(mapping)
+    for _ in range(30):
+        assert total(mapping) == expected
+    monkeypatch.setattr(typed, '_SYNC_TRACE', None)
+    monkeypatch.setattr(typed, '_SYNC_TRACE_ADDRESS', 0)
+    trace = typed.trace_syncs()
+    typed.compile_typed(total)
+    try:
+        assert total(mapping) == expected
+        iteration = next(i.offset for i in dis.get_instructions(total) if i.opname == 'FOR_ITER')
+        assert iteration not in trace
+    finally:
+        typed._HANDLES.pop(total).close()
+
+
+def test_typed_dict_item_loop_preserves_mutation_and_finalizer_order():
+    from recompyler.ir import typed
+
+    def visit(mapping, change):
+        for key, value in mapping.items():
+            change(key)
+            value = None
+
+    def exercise(mode):
+        events = []
+
+        class Value:
+            def __del__(self):
+                events.append('finalize')
+
+        mapping = {1: Value(), 2: 0}
+
+        def change(key):
+            events.append(key)
+            if key == 1:
+                del mapping[key]
+                if mode == 'same size':
+                    mapping[3] = 0
+
+        try:
+            visit(mapping, change)
+        except RuntimeError as error:
+            events.append(str(error))
+        return events
+
+    for _ in range(30):
+        visit({1: 2}, lambda key: None)
+    expected = {mode: exercise(mode) for mode in ('same size', 'smaller')}
+    typed.compile_typed(visit)
+    try:
+        assert {mode: exercise(mode) for mode in expected} == expected
+    finally:
+        typed._HANDLES.pop(visit).close()
+
+
+def test_typed_method_rebind_exposes_new_local_to_weakref_callback():
+    import sys
+    import weakref
+    from recompyler.ir import typed
+
+    def replace(receiver, watch):
+        method = receiver.get
+        watch(method)
+        method = None
+        return method
+
+    def exercise():
+        events = []
+        refs = []
+
+        def watch(method):
+            def released(ref):
+                events.append(sys._getframe(1).f_locals['method'])
+
+            refs.append(weakref.ref(method, released))
+
+        assert replace({}, watch) is None
+        assert refs[0]() is None
+        return events
+
+    for _ in range(30):
+        replace({}, lambda method: None)
+    assert exercise() == [None]
+    typed.compile_typed(replace)
+    try:
+        assert exercise() == [None]
+    finally:
+        typed._HANDLES.pop(replace).close()
+
+
+def test_typed_dict_lookup_handles_unbound_descriptor_and_sparse_table(monkeypatch):
+    import dis
+    from recompyler.ir import typed
+
+    def invoke(descriptor, mapping):
+        return descriptor(mapping, 3)
+
+    def lookup(mapping):
+        return mapping.get(3)
+
+    dense = {3: 4}
+    sparse = dict.fromkeys(range(100), 4)
+    for key in range(100):
+        if key != 3:
+            del sparse[key]
+
+    for _ in range(20):
+        assert invoke(dict.get, dense) == lookup(dense) == 4
+    typed.compile_typed(invoke)
+    try:
+        assert invoke(dict.get, dense) == 4
+    finally:
+        typed._HANDLES.pop(invoke).close()
+
+    monkeypatch.setattr(typed, '_SYNC_TRACE', None)
+    monkeypatch.setattr(typed, '_SYNC_TRACE_ADDRESS', 0)
+    trace = typed.trace_syncs()
+    typed.compile_typed(lookup)
+    try:
+        call = next(i.offset for i in dis.get_instructions(lookup) if i.opname == 'CALL')
+        assert lookup(dense) == 4
+        assert call not in trace
+        assert lookup(sparse) == 4
+        assert trace[call][0] == 1
+    finally:
+        typed._HANDLES.pop(lookup).close()

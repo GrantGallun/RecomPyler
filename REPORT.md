@@ -1,3 +1,95 @@
+# Worker D difflib performance
+
+Branch `codex/difflib` starts at `1e77cdb5`. The commit titled
+“Keep eligible dictionary loops in the typed tier” contains the lowering,
+regressions, and this report.
+
+## Steady-state result
+
+The workload constructs `difflib.SequenceMatcher(None, words[:600],
+words[100:700])` and calls `.ratio()` for each observation. The input uses
+random seed 3, words of length 2 through 9, and the alphabet `abcdefgh`.
+Every cohort checks the exact ratio `0.8333333333333334`. CPython and typed
+samples use the same 3.14.4 PGO fork at `cpython-rp-toll/PCbuild/amd64/python.exe`,
+logical CPU 14, and the production typed installer. Compilation and
+installation occur outside the timed region. Each cohort alternates the
+order of ten pairs of 160 complete calls after warm-up, with traces off.
+Each row reports medians of complete calls and the median difference within
+pairs.
+
+| Comparison | Control (ms) | Candidate (ms) | Paired change (ms) |
+| --- | ---: | ---: | ---: |
+| CPython and final typed tier | 0.14195 | 0.12875 | -0.01327 |
+| Original typed tier and dictionary retirement plus empty map creation | 0.16420 | 0.12914 | -0.03538 |
+| Final typed tier with dictionary-item iteration disabled and enabled | 0.13097 | 0.12785 | -0.00311 |
+
+All ten final typed samples beat their CPython partners. The typed median
+is 9.3% lower. The matching-loop change produced the largest whole-call
+saving. The dictionary-item iteration counterfactual differs only in
+iterator lowering and retains the final lookup and retirement guards.
+The two savings come from separate cohorts and are not added.
+
+## Where the time went
+
+- `find_longest_match` exited 511 times at offset 246, where replacing
+  `j2lenget` releases the old bound C method and can release its dictionary.
+  The old assembly branches from the reference guard into a shared tail
+  that materializes the Python frame. The candidate continues after the
+  store and creates the empty map at offset 248 with `PyDict_New`. Offset
+  188 also creates an empty map. The final trace shows zero exits in the
+  matching function on this input and six syncs at its existing call and
+  attribute sites.
+- `__chain_b` entered the generic iterator path 569 times at offset 532.
+  The old path writes locals and the native iterator state back before
+  `PyIter_Next` and reloads the frame after it. The new assembly has an
+  exact-type branch and checks for the dict and recycled tuple references.
+  Its direct `PyIter_Next` path skips frame synchronization. The final trace
+  has zero syncs at 532 and one sync at offset 4. The function still exits
+  at the owned `COPY` at 28 and set `GET_ITER` at 622.
+- The dictionary lookup guard keeps custom resident key comparisons on the
+  path that publishes the frame. The collision regression verifies that an
+  `__eq__` callback observes the same loop index as in CPython. The
+  iterator fallback preserves CPython's errors on size and key mutations
+  and the order of finalizers for removed values. Bound C methods with
+  weakref callbacks retain the interpreter store, so the callback sees the
+  replacement local. The lookup guard caps the physical table span, including
+  tombstones. Explicit calls to an unbound method descriptor keep the generic
+  path when the bound receiver slot is empty.
+
+The exact native objects, optimized LLVM IR, disassembly, live body
+addresses and PIDs, specialized Python bytecode, raw batches, and sync
+and exit counts are in `.cache/worker-d`. The native target was
+`x86_64-pc-windows-msvc`, LLVM `opt=3`. WPR rejected system CPU profiling
+with `0xc5585011`. AMD uProf 6.0 collected separate 1 ms timer samples for
+100,000 calls in each mode. Across each profiled process,
+`PyEval_EvalFrameDefault` had 5.937 s of sampled CPU time in CPython and
+1.694 s in the typed run. The typed run had 0.371 s in `PyDict_Next`, which
+scans keys and values for the safety guards. uProf also sampled 10.359 s in
+the LLVM DLL during typed compilation. These profiles include setup and the
+report does not resolve anonymous JIT instructions to named functions. The
+paired cohorts above measure warmed throughput. Hardware PMCs and IBS were
+unavailable on this host.
+
+## Verification
+
+Both gates ran `tests/test_typed_tier.py` with `-p no:cacheprovider` and
+separate scratch base directories. The PGO fork passed 87 tests. Stock
+CPython 3.14.4 passed 79 tests with 8 fork-only skips.
+
+The acceptance pairs and native traces are saved as `reviewed-time.log`,
+`reviewed-iterator.log`, and `reviewed-count.log` in `.cache/worker-d`. The
+uProf reports are in `uprof-interpreted/report.csv` and
+`uprof-typed/report.csv` under the same directory.
+
+## Scope
+
+The comparison covers the specified warmed complete ratio call. It
+leaves guarded fallback for dictionaries whose contents, watchers, or
+references can execute Python. The broader workload census and cold
+compilation and first-call costs are outside these measurements.
+
+---
+
 # Worker B generator report
 
 Branch `codex/generators` started at `7b5e2ffc`. The commit titled

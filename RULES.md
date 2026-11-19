@@ -72,6 +72,17 @@ ladder order) unless noted.
 | R21 (wave15 R19) | Virtual private record list and consuming-loop fusion | F1 + F2 virtual-container/identity + F5 effects + F9 failure order | Scalar records or ordered streaming accumulator, with checked fallback | Fresh ray FLOAT/batchedtuple1.2374 ->stream0.8620ms:0.3754ms (paired0.3784), conditional group not pure tuple cost | not built; diagnostic only, all122120record payloads plus15265lists removed | one original comprehension/consumer in ray; zero deployed new-rule sites | open: preserve general effects, comparisons, aliases, identity and failure ordering |
 | R20 | Constant-selector recursive group split / partial edge inline | F1 selector + F5 checked calls | Separate selector bodies, preserve full ABI/status, inline nonself edge | Fresh ray matched replay0.8641 ->inline0.8748ms; paired-0.0172ms with reversing signs | no resolved gain for tested partial call/dispatch/ABI ablation | one default ray SCC, colourAtedge eliminated, one recursive rayColouredge remains; zero product firing | rejected for this measured partial form; residual recursive-call/ABI cost unclosed |
 
+
+### Guarded dictionary operations in the typed tier
+
+| Rule | Fact and emitted form | Reach on the difflib ratio probe | Measured complete-call evidence | Status |
+|---|---|---|---|---|
+| Bound C method retirement | The old method has no module or weakref callbacks, and its receiver is shared or an unwatched small exact dictionary of exact integers. Continue the local store and lower the following empty map with `PyDict_New`. | 511 rebind exits removed in `find_longest_match` | Original and retirement-only typed medians 0.16420 and 0.12914 ms, median paired change -0.03538 ms | Implemented in the typed tier. Catalogue reach across 49 workloads remains open. |
+| Exact dictionary-item iteration | The iterator can drop its dictionary and cached pair references without triggering callbacks. Use CPython's iterator step without publishing the frame. | 569 generic iterator syncs removed in `__chain_b` | Fast iteration off/on medians 0.13097 and 0.12785 ms, median paired change -0.00311 ms | Implemented in the typed tier. Catalogue reach across 49 workloads remains open. |
+
+The branch report records the independent iteration comparison, callback
+fallbacks, and verification.
+
 ## 3. Known techniques from other systems
 
 From a literature survey on 2026-11-13 (a Sonnet worker, web only). "Read"
