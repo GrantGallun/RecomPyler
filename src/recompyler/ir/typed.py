@@ -755,7 +755,34 @@ def _on_fork():
     return bool(getattr(ctypes.pythonapi, 'PyUnstable_RPCode_SetNative', None)) and not sys._jit.is_enabled()
 
 
-def compile_typed(function, *, install=True, seed=None, generators=False):
+def _runtime_objects():
+    objects = {'shadow-float-list': _ShadowFloatList, 'shadow-int-list': _ShadowIntList}
+    objects.update((f'{obj.__module__}.{obj.__qualname__}', obj) for obj in _SAFE_BUILTINS)
+    return objects
+
+
+def _cache_for(directory, function, code, generators):
+    if directory is None or not _on_fork() or not _PYTHON_IMAGE[0] or _DEOPT_TRACE is not None or _SYNC_TRACE is not None:
+        return None
+    from .typed_cache import CACHE_STATS, NativeCache, UNCACHEABLE, UncacheableConstant
+
+    options = (LOOP_ENTRIES, START_MIN_OPS, ENTRY_BUDGET, generators,
+               SHADOW_MAX_LISTS, SHADOW_MAX_ITEMS, SHADOW_ARENA)
+    externals = {'rc_ir_frame_' + name: address for name, address in provider.addresses().items()}
+    externals.update(rpdll_base=_PYTHON_IMAGE[0], rc_typed_pow=_POW_ADDRESS)
+    try:
+        return NativeCache(directory, function, code, options, _PYTHON_IMAGE, _runtime_objects(), externals)
+    except UncacheableConstant as error:
+        UNCACHEABLE['code constant: ' + str(error)] += 1
+        CACHE_STATS['unavailable'] += 1
+        return None
+    except (OSError, TypeError, ValueError) as error:
+        UNCACHEABLE['cache identity: ' + type(error).__name__] += 1
+        CACHE_STATS['unavailable'] += 1
+        return None
+
+
+def compile_typed(function, *, install=True, seed=None, generators=False, cache=None, cache_only=False):
     """Compile the native entries of a function and (by default) install them.
 
     Partial compilation: any op the tier cannot run natively is left to the interpreter.
@@ -766,24 +793,53 @@ def compile_typed(function, *, install=True, seed=None, generators=False):
     The experimental fork generator tier uses start and resume entries.
     Pass generators=True to install a generator or compile nested generator
     code. Compiling a generator with install=False only emits entries.
+
+    Pass cache to read and populate a trusted local directory on the native fork.
+    With cache_only=True a miss declines instead of compiling, so the caller can
+    keep running in the interpreter. Cached entries have no retained LLVM IR.
     """
     if type(function) is not types.FunctionType:
         raise UnsupportedBytecode('a Python function is required')
     fork = _on_fork()
     if function.__code__.co_flags & inspect.CO_GENERATOR and install and not generators:
         raise UnsupportedBytecode('typed tier: generator installation is opt-in')
-    nested = _compile_nested_generators(function, install) if fork and generators else []
+    if cache_only and cache is None:
+        raise ValueError('cache_only requires a cache directory')
+    code = function.__code__
+    nested = (_compile_nested_generators(function, install, cache, cache_only)
+              if fork and generators else [])
+    native_cache = _cache_for(cache, function, code, generators)
+    cached = native_cache.read() if native_cache is not None else None
+    if cached is not None:
+        if function.__code__ is not code:
+            raise UnsupportedBytecode('typed tier: code changed during cache lookup')
+        if install:
+            if code.co_flags & inspect.CO_GENERATOR:
+                _install_generator(function, code, cached)
+            else:
+                _install(function, code, cached)
+        return cached
+    if cache_only:
+        if nested:
+            return nested
+        raise UnsupportedBytecode('typed tier: no cached native region')
     try:
         plan = Plan(function)
     except UnsupportedBytecode:
         if nested:
             return nested
         raise
+    if native_cache is not None and plan.code is not code:
+        raise UnsupportedBytecode('typed tier: code changed before cache compilation')
     if plan.generator:
         if not fork:
             raise UnsupportedBytecode('typed tier: generators require fork native frames')
-        entries = _compile_generator_entries(plan)
+        entries = _compile_generator_entries(plan, native_cache)
+        if native_cache is not None:
+            native_cache.write(entries)
         if install:
+            if native_cache is not None and function.__code__ is not code:
+                raise UnsupportedBytecode('typed tier: code changed before cache installation')
             _install_generator(function, plan.code, entries)
         return entries
     graph = plan.graph
@@ -802,7 +858,7 @@ def compile_typed(function, *, install=True, seed=None, generators=False):
         DECLINES['start entry too small to repay its toll'] += 1
         start_region = None
     if start_region:      # exits (raise, rare paths) are fine: the thrash guard bounds misses
-        lowered = _emit_with_feedback(plan, graph.entry, 1)
+        lowered = _emit_with_feedback(plan, graph.entry, 1, cache=native_cache)
         if lowered is not None:
             entries.append((1, None, lowered))
     if fork and LOOP_ENTRIES:
@@ -813,7 +869,7 @@ def compile_typed(function, *, install=True, seed=None, generators=False):
         for jump_pc, target, src in loops:
             if not reaches_backedge(target, src):
                 continue
-            lowered = _emit_with_feedback(plan, target, 4)
+            lowered = _emit_with_feedback(plan, target, 4, cache=native_cache)
             # Lowering can discover a forced exit and cut the path to the latch.
             if lowered is not None and reaches_backedge(target, src):
                 entries.append((4, jump_pc, lowered))
@@ -821,8 +877,12 @@ def compile_typed(function, *, install=True, seed=None, generators=False):
         if nested:
             return nested
         raise UnsupportedBytecode('typed tier: no native region')
+    if native_cache is not None:
+        native_cache.write(entries)
     if install:
-        _install(function, plan, entries)
+        if native_cache is not None and function.__code__ is not code:
+            raise UnsupportedBytecode('typed tier: code changed before cache installation')
+        _install(function, plan.code, entries)
     return entries
 
 
@@ -834,17 +894,24 @@ def _nested_generator_codes(code):
             yield from _nested_generator_codes(constant)
 
 
-def _compile_nested_generators(function, install):
+def _compile_nested_generators(function, install, directory, cache_only):
     entries = []
     for code in _nested_generator_codes(function.__code__):
         cached = _GENERATOR_HANDLES.get(function, {}).get(id(code))
         if install and cached is not None and cached[0]() is code and cached[1].active:
             continue
-        try:
-            lowered = _compile_generator_entries(Plan(function, build_code(code)))
-        except UnsupportedBytecode as error:
-            DECLINES[str(error)] += 1
-            continue
+        native_cache = _cache_for(directory, function, code, True)
+        lowered = native_cache.read() if native_cache is not None else None
+        if lowered is None:
+            if cache_only:
+                continue
+            try:
+                lowered = _compile_generator_entries(Plan(function, build_code(code)), native_cache)
+            except UnsupportedBytecode as error:
+                DECLINES[str(error)] += 1
+                continue
+            if native_cache is not None:
+                native_cache.write(lowered)
         if install:
             try:
                 _install_generator(function, code, lowered)
@@ -871,13 +938,13 @@ def _install_generator(function, code, entries):
         _HANDLES[function] = handle
 
 
-def _compile_generator_entries(plan):
+def _compile_generator_entries(plan, cache):
     entries = []
     for pc, oparg in plan.resume_offsets.items():
         if not plan.region(pc):
             continue
         event = 2 if oparg else 1
-        lowered = _emit_with_feedback(plan, pc, event)
+        lowered = _emit_with_feedback(plan, pc, event, cache=cache)
         if lowered is not None:
             entries.append((event, pc, lowered))
     if not entries:
@@ -885,12 +952,12 @@ def _compile_generator_entries(plan):
     return entries
 
 
-def _emit_with_feedback(plan, entry, event, attempts=12):
+def _emit_with_feedback(plan, entry, event, attempts=12, *, cache=None):
     """Emit one entry. An op the emitter declines becomes an unsupported op in the plan
     (the region exits there) and the entry is regenerated: planner and emitter can't drift."""
     for _ in range(attempts):
         try:
-            return _Root(plan, entry, event).emit()
+            return _Root(plan, entry, event, cache=cache).emit()
         except UnsupportedBytecode as error:
             pc = getattr(error, 'pc', None)
             if pc is None or pc in plan.unsupported:
@@ -903,7 +970,7 @@ def _emit_with_feedback(plan, entry, event, attempts=12):
     return None
 
 
-def _install(function, plan, entries):
+def _install(function, code, entries):
     if _on_fork():
         # The interpreter itself dispatches into native bodies at function start and at
         # loop back-jumps; no trampoline, no second frame.
@@ -914,7 +981,7 @@ def _install(function, plan, entries):
                 register = ctypes.pythonapi.PyUnstable_RPFunction_SetNative
                 register.argtypes = (ctypes.py_object, ctypes.py_object, ctypes.c_void_p, ctypes.py_object)
                 register.restype = ctypes.py_object
-                _HANDLES[function] = register(function, plan.code, address, lowered.execution_owner)
+                _HANDLES[function] = register(function, code, address, lowered.execution_owner)
                 return
         from . import _fork_entry_native
         from .. import _source_frames_native as frames
@@ -922,7 +989,7 @@ def _install(function, plan, entries):
         for event, pc, lowered in entries:
             owner = lowered.execution_owner
             table.append((owner.entry_offset if event == 1 else pc, owner.body_address, owner, event))
-        handle = _fork_entry_native.install(function, plan.code, tuple(table),
+        handle = _fork_entry_native.install(function, code, tuple(table),
                                               frames.addresses()['observers_active'], frames, False, True)
         backedges = [pc for event, pc, _ in entries if event == 4]
         restrict = getattr(handle, 'restrict_backedge', None)
@@ -1768,10 +1835,10 @@ class _Body:
             bm_block = b.append_basic_block('call_builtin')
             descr_block = b.append_basic_block('call_descr')
             other = b.block
-            kind_switch = b.switch(root.load(callee, 8), done)
+            kind_switch = b.switch(root.switch_address(root.load(callee, 8)), done)
             incoming.append((false, other))
-            kind_switch.add_case(root.const(id(type(len))), bm_block)
-            kind_switch.add_case(root.const(id(type(str.join))), descr_block)
+            kind_switch.add_case(root.switch_offset(id(type(len))), bm_block)
+            kind_switch.add_case(root.switch_offset(id(type(str.join))), descr_block)
             # builtin function or bound C method (both builtin_function_or_method)
             b.position_at_end(bm_block)
             method_block = b.append_basic_block('call_bound_method')
@@ -1779,21 +1846,39 @@ class _Body:
             for function, (low, high, accepted) in _SAFE_BUILTINS.items():
                 if low <= len(rest) <= high:
                     groups.setdefault(accepted, []).append(function)
-            here = b.block
-            fn_switch = b.switch(b.ptrtoint(callee, root.word), method_block)
-            for accepted, functions in groups.items():
-                block = b.append_basic_block('call_builtin_args')
+            targets = [(b.append_basic_block('call_builtin_args'), accepted, functions)
+                       for accepted, functions in groups.items()]
+            # Builtin callable objects (unlike builtin type objects) also live
+            # on the heap. Only the in-image cases may enter an LLVM switch.
+            fixed = []
+            low, high = _PYTHON_IMAGE
+            for block, _, functions in targets:
+                heap = []
                 for function in functions:
-                    fn_switch.add_case(root.const(id(function)), block)
+                    if root.relocatable and not low <= id(function) < high:
+                        heap.append(b.icmp_unsigned('==', callee, root.addr(function)))
+                    else:
+                        fixed.append((id(function), block))
+                if heap:
+                    match, *others = heap
+                    for other in others:
+                        match = b.or_(match, other)
+                    following = b.append_basic_block('call_builtin_next')
+                    b.cbranch(match, block, following)
+                    b.position_at_end(following)
+            fn_switch = b.switch(root.switch_address(b.ptrtoint(callee, root.word)), method_block)
+            for address, block in fixed:
+                fn_switch.add_case(root.switch_offset(address), block)
+            for block, accepted, _ in targets:
                 b.position_at_end(block)
                 incoming.append((b.and_(no_self, all_exact(rest, accepted)), b.block))
                 b.branch(done)
             b.position_at_end(method_block)
             known_block = b.append_basic_block('call_bound_known')
-            ml_switch = b.switch(root.load(callee, 16), done)
+            ml_switch = b.switch(root.switch_address(root.load(callee, 16)), done)
             incoming.append((false, b.block))
             for address in _SAFE_METHOD_DEFS:
-                ml_switch.add_case(root.const(address), known_block)
+                ml_switch.add_case(root.switch_offset(address), known_block)
             b.position_at_end(known_block)
             receiver = root.load(callee, 24, root.p)
             known = b.and_(no_self, exact(receiver, tuple(_SAFE_METHODS)))
@@ -1806,10 +1891,10 @@ class _Body:
             # LOAD_ATTR method form: a C method descriptor with an exact-builtin receiver
             b.position_at_end(descr_block)
             dknown_block = b.append_basic_block('call_descr_known')
-            dl_switch = b.switch(root.load(callee, 40), done)          # PyMethodDescrObject.d_method
+            dl_switch = b.switch(root.switch_address(root.load(callee, 40)), done)          # PyMethodDescrObject.d_method
             incoming.append((false, b.block))
             for address in _SAFE_METHOD_DEFS:
-                dl_switch.add_case(root.const(address), dknown_block)
+                dl_switch.add_case(root.switch_offset(address), dknown_block)
             b.position_at_end(dknown_block)
             # Calling an unbound descriptor explicitly leaves the self slot NULL.
             receiver = b.select(no_self, root.addr(None), self_or_null)
@@ -1862,7 +1947,7 @@ class _Body:
             # CPython leaves (descriptor, self) and calls it unbound. Otherwise the bound attribute.
             obj = objs[0]
             typ = root.load(obj, 8, root.p)
-            generic = b.icmp_unsigned('==', root.load(typ, 144), root.const(_GENERIC_GETATTR))
+            generic = b.icmp_unsigned('==', root.load(typ, 144), root.static_word(_GENERIC_GETATTR))
             no_dict = b.icmp_signed('==', root.load(typ, 288), root.const(0))
             look = b.append_basic_block('method_lookup')
             fast = b.append_basic_block('method_unbound')
@@ -2012,7 +2097,7 @@ class _Body:
                 elif slot in self.dirty:
                     boxed = b.add(boxed, b.zext(b.load(self.dirty[slot]), root.word))
             fnty = ir.FunctionType(ir.VoidType(), [root.word] * 3)
-            b.call(b.inttoptr(root.const(_SYNC_TRACE_ADDRESS), fnty.as_pointer()), [root.const(pc), boxed, objects])
+            root.trace_callback('sync', _SYNC_TRACE_ADDRESS, fnty, [root.const(pc), boxed, objects])
         root.restore_shadows()
         for value_id in live:
             if value_id in self.iter_state and self.get(value_id)[0] == OWN:
@@ -2201,7 +2286,7 @@ class _Body:
             sample = getattr([], method)
             ml = ctypes.c_void_p.from_address(id(sample) + 16).value
             self.guard(root.type_is(callee, type(sample)), pc, before)
-            self.guard(b.icmp_unsigned('==', root.load(callee, 16), root.const(ml)), pc, before)
+            self.guard(b.icmp_unsigned('==', root.load(callee, 16), root.static_word(ml)), pc, before)
             receiver = root.load(callee, 24, root.p)
             is_shadow = root.type_is(receiver, _ShadowIntList)
             shadow_block = b.append_basic_block('method_shadow_%d' % pc)
@@ -2306,7 +2391,7 @@ class _Body:
         # Inline a pure callee: same function object and code as at compile time.
         same = b.icmp_unsigned('==', callee, root.addr(function))
         self.guard(same, pc, before)
-        code_ok = b.icmp_unsigned('==', root.load(callee, FUNC_CODE, root.p), root.addr(function.__code__))
+        code_ok = b.icmp_unsigned('==', root.load(callee, FUNC_CODE, root.p), root.addr(sub.code))
         self.guard(code_ok, pc, before)
         _KEEP.append(function)
         callee_args = {}
@@ -3271,7 +3356,7 @@ class _Body:
             root.incref(v)
             return b.ptrtoint(v, root.word)
         if kind == BOOL:
-            return b.select(v, root.const(id(True) | 1), root.const(id(False) | 1))
+            return b.or_(b.ptrtoint(b.select(v, root.addr(True), root.addr(False)), root.word), root.const(1))
         if kind == VSLICE:
             return b.ptrtoint(root.slice_object(v), root.word)
         if kind == VCOPY:
@@ -3447,8 +3532,11 @@ class _GeneratorBody(_Body):
 
 
 class _Root:
-    def __init__(self, plan, entry=None, event=1):
+    def __init__(self, plan, entry=None, event=1, *, cache=None):
         self.plan = plan
+        self.cache = cache
+        self.relocatable = RELOCATABLE_ADDRESSES or cache is not None
+        self.relocations = None
         self.entry = plan.graph.entry if entry is None else entry
         self.event = event          # 1: function start (RESUME), 4: loop back-jump
         self.pending = []
@@ -3458,34 +3546,57 @@ class _Root:
     def const(self, value, kind=None):
         return ir.Constant(kind or self.word, value)
 
-    def addr(self, obj):
-        if self.plan.generator:
-            if id(obj) not in self.frame_addresses:
-                self.address_owners[id(obj)] = obj
-        else:
-            _KEEP.append(obj)
-        if not RELOCATABLE_ADDRESSES:
-            return self.const(id(obj)).inttoptr(self.p)
-        # Objects inside the Python DLL (static types, singletons, static strings):
-        # one base symbol plus a fixed offset, identical in every process, and LLVM
-        # can still reach neighbours from one hoisted base register.
-        low, high = _PYTHON_IMAGE
-        if low <= id(obj) < high:
-            base = self.module.globals.get('rpdll_base')
-            if base is None:
-                base = ir.GlobalVariable(self.module, ir.IntType(8), 'rpdll_base')
-                base.storage_class = 'dso_local'
-                self.symbols.register_external('rpdll_base', low, None)
-            return base.gep([self.const(id(obj) - low)])     # constant expression, valid anywhere
-        # Other objects: a named external symbol the JIT linker patches in, so cached
-        # object code can be relocated to another process's objects.
-        name = 'rpo_%x' % id(obj)
+    def _extern_address(self, name):
         symbol = self.module.globals.get(name)
         if symbol is None:
             symbol = ir.GlobalVariable(self.module, ir.IntType(8), name)
-            symbol.storage_class = 'dso_local'      # direct immediate, no GOT load
-            self.symbols.register_external(name, id(obj), None)
+            symbol.storage_class = 'dso_local'
         return symbol
+
+    def _dll_base(self):
+        if 'rpdll_base' not in self.module.globals:
+            self.symbols.register_external('rpdll_base', _PYTHON_IMAGE[0], None)
+        return self._extern_address('rpdll_base')
+
+    def switch_offset(self, address):
+        if not self.relocatable:
+            return self.const(address)
+        low, high = _PYTHON_IMAGE
+        assert low <= address < high
+        return self.const(address - low)
+
+    def switch_address(self, word):
+        if not self.relocatable:
+            return word
+        return self.b.sub(word, self._dll_base().ptrtoint(self.word))
+
+    def static_word(self, address):
+        if not self.relocatable:
+            return self.const(address)
+        return self._dll_base().gep([self.switch_offset(address)]).ptrtoint(self.word)
+
+    def trace_callback(self, kind, address, signature, args):
+        if self.relocations is not None:
+            self.relocations.uncacheable.add('debug callback')
+        name = 'rp_typed_trace_%s_%x' % (kind, address)
+        self.symbols.register_external(name, address, None)
+        return self.call(name, signature.return_type, args)
+
+    def addr(self, obj):
+        address = id(obj)
+        if self.plan.generator or self.relocations is not None:
+            if address not in self.frame_addresses:
+                self.address_owners[address] = obj
+        else:
+            _KEEP.append(obj)
+        if not self.relocatable:
+            return self.const(address).inttoptr(self.p)
+        low, high = _PYTHON_IMAGE
+        if low <= address < high:
+            if self.relocations is not None:
+                self.relocations.static_anchor(obj, address - low)
+            return self._dll_base().gep([self.switch_offset(address)])
+        return self._extern_address(self.relocations.symbol(obj))
 
     def field(self, base, offset, kind):
         b = self.b
@@ -3984,7 +4095,7 @@ class _Root:
         small = b.icmp_unsigned('<=', b.add(v, self.const(5)), self.const(261))
         origin = b.block
         big = b.append_basic_block('box_big'); done = b.append_basic_block('box_int_done')
-        cached = b.inttoptr(b.add(self.const(id(0)), b.mul(v, self.const(SMALL_INT_STRIDE))), self.p)
+        cached = b.inttoptr(b.add(self.addr(0).ptrtoint(self.word), b.mul(v, self.const(SMALL_INT_STRIDE))), self.p)
         b.cbranch(small, done, big)
         b.position_at_end(big)
         made = self.call('PyLong_FromLongLong', self.p, [v])
@@ -4120,12 +4231,12 @@ class _Root:
             offset = self.layout['locals_offset'] + load.arg * (self.word.width // 8)
             value = self.raw(self.load(frame, offset))
         else:
-            value = self.const(id(load.argval)).inttoptr(p)  # Owned by the frame's code.
+            value = self.addr(load.argval)  # Owned by the frame's code.
         self.incref(value)
         b.store(value, result)
         # A pending callback before entry may already have saved this frame.
         return_offset = self.layout['code_data_offset'] + done.offset
-        return_pc = self.const(id(code) + return_offset).inttoptr(p)
+        return_pc = self.addr(code).gep([self.const(return_offset)])
         b.store(return_pc, self.field(frame, self.layout['instrptr_offset'], p))
         b.ret(self.const(2, self.i32))  # Py_RP_RETURN: CPython clears and pops the frame.
 
@@ -4159,10 +4270,10 @@ class _Root:
         b = self.b = ir.IRBuilder(entry.append_basic_block('entry'))
         layout = self.layout
         instrptr = self.field(frame, layout['instrptr_offset'], p)
-        code_address = id(code) + layout['code_data_offset']
+        code_address = self.addr(code)
 
         def publish_pc(offset):
-            b.store(self.const(code_address + offset).inttoptr(p), instrptr)
+            b.store(code_address.gep([self.const(layout['code_data_offset'] + offset)]), instrptr)
 
         def decline_unless(condition):
             with b.if_then(b.not_(condition), likely=False):
@@ -4282,7 +4393,12 @@ class _Root:
         binding.initialize_native_target(); binding.initialize_native_asmprinter()
         plan, code = self.plan, self.plan.code
         self.address_owners = {}
-        if plan.generator:
+        if self.relocatable:
+            from .typed_cache import Relocations
+
+            objects = self.cache.runtime_objects if self.cache is not None else _runtime_objects()
+            self.relocations = Relocations(plan, objects)
+        if plan.generator or self.relocations is not None:
             # Dispatch verifies the original code and scope. Those objects are
             # kept alive by the executing frame, so the handle can stay weak.
             self.frame_addresses = {id(obj) for obj in (
@@ -4408,7 +4524,7 @@ class _Root:
             b.position_at_end(exit_block)
             if _DEOPT_TRACE is not None:          # debugging only: record the exit pc
                 fnty = ir.FunctionType(ir.VoidType(), [self.word])
-                b.call(b.inttoptr(self.const(_DEOPT_TRACE_ADDRESS), fnty.as_pointer()), [self.const(pc)])
+                self.trace_callback('deopt', _DEOPT_TRACE_ADDRESS, fnty, [self.const(pc)])
             self.restore_shadows()                # adopted lists become ordinary lists again
             words = [owner.materialize(i) for i in stack_ids]
             for n, w in enumerate(words):
@@ -4441,7 +4557,13 @@ class _Root:
         b.branch(start)
         if self.event == 1 and not plan.generator:
             self.emit_trampoline(module, body, resume.offset)
-        return _finish(plan.graph, module, None, self.symbols, frame_entry=True,
-                       entry_offset=resume.offset if self.event == 1 else self.entry,
-                       abi='frame', execution_owners=tuple(self.address_owners.values()),
-                       compile_options=(('typed_tier', 2),))
+        objects = []
+        lowered = _finish(plan.graph, module, None, self.symbols, frame_entry=True,
+                          entry_offset=resume.offset if self.event == 1 else self.entry,
+                          abi='frame', execution_owners=tuple(self.address_owners.values()),
+                          compile_options=(('typed_tier', 2),),
+                          _object_callback=objects.append if self.cache is not None else None,
+                          _symbol_mappings=self.relocations.addresses if self.relocations is not None else None)
+        if self.cache is not None:
+            self.cache.capture(lowered, self.relocations, module, objects[0] if objects else b'')
+        return lowered

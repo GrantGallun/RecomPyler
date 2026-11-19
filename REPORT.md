@@ -399,3 +399,7 @@ checks exact dispatch counts on a function with two backedges.
 Raw paired timings, the counterfactual scripts, and optimized assembly
 are in `scratch-stats/`. Reach outside the statistics fixture was not
 measured in this worktree.
+
+## Worker G
+
+The typed tier can cache relocatable native objects across processes on the fork. [Worker G report](REPORT-G.md)

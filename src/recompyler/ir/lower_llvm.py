@@ -1205,7 +1205,7 @@ def lower(graph,*,structure_calls=None,readonly_loops=False,frame_entry=False,en
     return lowered
 
 
-def _finish(graph,module,structure_calls,symbols,*,frame_entry=False,entry_offset=None,reference_plan=None,refcount_stats=None,numeric_ops=None,abi=None,execution_owners=(),compile_options=(),_emit_only=False):
+def _finish(graph,module,structure_calls,symbols,*,frame_entry=False,entry_offset=None,reference_plan=None,refcount_stats=None,numeric_ops=None,abi=None,execution_owners=(),compile_options=(),_emit_only=False,_object_callback=None,_symbol_mappings=None):
     target=binding.Target.from_default_triple().create_target_machine(opt=3)
     module.data_layout=str(target.target_data)
     providers=(provider,symbols)+execution_owners
@@ -1224,7 +1224,20 @@ def _finish(graph,module,structure_calls,symbols,*,frame_entry=False,entry_offse
     from .llvm_semantics import optimize_module
     optimize_module(parsed,target)
     engine=binding.create_mcjit_compiler(binding.parse_assembly(''),target)
-    engine.add_module(parsed);engine.finalize_object()
+    engine.add_module(parsed)
+    if _symbol_mappings:
+        for value in parsed.global_variables:
+            address = _symbol_mappings.get(value.name)
+            if address is not None:
+                engine.add_global_mapping(value, address)
+    if _object_callback is not None:
+        def notify(native, data):
+            if native is parsed:
+                _object_callback(data)
+        engine.set_object_cache(notify)
+    engine.finalize_object()
+    if _object_callback is not None:
+        engine.set_object_cache()
     return LoweredFunction(graph,module,parsed,engine,engine.get_function_address('body'),providers,abi or ('frame' if frame_entry else 'vectorcall'),graph.entry if entry_offset is None else entry_offset,execution_providers,reference_plan,refcount_stats or {'active':False,'noop_closes':0,'noop_dups':0},compile_options=compile_options)
 
 
