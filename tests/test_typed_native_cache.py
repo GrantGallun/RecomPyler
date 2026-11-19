@@ -278,6 +278,14 @@ def test_lazy_module_cache_across_processes(tmp_path):
                     assert called() is called.__code__.co_consts[0]
                     assert session.stats['loaded'] == 0
                     assert session.stats['rejected'] == (sys.argv[1] == 'damaged')
+                elif sys.argv[1] == 'replace':
+                    from pathlib import Path
+                    pack, = Path(directory).glob('*.typed-module')
+                    replacement = pack.with_suffix('.incoming')
+                    replacement.write_bytes(pack.read_bytes())
+                    replacement.replace(pack)
+                    assert called() is called.__code__.co_consts[0]
+                    assert session.stats['loaded'] == 1
                 elif sys.argv[1] == 'deep':
                     def control():
                         return b'a source-owned constant for worker H'
@@ -383,7 +391,7 @@ def test_lazy_module_cache_across_processes(tmp_path):
     """), encoding="utf-8")
     env = dict(os.environ, PYTHONPATH=str(Path(typed.__file__).resolve().parents[2]))
     directory = tmp_path / "cache"
-    for mode in ("prepare", "warm", "deep", "builtins", "signal", "audit", "damaged", "stale_build"):
+    for mode in ("prepare", "warm", "replace", "deep", "builtins", "signal", "audit", "damaged", "stale_build"):
         if mode == "damaged":
             pack, = directory.glob("*.typed-module")
             data = pack.read_bytes()
@@ -403,3 +411,160 @@ def test_lazy_module_cache_across_processes(tmp_path):
             env=env, capture_output=True, text=True,
         )
         assert process.returncode == 0, process.stdout + process.stderr
+
+
+@pytest.mark.skipif(not typed._on_fork(), reason="typed disk cache uses fork native frames")
+def test_training_run_publishes_only_hot_entries_and_guards_types(tmp_path):
+    import json
+    import marshal
+
+    module = tmp_path / "trained_target.py"
+    module.write_text(textwrap.dedent("""\
+        def hot(a, b):
+            c = a + b
+            c = c + b
+            c = c + b
+            return c
+
+        def never(a, b):
+            return a + b
+
+        def untyped():
+            return 'no adaptive input'
+
+        def add_items(values):
+            return values[0] + values[1]
+
+        x, y = 0.5, 0.75
+
+        def add_globals():
+            return x + y
+
+        def wrapper(a, b):
+            return hot(a, b)
+
+        def contains(item, choices):
+            return item in choices
+
+        def loop(n):
+            total = 0
+            for i in range(n):
+                total += i
+            return total
+
+        def outer(x):
+            def unused_gen():
+                yield 6
+            return (x + n for n in range(2))
+
+        def cold_branch(a, n):
+            total = a
+            if n:
+                for i in range(n):
+                    total += i
+            return total + a
+    """), encoding="utf-8")
+    script = tmp_path / "training_driver.py"
+    script.write_text(textwrap.dedent("""\
+        import os
+        from decimal import Decimal
+        import trained_target as target
+
+        if os.environ['TRAINING_INPUTS'] == '1':
+            for _ in range(100):
+                assert target.hot(0.5, 0.75) == 2.75
+                assert target.untyped() == 'no adaptive input'
+                assert target.contains(1, {1, 2})
+                assert target.add_items([0.5, 0.75]) == 1.25
+                assert target.add_globals() == 1.25
+                assert target.wrapper(0.5, 0.75) == 2.75
+                assert target.cold_branch(1, 0) == 2
+                assert list(target.outer(0.75)) == [0.75, 1.75]
+            assert target.loop(200) == 19900
+        else:
+            assert target.hot(0.5, 0.75) == 2.75
+            assert target.hot(Decimal('0.5'), Decimal('0.75')) == Decimal('2.75')
+            assert type(target.hot(Decimal('0.5'), Decimal('0.75'))) is Decimal
+            assert target.hot('x', 'y') == 'xyyy'
+            assert target.add_items([0.5, 0.75]) == 1.25
+            assert target.add_globals() == 1.25
+            target.x, target.y = 1, 2
+            for result in (target.add_items([1, 2]), target.add_globals(), target.wrapper(0, 1)):
+                assert type(result) is int and result == 3, repr(result)
+            assert target.add_items([1, 0.75]) == 1.75
+            assert target.add_items((1, 2)) == 3
+            assert target.loop(90) == 4005
+            assert list(target.outer(1.5)) == [1.5, 2.5]
+            assert target.never(3, 4) == 7
+            assert target.cold_branch(1, 10) == 47
+            try:
+                target.hot(1.0, 'bad')
+            except TypeError as error:
+                assert str(error) == "unsupported operand type(s) for +: 'float' and 'str'"
+            else:
+                raise AssertionError('the cached arithmetic accepted incompatible inputs')
+        os.chdir('after')
+        print('exact')
+    """), encoding="utf-8")
+    (tmp_path / 'after').mkdir()
+    source = Path(typed.__file__).resolve().parents[2]
+    launcher = source.parent / "tools" / "launch_typed_cache.py"
+    directory = tmp_path / "trained"
+    env = dict(os.environ, PYTHONPATH=str(source), PYTHON_JIT="0")
+
+    def run(mode, training_inputs, *, missing=False):
+        targets = module.stem + (',worker_j_missing_target' if missing else '')
+        result = subprocess.run(
+            [sys.executable, str(launcher), mode, str(script), targets, directory.name],
+            cwd=tmp_path,
+            env=dict(env, TRAINING_INPUTS=training_inputs),
+            capture_output=True, text=True, timeout=90,
+        )
+        assert result.returncode == 0, result.stdout + result.stderr
+        assert result.stdout == ("" if mode == "prepare" else "exact\n")
+        return json.loads(next(line[8:] for line in result.stderr.splitlines()
+                               if line.startswith("ACCOUNT ")))
+
+    assert run("prepare", "0")["published"] > 0
+    assert run("warm", "0")["registered"] == 0
+
+    trained = run("train", "1")
+    assert trained["published"] >= 2
+    pack, = directory.glob("*.typed-module")
+    data = pack.read_bytes()
+    end = 36 + int.from_bytes(data[:4], "little")
+    _, _, _, index = marshal.loads(data[36:end], allow_code=False)
+    records = {qualname: groups for (qualname, _), (_, groups) in index.items()}
+    assert {"hot", "add_globals"} <= records.keys()
+    assert "never" not in records
+    assert "untyped" not in records
+    assert "contains" not in records
+    assert {entry[0] for group in records["loop"] for entry in group[2]} == {4}
+    nested, = (group for group in records["outer"] if group[0])
+    assert {entry[0] for entry in nested[2]} == {1, 2}
+    if "cold_branch" in records:
+        assert {entry[0] for group in records["cold_branch"] for entry in group[2]} == {1}
+
+    warm = run("warm", "0", missing=True)
+    assert warm["functions_loaded"] >= 2
+    assert warm["rejected"] == 0
+
+    # Reuse the destination with a workload that has no repeated entries.
+    script.write_text("import trained_target\nprint('exact')\n", encoding="utf-8")
+    assert run("train", "1")["published"] == 0
+    assert run("warm", "0")["registered"] == 0
+
+
+@pytest.mark.skipif(not typed._on_fork(), reason="typed lowering uses fork native frames")
+def test_float_training_does_not_convert_integer_container_elements():
+    def add_items(values):
+        return values[0] + values[1]
+
+    for _ in range(100):
+        assert add_items([0.5, 0.75]) == 1.25
+    typed.compile_typed(add_items)
+    result = add_items([1, 2])
+    assert type(result) is int and result == 3
+    result = add_items((1, 2))
+    assert type(result) is int and result == 3
+    assert add_items([1, 0.75]) == 1.75

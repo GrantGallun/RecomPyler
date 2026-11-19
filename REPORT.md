@@ -408,3 +408,8 @@ The typed tier can cache relocatable native objects across processes on the fork
 
 The typed cache loads native images on first use without importing the
 compiler. [Worker H report](REPORT-H.md)
+
+## Worker J
+
+Training fills the typed cache from live feedback and warm delivery registers
+entries as their modules are imported. [Worker J report](REPORT-J.md)

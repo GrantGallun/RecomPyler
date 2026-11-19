@@ -7,19 +7,18 @@ from _sha2 import sha256
 from _weakref import ref
 from functools import cache, partial
 import marshal
-import mmap
 import os
 import sys
 from time import perf_counter_ns
 from types import BuiltinFunctionType, CodeType, FunctionType, ModuleType
 
-from ._typed_cache_bindings import Bindings, _ShadowFloatList, _ShadowIntList, _code_digest
 
 _LOADER_NAMESPACE = globals()
-_BINDINGS_NAMESPACE = Bindings._resolve.__globals__
+_BINDINGS_NAMESPACE = None
 _ERROR_TRACE = BaseException.__traceback__
 
 _FORMAT = 2
+_TRAINED = 'trained'
 _SUFFIX = '.typed-module'
 _HEADER_PREFIX = 4 + 32
 _REJECT = (AttributeError, EOFError, LookupError, OSError, OverflowError,
@@ -55,6 +54,15 @@ def _runtime():
         return native, frames, signature, (low, high)
     except (ImportError, AttributeError, OSError):
         return None
+
+
+@cache
+def _bindings():
+    from . import _typed_cache_bindings as bindings
+
+    global _BINDINGS_NAMESPACE
+    _BINDINGS_NAMESPACE = vars(bindings)
+    return bindings
 
 
 def _module_path(directory, name):
@@ -105,9 +113,9 @@ class _RuntimeObjects:
 
     def __getitem__(self, role):
         if role == 'shadow-float-list':
-            return _ShadowFloatList
+            return _bindings()._ShadowFloatList
         if role == 'shadow-int-list':
-            return _ShadowIntList
+            return _bindings()._ShadowIntList
         module, name = role.split('.', 1)
         if module not in ('builtins', 'math'):
             raise ValueError('unsupported typed cache runtime binding')
@@ -122,8 +130,8 @@ class _RuntimeObjects:
 
 
 class _ModuleImage:
-    def __init__(self, mapping, payload_start, native, addresses, image, stats):
-        self.mapping = mapping
+    def __init__(self, snapshot, payload_start, native, addresses, image, stats):
+        self.snapshot = snapshot
         self.payload_start = payload_start
         self.native = native
         self.builtin_identity = cache(native.cache_builtin_identity)
@@ -134,13 +142,14 @@ class _ModuleImage:
     def link(self, entry, function, code):
         offset, size, expected = entry
         start = self.payload_start + offset
-        payload = self.mapping[start:start + size]
+        payload = self.snapshot[start:start + size]
         if len(payload) != size or sha256(payload).digest() != expected:
             raise ValueError('typed image checksum mismatch')
         body, text_size, image, local, external, names, objects, static, builtins = marshal.loads(
             payload, allow_code=False)
         runtime = _RuntimeObjects(builtins, self.builtin_identity)
-        resolved, keepalive = Bindings(function, code, self.image, runtime).resolve_objects(objects, static)
+        bindings = _bindings().Bindings(function, code, self.image, runtime)
+        resolved, keepalive = bindings.resolve_objects(objects, static)
         addresses = []
         for name in names:
             if name in resolved:
@@ -187,8 +196,9 @@ class _Entries:
             if function is None or code is None or function.__code__ is not root:
                 raise ValueError('typed cache function changed after registration')
             if self.valid is None:
-                self.valid = (_code_digest(root) == self.expected_root
-                              and (code is root or _code_digest(code) == self.expected_code))
+                digest = _bindings()._code_digest
+                self.valid = (digest(root) == self.expected_root
+                              and (code is root or digest(code) == self.expected_code))
             if not self.valid:
                 raise ValueError('typed cache code changed')
             loaded = self.image.link(entry, function, code)
@@ -223,43 +233,51 @@ class ModuleCache:
         self.close()
 
 
-def _read_index(mapping, signature, name):
-    header_end = _HEADER_PREFIX + int.from_bytes(mapping[:4], 'little')
-    if not _HEADER_PREFIX < header_end <= len(mapping):
+def _read_index(snapshot, signature, name, trained_only):
+    header_end = _HEADER_PREFIX + int.from_bytes(snapshot[:4], 'little')
+    if not _HEADER_PREFIX < header_end <= len(snapshot):
         raise ValueError('invalid typed module index size')
-    header = mapping[_HEADER_PREFIX:header_end]
-    if sha256(header).digest() != mapping[4:_HEADER_PREFIX]:
+    header = snapshot[_HEADER_PREFIX:header_end]
+    if sha256(header).digest() != snapshot[4:_HEADER_PREFIX]:
         raise ValueError('typed module index checksum mismatch')
     actual, module, payload_size, index = marshal.loads(header, allow_code=False)
-    if (actual != signature or name != module or type(index) is not dict
-            or payload_size != len(mapping) - header_end):
+    valid_build = actual == (*signature, _TRAINED) or (not trained_only and actual == signature)
+    if (not valid_build or name != module or type(index) is not dict
+            or payload_size != len(snapshot) - header_end):
         raise ValueError('typed module build mismatch')
     return header_end, index
 
 
-def install_module(module, directory):
+def install_module(module, directory, *, trained_only=False):
     """Register indexed functions from a trusted cache produced by publish_module.
 
     An unavailable or incompatible cache yields an empty session and the module
     interprets normally. Executable mappings are created at first use.
+    With trained_only=True, offline packs never register entries.
     """
     if type(module) is not ModuleType or type(module.__name__) is not str:
         raise TypeError('a Python module is required')
     session = ModuleCache()
-    runtime = _runtime()
-    if runtime is None or sys._jit.is_enabled():
-        return session
-    native, frames, signature, image = runtime
     name = module.__name__
+    if sys.platform != 'win32' or not hasattr(sys, '_jit') or sys._jit.is_enabled():
+        return session
     try:
+        # A pinned Windows file mapping prevents replacing the pack during
+        # retraining. Keep an immutable snapshot and close the file promptly.
         with open(_module_path(directory, name), 'rb') as file:
-            mapping = mmap.mmap(file.fileno(), 0, access=mmap.ACCESS_READ)
-        header_end, index = _read_index(mapping, signature, name)
+            snapshot = file.read()
+        runtime = _runtime()
+        if runtime is None:
+            return session
+        native, frames, signature, image = runtime
+        header_end, index = _read_index(snapshot, signature, name, trained_only)
     except _REJECT:
+        return session
+    if not index:
         return session
     providers = {'rc_ir_frame_' + key: value for key, value in frames.addresses().items()}
     providers['rpdll_base'] = image[0]
-    module_image = _ModuleImage(mapping, header_end, native, providers, image, session.stats)
+    module_image = _ModuleImage(snapshot, header_end, native, providers, image, session.stats)
     observer = providers['rc_ir_frame_observers_active']
 
     for function in _functions(module):

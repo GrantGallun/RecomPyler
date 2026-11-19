@@ -16,6 +16,7 @@ import sys
 from tempfile import NamedTemporaryFile
 from threading import RLock
 from types import BuiltinFunctionType, CodeType, ModuleType
+from weakref import ref
 
 import llvmlite
 from llvmlite import binding
@@ -338,7 +339,122 @@ def _link(data, offset, addresses, keepalive):
     return CachedEntry(owner)
 
 
-def publish_module(module, directory, *, generators=False):
+class TrainingRun:
+    """Observe repeated starts, generator resumes and backward jumps."""
+
+    _HOT = 8
+
+    def __init__(self):
+        self._counts = {}
+        self._tool = None
+
+    def __enter__(self):
+        if self._tool is not None:
+            raise RuntimeError('typed cache training is already active')
+        monitor = sys.monitoring
+        self._tool = next((tool for tool in range(5, -1, -1)
+                           if monitor.get_tool(tool) is None), None)
+        if self._tool is None:
+            raise RuntimeError('typed cache training needs a free sys.monitoring tool')
+        monitor.use_tool_id(self._tool, 'typed cache training')
+        events = monitor.events
+        try:
+            monitor.register_callback(self._tool, events.PY_START, self._start)
+            monitor.register_callback(self._tool, events.PY_RESUME, self._resume)
+            monitor.register_callback(self._tool, events.JUMP, self._jump)
+            monitor.set_events(self._tool, events.PY_START | events.PY_RESUME | events.JUMP)
+        except BaseException:
+            self.__exit__()
+            raise
+        return self
+
+    def __exit__(self, *_):
+        monitor = sys.monitoring
+        monitor.clear_tool_id(self._tool)
+        monitor.free_tool_id(self._tool)
+        self._tool = None
+
+    def _record(self, code, event, offset):
+        identity = id(code)
+        record = self._counts.get(identity)
+        if record is None or record[0]() is not code:
+            record = self._counts[identity] = (ref(code), {})
+        entries = record[1]
+        key = event, offset
+        count = entries.get(key, 0) + 1
+        entries[key] = count
+        if count >= self._HOT:
+            return sys.monitoring.DISABLE
+
+    def _start(self, code, offset):
+        return self._record(code, 1, offset if code.co_flags & CO_GENERATOR else None)
+
+    def _resume(self, code, offset):
+        return self._record(code, 2, offset)
+
+    def _jump(self, code, offset, destination):
+        if destination < offset:
+            return self._record(code, 4, offset)
+        return sys.monitoring.DISABLE
+
+    def publish(self, names, directory):
+        """Compile and publish feedback observed during the completed run."""
+        from dis import get_instructions
+        from tempfile import TemporaryDirectory
+        from . import typed, typed_loader as loader
+
+        if self._tool is not None:
+            raise RuntimeError('stop cache training before publishing')
+        result = dict(compiled=0, declined=0, published=0)
+        if loader._runtime() is None:
+            return result
+
+        def hot_entries(code):
+            record = self._counts.get(id(code))
+            if record is None or record[0]() is not code:
+                return set()
+            hot = {entry for entry, count in record[1].items() if count >= self._HOT}
+            # The direct guarded ratio leaf is selected by source shape in
+            # the emitter. A specialized method lookup marks it as trained.
+            if hot and any(typed._uses_adaptive_type(op.opname)
+                           or (op.opname == 'LOAD_ATTR_METHOD_NO_DICT'
+                               and op.argval == 'as_integer_ratio')
+                           for op in get_instructions(code, adaptive=True)):
+                return hot
+            return set()
+
+        # Never read an object from an earlier, potentially cold, compile.
+        with TemporaryDirectory(prefix='typed-training-') as objects:
+            for name in dict.fromkeys(names):
+                module = sys.modules.get(name)
+                if type(module) is not ModuleType:
+                    # Replace stale output without importing an unused target.
+                    module = ModuleType(name)
+                selection = {}
+                for function in loader._functions(module):
+                    root = function.__code__
+                    codes = [((), root), *loader._nested_codes(root)]
+                    observed = {id(code): hot_entries(code) for _, code in codes}
+                    observed = {key: hot for key, hot in observed.items() if hot}
+                    if not observed:
+                        continue
+                    generators = any(id(code) in observed and code.co_flags & CO_GENERATOR
+                                     for _, code in codes)
+                    try:
+                        typed.compile_typed(function, install=False, generators=generators,
+                                            cache=objects, _observed=observed)
+                    except typed.UnsupportedBytecode:
+                        result['declined'] += 1
+                    else:
+                        selection.update(observed)
+                        result['compiled'] += 1
+                result['published'] += publish_module(module, directory, generators=True,
+                                                      entries=selection, object_directory=objects)
+        return result
+
+
+def publish_module(module, directory, *, generators=False, entries=None,
+                   object_directory=None):
     """Publish lazy entries from the module's previously compiled cache objects.
 
     Call compile_typed(..., cache=directory) first, with install=False for
@@ -356,6 +472,7 @@ def publish_module(module, directory, *, generators=False):
     if runtime is None or not typed._on_fork():
         return 0
 
+    objects = directory if object_directory is None else object_directory
     index, payloads, position = {}, [], 0
     for function in loader._functions(module):
         root = function.__code__
@@ -364,12 +481,15 @@ def publish_module(module, directory, *, generators=False):
             codes.extend(loader._nested_codes(root))
         groups = []
         for code_path, code in codes:
+            selected = None if entries is None else entries.get(id(code))
+            if entries is not None and not selected:
+                continue
             options = (True,) if code.co_flags & CO_GENERATOR else ((False, True) if generators else (False,))
             if options == (True,) and not generators:
                 continue
             records = None
             for enable_generators in options:
-                native = typed._cache_for(directory, function, code, enable_generators)
+                native = typed._cache_for(objects, function, code, enable_generators)
                 if native is None:
                     continue
                 try:
@@ -380,9 +500,11 @@ def publish_module(module, directory, *, generators=False):
             if records is None:
                 continue
 
-            entries = []
+            image_entries = []
             direct = False
             for event, pc, offset, obj, descriptors, static, externals in records:
+                if selected is not None and (event, pc) not in selected:
+                    continue
                 try:
                     if (set(descriptors).intersection(externals)
                             or any(name != _symbol(aliases[0]) for name, aliases in descriptors.items())):
@@ -410,16 +532,17 @@ def publish_module(module, directory, *, generators=False):
                     UNCACHEABLE['unavailable builtin implementation'] += 1
                     continue
                 data = marshal.dumps((address, *image, bindings, static, builtins))
-                entries.append((event, offset if pc is None else pc,
+                image_entries.append((event, offset if pc is None else pc,
                                 (position, len(data), sha256(data).digest())))
                 payloads.append(data)
                 position += len(data)
-            if entries:
-                groups.append((code_path, _code_digest(code), tuple(entries), direct))
+            if image_entries:
+                groups.append((code_path, _code_digest(code), tuple(image_entries), direct))
         if groups:
             index[loader._selector(root)] = (_code_digest(root), tuple(groups))
 
-    header = marshal.dumps((runtime[2], module.__name__, position, index))
+    signature = runtime[2] if entries is None else (*runtime[2], loader._TRAINED)
+    header = marshal.dumps((signature, module.__name__, position, index))
     output = Path(loader._module_path(directory, module.__name__))
     temporary = None
     try:
@@ -430,7 +553,17 @@ def publish_module(module, directory, *, generators=False):
             file.write(sha256(header).digest())
             file.write(header)
             file.writelines(payloads)
-        temporary.replace(output)
+        for attempt in range(5):
+            try:
+                temporary.replace(output)
+            except OSError as error:
+                if getattr(error, 'winerror', None) not in (5, 32) or attempt == 4:
+                    raise
+                # A Windows reader may still be taking its short snapshot.
+                from time import sleep
+                sleep(0.01)
+            else:
+                break
     finally:
         if temporary is not None:
             temporary.unlink(missing_ok=True)

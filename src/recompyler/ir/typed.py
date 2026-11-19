@@ -771,7 +771,8 @@ def _cache_for(directory, function, code, generators):
         return None
 
 
-def compile_typed(function, *, install=True, seed=None, generators=False, cache=None, cache_only=False):
+def compile_typed(function, *, install=True, seed=None, generators=False, cache=None, cache_only=False,
+                  _observed=None):
     """Compile the native entries of a function and (by default) install them.
 
     Partial compilation: any op the tier cannot run natively is left to the interpreter.
@@ -795,10 +796,15 @@ def compile_typed(function, *, install=True, seed=None, generators=False, cache=
     if cache_only and cache is None:
         raise ValueError('cache_only requires a cache directory')
     code = function.__code__
-    nested = (_compile_nested_generators(function, install, cache, cache_only)
+    nested = (_compile_nested_generators(function, install, cache, cache_only, _observed)
               if fork and generators else [])
+    selected = None if _observed is None else _observed.get(id(code), ())
+    if selected is not None and not selected:
+        if nested:
+            return nested
+        raise UnsupportedBytecode('typed tier: no trained native entry')
     native_cache = _cache_for(cache, function, code, generators)
-    cached = native_cache.read() if native_cache is not None else None
+    cached = native_cache.read() if native_cache is not None and _observed is None else None
     if cached is not None:
         if function.__code__ is not code:
             raise UnsupportedBytecode('typed tier: code changed during cache lookup')
@@ -823,7 +829,7 @@ def compile_typed(function, *, install=True, seed=None, generators=False, cache=
     if plan.generator:
         if not fork:
             raise UnsupportedBytecode('typed tier: generators require fork native frames')
-        entries = _compile_generator_entries(plan, native_cache)
+        entries = _compile_generator_entries(plan, native_cache, selected)
         if native_cache is not None:
             native_cache.write(entries)
         if install:
@@ -846,8 +852,10 @@ def compile_typed(function, *, install=True, seed=None, generators=False, cache=
     if start_region and not start_has_loop and start_ops < START_MIN_OPS:
         DECLINES['start entry too small to repay its toll'] += 1
         start_region = None
-    if start_region:      # exits (raise, rare paths) are fine: the thrash guard bounds misses
-        lowered = _emit_with_feedback(plan, graph.entry, 1, cache=native_cache)
+    if start_region and (selected is None or (1, None) in selected):
+        # The thrash guard bounds the cost of rare exits.
+        lowered = _emit_with_feedback(plan, graph.entry, 1, cache=native_cache,
+                                      trained=selected is not None)
         if lowered is not None:
             entries.append((1, None, lowered))
     if fork and LOOP_ENTRIES:
@@ -856,9 +864,12 @@ def compile_typed(function, *, install=True, seed=None, generators=False, cache=
                     all(op.offset not in plan.unsupported for op in graph.blocks[source].operations))
 
         for jump_pc, target, src in loops:
+            if selected is not None and (4, jump_pc) not in selected:
+                continue
             if not reaches_backedge(target, src):
                 continue
-            lowered = _emit_with_feedback(plan, target, 4, cache=native_cache)
+            lowered = _emit_with_feedback(plan, target, 4, cache=native_cache,
+                                          trained=selected is not None)
             # Lowering can discover a forced exit and cut the path to the latch.
             if lowered is not None and reaches_backedge(target, src):
                 entries.append((4, jump_pc, lowered))
@@ -883,19 +894,22 @@ def _nested_generator_codes(code):
             yield from _nested_generator_codes(constant)
 
 
-def _compile_nested_generators(function, install, directory, cache_only):
+def _compile_nested_generators(function, install, directory, cache_only, observed=None):
     entries = []
     for code in _nested_generator_codes(function.__code__):
+        selected = None if observed is None else observed.get(id(code), ())
+        if selected is not None and not selected:
+            continue
         cached = _GENERATOR_HANDLES.get(function, {}).get(id(code))
         if install and cached is not None and cached[0]() is code and cached[1].active:
             continue
         native_cache = _cache_for(directory, function, code, True)
-        lowered = native_cache.read() if native_cache is not None else None
+        lowered = native_cache.read() if native_cache is not None and observed is None else None
         if lowered is None:
             if cache_only:
                 continue
             try:
-                lowered = _compile_generator_entries(Plan(function, build_code(code)), native_cache)
+                lowered = _compile_generator_entries(Plan(function, build_code(code)), native_cache, selected)
             except UnsupportedBytecode as error:
                 DECLINES[str(error)] += 1
                 continue
@@ -927,13 +941,13 @@ def _install_generator(function, code, entries):
         _HANDLES[function] = handle
 
 
-def _compile_generator_entries(plan, cache):
+def _compile_generator_entries(plan, cache, selected=None):
     entries = []
     for pc, oparg in plan.resume_offsets.items():
-        if not plan.region(pc):
-            continue
         event = 2 if oparg else 1
-        lowered = _emit_with_feedback(plan, pc, event, cache=cache)
+        if (selected is not None and (event, pc) not in selected) or not plan.region(pc):
+            continue
+        lowered = _emit_with_feedback(plan, pc, event, cache=cache, trained=selected is not None)
         if lowered is not None:
             entries.append((event, pc, lowered))
     if not entries:
@@ -941,12 +955,19 @@ def _compile_generator_entries(plan, cache):
     return entries
 
 
-def _emit_with_feedback(plan, entry, event, attempts=12, *, cache=None):
+def _uses_adaptive_type(opname):
+    return (opname in ('COMPARE_OP_INT', 'COMPARE_OP_FLOAT', 'TO_BOOL_INT',
+                       'FOR_ITER_RANGE', 'FOR_ITER_LIST', 'FOR_ITER_TUPLE',
+                       'STORE_SUBSCR_LIST_INT', 'BINARY_OP_SUBSCR_LIST_SLICE')
+            or opname.startswith('BINARY_OP_') and opname.endswith(('_INT', '_FLOAT')))
+
+
+def _emit_with_feedback(plan, entry, event, attempts=12, *, cache=None, trained=False):
     """Emit one entry. An op the emitter declines becomes an unsupported op in the plan
     (the region exits there) and the entry is regenerated: planner and emitter can't drift."""
     for _ in range(attempts):
         try:
-            return _Root(plan, entry, event, cache=cache).emit()
+            lowered = _Root(plan, entry, event, cache=cache).emit()
         except UnsupportedBytecode as error:
             pc = getattr(error, 'pc', None)
             if pc is None or pc in plan.unsupported:
@@ -956,6 +977,16 @@ def _emit_with_feedback(plan, entry, event, attempts=12, *, cache=None):
             plan.unsupported.add(pc)
             if not plan.region(entry):
                 return None
+            continue
+        if trained and 'typed_leaf_entry' not in lowered.module.globals:
+            for offset in plan.region(entry):
+                for op in plan.graph.blocks[offset].operations:
+                    if op.offset in plan.unsupported:
+                        break
+                    if _uses_adaptive_type(plan.feedback.get(op.offset, '')):
+                        return lowered
+            return None
+        return lowered
     return None
 
 
@@ -1123,11 +1154,16 @@ class _Body:
         if kind == F64:
             return v
         if kind == I64:
+            if ints is False:
+                raise UnsupportedBytecode('typed tier: exact float required')
             if exact:
                 self.guard(root.within53(v), pc, stack)
             return b.sitofp(v, root.dbl)
         if kind == NUM:
             isf, i, f = v
+            if ints is False:
+                self.guard(isf, pc, stack)
+                return f
             if exact:
                 self.guard(b.or_(isf, root.within53(i)), pc, stack)
             return b.select(isf, f, b.sitofp(i, root.dbl))
@@ -2207,7 +2243,7 @@ class _Body:
             source_kind, source = self.get(value_id)
             if source_kind == OWN:
                 self.guard(root.safe_release(source), pc, before)
-            value = (self.as_f64(value_id, pc, before) if kind == F64 else
+            value = (self.as_f64(value_id, pc, before, ints=False) if kind == F64 else
                      self.as_i64(value_id, pc, before) if kind == I64 else self.as_obj(value_id))
             b.store(value, storage)
             if source_kind == OWN:
@@ -2398,7 +2434,7 @@ class _Body:
         for slot, value_id in enumerate(args[2:]):
             kind = sub.locals.get(slot, OBJ)
             if kind == F64:
-                callee_args[slot] = (F64, self.as_f64(value_id, pc, before))
+                callee_args[slot] = (F64, self.as_f64(value_id, pc, before, ints=False))
             elif kind == I64:
                 callee_args[slot] = (I64, self.as_i64(value_id, pc, before))
             else:
@@ -2480,6 +2516,16 @@ class _Body:
             return (OBJ, b.load(b.gep(items, [index])))
         symbol = ARITH[arg]
         if kind == F64:
+            operands = tuple(self.get(value_id) for value_id in args)
+            if symbol != '/' and all(operand_kind != F64 for operand_kind, _ in operands):
+                # Integer-only arithmetic must retain Python's integer result.
+                at_least_one_float = ir.Constant(ir.IntType(1), 0)
+                for operand_kind, value in operands:
+                    if operand_kind in (OBJ, OWN):
+                        at_least_one_float = b.or_(at_least_one_float, root.type_is(value, float))
+                    elif operand_kind == NUM:
+                        at_least_one_float = b.or_(at_least_one_float, value[0])
+                self.guard(at_least_one_float, pc, before)
             if symbol == '/' and {self.plan.kind(op.arguments[0]), self.plan.kind(op.arguments[1])} <= {I64}:
                 # int / int: correctly rounded quotient; exact operands make IEEE division identical.
                 x = self.as_f64(args[0], pc, before, exact=True)
@@ -3253,7 +3299,7 @@ class _Body:
         items = b.bitcast(b.select(is_tuple, b.gep(container, [root.const(32)]), root.load(container, 24, root.p)), root.p.as_pointer())
         item = b.load(b.gep(items, [at]))
         self.vals['__item_%d' % pc] = (OBJ, item)
-        slow = self.as_f64('__item_%d' % pc, pc, before)
+        slow = self.as_f64('__item_%d' % pc, pc, before, ints=False)
         plain_end = b.block
         b.branch(joined)
         b.position_at_end(joined)
