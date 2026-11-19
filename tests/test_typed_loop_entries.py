@@ -34,3 +34,166 @@ def test_forced_generic_exit_does_not_install_an_unreachable_backedge():
 
     assert count_lengths(CustomSequence(), 3) == 9
     assert indices == [-1, -1, -1]
+
+
+@pytest.mark.parametrize('observer', ['settrace', 'local', 'global'])
+def test_typed_entries_recover_after_observers_are_removed(observer, monkeypatch):
+    import sys
+    from recompyler.ir import typed
+
+    if not typed._on_fork():
+        pytest.skip('requires fork native entries')
+
+    from recompyler.ir import _fork_entry_native, fork_entry
+
+    def ordinary(mapping):
+        return mapping.get(3)
+
+    def generator(value):
+        yield value
+        yield value + 1
+
+    def loop(n):
+        total = 0
+        for i in range(n):
+            total += i
+        return total
+
+    def run():
+        return ordinary({3: 4}), list(generator(5)), loop(8)
+
+    expected = (4, [5, 6], 28)
+    for _ in range(20):
+        assert run() == expected
+
+    install = _fork_entry_native.install
+
+    def count_entries(function, code, entries, observed, provider, count, *options):
+        if function is loop:
+            # Let CPython execute the start and reach the registered backedge.
+            entries = tuple(entry for entry in entries if entry[3] == 4)
+        return install(function, code, entries, observed, provider, True, *options)
+
+    monkeypatch.setattr(_fork_entry_native, 'install', count_entries)
+    functions = (ordinary, generator, loop)
+    codes = {function.__code__ for function in functions}
+
+    def run_observed():
+        events = []
+        if observer == 'settrace':
+            def trace(frame, event, arg):
+                if frame.f_code in codes:
+                    events.append((frame.f_code, event, frame.f_lineno, arg))
+                    return trace
+
+            previous = sys.gettrace()
+            sys.settrace(trace)
+            try:
+                assert run() == expected
+            finally:
+                sys.settrace(previous)
+        else:
+            monitoring = sys.monitoring
+            tool = next(i for i in range(6) if monitoring.get_tool(i) is None)
+            returned = monitoring.events.PY_RETURN
+            yielded = monitoring.events.PY_YIELD
+            monitoring.use_tool_id(tool, 'typed entry recovery')
+            try:
+                monitoring.register_callback(
+                    tool, returned, lambda *args: events.append(('return', *args)) if args[0] in codes else None)
+                monitoring.register_callback(
+                    tool, yielded, lambda *args: events.append(('yield', *args)) if args[0] in codes else None)
+                if observer == 'local':
+                    for code in codes:
+                        monitoring.set_local_events(tool, code, returned | yielded)
+                else:
+                    monitoring.set_events(tool, returned | yielded)
+                assert run() == expected
+            finally:
+                if observer == 'local':
+                    for code in codes:
+                        monitoring.set_local_events(tool, code, 0)
+                else:
+                    monitoring.set_events(tool, 0)
+                monitoring.free_tool_id(tool)
+        return events
+
+    handles = []
+    try:
+        for function in functions:
+            typed.compile_typed(function, generators=function is generator)
+            handles.append(typed._HANDLES.pop(function))
+
+        def counters():
+            start, suspended, backedge = map(fork_entry.stats, handles)
+            return start['return'], suspended['yield'], backedge['backedge'], backedge['return']
+
+        assert run() == expected
+        before = counters()
+        assert before == (1, 2, 1, 1)
+
+        observed = run_observed()
+        assert counters() == before
+
+        assert run() == expected
+        assert counters() == (2, 4, 2, 2)
+    finally:
+        for handle in handles:
+            handle.close()
+
+    reference = run_observed()
+    assert reference
+    assert observed == reference
+
+
+def test_typed_sync_yields_to_monitor_enabled_by_python_callback(monkeypatch):
+    import sys
+    from recompyler.ir import typed
+
+    if not typed._on_fork():
+        pytest.skip('requires fork native entries')
+
+    def lookup(mapping):
+        value = mapping.get(3)
+        return value + 1
+
+    monitoring = sys.monitoring
+    tool = next(i for i in range(6) if monitoring.get_tool(i) is None)
+    line = monitoring.events.LINE
+    lines = []
+
+    class ObservedMapping:
+        def get(self, key):
+            monitoring.set_local_events(tool, lookup.__code__, line)
+            return 4
+
+    def run():
+        lines.clear()
+        try:
+            assert lookup(ObservedMapping()) == 5
+        finally:
+            monitoring.set_local_events(tool, lookup.__code__, 0)
+        return lines[:]
+
+    for _ in range(20):
+        assert lookup({3: 4}) == 5
+    monkeypatch.setattr(typed, '_SYNC_TRACE', None)
+    monkeypatch.setattr(typed, '_SYNC_TRACE_ADDRESS', 0)
+    syncs = typed.trace_syncs()
+
+    monitoring.use_tool_id(tool, 'typed sync observer')
+    try:
+        monitoring.register_callback(tool, line, lambda code, lineno: lines.append(lineno))
+        typed.compile_typed(lookup)
+        try:
+            observed = run()
+        finally:
+            typed._HANDLES.pop(lookup).close()
+
+        call = next(i.offset for i in dis.get_instructions(lookup) if i.opname == 'CALL')
+        assert syncs[call][0] == 1
+        reference = run()
+        assert reference
+        assert observed == reference
+    finally:
+        monitoring.free_tool_id(tool)

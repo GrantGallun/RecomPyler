@@ -3988,8 +3988,45 @@ class _Root:
         interp = self.load(self.thread, layout['thread_interp_offset'], self.p)
         hook = self.load(interp, layout['interp_eval_frame_offset'])
         zero = self.const(0)
-        return b.and_(b.icmp_unsigned('==', breaker, code_version),
-                      b.and_(b.icmp_unsigned('==', monitoring, zero), b.icmp_unsigned('==', hook, zero)))
+        quiet = b.and_(b.icmp_unsigned('==', breaker, code_version),
+                       b.and_(b.icmp_unsigned('==', monitoring, zero), b.icmp_unsigned('==', hook, zero)))
+        fast = b.block
+        with b.if_then(b.not_(quiet), likely=False):
+            quiet_slow = b.call(self.quiet_slow(), [self.frame, self.thread])
+            slow = b.block
+        result = b.phi(ir.IntType(1))
+        result.add_incoming(ir.Constant(ir.IntType(1), 1), fast)
+        result.add_incoming(quiet_slow, slow)
+        return result
+
+    def quiet_slow(self):
+        module = self.b.module
+        name = 'typed_quiet_slow'
+        if name in module.globals:
+            return module.globals[name]
+
+        flag = ir.IntType(1)
+        check = ir.Function(module, ir.FunctionType(flag, [self.p, self.p]), name=name)
+        check.linkage = 'internal'
+        # Keep the observer call's register saves on the cold path.
+        check.calling_convention = 'preserve_allcc'
+        check.attributes.add('cold')
+        check.attributes.add('noinline')
+        frame, thread = check.args
+        b = ir.IRBuilder(check.append_basic_block('entry'))
+        layout = self.layout
+        breaker_ptr = b.bitcast(b.gep(thread, [self.const(layout['thread_eval_breaker_offset'])]),
+                                self.word.as_pointer())
+        breaker = b.load_atomic(breaker_ptr, 'monotonic', 8)
+        pending = b.and_(breaker, self.const(layout['eval_events_mask']))
+        with b.if_then(b.icmp_unsigned('!=', pending, self.const(0))):
+            b.ret(self.const(0, flag))
+
+        # A stale version or retained monitoring data can outlive the last
+        # observer. The provider reads the current thread and live event masks.
+        observed = self.symbols.call(b, 'rc_ir_frame_observers_active', ir.IntType(32), [frame])
+        b.ret(b.icmp_unsigned('==', observed, self.const(0, observed.type)))
+        return check
 
     def events_pending(self):
         b, layout = self.b, self.layout
