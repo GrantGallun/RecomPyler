@@ -100,6 +100,7 @@ def _method_defs():
 
 
 _SAFE_METHOD_DEFS = _method_defs()
+_GENERIC_GETATTR = _ct.cast(_ct.pythonapi.PyObject_GenericGetAttr, _ct.c_void_p).value
 LOOP_ENTRIES = True
 # A function-start entry costs a fixed toll per call (dispatch plus entry checks, ~15 ns on
 # the fork). A start region without a loop must run at least this many native ops to repay it.
@@ -347,7 +348,7 @@ class Plan:
         for result in r:
             self.values[result.id] = OWN
         if name == 'load_attr' and len(r) == 2:
-            self.values[r[1].id] = NULLK
+            self.values[r[1].id] = MAYBE      # method form: (descriptor, self) or (bound attribute, NULL)
         if name in ('to_bool', 'contains') or (name == 'compare' and arg & 16):
             self.values[r[0].id] = BOOL
         return True
@@ -1489,6 +1490,8 @@ class _Body:
                 operands.append((value, True))
             elif kind == NULLK:
                 operands.append((ir.Constant(root.p, None), False))
+            elif kind == MAYBE:
+                operands.append((value, 'maybe'))
             elif kind == BOOL:
                 operands.append((b.select(value, root.addr(True), root.addr(False)), False))
             else:
@@ -1514,7 +1517,10 @@ class _Body:
                 self.sync_out(pc, prefix)
             result, failed, kind, keep = self.c_api(op, operands)
             for (value, release), kept in zip(operands, keep):
-                if release and not kept:
+                if release == 'maybe' and not kept:
+                    with b.if_then(b.icmp_unsigned('!=', value, ir.Constant(root.p, None))):
+                        root.decref(value)
+                elif release and not kept:
                     root.decref(value)             # CPython's op consumed its inputs (fast: provably safe)
             failure = b.append_basic_block('generic_error_%s_%d' % (path, pc))
             success = b.append_basic_block('generic_ok_%s_%d' % (path, pc))
@@ -1524,20 +1530,27 @@ class _Body:
                 self.sync_out(pc, prefix)          # no Python ran: our state is current; sync, then raise
             self.error_exit(pc, prefix)
             b.position_at_end(success)
+            method_self = None
             if kind is not None:
                 self.vals[res[0]] = (kind, result)
                 if name == 'load_attr' and len(res) == 2:
-                    self.vals[res[1]] = (NULLK, ir.Constant(root.p, None))
+                    method_self = self._method_self
+                    self.vals[res[1]] = (MAYBE, method_self)
             if path == 'slow':
                 self.sync_in(root.next_pc[pc], after)
-            merges.append((result if kind is not None else None, b.block, dict(self.iter_state)))
+            merges.append((result if kind is not None else None, b.block, dict(self.iter_state), method_self))
             b.branch(joined)
         b.position_at_end(joined)
         if kind is not None:
             phi = b.phi(root.ltype(kind))
-            for value, block_end, _ in merges:
+            for value, block_end, _, _ in merges:
                 phi.add_incoming(value, block_end)
             self.vals[res[0]] = (kind, phi)
+            if name == 'load_attr' and len(res) == 2:
+                self_phi = b.phi(root.p)
+                for _, block_end, _, method_self in merges:
+                    self_phi.add_incoming(method_self, block_end)
+                self.vals[res[1]] = (MAYBE, self_phi)
         # Iterator positions may differ per path (the slow path reloads them).
         if len(merges) == 2:
             for value_id in list(self.iter_state):
@@ -1582,6 +1595,11 @@ class _Body:
         # owned inputs are released by the op: each must be provably finalizer-free
         owned_ok = true
         for index, (value_id, (value, release)) in enumerate(zip(arg_ids, operands)):
+            if self.get(value_id)[0] == MAYBE:
+                null = ir.Constant(root.p, None)
+                is_null = b.icmp_unsigned('==', value, null)
+                owned_ok = b.and_(owned_ok, b.or_(is_null, root.safe_release(b.select(is_null, root.addr(None), value))))
+                continue
             if self.get(value_id)[0] != OWN or (name == 'call' and index == 0):
                 continue
             owned_ok = b.and_(owned_ok, root.safe_release(value))   # finalizer-free release only
@@ -1762,7 +1780,45 @@ class _Body:
             result = root.call('PyObject_Vectorcall', root.p, [callee, first, total, kwnames])
             return result, is_null(result), OWN, keep
         if name == 'load_attr':
-            result = root.call('PyObject_GetAttr', root.p, [objs[0], root.addr(op.attributes['argval'])])
+            attribute = root.addr(op.attributes['argval'])
+            if len(op.results) != 2:
+                result = root.call('PyObject_GetAttr', root.p, [objs[0], attribute])
+                return result, is_null(result), OWN, keep
+            # Generic getattr on a type without instance dict that finds a method descriptor:
+            # CPython leaves (descriptor, self) and calls it unbound. Otherwise the bound attribute.
+            obj = objs[0]
+            typ = root.load(obj, 8, root.p)
+            generic = b.icmp_unsigned('==', root.load(typ, 144), root.const(_GENERIC_GETATTR))
+            no_dict = b.icmp_signed('==', root.load(typ, 288), root.const(0))
+            look = b.append_basic_block('method_lookup')
+            fast = b.append_basic_block('method_unbound')
+            slow = b.append_basic_block('method_bound')
+            done = b.append_basic_block('method_done')
+            b.cbranch(b.and_(generic, no_dict), look, slow)
+            b.position_at_end(look)
+            descr = root.call('_PyType_Lookup', root.p, [typ, attribute])       # borrowed; no Python code
+            found = b.icmp_unsigned('!=', descr, null)
+            safe_descr = b.select(found, descr, root.addr(None))
+            flags = root.load(root.load(safe_descr, 8, root.p), 168, root.i32)
+            is_method = b.and_(found, b.icmp_unsigned('!=', b.and_(flags, ir.Constant(root.i32, 1 << 17)),
+                                                      ir.Constant(root.i32, 0)))
+            b.cbranch(is_method, fast, slow)
+            b.position_at_end(fast)
+            root.incref(descr)
+            root.incref(obj)
+            fast_end = b.block
+            b.branch(done)
+            b.position_at_end(slow)
+            bound = root.call('PyObject_GetAttr', root.p, [obj, attribute])
+            slow_end = b.block
+            b.branch(done)
+            b.position_at_end(done)
+            result = b.phi(root.p)
+            result.add_incoming(descr, fast_end)
+            result.add_incoming(bound, slow_end)
+            self._method_self = b.phi(root.p)
+            self._method_self.add_incoming(obj, fast_end)
+            self._method_self.add_incoming(null, slow_end)
             return result, is_null(result), OWN, keep
         if name == 'store_attr':
             status = root.call('PyObject_SetAttr', root.i32, [objs[1], root.addr(op.attributes['argval']), objs[0]])
