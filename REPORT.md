@@ -315,3 +315,87 @@ uninstrumented hot-entry objects, LLVM IR, assembly, and live addresses
 are in `steady-objects/` and `steady-objects.log`.
 Each reported timing cohort used the workspace timing lock. Acquisitions and
 releases are in `COORD/messages.log`.
+
+# Worker E statistics performance
+
+The `codex/stats` commit “Specialize exact float ratio returns” contains the
+compiler changes, regressions, and this report. The companion
+`rp/entry-toll-2` commit `8adb6a2`, “Filter native backedges and preserve error offsets,”
+contains the fork changes. The ratio specialization requires that fork's
+cached-instruction error handling. Older forks continue through the general
+adapter.
+
+## Steady-state variance
+
+The fixture is `statistics.variance` on 20,000 floats from the seeded
+`claude-probes/everyday.py` workload. Each pair used the same pinned CPU 14,
+input, and Release x64 fork interpreter, with compilation and warm-up
+outside the measurement. The interpreted partner had no native installs.
+Every pair checked the exact result. The all-functions run installed all
+eligible ordinary statistics functions. The reachable-functions and hint
+cohorts alternated order across ten fresh processes. All reported timing
+cohorts used `TIMING.lock`.
+
+| Comparison | Control (ms/call) | Candidate (ms/call) | Paired change (ms) |
+| --- | ---: | ---: | ---: |
+| Interpreted versus all eligible statistics functions typed, ten pairs | 10.68251 | 8.72954 | -1.96661 |
+| Interpreted versus reachable statistics functions typed, ten fresh pairs | 10.63934 | 8.68933 | -1.95851 |
+| Only `_ss` typed, generic adapter versus backedge hint, ten fresh pairs | 11.14059 | 10.76940 | -0.35816 |
+| Interpreted versus only `_ss` typed with hint, ten pairs | 10.63854 | 10.59433 | -0.05129 |
+
+All ten all-functions pairs improved. The typed median was 18.3% lower.
+The isolated `_ss` comparison held the LLVM entries and interpreter build
+fixed. The hint removed 20,000 unmatched inner backedge dispatches while
+preserving one native outer backedge at byte offset 406 and one start.
+The inner loop's dictionary accumulation executes in CPython on this input.
+
+## Per-call attribution
+
+On the original PGO fork, the development variance comparisons added
+0.866 ms with all eligible functions typed, 0.616 ms with only
+`_exact_ratio` typed, and 0.213 ms with only `_ss` typed. These are
+separate paired interventions. The candidate fork was built in Release,
+so absolute times across these builds have different denominators.
+
+Both original `ratio_try` and `_exact_ratio` entered the C adapter. Both
+had zero native deopts and zero frame syncs on 200,000 floats. The optimized
+assembly shows frame-local ownership transfer, repeated generic attribute
+and call guards, and continuation publication on the hot path. The real
+function also checks the unbound `msg` slot from its cold handler. In five
+paired original-PGO batches, the added toll was 13.34 ns/call for
+`ratio_try` and 17.17 ns/call for `_exact_ratio`. Omitting only `msg` from
+the original compiler's frame lowering, with the same function code object,
+saved 0.76 ns/call. The rest of the 3.82 ns gap was unresolved in this
+cohort. The smaller wrapper's near-zero toll from the brief did not
+reproduce under these conditions.
+
+On the final Release fork, the standalone ratio probe took 258.64 ns/call
+interpreted and 158.26 ns/call typed, a paired saving of 100.36 ns. A control
+with the same guarded direct entry calling CPython's original C method
+took 258.38 ns/call against its 258.72 ns interpreted partner. The direct
+entry alone was near parity. The integer calculation removes the builtin's `frexp` call and
+per-bit doubling loop and preserves its numerator constructor and
+denominator shift allocation sizes. All 20,000 fixture values met the
+exact-float and denominator bounds. The matched path leaves frame locals
+in place and publishes the original return PC. The interpreter handles
+subtypes, special values, out-of-range ratios, active allocation tracers,
+custom allocators, and calls near the C recursion limit. If an event becomes
+pending during allocation, CPython processes it with the completed result
+on the real value stack at the call instruction.
+
+## Verification
+
+The fork's native-dispatch and owned-call suites passed 43 tests. The
+compiler suites passed 88 tests on the Release fork and 76 on stock
+CPython 3.14.4, with 12 fork-only skips on stock. The standard-library
+statistics suite passed all 400 tests with `_ss` and `_exact_ratio` installed.
+A separate oracle matched 43,500 float ratios and 36 variance or population
+variance outcomes, including nonfinite values, subnormals, Decimal,
+Fraction, overriding float subclasses, supplied means, iterators, and
+exception type and arguments. The direct-entry tests cover fallback,
+argument identity, and traced allocation locations. The new fork test
+checks exact dispatch counts on a function with two backedges.
+
+Raw paired timings, the counterfactual scripts, and optimized assembly
+are in `scratch-stats/`. Reach outside the statistics fixture was not
+measured in this worktree.

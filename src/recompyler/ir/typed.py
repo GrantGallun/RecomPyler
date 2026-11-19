@@ -900,8 +900,17 @@ def _install(function, plan, entries):
         for event, pc, lowered in entries:
             owner = lowered.execution_owner
             table.append((owner.entry_offset if event == 1 else pc, owner.body_address, owner, event))
-        _HANDLES[function] = _fork_entry_native.install(function, plan.code, tuple(table),
-                                                         frames.addresses()['observers_active'], frames, False, True)
+        handle = _fork_entry_native.install(function, plan.code, tuple(table),
+                                              frames.addresses()['observers_active'], frames, False, True)
+        backedges = [pc for event, pc, _ in entries if event == 4]
+        restrict = getattr(handle, 'restrict_backedge', None)
+        if len(backedges) == 1 and restrict is not None:
+            try:
+                restrict(backedges[0])
+            except Exception:
+                handle.close()
+                raise
+        _HANDLES[function] = handle
         return
     starts = [lowered for event, _, lowered in entries if event == 1]
     if not starts:
@@ -4002,10 +4011,13 @@ class _Root:
     def emit_leaf_entry(self, module):
         """Return a bound local or constant without changing any frame-owned reference."""
         code = self.plan.code
-        if code.co_exceptiontable or not getattr(ctypes.pythonapi, 'PyUnstable_RPFunction_SetNative', None):
+        if not getattr(ctypes.pythonapi, 'PyUnstable_RPFunction_SetNative', None):
             return
         instructions = tuple(dis.get_instructions(code))
-        if len(instructions) != 3:
+        if not instructions or instructions[0].opname != 'RESUME' or instructions[0].arg != 0:
+            return
+        if code.co_exceptiontable or len(instructions) != 3:
+            self.emit_float_ratio_entry(module, instructions)
             return
         start, load, done = instructions
         if start.opname != 'RESUME' or start.arg != 0 or done.opname != 'RETURN_VALUE':
@@ -4036,6 +4048,119 @@ class _Root:
         return_pc = self.const(id(code) + return_offset).inttoptr(p)
         b.store(return_pc, self.field(frame, self.layout['instrptr_offset'], p))
         b.ret(self.const(2, self.i32))  # Py_RP_RETURN: CPython clears and pops the frame.
+
+    def emit_float_ratio_entry(self, module, instructions):
+        """Lower a direct return of an exact float's ratio when both integers fit."""
+        if not getattr(ctypes.pythonapi, '_PyRP_FaultNextInstruction', None):
+            return
+        hot = [ins for ins in instructions[1:] if ins.opname != 'NOP'][:4]
+        if len(hot) != 4:
+            return
+        load, attr, call, done = hot
+        code = self.plan.code
+        if (load.opname not in ('LOAD_FAST', 'LOAD_FAST_BORROW', 'LOAD_FAST_CHECK')
+                or load.arg >= code.co_argcount + code.co_kwonlyargcount
+                or attr.opname != 'LOAD_ATTR' or not attr.arg & 1
+                or attr.argval != 'as_integer_ratio'
+                or call.opname != 'CALL' or call.arg != 0 or done.opname != 'RETURN_VALUE'):
+            return
+        # CALL must begin the return expression with an empty operand stack,
+        # including when the interpreter looks up errors in its inline caches.
+        call_end = instructions[instructions.index(call) + 1].start_offset
+        if any(handler.start < call_end and handler.end > call.offset
+               and (handler.depth or handler.start > call.offset or handler.end < call_end)
+               for handler in dis.Bytecode(code).exception_entries):
+            return
+
+        p, word, i32 = self.p, self.word, self.i32
+        signature = ir.FunctionType(i32, [p, p, i32, p, p.as_pointer()])
+        entry = ir.Function(module, signature, name='typed_leaf_entry')
+        thread, frame, _, _, result = entry.args
+        b = self.b = ir.IRBuilder(entry.append_basic_block('entry'))
+        layout = self.layout
+        instrptr = self.field(frame, layout['instrptr_offset'], p)
+        code_address = id(code) + layout['code_data_offset']
+
+        def publish_pc(offset):
+            b.store(self.const(code_address + offset).inttoptr(p), instrptr)
+
+        def decline_unless(condition):
+            with b.if_then(b.not_(condition), likely=False):
+                b.ret(self.const(0, i32))  # Py_RP_DECLINE: frame and stack untouched.
+
+        def is_null(obj):
+            return b.icmp_unsigned('==', obj, ir.Constant(p, None))
+
+        # The real frame owns the argument. A subclass may override the method.
+        offset = layout['locals_offset'] + load.arg * (word.width // 8)
+        value = self.raw(self.load(frame, offset))
+        decline_unless(b.not_(is_null(value)))
+        decline_unless(self.type_is(value, type(0.0)))
+
+        # A normal binary64 value is (+/-) significand * 2**(exponent - 1075).
+        # Remove factors of two before checking that the denominator fits.
+        bits = self.load(value, FLOAT_VALUE)
+        exponent = b.and_(b.lshr(bits, self.const(52)), self.const(0x7ff))
+        decline_unless(b.icmp_unsigned('<', b.sub(exponent, self.const(1)), self.const(0x7fe)))
+        significand = b.or_(b.and_(bits, self.const((1 << 52) - 1)), self.const(1 << 52))
+        cttz = ir.Function(module, ir.FunctionType(word, [word, ir.IntType(1)]),
+                           name='llvm.cttz.i64')
+        zeros = b.call(cttz, [significand, ir.Constant(ir.IntType(1), 1)])
+        shift = b.sub(self.const(1075), b.add(exponent, zeros))
+        decline_unless(b.icmp_unsigned('<', shift, self.const(64)))
+        magnitude = b.lshr(significand, zeros)
+        negative = b.icmp_signed('<', bits, self.const(0))
+        numerator_value = b.select(negative, b.neg(magnitude), magnitude)
+
+        # CPython owns the recursion decision near the C stack limit. A
+        # reference tracer can also observe how the ratio is constructed.
+        near_limit = self.call('_Py_ReachedRecursionLimitWithMargin', i32,
+                               [thread, self.const(1, i32)])
+        decline_unless(b.icmp_signed('==', near_limit, self.const(0, i32)))
+        allocator = self.call('_PyMem_GetCurrentAllocatorName', p, [])
+        decline_unless(b.not_(is_null(allocator)))
+        # The allocator query takes a mutex. Recheck observers in case another
+        # thread enabled them while this thread waited.
+        observed = self.call('rc_ir_frame_observers_active', i32, [frame])
+        decline_unless(b.icmp_signed('==', observed, self.const(0, i32)))
+        tracer = self.call('PyRefTracer_GetTracer', p, [ir.Constant(p.as_pointer(), None)])
+        decline_unless(is_null(tracer))
+        publish_pc(call.offset)
+        # Keep CPython's constructors and shift allocation sizes. The reduced
+        # signed significand is exactly representable as a double.
+        numerator = self.call('PyLong_FromDouble', p, [b.sitofp(numerator_value, self.dbl)])
+        with b.if_then(is_null(numerator), likely=False):
+            b.ret(self.const(-1, i32))  # Py_RP_ERROR
+        # CPython caches 1 and every allowed shift (0 through 63).
+        exponent_arg = self.call('PyLong_FromLong', p, [b.trunc(shift, i32)])
+        denominator = self.call('PyNumber_Lshift', p, [self.addr(1), exponent_arg])
+        with b.if_then(is_null(denominator), likely=False):
+            self.decref(numerator)
+            b.ret(self.const(-1, i32))
+        pair = self.call('PyTuple_Pack', p, [self.const(2), numerator, denominator])
+        self.decref(numerator)
+        self.decref(denominator)
+        with b.if_then(is_null(pair), likely=False):
+            b.ret(self.const(-1, i32))
+
+        # A tuple allocation can schedule GC. Expose the completed CALL's
+        # stack and let CPython run the periodic check exactly once.
+        breaker = b.load_atomic(self.field(thread, layout['thread_eval_breaker_offset'], word),
+                                'monotonic', 8)
+        pending = b.and_(breaker, self.const(layout['eval_events_mask']))
+        with b.if_then(b.icmp_unsigned('!=', pending, self.const(0)), likely=False):
+            stack_pointer = self.field(frame, layout['stackpointer_offset'], word.as_pointer())
+            stack = b.load(stack_pointer)
+            b.store(b.ptrtoint(pair, word), stack)
+            b.store(b.gep(stack, [self.const(1)]), stack_pointer)
+            status = self.call('_Py_HandlePending', i32, [thread])
+            with b.if_then(b.icmp_signed('!=', status, self.const(0, i32)), likely=False):
+                b.ret(self.const(-1, i32))
+            publish_pc(call_end)
+            b.ret(self.const(1, i32))  # Py_RP_CONTINUE: observers may have changed.
+        publish_pc(done.offset)
+        b.store(pair, result)
+        b.ret(self.const(2, i32))  # Py_RP_RETURN
 
     def emit_trampoline(self, module, body, resume_offset):
         """Vectorcall entry: bind a real frame, run the body, let CPython finish the frame."""

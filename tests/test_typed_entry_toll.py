@@ -140,3 +140,74 @@ def test_direct_frame_registration_checks_function_and_pins_owner_through_close(
         assert calls == [1, True]
     finally:
         handle.close()
+
+
+@pytest.mark.skipif(not hasattr(ctypes.pythonapi, "_PyRP_FaultNextInstruction"),
+                    reason="native CALL error offsets required")
+def test_direct_float_ratio_preserves_exact_results_and_fallbacks():
+    import math
+    import statistics
+    from decimal import Decimal
+    from fractions import Fraction
+
+    calls = []
+
+    class FloatSubclass(float):
+        def as_integer_ratio(self):
+            calls.append(self)
+            return (7, 3)
+
+    class Integral:
+        numerator = 19
+        denominator = 4
+
+    samples = [
+        0.0, -0.0, 0.1, -0.1, 17.5, -8.0,
+        math.ldexp(1.0, -63), math.ldexp(1.0, -64),
+        math.nextafter(1.0, 0.0), math.nextafter(1.0, math.inf),
+        math.ldexp(1.0, -1022), math.ldexp(1.0, -1074),
+        sys.float_info.max, -sys.float_info.max, math.inf, -math.inf, math.nan,
+        2 ** 200, Decimal("0.1"), Fraction(4, 5), FloatSubclass(1.0), Integral(),
+    ]
+    exact_ratio = statistics._exact_ratio
+    expected = [exact_ratio(x) for x in samples]
+    calls.clear()
+
+    handle, lowered = _install(exact_ratio)
+    try:
+        assert lowered.engine.get_function_address("typed_leaf_entry")
+        for x, want in zip(samples, expected):
+            got = exact_ratio(x)
+            assert type(got) is tuple
+            assert all(type(a) is type(b) for a, b in zip(got, want))
+            if type(x) is float and not math.isfinite(x):
+                assert got[0] is x and got[1] is None
+            else:
+                assert got == want
+        assert len(calls) == 1 and calls[0] is samples[-2]
+        with pytest.raises(TypeError, match="can't convert type 'object'"):
+            exact_ratio(object())
+    finally:
+        handle.close()
+
+
+@pytest.mark.skipif(not hasattr(ctypes.pythonapi, "_PyRP_FaultNextInstruction"),
+                    reason="native CALL error offsets required")
+def test_direct_float_ratio_preserves_traced_allocation_location():
+    import tracemalloc
+
+    def ratio(x):
+        return x.as_integer_ratio()
+
+    handle, lowered = _install(ratio)
+    try:
+        assert lowered.engine.get_function_address("typed_leaf_entry")
+        tracemalloc.start()
+        try:
+            pair = ratio(0.1)
+            traceback = tracemalloc.get_object_traceback(pair[0])
+            assert traceback[0].lineno == ratio.__code__.co_firstlineno + 1
+        finally:
+            tracemalloc.stop()
+    finally:
+        handle.close()
