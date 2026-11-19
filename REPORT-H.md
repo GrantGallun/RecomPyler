@@ -163,7 +163,8 @@ fork frame protocol.
 - Release fork, forward order and reverse order, 102 passed in each.
 - PGO fork, 102 passed.
 - Stock CPython typed and cache gate, 80 passed and 22 skipped.
-- The broader stock suite encountered failures. The self-host census test
+- The broader stock suite finished with 6,153 passed, 83 failed, 34
+  skipped and five expected failures. The self-host census test
   `test_native_initializer_is_in_actual_selfhost_population` produced
   `ir_prepared == 0` on both `ecb1a989` and this branch. The full stock
   log and baseline prefix are in `.cache/h/stock-full.log` and
