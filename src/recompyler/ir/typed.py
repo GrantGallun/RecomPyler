@@ -102,6 +102,28 @@ def _method_defs():
 _SAFE_METHOD_DEFS = _method_defs()
 _GENERIC_GETATTR = _ct.cast(_ct.pythonapi.PyObject_GenericGetAttr, _ct.c_void_p).value
 LOOP_ENTRIES = True
+RELOCATABLE_ADDRESSES = False  # True: object addresses become linker symbols (cacheable code, ~3-7% slower)
+
+
+def _python_image():
+    """[low, high) of the loaded Python DLL image (static objects live there)."""
+    import ctypes.wintypes as w
+    class _Info(ctypes.Structure):
+        _fields_ = [('base', ctypes.c_void_p), ('size', w.DWORD), ('entry', ctypes.c_void_p)]
+    try:
+        psapi, k32 = ctypes.WinDLL('psapi'), ctypes.WinDLL('kernel32')
+        psapi.GetModuleInformation.argtypes = [ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p, w.DWORD]
+        k32.GetCurrentProcess.restype = ctypes.c_void_p
+        info = _Info()
+        if psapi.GetModuleInformation(k32.GetCurrentProcess(), ctypes.c_void_p(ctypes.pythonapi._handle),
+                                      ctypes.byref(info), ctypes.sizeof(info)):
+            return info.base, info.base + info.size
+    except (OSError, AttributeError):
+        pass
+    return 0, 0
+
+
+_PYTHON_IMAGE = _python_image()
 # A function-start entry costs a fixed toll per call (dispatch plus entry checks, ~15 ns on
 # the fork). A start region without a loop must run at least this many native ops to repay it.
 START_MIN_OPS = 0           # off: 12 measured no better on the everyday set
@@ -3442,7 +3464,28 @@ class _Root:
                 self.address_owners[id(obj)] = obj
         else:
             _KEEP.append(obj)
-        return self.const(id(obj)).inttoptr(self.p)
+        if not RELOCATABLE_ADDRESSES:
+            return self.const(id(obj)).inttoptr(self.p)
+        # Objects inside the Python DLL (static types, singletons, static strings):
+        # one base symbol plus a fixed offset, identical in every process, and LLVM
+        # can still reach neighbours from one hoisted base register.
+        low, high = _PYTHON_IMAGE
+        if low <= id(obj) < high:
+            base = self.module.globals.get('rpdll_base')
+            if base is None:
+                base = ir.GlobalVariable(self.module, ir.IntType(8), 'rpdll_base')
+                base.storage_class = 'dso_local'
+                self.symbols.register_external('rpdll_base', low, None)
+            return base.gep([self.const(id(obj) - low)])     # constant expression, valid anywhere
+        # Other objects: a named external symbol the JIT linker patches in, so cached
+        # object code can be relocated to another process's objects.
+        name = 'rpo_%x' % id(obj)
+        symbol = self.module.globals.get(name)
+        if symbol is None:
+            symbol = ir.GlobalVariable(self.module, ir.IntType(8), name)
+            symbol.storage_class = 'dso_local'      # direct immediate, no GOT load
+            self.symbols.register_external(name, id(obj), None)
+        return symbol
 
     def field(self, base, offset, kind):
         b = self.b
@@ -4250,6 +4293,7 @@ class _Root:
         self.symbols.register_external('rc_typed_pow', _POW_ADDRESS, _ucrt)
         self.layout = layout = provider.layout()
         module = ir.Module(name='typed_tier')
+        self.module = module
         module.triple = binding.get_process_triple()
         self.p = p = ir.IntType(8).as_pointer()
         self.word = word = ir.IntType(64)
