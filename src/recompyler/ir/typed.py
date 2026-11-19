@@ -25,6 +25,7 @@ from .builder import build, build_code, UnsupportedBytecode
 from .semantics import contract
 from .symbols import CPythonSymbols
 from .lower_llvm import provider, _finish
+from ._typed_cache_bindings import _ShadowFloatList, _ShadowIntList
 
 # Value kinds. OBJ = borrowed object, OWN = owned object, NUM = int-or-float
 # local (flag, i64, f64), VTUP = virtual (index, item) pair from enumerate.
@@ -160,18 +161,6 @@ def trace_deopts():
     _KEEP.append(callback)
     _DEOPT_TRACE_ADDRESS = ctypes.cast(callback, ctypes.c_void_p).value
     return _DEOPT_TRACE
-
-
-class _ShadowFloatList:
-    """Sentinel type pointer marking a list adopted by a running typed region.
-
-    While adopted, the list's ob_item points at raw doubles. Every ordinary list guard
-    in the tier compares ob_type against `list` and so fails on an adopted list (deopt
-    restores it first); only float-aware sites accept this sentinel."""
-
-
-class _ShadowIntList:
-    """Sentinel type pointer for a list adopted as raw int64 values (exact compact ints)."""
 
 
 SHADOW_MAX_LISTS = 32

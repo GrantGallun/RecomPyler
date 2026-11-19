@@ -3,9 +3,15 @@
 #define Py_BUILD_CORE_MODULE
 #include <Python.h>
 #include <stdint.h>
+#ifdef MS_WINDOWS
+#include <windows.h>
+#endif
 #include "rp_native.h"
+#include "internal/pycore_ceval.h"
 #include "internal/pycore_frame.h"
 #include "internal/pycore_interpframe.h"
+#include "internal/pycore_interp.h"
+#include "internal/pycore_runtime_structs.h"
 #include "opcode_ids.h"
 #if PY_VERSION_HEX != 0x030e04f0 || defined(Py_GIL_DISABLED) || defined(Py_DEBUG)
 #error Fork frame backend requires release GIL-enabled CPython 3.14.4
@@ -15,12 +21,12 @@ typedef _Py_CODEUNIT *(*FrameBody)(_PyInterpreterFrame *, _PyStackRef *, PyThrea
 typedef int (*Observers)(_PyInterpreterFrame *);
 typedef struct {
     Py_ssize_t offset;
-    FrameBody body;
-    int event;
+    void *address;
+    int event, attempted;
 } ForkEntry;
 typedef struct {
     PyObject_HEAD
-    PyObject *function_ref, *code_ref, *owners, *bytecode, *provider;
+    PyObject *function_ref, *code_ref, *owners, *bytecode, *provider, *loaded;
     ForkEntry *entries;
     Py_ssize_t size;
     Observers observed;
@@ -29,13 +35,24 @@ typedef struct {
 } ForkOwner;
 static PyTypeObject ForkOwner_Type;
 
+#ifdef MS_WINDOWS
+static HMODULE loaded_python(void) {
+    HMODULE library;
+    if (GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS |
+                           GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+                           (LPCWSTR)Py_GetVersion, &library))
+        return library;
+    return NULL;
+}
+#endif
+
 static int owner_traverse(ForkOwner *self, visitproc visit, void *arg) {
     Py_VISIT(self->function_ref); Py_VISIT(self->code_ref); Py_VISIT(self->owners);
-    Py_VISIT(self->bytecode); Py_VISIT(self->provider); return 0;
+    Py_VISIT(self->bytecode); Py_VISIT(self->provider); Py_VISIT(self->loaded); return 0;
 }
 static int owner_clear(ForkOwner *self) {
     Py_CLEAR(self->function_ref); Py_CLEAR(self->code_ref); Py_CLEAR(self->owners);
-    Py_CLEAR(self->bytecode); Py_CLEAR(self->provider); return 0;
+    Py_CLEAR(self->bytecode); Py_CLEAR(self->provider); Py_CLEAR(self->loaded); return 0;
 }
 static void owner_dealloc(ForkOwner *self) {
     PyObject_GC_UnTrack(self); owner_clear(self); PyMem_Free(self->entries);
@@ -52,6 +69,102 @@ static int decline(ForkOwner *self) {
     if (self->count) self->declines++;
     return Py_RP_DECLINE;
 }
+/* The resolver uses ordinary Python builtins. Avoid executing rebound
+   builtins as a side effect of loading an entry. Site-added names are OK. */
+static int original_builtins(PyInterpreterState *interp) {
+    /* Look only at the builtins used by the resolver. Module metadata and
+       site-installed names may change during ordinary Python startup. */
+    static const char *const names[] = {
+        "any", "bytes", "id", "int", "len", "set", "tuple", "type", "vars", "ValueError",
+    };
+    PyObject *original = interp->builtins_copy, *current = interp->builtins;
+    if (!original || !current) return 0;
+    Py_ssize_t position = 0;
+    PyObject *key;
+    while (PyDict_Next(current, &position, &key, NULL))
+        if (!PyUnicode_CheckExact(key)) return 0;
+    for (size_t i = 0; i < Py_ARRAY_LENGTH(names); i++) {
+        PyObject *expected = PyDict_GetItemString(original, names[i]);
+        if (!expected || expected != PyDict_GetItemString(current, names[i])) return 0;
+    }
+    return 1;
+}
+
+/* The interpreter saves the original stack before this call. A reentrant
+   dispatch on the same entry interprets until the first load has completed. */
+static int load_entry(ForkOwner *self, Py_ssize_t index, PyThreadState *thread) {
+    ForkEntry *entry = &self->entries[index];
+    /* Leave room for the resolver's Python calls before consuming the attempt. */
+    if (entry->attempted || thread->py_recursion_remaining < 8 || PyErr_Occurred() ||
+        thread->interp->audit_hooks ||
+        thread->interp->runtime->audit_hooks.head ||
+        !original_builtins(thread->interp)) return 0;
+    entry->attempted = 1;
+    PyObject *item = PyTuple_GET_ITEM(self->owners, index);
+    PyObject *loaded = PyObject_CallNoArgs(PyTuple_GET_ITEM(item, 2));
+    if (!loaded) {
+        /* Decline an allocation or recursion failure before entering the
+           Python resolver. Preserve exceptions raised by application code. */
+        if (!PyErr_ExceptionMatches(PyExc_MemoryError) &&
+            !PyErr_ExceptionMatches(PyExc_RecursionError)) return -1;
+        PyObject *error = PyErr_GetRaisedException();
+        PyObject *traceback = PyException_GetTraceback(error);
+        if (traceback) {
+            Py_DECREF(traceback);
+            PyErr_SetRaisedException(error);
+            return -1;
+        }
+        Py_DECREF(error);
+        return 0;
+    }
+    if (loaded == Py_None) {
+        Py_DECREF(loaded);
+        return 0;
+    }
+    if (!PyTuple_CheckExact(loaded) || PyTuple_GET_SIZE(loaded) < 2 ||
+        !PyLong_CheckExact(PyTuple_GET_ITEM(loaded, 0))) {
+        Py_DECREF(loaded);
+        PyErr_SetString(PyExc_SystemError, "invalid lazy native entry owner");
+        return -1;
+    }
+    entry->address = PyLong_AsVoidPtr(PyTuple_GET_ITEM(loaded, 0));
+    if (!entry->address) {
+        Py_DECREF(loaded);
+        if (!PyErr_Occurred())
+            PyErr_SetString(PyExc_SystemError, "missing lazy native entry address");
+        return -1;
+    }
+    if (PyList_SetItem(self->loaded, index, loaded) < 0) {
+        entry->address = NULL;
+        return -1;
+    }
+    return 1;
+}
+
+static int ready_after_load(ForkOwner *self, PyThreadState *thread, _PyInterpreterFrame *frame) {
+    /* Loading can release the GIL. Apply the fork's pending-event check
+       again before executing native code on this frame. */
+    return thread->current_frame == frame &&
+           !(_Py_atomic_load_uintptr_relaxed(&thread->eval_breaker) & _PY_EVAL_EVENTS_MASK) &&
+           !self->observed(frame);
+}
+
+static int dispatch_leaf(PyThreadState *thread, _PyInterpreterFrame *frame, int event,
+                         PyObject *object, PyObject **result) {
+    ForkOwner *self = (ForkOwner *)object;
+    ForkEntry *entry = self->entries;
+    if (!entry->address) {
+        int loaded = load_entry(self, 0, thread);
+        if (loaded < 0) return Py_RP_ERROR;
+        if (!loaded || !ready_after_load(self, thread, frame) ||
+            PyFunction_GET_CODE(PyStackRef_AsPyObjectBorrow(frame->f_funcobj)) !=
+                (PyObject *)_PyFrame_GetCode(frame))
+            return Py_RP_DECLINE;
+    }
+    Py_RPNativeEntry leaf = (Py_RPNativeEntry)entry->address;
+    return leaf(thread, frame, event, object, result);
+}
+
 static int dispatch(PyThreadState *thread, _PyInterpreterFrame *frame, int event,
                     PyObject *object, PyObject **result) {
     ForkOwner *self=(ForkOwner *)object;
@@ -87,7 +200,15 @@ static int dispatch(PyThreadState *thread, _PyInterpreterFrame *frame, int event
     FrameBody body=NULL;
     for (Py_ssize_t i=0;i<self->size;i++) {
         if (self->entries[i].offset==pc && self->entries[i].event==event) {
-            body=self->entries[i].body; break;
+            if (!self->entries[i].address && self->loaded) {
+                int loaded=load_entry(self,i,thread);
+                if (loaded<0) return Py_RP_ERROR;
+                if (!loaded || !ready_after_load(self,thread,frame) ||
+                    (!self->generator_scope &&
+                     PyFunction_GET_CODE(PyStackRef_AsPyObjectBorrow(frame->f_funcobj))!=(PyObject *)code))
+                    return decline(self);
+            }
+            body=(FrameBody)self->entries[i].address; break;
         }
     }
     if (!body) return decline(self);
@@ -131,13 +252,28 @@ static int dispatch(PyThreadState *thread, _PyInterpreterFrame *frame, int event
     return Py_RP_CONTINUE;
 }
 
+static PyObject *install_direct(PyObject *function, PyCodeObject *code, ForkOwner *self) {
+#ifdef MS_WINDOWS
+    /* Older forks expose the general frame API without direct leaf starts. */
+    typedef PyObject *(*SetNative)(PyObject *, PyCodeObject *, Py_RPNativeEntry, PyObject *);
+    HMODULE library = loaded_python();
+    SetNative set_native = library ?
+        (SetNative)GetProcAddress(library, "PyUnstable_RPFunction_SetNative") : NULL;
+    if (set_native)
+        return set_native(function, code, dispatch_leaf, (PyObject *)self);
+#endif
+    PyErr_SetString(PyExc_ValueError, "fork direct native starts unavailable");
+    return NULL;
+}
+
 static PyObject *install(PyObject *module, PyObject *args) {
     PyObject *function, *code_object, *entries, *observer_address, *provider;
-    int count, borrow_guards=0, generator_scope=0;
-    if (!PyArg_ParseTuple(args,"OOOOOp|pp",&function,&code_object,&entries,
-                          &observer_address,&provider,&count,&borrow_guards,&generator_scope)) return NULL;
+    int count, borrow_guards=0, generator_scope=0, lazy=0, direct=0;
+    if (!PyArg_ParseTuple(args,"OOOOOp|pppp",&function,&code_object,&entries,
+                          &observer_address,&provider,&count,&borrow_guards,&generator_scope,&lazy,&direct)) return NULL;
     if (!PyFunction_Check(function) || !PyCode_Check(code_object) || !PyTuple_CheckExact(entries) ||
         PyTuple_GET_SIZE(entries)==0 ||
+        (direct && (!lazy || generator_scope || PyTuple_GET_SIZE(entries)!=1)) ||
         (generator_scope ? !(((PyCodeObject *)code_object)->co_flags & CO_GENERATOR)
                          : PyFunction_GET_CODE(function)!=code_object)) {
         PyErr_SetString(PyExc_ValueError,"unchanged function/code and native entries required"); return NULL;
@@ -145,7 +281,7 @@ static PyObject *install(PyObject *module, PyObject *args) {
     if (PyType_Ready(&ForkOwner_Type)<0) return NULL;
     ForkOwner *self=PyObject_GC_New(ForkOwner,&ForkOwner_Type);
     if (!self) return NULL;
-    self->function_ref=self->code_ref=self->owners=self->bytecode=self->provider=NULL;
+    self->function_ref=self->code_ref=self->owners=self->bytecode=self->provider=self->loaded=NULL;
     self->entries=NULL; self->size=PyTuple_GET_SIZE(entries); self->observed=NULL;
     self->count=count; self->borrow_guards=borrow_guards; self->generator_scope=generator_scope;
     self->calls=self->start=self->resume=self->backedge=0;
@@ -161,6 +297,11 @@ static PyObject *install(PyObject *module, PyObject *args) {
         PyErr_SetString(PyExc_ValueError,"nonzero observer address required");
     if (!self->function_ref || !self->code_ref || !self->bytecode || !self->entries ||
         !self->observed || PyErr_Occurred()) { Py_DECREF(self); return NULL; }
+    if (lazy) {
+        self->loaded=PyList_New(self->size);
+        if (!self->loaded) { Py_DECREF(self); return NULL; }
+        for (Py_ssize_t i=0;i<self->size;i++) PyList_SET_ITEM(self->loaded,i,Py_NewRef(Py_None));
+    }
     unsigned int events=0;
     for (Py_ssize_t i=0;i<self->size;i++) {
         PyObject *item=PyTuple_GET_ITEM(entries,i);
@@ -169,10 +310,11 @@ static PyObject *install(PyObject *module, PyObject *args) {
         }
         ForkEntry *entry=&self->entries[i];
         entry->offset=PyLong_AsSsize_t(PyTuple_GET_ITEM(item,0));
-        entry->body=(FrameBody)PyLong_AsVoidPtr(PyTuple_GET_ITEM(item,1));
+        if (!lazy) entry->address=PyLong_AsVoidPtr(PyTuple_GET_ITEM(item,1));
         entry->event=(int)PyLong_AsLong(PyTuple_GET_ITEM(item,3));
         if (PyErr_Occurred()) { Py_DECREF(self); return NULL; }
-        if (!entry->body || entry->offset<0 || entry->offset%2 ||
+        if ((lazy ? PyTuple_GET_ITEM(item,1)!=Py_None || !PyCallable_Check(PyTuple_GET_ITEM(item,2))
+                  : !entry->address) || entry->offset<0 || entry->offset%2 ||
             entry->offset>=PyBytes_GET_SIZE(self->bytecode) ||
             (entry->event!=1 && entry->event!=2 && entry->event!=4)) {
             PyErr_SetString(PyExc_ValueError,"invalid fork native entry"); Py_DECREF(self); return NULL;
@@ -183,7 +325,18 @@ static PyObject *install(PyObject *module, PyObject *args) {
         events|=entry->event;
     }
     PyObject_GC_Track(self);
-    PyObject *handle=PyUnstable_RPCode_SetNative((PyCodeObject *)code_object,dispatch,(PyObject *)self,events);
+    PyObject *handle;
+    if (direct && events != Py_RP_START) {
+        PyErr_SetString(PyExc_ValueError, "direct cache entry requires a function start");
+        handle = NULL;
+    }
+    else if (direct) {
+        handle = install_direct(function, (PyCodeObject *)code_object, self);
+    }
+    else {
+        handle = PyUnstable_RPCode_SetNative((PyCodeObject *)code_object,
+                                             dispatch, (PyObject *)self, events);
+    }
     Py_DECREF(self);
     if (handle && !generator_scope && PyFunction_GET_CODE(function)!=code_object) {
         PyUnstable_RPNative_Close(handle); Py_DECREF(handle);
@@ -198,8 +351,155 @@ static PyObject *stats(PyObject *module, PyObject *object) {
         "calls",self->calls,"start",self->start,"resume",self->resume,"backedge",self->backedge,
         "yield",self->yields,"return",self->returns,"decline",self->declines);
 }
+
+#ifdef MS_WINDOWS
+/* Read the fingerprint from the loaded image, so replacing files on disk
+   cannot mistake a running Release interpreter for a different build. */
+static PyObject *python_image(PyObject *module, PyObject *unused) {
+    HMODULE library = loaded_python();
+    if (!library) Py_RETURN_NONE;
+    const unsigned char *base = (const unsigned char *)library;
+    const IMAGE_DOS_HEADER *dos = (const IMAGE_DOS_HEADER *)base;
+    if (dos->e_magic != IMAGE_DOS_SIGNATURE) Py_RETURN_NONE;
+    const IMAGE_NT_HEADERS *nt = (const IMAGE_NT_HEADERS *)(base + dos->e_lfanew);
+    if (nt->Signature != IMAGE_NT_SIGNATURE) Py_RETURN_NONE;
+    DWORD size = nt->OptionalHeader.SizeOfImage;
+    IMAGE_DATA_DIRECTORY debug = nt->OptionalHeader.DataDirectory[IMAGE_DIRECTORY_ENTRY_DEBUG];
+    if (debug.VirtualAddress > size || debug.Size > size - debug.VirtualAddress) Py_RETURN_NONE;
+    const IMAGE_DEBUG_DIRECTORY *entries = (const IMAGE_DEBUG_DIRECTORY *)(base + debug.VirtualAddress);
+    for (DWORD i = 0; i < debug.Size / sizeof(*entries); i++) {
+        DWORD offset = entries[i].AddressOfRawData;
+        if (entries[i].Type == IMAGE_DEBUG_TYPE_CODEVIEW && entries[i].SizeOfData >= 24 &&
+            offset <= size && size - offset >= 24 && !memcmp(base + offset, "RSDS", 4)) {
+            return Py_BuildValue("(y#KK)", base + offset + 4, (Py_ssize_t)20,
+                                 (unsigned long long)(uintptr_t)base,
+                                 (unsigned long long)((uintptr_t)base + size));
+        }
+    }
+    Py_RETURN_NONE;
+}
+
+/* A same-named builtin supplied by another extension is a different
+   implementation, even if its writable __module__ was changed. */
+static PyObject *cache_builtin_identity(PyObject *module, PyObject *object) {
+    if (!PyCFunction_CheckExact(object)) {
+        PyErr_SetString(PyExc_ValueError, "exact builtin required for typed binding");
+        return NULL;
+    }
+    PyCFunction address = PyCFunction_GET_FUNCTION(object);
+    HMODULE library;
+    if (!GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS |
+                            GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+                            (LPCWSTR)address, &library)) return PyErr_SetFromWindowsErr(0);
+    const unsigned char *base = (const unsigned char *)library;
+    const IMAGE_DOS_HEADER *dos = (const IMAGE_DOS_HEADER *)base;
+    const IMAGE_NT_HEADERS *nt = (const IMAGE_NT_HEADERS *)(base + dos->e_lfanew);
+    wchar_t filename[32768];
+    DWORD size = GetModuleFileNameW(library, filename, Py_ARRAY_LENGTH(filename));
+    if (!size || size == Py_ARRAY_LENGTH(filename)) return PyErr_SetFromWindowsErr(0);
+    PyObject *path = PyUnicode_FromWideChar(filename, size);
+    if (!path) return NULL;
+    return Py_BuildValue("(NkkKi)", path, (unsigned long)nt->FileHeader.TimeDateStamp,
+                         (unsigned long)nt->OptionalHeader.SizeOfImage,
+                         (unsigned long long)((uintptr_t)address - (uintptr_t)base),
+                         PyCFunction_GET_FLAGS(object));
+}
+
+static PyObject *cache_export(PyObject *module, PyObject *args) {
+    unsigned long long image;
+    const char *name;
+    if (!PyArg_ParseTuple(args, "Ks", &image, &name)) return NULL;
+    HMODULE library = (HMODULE)(uintptr_t)image;
+    if (!strcmp(name, "rc_typed_pow")) {
+        library = GetModuleHandleW(L"ucrtbase.dll");
+        name = "pow";
+    }
+    FARPROC address = library ? GetProcAddress(library, name) : NULL;
+    if (!address) {
+        PyErr_Format(PyExc_LookupError, "native cache export unavailable: %s", name);
+        return NULL;
+    }
+    return PyLong_FromVoidPtr((void *)address);
+}
+
+static void unmap_cache_image(PyObject *owner) {
+    void *memory = PyCapsule_GetPointer(owner, "typed_cache.image");
+    if (memory) VirtualFree(memory, 0, MEM_RELEASE);
+}
+
+/* All fields are little-endian, as is the Windows AMD64 JIT target.
+   Normalize ELF off the warm path; this loop only adds the live addresses. */
+static PyObject *map_cache_image(PyObject *module, PyObject *args) {
+    const char *image, *local, *external;
+    Py_ssize_t size, local_size, external_size, text_size, body;
+    PyObject *addresses;
+    if (!PyArg_ParseTuple(args, "nny#y#y#O!", &text_size, &body, &image, &size,
+                          &local, &local_size, &external, &external_size,
+                          &PyTuple_Type, &addresses)) return NULL;
+    SYSTEM_INFO system;
+    GetSystemInfo(&system);
+    if (text_size <= 0 || text_size > size || text_size % system.dwPageSize ||
+        body < 0 || body >= text_size || local_size % 4 || external_size % 8) {
+        PyErr_SetString(PyExc_ValueError, "invalid native cache image layout");
+        return NULL;
+    }
+    unsigned char *memory = VirtualAlloc(NULL, (SIZE_T)size, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
+    if (!memory) return PyErr_SetFromWindowsErr(0);
+    memcpy(memory, image, size);
+    uint64_t base = (uintptr_t)memory;
+    for (Py_ssize_t i = 0; i < local_size; i += 4) {
+        uint32_t offset;
+        uint64_t value;
+        memcpy(&offset, local + i, 4);
+        if (offset > (size_t)size - 8) goto invalid_fixup;
+        memcpy(&value, memory + offset, 8);
+        value += base;
+        memcpy(memory + offset, &value, 8);
+    }
+    Py_ssize_t count = PyTuple_GET_SIZE(addresses);
+    for (Py_ssize_t i = 0; i < external_size; i += 8) {
+        uint32_t offset, symbol;
+        uint64_t value;
+        memcpy(&offset, external + i, 4);
+        memcpy(&symbol, external + i + 4, 4);
+        if (offset > (size_t)size - 8 || (symbol >> 1) >= (size_t)count)
+            goto invalid_fixup;
+        PyObject *address = PyTuple_GET_ITEM(addresses, symbol >> 1);
+        if (!PyLong_CheckExact(address)) goto invalid_fixup;
+        uint64_t target = PyLong_AsUnsignedLongLong(address);
+        if (PyErr_Occurred()) goto fail;
+        if (!target) goto invalid_fixup;
+        memcpy(&value, memory + offset, 8);
+        value += target - ((symbol & 1) ? base : 0);
+        memcpy(memory + offset, &value, 8);
+    }
+    DWORD protection;
+    if (!VirtualProtect(memory, (SIZE_T)text_size, PAGE_EXECUTE_READ, &protection) ||
+        !FlushInstructionCache(GetCurrentProcess(), memory, (SIZE_T)text_size)) {
+        PyErr_SetFromWindowsErr(0);
+        goto fail;
+    }
+    PyObject *owner = PyCapsule_New(memory, "typed_cache.image", unmap_cache_image);
+    if (!owner) goto fail;
+    return Py_BuildValue("(KN)", (unsigned long long)(uintptr_t)(memory + body), owner);
+
+invalid_fixup:
+    PyErr_SetString(PyExc_ValueError, "invalid native cache fixup");
+fail:
+    VirtualFree(memory, 0, MEM_RELEASE);
+    return NULL;
+}
+#endif
+
 static PyMethodDef methods[]={
-    {"install",install,METH_VARARGS,NULL},{"stats",stats,METH_O,NULL},{NULL}
+    {"install",install,METH_VARARGS,NULL},{"stats",stats,METH_O,NULL},
+#ifdef MS_WINDOWS
+    {"python_image",python_image,METH_NOARGS,NULL},
+    {"cache_builtin_identity",cache_builtin_identity,METH_O,NULL},
+    {"cache_export",cache_export,METH_VARARGS,NULL},
+    {"map_cache_image",map_cache_image,METH_VARARGS,NULL},
+#endif
+    {NULL}
 };
 static struct PyModuleDef module={PyModuleDef_HEAD_INIT,"_fork_entry_native",NULL,-1,methods};
 PyMODINIT_FUNC PyInit__fork_entry_native(void) { return PyModule_Create(&module); }

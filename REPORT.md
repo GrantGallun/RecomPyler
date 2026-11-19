@@ -403,3 +403,8 @@ measured in this worktree.
 ## Worker G
 
 The typed tier can cache relocatable native objects across processes on the fork. [Worker G report](REPORT-G.md)
+
+## Worker H
+
+The typed cache loads native images on first use without importing the
+compiler. [Worker H report](REPORT-H.md)

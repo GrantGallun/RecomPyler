@@ -1,0 +1,296 @@
+"""Lazy delivery for trusted local typed-module caches on the Windows fork.
+
+Keep the returned session alive to enable cached entries. Each original frame
+and bytecode entry remains in use, including on a cache miss or with observers.
+"""
+from _sha2 import sha256
+from _weakref import ref
+from functools import cache, partial
+import marshal
+import mmap
+import os
+import sys
+from time import perf_counter_ns
+from types import BuiltinFunctionType, CodeType, FunctionType, ModuleType
+
+from ._typed_cache_bindings import Bindings, _ShadowFloatList, _ShadowIntList, _code_digest
+
+_LOADER_NAMESPACE = globals()
+_BINDINGS_NAMESPACE = Bindings._resolve.__globals__
+_ERROR_TRACE = BaseException.__traceback__
+
+_FORMAT = 2
+_SUFFIX = '.typed-module'
+_HEADER_PREFIX = 4 + 32
+_REJECT = (AttributeError, EOFError, LookupError, OSError, OverflowError,
+           RuntimeError, TypeError, ValueError)
+# Read the fork's build ID from the loaded PE headers. Hash only the small
+# compiler sources and ABI providers, once, without reading the Python DLL.
+_COMPILER_FILES = (
+    'typed.py', 'typed_cache.py', '_typed_cache_bindings.py', '_typed_image.py',
+    'typed_loader.py', 'lower_llvm.py', 'llvm_semantics.py',
+    'builder.py', 'bytecode.py', 'semantics.py', 'symbols.py',
+)
+
+
+@cache
+def _runtime():
+    if sys.platform != 'win32' or not hasattr(sys, '_jit') or sys._jit.is_enabled():
+        return None
+    try:
+        from . import _fork_entry_native as native
+        from .. import _source_frames_native as frames
+
+        image = native.python_image()
+        if image is None:
+            return None
+        build, low, high = image
+        paths = [os.path.join(os.path.dirname(__file__), name) for name in _COMPILER_FILES]
+        paths.extend((frames.__file__, native.__file__))
+        compiler = sha256()
+        for path in paths:
+            with open(path, 'rb') as file:
+                compiler.update(sha256(file.read()).digest())
+        signature = (_FORMAT, build, sys.version, compiler.digest())
+        return native, frames, signature, (low, high)
+    except (ImportError, AttributeError, OSError):
+        return None
+
+
+def _module_path(directory, name):
+    key = sha256(name.encode('utf-8')).hexdigest()
+    return os.path.join(directory, key + _SUFFIX)
+
+
+def _selector(code):
+    return code.co_qualname, code.co_firstlineno
+
+
+def _functions(module):
+    seen = set()
+    namespace = vars(module)
+    name = namespace['__name__']
+    for value in tuple(namespace.values()):
+        candidates = tuple(vars(value).values()) if type(value) is type else (value,)
+        for function in candidates:
+            if type(function) in (staticmethod, classmethod):
+                function = function.__func__
+            if (type(function) is FunctionType and type(function.__module__) is str
+                    and function.__module__ == name and function not in seen):
+                seen.add(function)
+                yield function
+
+
+def _nested_codes(code, path=()):
+    for index, inner in enumerate(code.co_consts):
+        if type(inner) is CodeType:
+            child = (*path, index)
+            if inner.co_flags & 0x20:  # CO_GENERATOR
+                yield child, inner
+            yield from _nested_codes(inner, child)
+
+
+def _nested_code(code, path):
+    for index in path:
+        code = code.co_consts[index]
+        if type(code) is not CodeType:
+            raise ValueError('nested typed cache code changed')
+    return code
+
+
+class _RuntimeObjects:
+    def __init__(self, expected, identity):
+        self.expected = expected
+        self.identity = identity
+
+    def __getitem__(self, role):
+        if role == 'shadow-float-list':
+            return _ShadowFloatList
+        if role == 'shadow-int-list':
+            return _ShadowIntList
+        module, name = role.split('.', 1)
+        if module not in ('builtins', 'math'):
+            raise ValueError('unsupported typed cache runtime binding')
+        source = sys.modules[module]
+        if type(source) is not ModuleType:
+            raise ValueError('typed cache runtime module changed')
+        result = vars(source)[name]
+        if (type(result) is not BuiltinFunctionType or result.__module__ != module
+                or result.__qualname__ != name or self.identity(result) != self.expected[role]):
+            raise ValueError('typed cache runtime binding changed')
+        return result
+
+
+class _ModuleImage:
+    def __init__(self, mapping, payload_start, native, addresses, image, stats):
+        self.mapping = mapping
+        self.payload_start = payload_start
+        self.native = native
+        self.builtin_identity = cache(native.cache_builtin_identity)
+        self.addresses = addresses
+        self.image = image
+        self.stats = stats
+
+    def link(self, entry, function, code):
+        offset, size, expected = entry
+        start = self.payload_start + offset
+        payload = self.mapping[start:start + size]
+        if len(payload) != size or sha256(payload).digest() != expected:
+            raise ValueError('typed image checksum mismatch')
+        body, text_size, image, local, external, names, objects, static, builtins = marshal.loads(
+            payload, allow_code=False)
+        runtime = _RuntimeObjects(builtins, self.builtin_identity)
+        resolved, keepalive = Bindings(function, code, self.image, runtime).resolve_objects(objects, static)
+        addresses = []
+        for name in names:
+            if name in resolved:
+                address = resolved[name]
+            else:
+                address = self.addresses.get(name)
+                if address is None:
+                    address = self.native.cache_export(self.image[0], name)
+                    self.addresses[name] = address
+            addresses.append(address)
+        address, owner = self.native.map_cache_image(
+            text_size, body, image, local, external, tuple(addresses))
+        return address, owner, keepalive
+
+
+def _cache_failure(error):
+    # A signal handler can run during the Python resolver. If it raised
+    # through its own frame, deliver that exception to the application.
+    traceback = _ERROR_TRACE.__get__(error)
+    while traceback is not None:
+        namespace = traceback.tb_frame.f_globals
+        if namespace is not _LOADER_NAMESPACE and namespace is not _BINDINGS_NAMESPACE:
+            return False
+        traceback = traceback.tb_next
+    return True
+
+
+class _Entries:
+    def __init__(self, function, root, code, expected_root, expected_code, image):
+        self.function = ref(function)
+        self.root = ref(root)
+        self.code = ref(code)
+        self.expected_root = expected_root
+        self.expected_code = expected_code
+        self.image = image
+        self.valid = None
+        self.loaded = False
+
+    def load(self, entry):
+        stats = self.image.stats
+        start = perf_counter_ns()
+        try:
+            function, root, code = self.function(), self.root(), self.code()
+            if function is None or code is None or function.__code__ is not root:
+                raise ValueError('typed cache function changed after registration')
+            if self.valid is None:
+                self.valid = (_code_digest(root) == self.expected_root
+                              and (code is root or _code_digest(code) == self.expected_code))
+            if not self.valid:
+                raise ValueError('typed cache code changed')
+            loaded = self.image.link(entry, function, code)
+        except _REJECT as error:
+            if not _cache_failure(error):
+                raise
+            stats['rejected'] += 1
+            return None
+        finally:
+            stats['load_ns'] += perf_counter_ns() - start
+        if not self.loaded:
+            self.loaded = True
+            stats['functions_loaded'] += 1
+        stats['loaded'] += 1
+        return loaded
+
+
+class ModuleCache:
+    """Own native registrations. Closing restores ordinary fork dispatch."""
+    def __init__(self):
+        self.stats = dict(registered=0, loaded=0, functions_loaded=0, rejected=0, load_ns=0)
+        self._handles = []
+
+    def close(self):
+        while self._handles:
+            self._handles.pop().close()
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *_):
+        self.close()
+
+
+def _read_index(mapping, signature, name):
+    header_end = _HEADER_PREFIX + int.from_bytes(mapping[:4], 'little')
+    if not _HEADER_PREFIX < header_end <= len(mapping):
+        raise ValueError('invalid typed module index size')
+    header = mapping[_HEADER_PREFIX:header_end]
+    if sha256(header).digest() != mapping[4:_HEADER_PREFIX]:
+        raise ValueError('typed module index checksum mismatch')
+    actual, module, payload_size, index = marshal.loads(header, allow_code=False)
+    if (actual != signature or name != module or type(index) is not dict
+            or payload_size != len(mapping) - header_end):
+        raise ValueError('typed module build mismatch')
+    return header_end, index
+
+
+def install_module(module, directory):
+    """Register indexed functions from a trusted cache produced by publish_module.
+
+    An unavailable or incompatible cache yields an empty session and the module
+    interprets normally. Executable mappings are created at first use.
+    """
+    if type(module) is not ModuleType or type(module.__name__) is not str:
+        raise TypeError('a Python module is required')
+    session = ModuleCache()
+    runtime = _runtime()
+    if runtime is None or sys._jit.is_enabled():
+        return session
+    native, frames, signature, image = runtime
+    name = module.__name__
+    try:
+        with open(_module_path(directory, name), 'rb') as file:
+            mapping = mmap.mmap(file.fileno(), 0, access=mmap.ACCESS_READ)
+        header_end, index = _read_index(mapping, signature, name)
+    except _REJECT:
+        return session
+    providers = {'rc_ir_frame_' + key: value for key, value in frames.addresses().items()}
+    providers['rpdll_base'] = image[0]
+    module_image = _ModuleImage(mapping, header_end, native, providers, image, session.stats)
+    observer = providers['rc_ir_frame_observers_active']
+
+    for function in _functions(module):
+        root = function.__code__
+        record = index.get(_selector(root))
+        if record is None:
+            continue
+        try:
+            expected_root, groups = record
+            if type(groups) is not tuple:
+                continue
+        except (TypeError, ValueError):
+            continue
+        for recipe in groups:
+            handle = None
+            try:
+                path, expected_code, entries, direct = recipe
+                code = _nested_code(root, path)
+                group = _Entries(function, root, code, expected_root, expected_code, module_image)
+                table = tuple((pc, None, partial(group.load, payload), event)
+                              for event, pc, payload in entries)
+                handle = native.install(function, code, table, observer, frames, False, True,
+                                        bool(path), True, direct)
+                backedges = [pc for event, pc, _ in entries if event == 4]
+                restrict = getattr(handle, 'restrict_backedge', None)
+                if len(backedges) == 1 and restrict is not None:
+                    restrict(backedges[0])
+            except _REJECT:
+                if handle is not None:
+                    handle.close()
+                continue
+            session._handles.append(handle)
+            session.stats['registered'] += 1
+    return session

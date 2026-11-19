@@ -15,63 +15,27 @@ from pathlib import Path
 import sys
 from tempfile import NamedTemporaryFile
 from threading import RLock
-from types import BuiltinFunctionType, CodeType, FunctionType, ModuleType
+from types import BuiltinFunctionType, CodeType, ModuleType
 
 import llvmlite
 from llvmlite import binding
 
 from .lower_llvm import ExecutionOwner, provider
 from .symbols import CPythonSymbols
+from ._typed_cache_bindings import (
+    Bindings, UncacheableConstant, _CONSTANT_TYPE_IDS, _REFERENCE_TYPES,
+    _code_digest, _marshal_version, _resolve_qualified,
+)
 
 
 CACHE_STATS = Counter()
 UNCACHEABLE = Counter()
 _LINK_LOCK = RLock()
 _OPTIONS = (('typed_tier', 2),)
-_CONSTANT_TYPES = (str, bytes, int, float, complex, tuple, frozenset, type(None),
-                   type(Ellipsis), bool, slice)
-_CONSTANT_TYPE_IDS = frozenset(map(id, _CONSTANT_TYPES))
-_REFERENCE_TYPES = {'function': FunctionType, 'builtin': BuiltinFunctionType, 'type': type}
 
 
 def _encode(value):
     return json.dumps(value, separators=(',', ':'), ensure_ascii=True).encode('ascii')
-
-
-class UncacheableConstant(ValueError):
-    pass
-
-
-def _marshal_version(value):
-    """Admit immutable exact constants before marshal can try a buffer hook."""
-    version = 2
-    todo = [value]
-    seen = set()
-    while todo:
-        value = todo.pop()
-        kind = type(value)
-        if kind is CodeType:
-            todo.append(value.co_consts)
-        elif kind is not slice and kind is not tuple and kind is not frozenset:
-            if id(kind) not in _CONSTANT_TYPE_IDS:
-                raise UncacheableConstant(type.__dict__['__name__'].__get__(kind))
-            continue
-        if id(value) in seen:
-            continue
-        seen.add(id(value))
-        if kind is slice:
-            version = 5
-            todo.extend((value.start, value.stop, value.step))
-        elif kind is tuple or kind is frozenset:
-            todo.extend(value)
-    return version
-
-
-def _code_digest(code):
-    # Marshal includes CPython's private locals-plus layout. Version 2 omits
-    # refcount-dependent reference flags. Slices require version 5, where a
-    # change in reference flags can conservatively cause a miss.
-    return sha256(marshal.dumps(code, _marshal_version(code))).hexdigest()
 
 
 @lru_cache(maxsize=1)
@@ -86,7 +50,7 @@ def _build_id():
     digest = sha256()
     for path in (Path(buffer.value), Path(provider.__file__),
                  *(Path(__file__).with_name(name) for name in (
-                     'typed.py', 'typed_cache.py', 'lower_llvm.py', 'llvm_semantics.py',
+                     'typed.py', 'typed_cache.py', '_typed_cache_bindings.py', 'lower_llvm.py', 'llvm_semantics.py',
                      'builder.py', 'bytecode.py', 'semantics.py', 'symbols.py'))):
         digest.update(sha256(path.read_bytes()).digest())
     digest.update(_encode((sys.version, llvmlite.__version__, binding.llvm_version_info,
@@ -105,21 +69,6 @@ def _qualified(obj):
     if _resolve_qualified(module, name, kind) is not obj:
         raise ValueError('qualified name does not bind original object')
     return descriptor
-
-
-def _resolve_qualified(module, name, kind):
-    obj = sys.modules[module]
-    if type(obj) is not ModuleType:
-        raise ValueError('invalid module')
-    for part in name.split('.'):
-        if type(obj) not in (ModuleType, type):
-            raise ValueError('invalid qualified name')
-        obj = vars(obj)[part]
-        if type(obj) in (staticmethod, classmethod):
-            obj = obj.__func__
-    if type(obj) is not _REFERENCE_TYPES[kind]:
-        raise ValueError('qualified symbol kind changed')
-    return obj
 
 
 def _source_paths(code, descriptor):
@@ -243,12 +192,9 @@ class CachedEntry:
         return self.execution_owner.abi
 
 
-class NativeCache:
+class NativeCache(Bindings):
     def __init__(self, directory, function, code, options, image, runtime_objects, external_symbols):
-        self.function = function
-        self.code = code
-        self.image = image
-        self.runtime_objects = runtime_objects
+        super().__init__(function, code, image, runtime_objects)
         self.external_symbols = external_symbols
         module = function.__module__
         if module is not None and type(module) is not str:
@@ -257,7 +203,6 @@ class NativeCache:
                                    code.co_firstlineno, _code_digest(code), options))).hexdigest()
         self.path = Path(directory) / (self.key + '.native')
         self.emissions = {}
-        self.bindings = {}
 
     def capture(self, lowered, relocations, module, data):
         externals = sorted(value.name for value in module.global_values
@@ -300,79 +245,15 @@ class NativeCache:
                 except OSError:
                     CACHE_STATS['cleanup_error'] += 1
 
-    def _resolve(self, descriptor):
-        role, *details = descriptor
-        if role == 'code':
-            return self.code, False
-        if role == 'globals':
-            return self.function.__globals__, False
-        if role == 'builtins':
-            return self.function.__builtins__, False
-        if role == 'runtime':
-            return self.runtime_objects[details[0]], True
-        if role in ('qualified', 'module-dict', 'function-code'):
-            return self._resolve_binding(role, details), True
-        if role == 'name':
-            owner, keep = self._resolve(details[0])
-            return owner.co_names[details[1]], keep
-        if role == 'constant':
-            owner, keep = self._resolve(details[0])
-            value = owner.co_consts
-            for index in details[1]:
-                value = value[index]
-            return value, keep
-        if role == 'value':
-            value = marshal.loads(bytes.fromhex(details[0]), allow_code=False)
-            if id(type(value)) not in _CONSTANT_TYPE_IDS:
-                raise ValueError('invalid by-value relocation')
-            return value, True
-        raise ValueError('unknown relocation')
-
-    def _resolve_binding(self, role, details):
-        # All entries and constants use the same bindings even if a different
-        # thread changes a module name or function code during this cache read.
-        key = (role, tuple(details[0]), details[1]) if role == 'function-code' else (role, *details)
-        if key in self.bindings:
-            return self.bindings[key]
-        if role == 'qualified':
-            value = _resolve_qualified(*details)
-        elif role == 'module-dict':
-            module = sys.modules[details[0]]
-            if type(module) is not ModuleType:
-                raise ValueError('invalid module dictionary')
-            value = vars(module)
-        else:
-            owner, _ = self._resolve(details[0])
-            value = owner.__code__
-            if _code_digest(value) != details[1]:
-                raise ValueError('inlined code changed')
-        self.bindings[key] = value
-        return value
-
     def _resolve_entry(self, symbols, descriptor_table, static_anchors, externals):
         addresses = {name: (self.external_symbols[name] if name in self.external_symbols
                             else symbols.resolve(name)) for name in externals}
-        keepalive = []
-        seen = set()
-        low, high = self.image
-        for offset, descriptors in static_anchors.items():
-            address = low + int(offset)
-            if not low <= address < high or any(id(self._resolve(d)[0]) != address for d in descriptors):
-                raise ValueError('static constant identity changed')
-        for name, descriptors in descriptor_table.items():
-            if name != _symbol(descriptors[0]) or name in addresses:
-                raise ValueError('invalid relocation symbol')
-            obj, keep = self._resolve(descriptors[0])
-            if any(self._resolve(alias)[0] is not obj for alias in descriptors[1:]):
-                raise ValueError('constant identity changed')
-            address = id(obj)
-            if address in seen or low <= address < high:
-                raise ValueError('relocation identities changed')
-            seen.add(address)
-            addresses[name] = address
-            if keep:
-                keepalive.append(obj)
-        return addresses, tuple(keepalive)
+        if any(name != _symbol(descriptors[0]) or name in addresses
+               for name, descriptors in descriptor_table.items()):
+            raise ValueError('invalid relocation symbol')
+        objects, keepalive = self.resolve_objects(descriptor_table, static_anchors)
+        addresses.update(objects)
+        return addresses, keepalive
 
     def read(self):
         try:
@@ -392,7 +273,7 @@ class NativeCache:
         CACHE_STATS['hit'] += 1
         return entries
 
-    def _read(self, data):
+    def object_records(self, data):
         payload = data[32:]
         if sha256(payload).digest() != data[:32]:
             raise ValueError('native cache checksum mismatch')
@@ -400,8 +281,7 @@ class NativeCache:
         key, entries = json.loads(header)
         if key != self.key or not entries:
             raise ValueError('native cache identity mismatch')
-        symbols = CPythonSymbols()
-        resolved, offsets, cursor = [], set(), 0
+        records, offsets, cursor = [], set(), 0
         generator = bool(self.code.co_flags & CO_GENERATOR)
         for event, pc, offset, descriptor_table, static_anchors, externals, size in entries:
             if (event not in ((1, 2) if generator else (1, 4))
@@ -412,13 +292,21 @@ class NativeCache:
                     or type(size) is not int or size <= 0 or cursor + size > len(objects)):
                 raise ValueError('invalid typed entry metadata')
             offsets.add((event, pc))
-            addresses, keepalive = self._resolve_entry(symbols, descriptor_table, static_anchors, externals)
-            resolved.append((event, pc, offset, objects[cursor:cursor + size], addresses, keepalive))
+            records.append((event, pc, offset, objects[cursor:cursor + size],
+                            descriptor_table, static_anchors, externals))
             cursor += size
         if cursor != len(objects):
             raise ValueError('unexpected typed object data')
-        return [(event, pc, _link(data, offset, addresses, keepalive))
-                for event, pc, offset, data, addresses, keepalive in resolved]
+        return records
+
+    def _read(self, data):
+        symbols = CPythonSymbols()
+        resolved = []
+        for event, pc, offset, obj, descriptors, static, externals in self.object_records(data):
+            addresses, keepalive = self._resolve_entry(symbols, descriptors, static, externals)
+            resolved.append((event, pc, offset, obj, addresses, keepalive))
+        return [(event, pc, _link(obj, offset, addresses, keepalive))
+                for event, pc, offset, obj, addresses, keepalive in resolved]
 
     def _valid_offset(self, offset):
         return type(offset) is int and 0 <= offset < len(self.code.co_code) and offset % 2 == 0
@@ -448,3 +336,102 @@ def _link(data, offset, addresses, keepalive):
     owner = ExecutionOwner(None, None, engine, address, (provider, obj, data, *keepalive),
                            'frame', offset, compile_options=_OPTIONS)
     return CachedEntry(owner)
+
+
+def publish_module(module, directory, *, generators=False):
+    """Publish lazy entries from the module's previously compiled cache objects.
+
+    Call compile_typed(..., cache=directory) first, with install=False for
+    offline preparation. An unsupported object is left with its ordinary
+    interpreter behavior. The module file replaces the previous index and
+    payload together, so a reader sees one complete artifact.
+    """
+    from struct import error as StructError
+    from . import typed, typed_loader as loader
+    from ._typed_image import prepare_image
+
+    if type(module) is not ModuleType or type(module.__name__) is not str:
+        raise TypeError('a Python module is required')
+    runtime = loader._runtime()
+    if runtime is None or not typed._on_fork():
+        return 0
+
+    index, payloads, position = {}, [], 0
+    for function in loader._functions(module):
+        root = function.__code__
+        codes = [((), root)]
+        if generators:
+            codes.extend(loader._nested_codes(root))
+        groups = []
+        for code_path, code in codes:
+            options = (True,) if code.co_flags & CO_GENERATOR else ((False, True) if generators else (False,))
+            if options == (True,) and not generators:
+                continue
+            records = None
+            for enable_generators in options:
+                native = typed._cache_for(directory, function, code, enable_generators)
+                if native is None:
+                    continue
+                try:
+                    records = native.object_records(native.path.read_bytes())
+                except loader._REJECT:
+                    continue
+                break
+            if records is None:
+                continue
+
+            entries = []
+            direct = False
+            for event, pc, offset, obj, descriptors, static, externals in records:
+                try:
+                    if (set(descriptors).intersection(externals)
+                            or any(name != _symbol(aliases[0]) for name, aliases in descriptors.items())):
+                        raise ValueError('invalid typed cache relocation symbol')
+                    functions, image = prepare_image(obj, set(descriptors).union(externals))
+                except (LookupError, OverflowError, StructError, ValueError):
+                    UNCACHEABLE['unsupported lazy image'] += 1
+                    continue
+                direct = (len(records) == 1 and event == 1 and pc is None
+                          and 'typed_leaf_entry' in functions)
+                address = functions['typed_leaf_entry' if direct else 'body']
+                # Validate only bindings actually referenced by the normalized object.
+                used = image[-1]
+                bindings = {name: descriptors[name] for name in used if name in descriptors}
+                builtins = {}
+                try:
+                    for aliases in bindings.values():
+                        for descriptor in aliases:
+                            if descriptor[0] == 'runtime':
+                                role = descriptor[1]
+                                obj = native.runtime_objects[role]
+                                if type(obj) is BuiltinFunctionType:
+                                    builtins[role] = runtime[0].cache_builtin_identity(obj)
+                except (KeyError, OSError, ValueError):
+                    UNCACHEABLE['unavailable builtin implementation'] += 1
+                    continue
+                data = marshal.dumps((address, *image, bindings, static, builtins))
+                entries.append((event, offset if pc is None else pc,
+                                (position, len(data), sha256(data).digest())))
+                payloads.append(data)
+                position += len(data)
+            if entries:
+                groups.append((code_path, _code_digest(code), tuple(entries), direct))
+        if groups:
+            index[loader._selector(root)] = (_code_digest(root), tuple(groups))
+
+    header = marshal.dumps((runtime[2], module.__name__, position, index))
+    output = Path(loader._module_path(directory, module.__name__))
+    temporary = None
+    try:
+        output.parent.mkdir(parents=True, exist_ok=True)
+        with NamedTemporaryFile(dir=output.parent, suffix='.tmp', delete=False) as file:
+            temporary = Path(file.name)
+            file.write(len(header).to_bytes(4, 'little'))
+            file.write(sha256(header).digest())
+            file.write(header)
+            file.writelines(payloads)
+        temporary.replace(output)
+    finally:
+        if temporary is not None:
+            temporary.unlink(missing_ok=True)
+    return sum(len(groups) for _, groups in index.values())
