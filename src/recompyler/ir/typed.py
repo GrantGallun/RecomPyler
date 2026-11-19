@@ -2010,6 +2010,17 @@ class _Body:
             status = root.call('PySequence_Contains', root.i32, [objs[1], objs[0]])
             hit = b.icmp_signed('>', status, ir.Constant(root.i32, 0))
             return (b.not_(hit) if arg else hit), b.icmp_signed('<', status, ir.Constant(root.i32, 0)), BOOL, keep
+        if name == 'build_tuple' and objs:
+            # CPython's own constructor: the tuple is GC-tracked only when an item's
+            # type is a GC type (BUILD_TUPLE does the same), so atomic tuples like
+            # (h, s, v) of floats add no collector pressure. It copies references;
+            # ours are released by the caller (keep stays False).
+            array = root.entry_alloca(ir.ArrayType(root.p, len(objs)))
+            for n, value in enumerate(objs):
+                b.store(value, b.gep(array, [root.const(0), root.const(n)]))
+            first = b.bitcast(array, root.p.as_pointer())
+            result = root.call('_PyTuple_FromArray', root.p, [first, root.const(len(objs))])
+            return result, is_null(result), OWN, keep
         if name in ('build_tuple', 'build_list'):
             make = 'PyTuple_New' if name == 'build_tuple' else 'PyList_New'
             result = root.call(make, root.p, [root.const(len(objs))])
