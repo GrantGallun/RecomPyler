@@ -1,3 +1,5 @@
+Worker L's warm-cache results are in [REPORT-L.md](REPORT-L.md).
+
 # Worker D difflib performance
 
 Branch `codex/difflib` starts at `1e77cdb5`. The commit titled

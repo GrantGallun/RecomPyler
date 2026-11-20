@@ -532,8 +532,9 @@ def publish_module(module, directory, *, generators=False, entries=None,
                     UNCACHEABLE['unavailable builtin implementation'] += 1
                     continue
                 data = marshal.dumps((address, *image, bindings, static, builtins))
+                checksum = runtime[0].cache_payload_digest(data)
                 image_entries.append((event, offset if pc is None else pc,
-                                (position, len(data), sha256(data).digest())))
+                                      (position, len(data), checksum)))
                 payloads.append(data)
                 position += len(data)
             if image_entries:

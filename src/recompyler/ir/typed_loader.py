@@ -5,7 +5,7 @@ and bytecode entry remains in use, including on a cache miss or with observers.
 """
 from _sha2 import sha256
 from _weakref import ref
-from functools import cache, partial
+from functools import cache, lru_cache, partial
 import marshal
 import os
 import sys
@@ -17,22 +17,18 @@ _LOADER_NAMESPACE = globals()
 _BINDINGS_NAMESPACE = None
 _ERROR_TRACE = BaseException.__traceback__
 
-_FORMAT = 2
 _TRAINED = 'trained'
 _SUFFIX = '.typed-module'
 _HEADER_PREFIX = 4 + 32
 _REJECT = (AttributeError, EOFError, LookupError, OSError, OverflowError,
            RuntimeError, TypeError, ValueError)
-# Read the fork's build ID from the loaded PE headers. Hash only the small
-# compiler sources and ABI providers, once, without reading the Python DLL.
-_COMPILER_FILES = (
-    'typed.py', 'typed_cache.py', '_typed_cache_bindings.py', '_typed_image.py',
-    'typed_loader.py', 'lower_llvm.py', 'llvm_semantics.py',
-    'builder.py', 'bytecode.py', 'semantics.py', 'symbols.py',
-)
+@lru_cache(maxsize=1)
+def _compiler_matches(signature, directory, provider):
+    from ._fork_entry_build import compiler_digest
+
+    return compiler_digest(directory, provider) == signature[3]
 
 
-@cache
 def _runtime():
     if sys.platform != 'win32' or not hasattr(sys, '_jit') or sys._jit.is_enabled():
         return None
@@ -40,18 +36,16 @@ def _runtime():
         from . import _fork_entry_native as native
         from .. import _source_frames_native as frames
 
-        image = native.python_image()
-        if image is None:
+        if frames.FRAME_CACHE_ABI != native.FRAME_CACHE_ABI:
             return None
-        build, low, high = image
-        paths = [os.path.join(os.path.dirname(__file__), name) for name in _COMPILER_FILES]
-        paths.extend((frames.__file__, native.__file__))
-        compiler = sha256()
-        for path in paths:
-            with open(path, 'rb') as file:
-                compiler.update(sha256(file.read()).digest())
-        signature = (_FORMAT, build, sys.version, compiler.digest())
-        return native, frames, signature, (low, high)
+        directory = os.path.dirname(__file__)
+        root = os.path.dirname(os.path.dirname(directory))
+        signature = native.cache_signature(root)
+        if signature is None or not _compiler_matches(signature, directory, frames.__file__):
+            return None
+        image = native.python_image()
+        if image is not None and signature == native.cache_signature(root):
+            return native, frames, signature, image[1:]
     except (ImportError, AttributeError, OSError):
         return None
 
@@ -143,7 +137,11 @@ class _ModuleImage:
         offset, size, expected = entry
         start = self.payload_start + offset
         payload = self.snapshot[start:start + size]
-        if len(payload) != size or sha256(payload).digest() != expected:
+        if len(payload) != size or type(expected) is not bytes:
+            raise ValueError('typed image checksum mismatch')
+        checksum = (sha256(payload).digest() if len(expected) == 32
+                    else self.native.cache_payload_digest(payload))
+        if checksum != expected:
             raise ValueError('typed image checksum mismatch')
         body, text_size, image, local, external, names, objects, static, builtins = marshal.loads(
             payload, allow_code=False)

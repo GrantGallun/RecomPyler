@@ -413,11 +413,28 @@ def test_lazy_module_cache_across_processes(tmp_path):
         assert process.returncode == 0, process.stdout + process.stderr
 
 
+@pytest.mark.skipif(not typed._on_fork() or sys.platform != "win32",
+                    reason="requires the Windows typed cache adapter")
+def test_module_payload_checksum():
+    from hashlib import sha256
+    from recompyler import _source_frames_native as frames
+    from recompyler.ir import _fork_entry_native as native
+
+    assert frames.FRAME_CACHE_ABI == native.FRAME_CACHE_ABI
+    cache_payload_digest = native.cache_payload_digest
+
+    data = b"123456789"
+    checksum = cache_payload_digest(data)
+    assert checksum in (bytes.fromhex("839206e3"), sha256(data).digest())
+    assert cache_payload_digest(b"123456788") != checksum
+
+
 @pytest.mark.skipif(not typed._on_fork(), reason="typed disk cache uses fork native frames")
 def test_training_run_publishes_only_hot_entries_and_guards_types(tmp_path):
     from hashlib import sha256
     import json
     import marshal
+    import shutil
 
     module = tmp_path / "trained_target.py"
     module.write_text(textwrap.dedent("""\
@@ -517,7 +534,10 @@ def test_training_run_publishes_only_hot_entries_and_guards_types(tmp_path):
                 raise AssertionError('the cached arithmetic accepted incompatible inputs')
         if os.environ['NATIVE_WARM'] == '1':
             import sys
-            assert 'recompyler.ir._fork_entry_native' in sys.modules
+            assert '_recompyler_fork' in sys.modules
+            assert 'recompyler' not in sys.modules
+            assert 'recompyler.ir' not in sys.modules
+            assert 'recompyler._source_frames_native' not in sys.modules
             assert 'recompyler.ir.typed_loader' not in sys.modules
             assert 'recompyler.ir._typed_cache_bindings' not in sys.modules
             assert 'llvmlite' not in sys.modules
@@ -527,15 +547,18 @@ def test_training_run_publishes_only_hot_entries_and_guards_types(tmp_path):
     (tmp_path / 'after').mkdir()
     source = Path(typed.__file__).resolve().parents[2]
     launcher = source.parent / "tools" / "launch_typed_cache.py"
+    checkout = tmp_path / "src"
+    shutil.copytree(source, checkout, ignore=shutil.ignore_patterns("__pycache__"))
     directory = tmp_path / "trained"
-    env = dict(os.environ, PYTHONPATH=str(source), PYTHON_JIT="0")
+    env = dict(os.environ, PYTHONPATH=str(checkout), PYTHON_JIT="0")
 
-    def run(mode, training_inputs, *, missing=False):
+    def run(mode, training_inputs, *, missing=False, pythonpath=None):
         targets = module.stem + (',worker_j_missing_target' if missing else '')
         result = subprocess.run(
             [sys.executable, str(launcher), mode, str(script), targets, directory.name],
             cwd=tmp_path,
-            env=dict(env, TRAINING_INPUTS=training_inputs, NATIVE_WARM="1" if mode == "warm" else "0"),
+            env=dict(env, PYTHONPATH=pythonpath or str(checkout), TRAINING_INPUTS=training_inputs,
+                     NATIVE_WARM="1" if mode == "warm" else "0"),
             capture_output=True, text=True, timeout=90,
         )
         assert result.returncode == 0, result.stdout + result.stderr
@@ -572,6 +595,12 @@ def test_training_run_publishes_only_hot_entries_and_guards_types(tmp_path):
     assert unused["loaded"] == unused["rejected"] == 0
     assert run("warm", "replace")["loaded"] == 1
 
+    shadow = tmp_path / "shadow/recompyler"
+    shadow.mkdir(parents=True)
+    (shadow / "__init__.py").write_text("", encoding="utf-8")
+    search = os.pathsep.join((str(shadow.parent), str(checkout)))
+    assert run("warm", "single", pythonpath=search)["registered"] == 0
+
     original_source = module.read_text(encoding="utf-8")
     module.write_text(original_source.replace("c = a + b", "c = b + a", 1), encoding="utf-8")
     stale_code = run("warm", "single")
@@ -588,11 +617,35 @@ def test_training_run_publishes_only_hot_entries_and_guards_types(tmp_path):
 
     pack.write_bytes(data[:4] + bytes([data[4] ^ 1]) + data[5:])
     assert run("warm", "single")["registered"] == 0
-    for field in (1, 3):  # Loaded DLL build ID and compiler digest.
+    # Format, loaded DLL build, compiler digest, adapter build and file stamps.
+    for field in (0, 1, 3, 4, 5):
         stale = (*signature[:field], b"wrong fingerprint", *signature[field + 1:])
         header = marshal.dumps((stale, module_name, payload_size, index))
         pack.write_bytes(len(header).to_bytes(4, "little") + sha256(header).digest() + header + data[end:])
         assert run("warm", "single")["registered"] == 0
+
+    # An edit after building and training must invalidate an existing pack,
+    # including a same-size edit for which the last-write time was restored.
+    pack.write_bytes(data)
+    compiler = checkout / "recompyler" / "ir" / "typed.py"
+    original = compiler.read_bytes()
+    stamp = compiler.stat()
+    changed = original.replace(b"CPython", b"CPYTHON", 1)
+    assert changed != original
+    compiler.write_bytes(changed)
+    os.utime(compiler, ns=(stamp.st_atime_ns, stamp.st_mtime_ns))
+    assert run("warm", "single")["registered"] == 0
+    assert run("train", "1")["published"] == 0
+    assert pack.read_bytes() == data
+    compiler.write_bytes(original)
+
+    assert run("train", "1")["published"] == trained["published"]
+    assert run("warm", "single")["loaded"] == 1
+    provider, = (checkout / "recompyler").glob("_source_frames_native*.pyd")
+    provider_data = provider.read_bytes()
+    provider.write_bytes(provider_data + b"changed provider")
+    assert run("warm", "single")["registered"] == 0
+    provider.write_bytes(provider_data)
 
     # Reuse the destination with a workload that has no repeated entries.
     script.write_text("import trained_target\nprint('exact')\n", encoding="utf-8")

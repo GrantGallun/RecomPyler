@@ -42,7 +42,7 @@ def main():
     loader_import_start = perf_counter_ns()
     if mode == 'warm' and names:
         try:
-            from recompyler.ir._fork_entry_native import open_warm_cache
+            from _recompyler_fork import open_warm_cache
         except ImportError:
             pass
     elif mode == 'train':

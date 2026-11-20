@@ -1,4 +1,4 @@
-/* Typed-module format 2. Shared with typed_loader.py and typed_cache.py.
+/* Typed-module format 3. Shared with typed_loader.py and typed_cache.py.
    Included by _fork_entry_native.c to reuse its guarded entry and mapper. */
 
 enum { WARM_HASH_SIZE = 32, WARM_HEADER_SIZE = 4 + WARM_HASH_SIZE };
@@ -9,7 +9,7 @@ typedef struct {
     int tried;
     unsigned long long registered, loaded, functions_loaded, rejected;
     PyTime_t hook_ns, pack_ns, signature_ns, register_ns;
-    PyTime_t load_ns, code_ns, payload_ns, resolve_ns, map_ns, close_ns;
+    PyTime_t load_ns, code_ns, payload_ns, checksum_ns, resolve_ns, map_ns, close_ns;
 } WarmRuntime;
 
 typedef struct {
@@ -71,6 +71,61 @@ static int warm_sha256(const char *data, Py_ssize_t size, unsigned char *digest)
 static int warm_hash_matches(const char *data, Py_ssize_t size, const char *expected) {
     unsigned char digest[WARM_HASH_SIZE];
     return warm_sha256(data, size, digest) && !memcmp(digest, expected, sizeof(digest));
+}
+
+/* Trusted local packs use CRC32C with SSE4.2 for large payloads. Preserve
+   SHA-256 support for packs made on machines without the instruction. */
+#ifdef _M_X64
+static int warm_has_crc32c(void) {
+    int registers[4];
+    __cpuid(registers, 1);
+    return (registers[2] & (1 << 20)) != 0;
+}
+
+static uint32_t warm_crc32c(const char *data, Py_ssize_t size) {
+    uint64_t crc = UINT32_MAX;
+    while (size >= (Py_ssize_t)sizeof(uint64_t)) {
+        uint64_t word;
+        memcpy(&word, data, sizeof(word));
+        crc = _mm_crc32_u64(crc, word);
+        data += sizeof(word);
+        size -= sizeof(word);
+    }
+    for (Py_ssize_t i = 0; i < size; i++)
+        crc = _mm_crc32_u8((uint32_t)crc, (unsigned char)data[i]);
+    return (uint32_t)crc ^ UINT32_MAX;
+}
+#endif
+
+static int warm_payload_matches(const char *data, Py_ssize_t size, PyObject *expected) {
+    if (!PyBytes_CheckExact(expected)) return 0;
+    Py_ssize_t length = PyBytes_GET_SIZE(expected);
+#ifdef _M_X64
+    if (length == sizeof(uint32_t) && warm_has_crc32c()) {
+        uint32_t crc = warm_crc32c(data, size), stored;
+        memcpy(&stored, PyBytes_AS_STRING(expected), sizeof(stored));
+        return crc == stored;
+    }
+#endif
+    return length == WARM_HASH_SIZE && warm_hash_matches(data, size, PyBytes_AS_STRING(expected));
+}
+
+static PyObject *warm_payload_digest(PyObject *module, PyObject *payload) {
+    if (!PyBytes_CheckExact(payload)) {
+        PyErr_SetString(PyExc_TypeError, "an exact payload byte string is required");
+        return NULL;
+    }
+    const char *data = PyBytes_AS_STRING(payload);
+    Py_ssize_t size = PyBytes_GET_SIZE(payload);
+#ifdef _M_X64
+    if (warm_has_crc32c()) {
+        uint32_t crc = warm_crc32c(data, size);
+        return PyBytes_FromStringAndSize((const char *)&crc, sizeof(crc));
+    }
+#endif
+    unsigned char digest[WARM_HASH_SIZE];
+    if (!warm_sha256(data, size, digest)) return warm_miss();
+    return PyBytes_FromStringAndSize((const char *)digest, sizeof(digest));
 }
 
 static void warm_hex(const unsigned char *data, Py_ssize_t size, char *text) {
@@ -181,13 +236,14 @@ static PyObject *warm_load(PyObject *context, PyObject *unused) {
     if (warm_tuple(record, 3)) {
         PyObject *offset = PyTuple_GET_ITEM(record, 0), *size = PyTuple_GET_ITEM(record, 1);
         PyObject *expected = PyTuple_GET_ITEM(record, 2);
-        if (PyLong_CheckExact(offset) && PyLong_CheckExact(size) &&
-            PyBytes_CheckExact(expected) && PyBytes_GET_SIZE(expected) == WARM_HASH_SIZE) {
+        if (PyLong_CheckExact(offset) && PyLong_CheckExact(size)) {
             Py_ssize_t position = PyLong_AsSsize_t(offset), length = PyLong_AsSsize_t(size);
             if (position >= 0 && length > 0 && position <= pack->payload_size &&
-                length <= pack->payload_size - position &&
-                warm_hash_matches(pack->payload + position, length, PyBytes_AS_STRING(expected))) {
-                payload = warm_unmarshal(runtime, pack->payload + position, length);
+                length <= pack->payload_size - position) {
+                PyTime_t checksum_start = warm_now();
+                int intact = warm_payload_matches(pack->payload + position, length, expected);
+                runtime->checksum_ns += warm_now() - checksum_start;
+                if (intact) payload = warm_unmarshal(runtime, pack->payload + position, length);
             }
         }
     }
@@ -235,121 +291,51 @@ static int warm_file_view(PyObject *path, const char **view, Py_ssize_t *size) {
     return 1;
 }
 
-/* Read each compiler input exactly once, reusing one buffer. For these
-   small files a ReadFile costs less than creating a separate file mapping. */
-static int warm_hash_file(PyObject *path, char **buffer, DWORD *capacity, unsigned char *digest) {
-    if (!path) return 0;
-    wchar_t *filename = PyUnicode_AsWideCharString(path, NULL);
-    Py_DECREF(path);
-    if (!filename) return 0;
-    HANDLE file = CreateFileW(filename, GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_DELETE,
-                              NULL, OPEN_EXISTING, FILE_FLAG_SEQUENTIAL_SCAN, NULL);
-    PyMem_Free(filename);
-    if (file == INVALID_HANDLE_VALUE) return 0;
-    int valid = 0;
-    LARGE_INTEGER size;
-    if (GetFileSizeEx(file, &size) && size.QuadPart >= 0 && size.QuadPart <= ULONG_MAX) {
-        DWORD length = (DWORD)size.QuadPart, read = 0;
-        if (length > *capacity) {
-            char *next = PyMem_Realloc(*buffer, length);
-            if (!next) goto done;
-            *buffer = next;
-            *capacity = length;
-        }
-        valid = (!length || (ReadFile(file, *buffer, length, &read, NULL) && read == length)) &&
-                warm_sha256(length ? *buffer : "", length, digest);
-    }
-done:
-    CloseHandle(file);
-    return valid;
-}
-
-static PyObject *warm_runtime_signature(WarmRuntime *runtime, PyObject *adapter) {
-    /* Same order and per-file digest as typed_loader._COMPILER_FILES. */
-    static const char *const sources[] = {
-        "typed.py", "typed_cache.py", "_typed_cache_bindings.py", "_typed_image.py",
-        "typed_loader.py", "lower_llvm.py", "llvm_semantics.py", "builder.py",
-        "bytecode.py", "semantics.py", "symbols.py",
-    };
-    PyObject *image = python_image(NULL, NULL);
-    PyObject *native_path = PyModule_GetFilenameObject(adapter);
-    PyObject *directory = NULL;
-    PyObject *signature = NULL;
-    char *buffer = NULL;
-    DWORD capacity = 0;
-    PyObject *version = Py_XNewRef(PySys_GetObject("version"));
-    if (!version || !PyUnicode_CheckExact(version) || !image || image == Py_None || !native_path) goto done;
-    runtime->image_low = (uintptr_t)PyLong_AsVoidPtr(PyTuple_GET_ITEM(image, 1));
-    runtime->image_high = (uintptr_t)PyLong_AsVoidPtr(PyTuple_GET_ITEM(image, 2));
-    if (PyErr_Occurred()) goto done;
-
-    Py_ssize_t separator = PyUnicode_FindChar(native_path, '\\', 0, PyUnicode_GET_LENGTH(native_path), -1);
-    if (separator < 0)
-        separator = PyUnicode_FindChar(native_path, '/', 0, PyUnicode_GET_LENGTH(native_path), -1);
-    if (separator < 0) goto done;
-    directory = PyUnicode_Substring(native_path, 0, separator + 1);
-    if (!directory) goto done;
-
-    runtime->frames = PyImport_ImportModule("recompyler._source_frames_native");
-    if (!runtime->frames || !PyModule_CheckExact(runtime->frames)) goto done;
-    unsigned char files[(Py_ARRAY_LENGTH(sources) + 2) * WARM_HASH_SIZE], digest[WARM_HASH_SIZE];
-    for (size_t i = 0; i < Py_ARRAY_LENGTH(sources); i++) {
-        if (!warm_hash_file(PyUnicode_FromFormat("%U%s", directory, sources[i]),
-                            &buffer, &capacity, files + i*WARM_HASH_SIZE))
-            goto done;
-    }
-    if (!warm_hash_file(PyModule_GetFilenameObject(runtime->frames), &buffer, &capacity,
-                        files + Py_ARRAY_LENGTH(sources)*WARM_HASH_SIZE) ||
-        !warm_hash_file(Py_NewRef(native_path), &buffer, &capacity,
-                        files + (Py_ARRAY_LENGTH(sources)+1)*WARM_HASH_SIZE) ||
-        !warm_sha256((const char *)files, sizeof(files), digest)) goto done;
-
-    signature = Py_BuildValue("(iOOy#s)", 2, PyTuple_GET_ITEM(image, 0), version,
-                              digest, (Py_ssize_t)sizeof(digest), "trained");
-done:
-    PyMem_Free(buffer);
-    Py_XDECREF(version);
-    Py_XDECREF(image);
-    Py_XDECREF(native_path);
-    Py_XDECREF(directory);
-    return signature;
-}
-
-static int warm_runtime_prepare(WarmRuntime *runtime, PyObject *adapter) {
+static int warm_runtime_prepare(WarmRuntime *runtime) {
     if (runtime->tried) return runtime->signature != NULL;
     runtime->tried = 1;
     PyTime_t start = warm_now();
-    PyObject *frames = NULL;
-    if (runtime->loads) {
-        PyObject *signature = warm_runtime_signature(runtime, adapter);
-        if (signature) {
-            PyObject *provider = PyObject_GetAttrString(runtime->frames, "addresses");
-            if (provider && PyCFunction_CheckExact(provider) &&
-                PyCFunction_GET_SELF(provider) == runtime->frames)
-                frames = PyObject_CallNoArgs(provider);
-            Py_XDECREF(provider);
-            runtime->addresses = PyDict_New();
-        }
-        if (frames && runtime->addresses && PyDict_CheckExact(frames)) {
-            Py_ssize_t position = 0;
-            PyObject *key, *address;
-            int valid = 1;
-            while (PyDict_Next(frames, &position, &key, &address)) {
-                PyObject *name = PyUnicode_FromFormat("rc_ir_frame_%U", key);
-                valid = name && PyDict_SetItem(runtime->addresses, name, address) == 0;
-                Py_XDECREF(name);
-                if (!valid) break;
-            }
-            PyObject *base = valid ? PyLong_FromVoidPtr((void *)runtime->image_low) : NULL;
-            if (base && PyDict_SetItemString(runtime->addresses, "rpdll_base", base) == 0)
-                runtime->signature = Py_NewRef(signature);
-            Py_XDECREF(base);
-        }
-        Py_XDECREF(signature);
+    PyObject *image = python_image(NULL, NULL);
+    PyObject *signature = image && image != Py_None ? warm_signature(image, 1, NULL) : NULL;
+    if (signature) {
+        runtime->image_low = (uintptr_t)PyLong_AsVoidPtr(PyTuple_GET_ITEM(image, 1));
+        runtime->image_high = (uintptr_t)PyLong_AsVoidPtr(PyTuple_GET_ITEM(image, 2));
+        if (!PyErr_Occurred()) runtime->signature = Py_NewRef(signature);
     }
-    Py_XDECREF(frames);
+    Py_XDECREF(signature);
+    Py_XDECREF(image);
     runtime->signature_ns += warm_now() - start;
     return runtime->signature != NULL;
+}
+
+PyObject *rc_warm_frame_addresses(void);
+
+static int warm_prepare_addresses(WarmRuntime *runtime, PyObject *adapter) {
+    if (runtime->addresses) return 1;
+    PyTime_t start = warm_now();
+    PyObject *frames = rc_warm_frame_addresses();
+    PyObject *addresses = frames ? PyDict_New() : NULL;
+    if (addresses) {
+        Py_ssize_t position = 0;
+        PyObject *key, *address;
+        int valid = 1;
+        while (PyDict_Next(frames, &position, &key, &address)) {
+            PyObject *name = PyUnicode_FromFormat("rc_ir_frame_%U", key);
+            valid = name && PyDict_SetItem(addresses, name, address) == 0;
+            Py_XDECREF(name);
+            if (!valid) break;
+        }
+        PyObject *base = valid ? PyLong_FromVoidPtr((void *)runtime->image_low) : NULL;
+        if (base && PyDict_SetItemString(addresses, "rpdll_base", base) == 0) {
+            runtime->addresses = Py_NewRef(addresses);
+            runtime->frames = Py_NewRef(adapter);  /* Owns the linked helper addresses. */
+        }
+        Py_XDECREF(base);
+    }
+    Py_XDECREF(addresses);
+    Py_XDECREF(frames);
+    runtime->signature_ns += warm_now() - start;
+    return runtime->addresses != NULL;
 }
 
 typedef struct {
@@ -410,11 +396,12 @@ static PyObject *warm_index(WarmSession *session, PyObject *name, WarmPack *pack
     if (warm_tuple(header, 4)) {
         PyObject *signature = PyTuple_GET_ITEM(header, 0), *module = PyTuple_GET_ITEM(header, 1);
         PyObject *payload_size = PyTuple_GET_ITEM(header, 2), *index = PyTuple_GET_ITEM(header, 3);
-        if (warm_tuple(signature, 5) && PyUnicode_CheckExact(module) && PyLong_CheckExact(payload_size) &&
+        if (warm_tuple(signature, 7) && PyUnicode_CheckExact(module) && PyLong_CheckExact(payload_size) &&
             PyDict_CheckExact(index) && PyDict_Size(index) &&
             PyUnicode_Compare(name, module) == 0 && PyLong_AsSsize_t(payload_size) == pack->payload_size &&
-            warm_runtime_prepare(runtime, session->adapter) &&
-            PyObject_RichCompareBool(signature, runtime->signature, Py_EQ) == 1) {
+            warm_runtime_prepare(runtime) &&
+            PyObject_RichCompareBool(signature, runtime->signature, Py_EQ) == 1 &&
+            warm_prepare_addresses(runtime, session->adapter)) {
             result = Py_NewRef(index);
         }
     }
@@ -648,14 +635,15 @@ static void warm_session_dealloc(WarmSession *self) {
 
 static PyObject *warm_stats(WarmSession *self, void *closure) {
     WarmRuntime *r = PyCapsule_GetPointer(self->runtime_owner, "typed_cache.runtime");
-    return Py_BuildValue("{s:K,s:K,s:K,s:K,s:L,s:L,s:L,s:L,s:L,s:L,s:L,s:L,s:L,s:L,s:L}",
+    return Py_BuildValue("{s:K,s:K,s:K,s:K,s:L,s:L,s:L,s:L,s:L,s:L,s:L,s:L,s:L,s:L,s:L,s:L}",
                          "registered", r->registered, "loaded", r->loaded,
                          "functions_loaded", r->functions_loaded, "rejected", r->rejected,
                          "delivery_ns", (long long)(r->hook_ns + r->pack_ns + r->signature_ns + r->register_ns),
                          "hook_ns", (long long)r->hook_ns, "pack_ns", (long long)r->pack_ns,
                          "signature_ns", (long long)r->signature_ns, "register_ns", (long long)r->register_ns,
                          "load_ns", (long long)r->load_ns, "code_ns", (long long)r->code_ns,
-                         "payload_ns", (long long)r->payload_ns, "resolve_ns", (long long)r->resolve_ns,
+                         "payload_ns", (long long)r->payload_ns,
+                         "checksum_ns", (long long)r->checksum_ns, "resolve_ns", (long long)r->resolve_ns,
                          "map_ns", (long long)r->map_ns, "close_ns", (long long)r->close_ns);
 }
 

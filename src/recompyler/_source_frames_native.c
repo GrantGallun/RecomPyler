@@ -1180,19 +1180,38 @@ static PyMethodDef methods[]={
     {"active_depth",state,METH_NOARGS,NULL},
     {NULL}
 };
+#ifndef RECOMPYLER_WARM_FRAMES
 static struct PyModuleDef module={PyModuleDef_HEAD_INIT,"_source_frames_native",NULL,-1,methods};
-PyMODINIT_FUNC PyInit__source_frames_native(void) {
+#endif
+static int initialize_call_runtime(void) {
+    if (standard_function_vectorcall) return 0;
     /* Capture the pinned runtime's standard pointer once, without retaining a
        source function/code or allocating anything on a native call path. */
     PyCodeObject *code=PyCode_NewEmpty("<ir-call-runtime>","<ir-call-runtime>",1);
-    if (!code) return NULL;
+    if (!code) return -1;
     PyObject *globals=PyDict_New();
-    if (!globals) {Py_DECREF(code);return NULL;}
+    if (!globals) {Py_DECREF(code);return -1;}
     PyObject *function=PyFunction_New((PyObject *)code,globals);
     Py_DECREF(globals);Py_DECREF(code);
-    if (!function) return NULL;
+    if (!function) return -1;
     standard_function_vectorcall=((PyFunctionObject *)function)->vectorcall;
     Py_DECREF(function);
-    return PyModule_Create(&module);
+    return 0;
 }
 
+#ifdef RECOMPYLER_WARM_FRAMES
+PyObject *rc_warm_frame_addresses(void) {
+    if (initialize_call_runtime() < 0) return NULL;
+    return addresses(NULL, NULL);
+}
+#else
+PyMODINIT_FUNC PyInit__source_frames_native(void) {
+    if (initialize_call_runtime() < 0) return NULL;
+    PyObject *result = PyModule_Create(&module);
+#ifdef RECOMPYLER_FRAME_ABI
+    if (result && PyModule_AddStringConstant(result, "FRAME_CACHE_ABI", RECOMPYLER_FRAME_ABI) < 0)
+        Py_CLEAR(result);
+#endif
+    return result;
+}
+#endif

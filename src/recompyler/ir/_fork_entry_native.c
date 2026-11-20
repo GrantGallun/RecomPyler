@@ -7,6 +7,10 @@
 #include <windows.h>
 #include <bcrypt.h>
 #include <marshal.h>
+#ifdef _M_X64
+#include <intrin.h>
+#include <nmmintrin.h>
+#endif
 #endif
 #include "rp_native.h"
 #include "internal/pycore_ceval.h"
@@ -357,8 +361,7 @@ static PyObject *stats(PyObject *module, PyObject *object) {
 #ifdef MS_WINDOWS
 /* Read the fingerprint from the loaded image, so replacing files on disk
    cannot mistake a running Release interpreter for a different build. */
-static PyObject *python_image(PyObject *module, PyObject *unused) {
-    HMODULE library = loaded_python();
+static PyObject *image_info(HMODULE library) {
     if (!library) Py_RETURN_NONE;
     const unsigned char *base = (const unsigned char *)library;
     const IMAGE_DOS_HEADER *dos = (const IMAGE_DOS_HEADER *)base;
@@ -379,6 +382,10 @@ static PyObject *python_image(PyObject *module, PyObject *unused) {
         }
     }
     Py_RETURN_NONE;
+}
+
+static PyObject *python_image(PyObject *module, PyObject *unused) {
+    return image_info(loaded_python());
 }
 
 /* A same-named builtin supplied by another extension is a different
@@ -494,6 +501,7 @@ fail:
 #endif
 
 #ifdef MS_WINDOWS
+#include "_typed_warm_inputs.h"
 #include "_typed_warm.h"
 #endif
 
@@ -502,17 +510,26 @@ static PyMethodDef methods[]={
 #ifdef MS_WINDOWS
     {"open_warm_cache",warm_open,METH_VARARGS,NULL},
     {"python_image",python_image,METH_NOARGS,NULL},
+    {"cache_signature",warm_cache_signature,METH_VARARGS,NULL},
+    {"cache_payload_digest",warm_payload_digest,METH_O,NULL},
     {"cache_builtin_identity",cache_builtin_identity,METH_O,NULL},
     {"cache_export",cache_export,METH_VARARGS,NULL},
     {"map_cache_image",map_cache_image,METH_VARARGS,NULL},
 #endif
     {NULL}
 };
+#ifdef MS_WINDOWS
+static struct PyModuleDef module={PyModuleDef_HEAD_INIT,"_recompyler_fork",NULL,-1,methods};
+PyMODINIT_FUNC PyInit__recompyler_fork(void) {
+#else
 static struct PyModuleDef module={PyModuleDef_HEAD_INIT,"_fork_entry_native",NULL,-1,methods};
 PyMODINIT_FUNC PyInit__fork_entry_native(void) {
+#endif
     PyObject *result = PyModule_Create(&module);
 #ifdef MS_WINDOWS
-    if (result && warm_init_types(result) < 0) Py_CLEAR(result);
+    if (result && (warm_init_types(result) < 0 ||
+                   PyModule_AddStringConstant(result, "FRAME_CACHE_ABI", RC_WARM_FRAME_ABI) < 0))
+        Py_CLEAR(result);
 #endif
     return result;
 }

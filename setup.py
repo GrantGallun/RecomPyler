@@ -1,6 +1,7 @@
 import ctypes
 import json
 from pathlib import Path
+import runpy
 import sys
 
 from setuptools import Extension, setup
@@ -136,10 +137,10 @@ else:
                                 ["src/recompyler/libraries/_numpy_native.c"],
                                 include_dirs=[numpy.get_include()],optional=True))
 if hasattr(ctypes.pythonapi, 'PyUnstable_RPCode_SetNative'):
-    extensions.append(Extension("recompyler.ir._fork_entry_native",
-                                ["src/recompyler/ir/_fork_entry_native.c"],
-                                libraries=["bcrypt"] if sys.platform == "win32" else [],
-                                optional=True))
+    fork_build = runpy.run_path(str(Path(__file__).resolve().parent /
+                                   'src/recompyler/ir/_fork_entry_build.py'))
+    extensions.append(fork_build['fork_extension']())
+    RuntimeBuildExt = fork_build['fork_build_class'](RuntimeBuildExt)
     for extension in extensions:
         extension.include_dirs.insert(0, str(Path(sys.base_prefix)/'PC'))
         extension.library_dirs.insert(0, str(Path(sys.executable).parent))
