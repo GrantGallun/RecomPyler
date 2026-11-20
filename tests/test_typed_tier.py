@@ -961,3 +961,72 @@ def test_typed_dict_lookup_handles_unbound_descriptor_and_sparse_table(monkeypat
         assert trace[call][0] == 1
     finally:
         typed._HANDLES.pop(lookup).close()
+
+
+
+def test_typed_list_tail_move_preserves_order_and_fallbacks(monkeypatch):
+    from recompyler.ir import typed
+
+    def move(chunks, line, width):
+        used = 0
+        while chunks:
+            length = len(chunks[-1])
+            if used + length > width:
+                break
+            line.append(chunks.pop())
+            used += length
+        return used
+
+    items = ['prefix', '長' * 300, 'a', 'bc', 'def', 'g']
+    for _ in range(40):
+        assert move(items.copy(), [], 310) == 307
+
+    events = []
+
+    class Source(list):
+        def __getitem__(self, index):
+            events.append(('get', index))
+            return super().__getitem__(index)
+
+        def pop(self):
+            events.append('pop')
+            return super().pop()
+
+    class Target(list):
+        def append(self, item):
+            events.append(('append', item))
+            super().append(item)
+
+    def exercise(source, destination, width):
+        events.clear()
+        result = move(source, destination, width)
+        return result, type(result), list(source), list(destination), events.copy()
+
+    def scenarios():
+        return [
+            exercise(items.copy(), [], 310),
+            exercise(['é', ''], [], 1),
+            exercise(Source(['a', 'bc']), Target(), 2),
+            exercise(['a', 'bc'], Target(), 3),
+        ]
+
+    expected = scenarios()
+    entries = typed.compile_typed(move)
+    try:
+        assert scenarios() == expected
+        line = []
+        chunks = [None]
+        with pytest.raises(TypeError):
+            move(chunks, line, 5)
+        assert chunks == [None] and not line
+        with monkeypatch.context() as patch:
+            def replace_len(value):
+                events.append(('len', value))
+                return 3
+
+            patch.setitem(move.__globals__, 'len', replace_len)
+            assert exercise(['a', 'bc'], [], 4) == (3, int, ['a'], ['bc'], [('len', 'bc'), ('len', 'a')])
+        if typed._on_fork():
+            assert any(event == 4 for event, _, _ in entries)
+    finally:
+        typed._HANDLES.pop(move).close()

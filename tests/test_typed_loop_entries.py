@@ -6,10 +6,10 @@ import pytest
 def test_forced_generic_exit_does_not_install_an_unreachable_backedge():
     from recompyler.ir import typed
 
-    def count_lengths(chunks, repeats):
+    def count_lengths(chunks, repeats, index=-1):
         total = 0
         for _ in range(repeats):
-            total += len(chunks[-1])
+            total += len(chunks[index])
         return total
 
     for _ in range(40):
