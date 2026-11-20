@@ -1030,3 +1030,21 @@ def test_typed_list_tail_move_preserves_order_and_fallbacks(monkeypatch):
             assert any(event == 4 for event, _, _ in entries)
     finally:
         typed._HANDLES.pop(move).close()
+
+
+def test_typed_side_exit_preserves_false_stack_word():
+    from recompyler.ir import typed
+
+    if not typed._on_fork():
+        pytest.skip("requires fork native frames")
+
+    def round_is_over(acted, bets):
+        over = acted[0] and acted[1] and bets[0] == bets[1]
+        return 17 if over else 23
+
+    for _ in range(200):
+        assert round_is_over([True, True], [1, 1]) == 17
+        assert round_is_over([False, True], [1, 1]) == 23
+    typed.compile_typed(round_is_over)
+    assert round_is_over([False, True], [1, 1]) == 23
+    assert round_is_over([True, True], [1, 1]) == 17

@@ -181,3 +181,30 @@ atexit.register(lambda: print(__main__ is sys.modules['__main__']))
     wait_for_publication(tmp_path)
     warm = invoke(tmp_path, *arguments)
     assert (warm.returncode, warm.stdout, warm.stderr) == (stock.returncode, stock.stdout, stock.stderr)
+
+
+def test_warm_run_preserves_captured_arguments(tmp_path):
+    script = tmp_path / "captured.py"
+    script.write_text("""\
+class State:
+    def __init__(self, done, turn):
+        self.done = done
+        self.turn = turn
+
+    def observe(self, seat):
+        other = 1 - seat
+        active = (not self.done) and seat == self.turn
+        legal = (0, 1, 2) if active else ()
+        return {a: self.turn + seat for a in legal}, tuple(a + seat for a in legal), other
+
+a, b = State(False, 0), State(True, 0)
+for _ in range(1000):
+    result = a.observe(0), b.observe(1)
+print(result)
+""")
+    plain = invoke(tmp_path, script, plain=True)
+    cold = invoke(tmp_path, script)
+    assert (cold.returncode, cold.stdout, cold.stderr) == (0, plain.stdout, plain.stderr)
+    wait_for_publication(tmp_path)
+    warm = invoke(tmp_path, script)
+    assert (warm.returncode, warm.stdout, warm.stderr) == (0, plain.stdout, plain.stderr)

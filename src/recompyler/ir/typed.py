@@ -192,10 +192,12 @@ class Plan:
         self.depth = depth
         self.generator = bool(self.code.co_flags & inspect.CO_GENERATOR)
         self.resume_offsets = {}
-        if self.generator:
+        self.cell_slots = set()
+        if self.generator or self.code.co_cellvars:
             instructions = tuple(dis.get_instructions(self.code))
-            self.resume_offsets = {i.offset: i.arg for i in instructions if i.opname == 'RESUME'}
             self.cell_slots = {i.arg for i in instructions if i.opname == 'MAKE_CELL'}
+            if self.generator:
+                self.resume_offsets = {i.offset: i.arg for i in instructions if i.opname == 'RESUME'}
         self._feedback = feedback
         self.feedback = feedback.get(id(self.code), {}) if feedback is not None else {
             i.offset: i.opname for i in dis.get_instructions(self.code, adaptive=True)
@@ -350,7 +352,8 @@ class Plan:
             if self.locals[slot] in (F64, I64) and OBJ in kinds and NUM != self.locals[slot]:
                 pass   # stored objects are guard-unboxed at the store
         for slot in range(self.argcount if self.depth else self.bound_args):
-            if slot in stores and not self.depth:
+            # MAKE_CELL already ran. LOAD_DEREF must still find the cell on the real frame.
+            if slot in self.cell_slots or (slot in stores and not self.depth):
                 continue
             want = self.demand.get(slot)
             self.locals[slot] = F64 if want == {F64} else I64 if want == {I64} else OBJ
@@ -3560,38 +3563,39 @@ class _Body:
         if kind == OWN and resolved in getattr(self, 'iter_state', {}):
             self.write_state(self.iter_kind[resolved], v, self.iter_state[resolved])
         if kind == OWN:
-            return b.ptrtoint(v, root.word)
+            return root.stack_ref(v)
         if kind == MAYBE:
-            return b.select(b.icmp_unsigned('==', v, ir.Constant(root.p, None)),
-                            root.const(root.layout['null_bits']), b.ptrtoint(v, root.word))
+            missing = b.icmp_unsigned('==', v, ir.Constant(root.p, None))
+            word = root.stack_ref(b.select(missing, root.addr(None), v))
+            return b.select(missing, root.const(root.layout['null_bits']), word)
         if kind == NULLK:
             return root.const(root.layout['null_bits'])
         if kind == OBJ:
             root.incref(v)
-            return b.ptrtoint(v, root.word)
+            return root.stack_ref(v)
         if kind == BOOL:
-            return b.or_(b.ptrtoint(b.select(v, root.addr(True), root.addr(False)), root.word), root.const(1))
+            return b.or_(b.ptrtoint(b.select(v, root.addr(True), root.addr(False)), root.word), root.const(root.layout['tag_refcnt']))
         if kind == VSLICE:
-            return b.ptrtoint(root.slice_object(v), root.word)
+            return root.stack_ref(root.slice_object(v))
         if kind == VCOPY:
             copied = root.call('PyList_GetSlice', root.p, [v, root.const(0), root.load(v, 16)])
             root.check_alloc(copied)
-            return b.ptrtoint(copied, root.word)
+            return root.stack_ref(copied)
         if kind == VSUB:
             container, parts = v
             piece = root.slice_object(parts)
             result = root.call('PyObject_GetItem', root.p, [container, piece])
             root.decref(piece)
             root.check_alloc(result)
-            return b.ptrtoint(result, root.word)
+            return root.stack_ref(result)
         if kind == VTUP:
             index, item = v
             boxed = root.box(I64, index)
             pair = root.call('PyTuple_Pack', root.p, [root.const(2), boxed, item])
             root.check_alloc(pair)
             root.decref(boxed)
-            return b.ptrtoint(pair, root.word)
-        return b.ptrtoint(root.box(kind, v), root.word)
+            return root.stack_ref(pair)
+        return root.stack_ref(root.box(kind, v))
 
     def materialize_locals(self):
         root, b = self.root, self.root.b
@@ -3600,13 +3604,13 @@ class _Body:
                 place = b.gep(root.locals_pointer, [root.const(slot)])
                 if kind == OWN:
                     with b.if_then(b.load(flag)):
-                        b.store(b.ptrtoint(b.load(storage), root.word), place)   # slot was cleared at entry
+                        b.store(root.stack_ref(b.load(storage)), place)   # slot was cleared at entry
                     continue
                 with b.if_then(b.load(self.dirty[slot])):
                     value = tuple(b.load(x) for x in storage) if kind == NUM else b.load(storage)
                     new = root.box(kind, value)
                     old = b.load(place)
-                    b.store(b.ptrtoint(new, root.word), place)
+                    b.store(root.stack_ref(new), place)
                     with b.if_then(b.icmp_unsigned('!=', old, root.const(root.layout['null_bits']))):
                         root.decref(root.raw(old))         # the entry check proved an exact number
             return
@@ -3621,7 +3625,7 @@ class _Body:
                     obj = b.load(storage)               # ownership moves to the frame
                 else:
                     obj = root.box(kind, b.load(storage))
-                b.store(b.ptrtoint(obj, root.word), b.gep(root.locals_pointer, [root.const(slot)]))
+                b.store(root.stack_ref(obj), b.gep(root.locals_pointer, [root.const(slot)]))
 
     def hand_owned_locals_to_frame(self):
         """At RETURN_VALUE: CPython clears frame locals in order, so it releases them exactly."""
@@ -3629,7 +3633,7 @@ class _Body:
         for slot, (kind, storage, flag) in self.slots.items():
             if kind == OWN:
                 with b.if_then(b.load(flag)):
-                    b.store(b.ptrtoint(b.load(storage), root.word), b.gep(root.locals_pointer, [root.const(slot)]))
+                    b.store(root.stack_ref(b.load(storage)), b.gep(root.locals_pointer, [root.const(slot)]))
             # Unboxed locals: the frame still holds their entry objects; RETURN_VALUE
             # releases those (exact numbers) and the new values are unobservable.
 
@@ -3831,6 +3835,14 @@ class _Root:
 
     def raw(self, word_value):
         return self.b.inttoptr(self.b.and_(word_value, self.const((1 << 64) - 2)), self.p)
+
+    def stack_ref(self, obj):
+        # CPython compares the complete stack word for True, False and None.
+        # Publish a new owned reference with the interpreter's immortal tag.
+        b = self.b
+        immortal = b.icmp_signed('<', self.load(obj, 0, self.i32), ir.Constant(self.i32, 0))
+        tag = b.select(immortal, self.const(self.layout['tag_refcnt']), self.const(0))
+        return b.or_(b.ptrtoint(obj, self.word), tag)
 
     def within53(self, v):
         b = self.b
