@@ -28,3 +28,4 @@ src/recompyler/*.exp
 # Native audit-probe link intermediates
 tests/support/native_guards/*.lib
 tests/support/native_guards/*.exp
+*.pyd.stamp

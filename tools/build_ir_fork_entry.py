@@ -45,6 +45,9 @@ def main():
         built, installed = Path(args.build_lib) / name, source / name
         if not installed.is_file() or not cmp(built, installed, shallow=False):
             copy2(built, installed)
+        stamp = Path(str(built) + '.stamp')
+        if stamp.is_file():
+            copy2(stamp, str(installed) + '.stamp')
     if args.builtin_header:
         provider = source / command.get_ext_filename(extensions[0].name)
         print(fork_build['write_build_header'](args.builtin_header, provider))

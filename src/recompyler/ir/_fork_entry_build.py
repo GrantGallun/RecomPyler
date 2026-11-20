@@ -14,18 +14,36 @@ _FRAME_MODULE = 'recompyler._source_frames_native'
 _WINDOWS_ADAPTER = '_recompyler_fork'
 
 
+def _source_bytes(path):
+    # Line endings depend on the checkout (core.autocrlf), not on the source.
+    return path.read_bytes().replace(b'\r\n', b'\n')
+
+
 def compiler_digest(directory, provider):
     directory = Path(directory)
     digest = sha256()
-    for path in (*(directory / name for name in _COMPILER_FILES), Path(provider)):
-        digest.update(sha256(path.read_bytes()).digest())
+    for path in (directory / name for name in _COMPILER_FILES):
+        digest.update(sha256(_source_bytes(path)).digest())
+    digest.update(sha256(Path(provider).read_bytes()).digest())
     return digest.hexdigest()
 
 
-def frame_inputs():
+def _frame_files():
     source = Path(__file__).resolve().parent
-    return tuple(sha256(path.read_bytes()).digest() for path in
-                 (source.parent / '_source_frames_native.c', source / 'generator_ops.h'))
+    return source.parent / '_source_frames_native.c', source / 'generator_ops.h'
+
+
+def frame_inputs():
+    return tuple(sha256(_source_bytes(path)).digest() for path in _frame_files())
+
+
+def frame_file_hashes():
+    """Raw file hashes, compared by the console build against the files on disk."""
+    return tuple(sha256(path.read_bytes()).digest() for path in _frame_files())
+
+
+def adapter_stamp_path(extension):
+    return Path(str(extension) + '.stamp')
 
 
 def frame_extension():
@@ -70,10 +88,10 @@ def write_build_header(directory, provider):
     header = Path(directory).resolve() / 'recompyler_warm_build.h'
     header.parent.mkdir(parents=True, exist_ok=True)
     names = ', '.join(f'L"{filename}"' for filename in _COMPILER_FILES)
-    inputs = frame_inputs()
-    abi = sha256(b''.join(inputs)).hexdigest()
+    abi = sha256(b''.join(frame_inputs())).hexdigest()
     header.with_suffix('.sha256').write_text(
-        '\n'.join(value.hex().upper() for value in inputs) + '\n', encoding='ascii')
+        '\n'.join(value.hex().upper() for value in frame_file_hashes()) + '\n', encoding='ascii')
+    header.with_suffix('.stamp').write_text(f'{digest} {abi}\n', encoding='ascii')
     header.write_text(
         f'#define RC_WARM_COMPILER_FILES {{{names}}}\n'
         f'#define RC_WARM_FRAME_FILE L"{name}"\n'
@@ -114,6 +132,11 @@ def fork_build_class(base):
                 adapter.depends.append(str(header))
                 self.extensions = [adapter]
                 super().build_extensions()
+                # Lets _recompyler_adapter tell whether a console built-in
+                # adapter was built from the same sources as this file.
+                stamp = header.with_suffix('.stamp').read_text(encoding='ascii')
+                adapter_stamp_path(self.get_ext_fullpath(_WINDOWS_ADAPTER)).write_text(
+                    stamp, encoding='ascii')
             finally:
                 self.extensions = extensions
         def run(self):

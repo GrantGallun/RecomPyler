@@ -528,7 +528,8 @@ PyMODINIT_FUNC PyInit__fork_entry_native(void) {
     PyObject *result = PyModule_Create(&module);
 #ifdef MS_WINDOWS
     if (result && (warm_init_types(result) < 0 ||
-                   PyModule_AddStringConstant(result, "FRAME_CACHE_ABI", RC_WARM_FRAME_ABI) < 0))
+                   PyModule_AddStringConstant(result, "FRAME_CACHE_ABI", RC_WARM_FRAME_ABI) < 0 ||
+                   PyModule_AddStringConstant(result, "COMPILER_DIGEST", RC_WARM_COMPILER_DIGEST) < 0))
         Py_CLEAR(result);
 #endif
     return result;

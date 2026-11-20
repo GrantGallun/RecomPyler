@@ -16,6 +16,9 @@ compile = ["numba>=0.61", "numpy>=1.24"]
 [project.scripts]
 recompyler = "recompyler.__main__:main"
 
+[tool.setuptools]
+py-modules = ["_recompyler_adapter"]
+
 [tool.setuptools.packages.find]
 where = ["src"]
 

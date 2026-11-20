@@ -16,6 +16,38 @@ import os
 import runpy
 
 
+def warm_adapter():
+    """The adapter src/_recompyler_adapter.py would pick, without importing it
+    when the console's built-in matches the checkout (that import costs ~0.6 ms)."""
+    name = '_recompyler_fork'
+    if name in sys.builtin_module_names and name not in sys.modules:
+        import _imp
+        from os.path import isdir, join
+
+        root = next((entry or '.' for entry in sys.path
+                     if type(entry) is str and isdir(join(entry or '.', 'recompyler'))), None)
+        try:
+            with open(join(root, name + _imp.extension_suffixes()[0] + '.stamp'), 'rb') as file:
+                stamp = file.read().strip().decode('ascii')
+        except (OSError, TypeError):
+            stamp = None
+        if stamp is not None:
+            class Spec:
+                origin = 'built-in'
+            Spec.name = name
+            builtin = _imp.create_builtin(Spec())
+            digest = getattr(builtin, 'COMPILER_DIGEST', None)
+            if digest is None:
+                signature = builtin.cache_signature(root)
+                digest = signature[3] if signature else None
+            if stamp == f'{digest} {builtin.FRAME_CACHE_ABI}':
+                sys.modules[name] = builtin
+                return builtin
+            del sys.modules[name]  # create_builtin registered it; let the adapter choose
+    from _recompyler_adapter import adapter
+    return adapter
+
+
 def run_script(script):
     try:
         runpy.run_path(script, run_name='__main__')
@@ -42,7 +74,7 @@ def main():
     loader_import_start = perf_counter_ns()
     if mode == 'warm' and names:
         try:
-            from _recompyler_fork import open_warm_cache
+            open_warm_cache = warm_adapter().open_warm_cache
         except ImportError:
             pass
     elif mode == 'train':

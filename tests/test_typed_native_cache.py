@@ -666,3 +666,65 @@ def test_float_training_does_not_convert_integer_container_elements():
     result = add_items((1, 2))
     assert type(result) is int and result == 3
     assert add_items([1, 0.75]) == 1.75
+
+
+def test_compiler_digest_ignores_line_endings(tmp_path):
+    from recompyler.ir import _fork_entry_build as build
+
+    source = Path(build.__file__).resolve().parent
+    lf, crlf = tmp_path / 'lf', tmp_path / 'crlf'
+    lf.mkdir()
+    crlf.mkdir()
+    for name in build._COMPILER_FILES:
+        text = (source / name).read_bytes().replace(b'\r\n', b'\n')
+        (lf / name).write_bytes(text)
+        (crlf / name).write_bytes(text.replace(b'\n', b'\r\n'))
+    provider = tmp_path / 'provider.pyd'
+    provider.write_bytes(b'provider\r\nbytes')
+    assert build.compiler_digest(lf, provider) == build.compiler_digest(crlf, provider)
+    (crlf / 'typed.py').write_bytes((crlf / 'typed.py').read_bytes() + b'\r\n# edit\r\n')
+    assert build.compiler_digest(lf, provider) != build.compiler_digest(crlf, provider)
+
+
+@pytest.mark.skipif(sys.platform != "win32" or '_recompyler_fork' not in sys.builtin_module_names,
+                    reason="needs a console with the built-in warm adapter")
+def test_adapter_prefers_checkout_build_unless_builtin_matches(tmp_path):
+    import _imp
+
+    source = Path(typed.__file__).resolve().parents[2]
+    name = '_recompyler_fork' + _imp.extension_suffixes()[0]
+    root = tmp_path / 'src'
+    (root / 'recompyler').mkdir(parents=True)
+    for filename in ('_recompyler_adapter.py', name):
+        (root / filename).write_bytes((source / filename).read_bytes())
+    probe = textwrap.dedent("""
+        import sys, _imp
+        if sys.argv[1] == 'stamp':
+            class Spec:
+                name, origin = '_recompyler_fork', 'built-in'
+            builtin = _imp.create_builtin(Spec())  # before the adapter loads the file
+            import _recompyler_adapter as a
+            print(a._builtin_stamp(builtin, a._root()))
+        else:
+            import runpy
+            launcher = runpy.run_path(sys.argv[2], run_name='launcher')
+            chosen = launcher['warm_adapter']()  # the warm path's inlined choice
+            import _recompyler_adapter as a
+            assert sys.modules['_recompyler_fork'] is a.adapter is chosen
+            print(getattr(a.adapter, '__file__', 'built-in'))
+    """)
+    launcher = source.parent / 'tools' / 'launch_typed_cache.py'
+    env = dict(os.environ, PYTHONPATH=str(root), PYTHON_JIT='0')
+
+    def run(mode):
+        result = subprocess.run([sys.executable, '-c', probe, mode, str(launcher)], env=env, cwd=tmp_path,
+                                capture_output=True, text=True, timeout=60)
+        assert result.returncode == 0, result.stdout + result.stderr
+        return result.stdout.strip()
+
+    stamp = root / (name + '.stamp')
+    assert run('which') == str(root / name)  # no stamp: the checkout's build
+    stamp.write_text('0' * 64 + ' stale\n', encoding='ascii')
+    assert run('which') == str(root / name)  # built from other sources
+    stamp.write_text(run('stamp') + '\n', encoding='ascii')
+    assert run('which') == 'built-in'  # same sources: no DLL load
