@@ -73,13 +73,13 @@ only in audited interpreters.
 | textwrap | 3 | 48.020 | 45.914 | 48.834 | +0.814 | +3.396 | 13431.0 |
 | textwrap | 50 | 116.705 | 115.637 | 121.885 | +3.552 | +4.620 | 13606.8 |
 
-The complete warm rerun immediately after the final relink had 2
-of eight paired medians at or below stock. The plain-fork cohorts also varied.
-A same-core alternating old/new console check measured a −0.172 ms paired
-startup difference using twenty pairs with site enabled and differences below
-0.002 ms in each of the two twenty-pair checks with site disabled. The additional
-warm matrix below ran on the final console after the correctness gates, with
-the standard-library cache already in use.
+The warm rerun immediately after the final relink reached stock in two of
+eight cohorts. The next complete rerun, after correctness testing, reached
+stock in three of eight. Plain-fork time also varied. A same-core
+comparison of the original and final consoles measured a paired startup
+difference of ?0.879 ms for an empty command and +0.280 ms for short difflib,
+each over twenty alternating pairs. The third complete warm matrix below
+followed that comparison.
 
 | Workload | REPS | Stock ms | Plain fork ms | Warm ms | Warm − stock ms | Warm − plain fork ms |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: |
@@ -92,9 +92,9 @@ the standard-library cache already in use.
 | textwrap | 3 | 46.718 | 43.959 | 46.558 | -0.176 | +2.666 |
 | colorsys | 3 | 57.383 | 54.414 | 54.965 | -2.627 | +0.450 |
 
-The last matrix had 8 of 8 paired medians at or below stock.
-All eight settled rows reached the stock timing target.
-The initial and additional measurements remain in the raw cohort files.
+All eight paired medians in the last matrix were below stock. The previous
+matrices establish that this result varied across runs. The raw cohort files
+retain all three matrices.
 
 The fixed-cost probe imported a module that had a trained pack. The timed
 branch enrolled the pack and skipped invoking its hot function. The paired
