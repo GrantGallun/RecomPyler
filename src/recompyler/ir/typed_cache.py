@@ -339,6 +339,30 @@ def _link(data, offset, addresses, keepalive):
     return CachedEntry(owner)
 
 
+# A native generator pays an entry and an exit on every resume. A step of
+# 10 instructions (a generator expression feeding max) measured about 31 ns
+# slower per resume than the interpreter, so shorter steps stay interpreted.
+_GENERATOR_MIN_STEP = 16
+
+
+def _generator_step(code):
+    """Instructions executed per resume: the innermost loop around each yield."""
+    from dis import get_instructions
+
+    ops = tuple(get_instructions(code))
+    loops = tuple((op.argval, op.offset) for op in ops if op.opname.startswith('JUMP_BACKWARD'))
+    steps = []
+    for op in ops:
+        if op.opname != 'YIELD_VALUE':
+            continue
+        around = [loop for loop in loops if loop[0] <= op.offset < loop[1]]
+        if not around:
+            return None
+        start, end = max(around)
+        steps.append(sum(1 for other in ops if start <= other.offset <= end))
+    return min(steps) if steps else None
+
+
 class TrainingRun:
     """Observe repeated starts, generator resumes and backward jumps."""
 
@@ -439,6 +463,10 @@ class TrainingRun:
                     codes = [((), root), *loader._nested_codes(root)]
                     observed = {id(code): hot_entries(code) for _, code in codes}
                     observed = {key: hot for key, hot in observed.items() if hot}
+                    for _, code in codes:
+                        step = _generator_step(code) if code.co_flags & CO_GENERATOR else None
+                        if id(code) in observed and step is not None and step < _GENERATOR_MIN_STEP:
+                            del observed[id(code)]
                     if not observed:
                         continue
                     generators = any(id(code) in observed and code.co_flags & CO_GENERATOR

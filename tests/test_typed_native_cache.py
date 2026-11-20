@@ -473,7 +473,8 @@ def test_training_run_publishes_only_hot_entries_and_guards_types(tmp_path):
         def outer(x):
             def unused_gen():
                 yield 6
-            return (x + n for n in range(2))
+            # Enough work per resume that training keeps the generator native.
+            return (x + n + (n * n - n * n) * (n + 1) * (n + 2) for n in range(2))
 
         def cold_branch(a, n):
             total = a
@@ -728,3 +729,22 @@ def test_adapter_prefers_checkout_build_unless_builtin_matches(tmp_path):
     assert run('which') == str(root / name)  # built from other sources
     stamp.write_text(run('stamp') + '\n', encoding='ascii')
     assert run('which') == 'built-in'  # same sources: no DLL load
+
+
+def test_training_leaves_short_generator_steps_interpreted():
+    from recompyler.ir.typed_cache import _GENERATOR_MIN_STEP, _generator_step
+
+    def best(table, hm, bm):
+        return max(table[h | b] for h in hm for b in bm)
+
+    def heavy(xs):
+        for x in xs:
+            y = x * 2 + 1
+            z = y * y - x
+            w = (z ^ y) & 255
+            yield w + z + y + x
+
+    genexpr = next(c for c in best.__code__.co_consts if hasattr(c, 'co_code'))
+    assert _generator_step(genexpr) < _GENERATOR_MIN_STEP
+    assert _generator_step(heavy.__code__) >= _GENERATOR_MIN_STEP
+    assert _generator_step(best.__code__) is None
