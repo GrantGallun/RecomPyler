@@ -101,6 +101,10 @@ def _method_defs():
 
 
 _SAFE_METHOD_DEFS = _method_defs()
+_LIST_DESCRIPTOR_DEFS = {
+    name: _ct.c_void_p.from_address(id(getattr(list, name)) + 40).value
+    for name in ('append', 'pop')
+}
 _GENERIC_GETATTR = _ct.cast(_ct.pythonapi.PyObject_GenericGetAttr, _ct.c_void_p).value
 LOOP_ENTRIES = True
 RELOCATABLE_ADDRESSES = False  # True: object addresses become linker symbols (cacheable code, ~3-7% slower)
@@ -193,6 +197,14 @@ class Plan:
             self.resume_offsets = {i.offset: i.arg for i in instructions if i.opname == 'RESUME'}
             self.cell_slots = {i.arg for i in instructions if i.opname == 'MAKE_CELL'}
         self.feedback = {i.offset: i.opname for i in dis.get_instructions(self.code, adaptive=True)}
+        self.list_method_loads = {
+            op.results[0].id: op.attributes['argval']
+            for block in self.graph.blocks.values()
+            for op in block.operations
+            if op.name == 'load_attr' and len(op.results) == 2
+            and op.attributes['argval'] in _LIST_DESCRIPTOR_DEFS
+            and self.feedback.get(op.offset) == 'LOAD_ATTR_METHOD_NO_DICT'
+        }
         self.values, self.alias, self.locals = {}, {}, {}
         self.calls = {}           # call offset -> ('range'|'enumerate'|'inline', detail)
         self.globals = {}         # global.load result id -> resolved object
@@ -1047,6 +1059,7 @@ class _Body:
         self.slots = {}
         self.dirty = {}
         self.global_cache = {}
+        self.list_descriptors = {}
         b = root.b
         with b.goto_entry_block():
             for slot, kind in plan.locals.items():
@@ -1620,7 +1633,14 @@ class _Body:
         if self.rewind is not None:
             self.exit_to(pc, before)
             return None
-        if any(self.get(i)[0] in (OBJ, VSLICE, VSUB, VCOPY, VTUP) for i in prefix):
+        prefix_kinds = {self.get(i)[0] for i in prefix}
+        virtual = prefix_kinds.intersection((VSLICE, VSUB, VCOPY, VTUP))
+        if not plan.generator and not virtual and self.guarded_builtin(op, before, args, prefix, prefix_kinds):
+            if last:
+                self.branch_edges(block)
+                return None
+            return prefix + res
+        if virtual or OBJ in prefix_kinds:
             raise UnsupportedBytecode('typed tier: generic op cannot sync live stack values')
         # Every operand becomes a strong reference for the duration of the op.
         operands = []      # (object pointer, release after?)
@@ -1715,6 +1735,151 @@ class _Body:
             self.branch_edges(block)
             return None
         return after
+
+    def guarded_builtin(self, op, before, args, prefix, prefix_kinds):
+        """Lower callback-free builtin operations, resuming CPython on a guard miss."""
+        root, b, plan = self.root, self.b, self.plan
+        name, pc = op.name, op.offset
+        feedback = plan.feedback.get(pc)
+        res = [value.id for value in op.results]
+        # Cover negative list indexing in expressions such as len(items[-1]),
+        # where the live borrowed callee makes a generic frame sync impossible.
+        if name == 'binary' and op.attributes['oparg'] == SUBSCR and OBJ in prefix_kinds:
+            container_kind, container = self.get(args[0])
+            index_kind, index = self.get(args[1])
+            if container_kind != OBJ or index_kind != I64 or not isinstance(index, ir.Constant) or index.constant != -1:
+                return False
+            self.guard(root.type_is(container, list), pc, before)
+            size = root.load(container, 16)
+            self.guard(b.icmp_signed('>', size, root.const(0)), pc, before)
+            items = b.bitcast(root.load(container, 24, root.p), root.p.as_pointer())
+            item = b.load(b.gep(items, [b.sub(size, root.const(1))]))
+            root.incref(item)
+            self.vals[res[0]] = (OWN, item)
+            return True
+        if name == 'to_bool' and feedback == 'TO_BOOL_LIST' and self.get(args[0])[0] == OBJ:
+            obj = self.get(args[0])[1]
+            self.guard(root.type_is(obj, list), pc, before)
+            self.vals[res[0]] = (BOOL, b.icmp_signed('!=', root.load(obj, 16), root.const(0)))
+            return True
+        if name == 'load_attr' and res[0] in plan.list_method_loads and self.get(args[0])[0] == OBJ:
+            attribute = plan.list_method_loads[res[0]]
+            receiver = self.get(args[0])[1]
+            self.guard(root.type_is(receiver, list), pc, before)
+            self.vals[res[0]] = (OWN, self.list_descriptor(attribute, pc, before))
+            root.incref(receiver)
+            self.vals[res[1]] = (MAYBE, receiver)
+            return True
+        if name != 'call':
+            return False
+        if (feedback == 'CALL_LEN' and len(args) == 3 and self.get(args[1])[0] == NULLK
+                and plan.globals.get(args[0]) is len):
+            kind, value = self.get(args[2])
+            if kind not in (OBJ, OWN):
+                return False
+            actual = self.get(args[0])[1]
+            self.guard(b.icmp_unsigned('==', actual, root.addr(len)), pc, before)
+            scalar = b.or_(root.type_is(value, str), root.type_is(value, bytes))
+            sequence = b.or_(root.type_is(value, list), root.type_is(value, tuple))
+            if kind == OWN:
+                # Releasing the last reference to a container can destroy its items.
+                shared = b.icmp_signed('!=', root.load(value, 0, root.i32), ir.Constant(root.i32, 1))
+                sequence = b.and_(shared, sequence)
+            self.guard(b.or_(scalar, sequence), pc, before)
+            result = root.box_int(root.load(value, 16))
+            if kind == OWN:
+                root.decref(value)
+            with b.if_then(b.icmp_unsigned('==', result, ir.Constant(root.p, None)), likely=False):
+                self.sync_out(pc, prefix)
+                self.error_exit(pc, prefix)
+            self.vals[res[0]] = (OWN, result)
+            return True
+        # A borrowed stack value may refer to an item in the list being mutated.
+        if OBJ in prefix_kinds:
+            return False
+        method = plan.list_method_loads.get(args[0])
+        valid = ((method == 'pop' and len(args) == 2 and feedback == 'CALL_METHOD_DESCRIPTOR_FAST')
+                 or (method == 'append' and len(args) == 3 and feedback == 'CALL_LIST_APPEND'))
+        if not valid or self.get(args[1])[0] != MAYBE or self.get(args[0])[0] != OWN:
+            return False
+        if method == 'append' and self.get(args[2])[0] not in (OBJ, OWN):
+            return False
+        callee, receiver = (self.get(arg)[1] for arg in args[:2])
+        null = ir.Constant(root.p, None)
+        self.guard(b.icmp_unsigned('!=', receiver, null), pc, before)
+        self.guard(root.type_is(receiver, list), pc, before)
+        self.guard(root.type_is(callee, type(list.append)), pc, before)
+        definition = root.static_word(_LIST_DESCRIPTOR_DEFS[method])
+        self.guard(b.icmp_unsigned('==', root.load(callee, 40), definition), pc, before)
+        self.guard(b.icmp_signed('!=', root.load(receiver, 0, root.i32), ir.Constant(root.i32, 1)), pc, before)
+        if method == 'pop':
+            size = root.load(receiver, 16)
+            allocated = root.load(receiver, 32)
+            index = b.sub(size, root.const(1))
+            inline = b.and_(b.icmp_signed('>', index, root.const(0)),
+                            b.icmp_signed('>=', index, b.ashr(allocated, root.const(1))))
+            self.guard(inline, pc, before)
+            items = b.bitcast(root.load(receiver, 24, root.p), root.p.as_pointer())
+            result = b.load(b.gep(items, [index]))
+            b.store(index, root.field(receiver, 16, root.word))
+        else:
+            kind, value = self.get(args[2])
+            status = root.call('PyList_Append', root.i32, [receiver, value])
+            with b.if_then(b.icmp_signed('<', status, ir.Constant(root.i32, 0)), likely=False):
+                self.sync_out(pc, prefix)
+                # The fused bytecode gives up its argument before its receiver.
+                if kind == OWN:
+                    root.decref(value)
+                root.decref(receiver)
+                root.decref(callee)
+                self.error_exit(pc, prefix)
+            if kind == OWN:
+                root.decref(value)
+            result = root.addr(None)
+        root.decref(receiver)
+        root.decref(callee)
+        self.vals[res[0]] = (OWN, result)
+        if method == 'pop':
+            # CALL_METHOD_DESCRIPTOR_FAST handles pending events after the pop,
+            # before the caller can consume its result or mutate another list.
+            with b.if_then(root.events_pending(), likely=False):
+                after = prefix + res
+                self.sync_out(pc, after)
+                words = [self.materialize(value_id) for value_id in after]
+                root.publish_stack(words)
+                status = root.call('_Py_HandlePending', root.i32, [root.thread])
+                with b.if_then(b.icmp_signed('!=', status, ir.Constant(root.i32, 0)), likely=False):
+                    root.clear_executor()
+                    b.ret(null)
+                root.leave(root.next_pc[pc], words)
+        return True
+
+    def list_descriptor(self, attribute, pc, before):
+        """Return an owned exact-list descriptor, caching its immutable lookup per entry."""
+        root, b = self.root, self.b
+        cache = self.list_descriptors.get(attribute)
+        null = ir.Constant(root.p, None)
+        if cache is None:
+            cache = root.entry_alloca(root.p)
+            root.null_at_entry.append(cache)
+            self.list_descriptors[attribute] = cache
+        descriptor = b.load(cache)
+        cached = b.block
+        miss = b.append_basic_block('list_method_lookup')
+        done = b.append_basic_block('list_method_known')
+        b.cbranch(b.icmp_unsigned('==', descriptor, null), miss, done).set_weights([1, 100])
+        b.position_at_end(miss)
+        found = root.call('_PyType_Lookup', root.p, [root.addr(list), root.addr(attribute)])
+        self.guard(b.icmp_unsigned('!=', found, null), pc, before)
+        b.store(found, cache)
+        resolved = b.block
+        b.branch(done)
+        b.position_at_end(done)
+        method = b.phi(root.p)
+        method.add_incoming(descriptor, cached)
+        method.add_incoming(found, resolved)
+        root.incref(method)
+        return method
 
     def sync_free(self, op, operands, arg_ids):
         """i1: this op calls no Python code and releases nothing with a finalizer, so it
@@ -4233,13 +4398,17 @@ class _Root:
         breaker = b.load_atomic(self.field(self.thread, layout['thread_eval_breaker_offset'], self.word), 'monotonic', 8)
         return b.icmp_unsigned('!=', b.and_(breaker, self.const(layout['eval_events_mask'])), self.const(0))
 
-    def leave(self, pc, words):
-        """Publish owned stack words, set the PC and return to the interpreter."""
+    def publish_stack(self, words):
         b, layout = self.b, self.layout
         for n, w in enumerate(words):
             b.store(w, b.gep(self.stack_base, [self.const(n)]))
         b.store(b.gep(self.stack_base, [self.const(len(words))]),
                 b.bitcast(b.gep(self.frame, [self.const(layout['stackpointer_offset'])]), self.word.as_pointer().as_pointer()))
+
+    def leave(self, pc, words):
+        """Publish owned stack words, set the PC and return to the interpreter."""
+        self.publish_stack(words)
+        b, layout = self.b, self.layout
         destination = b.gep(self.addr(self.plan.code), [self.const(layout['code_data_offset'] + pc)])
         b.store(destination, self.field(self.frame, layout['instrptr_offset'], self.p))
         self.clear_executor()

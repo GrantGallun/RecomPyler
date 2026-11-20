@@ -1,3 +1,5 @@
+Worker M's textwrap results are in [REPORT-M.md](REPORT-M.md).
+
 Worker L's warm-cache results are in [REPORT-L.md](REPORT-L.md).
 
 # Worker D difflib performance
