@@ -1,3 +1,5 @@
+Worker N's automatic script cache results are in [REPORT-N.md](REPORT-N.md).
+
 Worker M's textwrap results are in [REPORT-M.md](REPORT-M.md).
 
 Worker L's warm-cache results are in [REPORT-L.md](REPORT-L.md).
