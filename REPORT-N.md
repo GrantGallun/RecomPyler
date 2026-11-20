@@ -77,7 +77,7 @@ The warm rerun immediately after the final relink reached stock in two of
 eight cohorts. The next complete rerun, after correctness testing, reached
 stock in three of eight. Plain-fork time also varied. A same-core
 comparison of the original and final consoles measured a paired startup
-difference of ?0.879 ms for an empty command and +0.280 ms for short difflib,
+difference of -0.879 ms for an empty command and +0.280 ms for short difflib,
 each over twenty alternating pairs. The third complete warm matrix below
 followed that comparison.
 
