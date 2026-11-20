@@ -1,0 +1,152 @@
+
+"""Compile one private feedback snapshot without executing application code."""
+import marshal
+import os
+import sys
+
+
+def _read(task):
+    with open(task, "rb") as stream:
+        source_stamp, paths, job = marshal.load(stream)
+    root = os.path.dirname(os.path.dirname(__file__))
+    sys.path[:] = [root, *paths]
+    return source_stamp, job
+
+
+def compile_module(task, name):
+    _, job = _read(task)
+    from dis import _all_opname, get_instructions
+    from types import CellType, FunctionType, ModuleType
+
+    from _recompyler_run import file_stamp
+    from recompyler.ir.typed_cache import TrainingRun
+
+    source, stamp, functions, bindings = job[name]
+    if file_stamp(source) != stamp:
+        return False
+    training = TrainingRun()
+    module = ModuleType(name)
+    namespace = vars(module)
+    entries, feedback = {}, {}
+    for key, (code, observations) in functions.items():
+        cells = tuple(CellType() for _ in code.co_freevars)
+        function = entries[key] = FunctionType(code, namespace, closure=cells or None)
+        namespace[f"__recompyler_{key}"] = function
+        for child, locations, adaptive in observations:
+            training._counts[id(child)] = lambda value=child: value, dict.fromkeys(locations, training._HOT)
+            feedback[id(child)] = {op.offset: _all_opname[adaptive[op.offset]]
+                                   for op in get_instructions(child)}
+    namespace.update((key, entries[value] if reference else value)
+                     for key, (reference, value) in bindings.items() if key not in namespace)
+    directory = os.path.dirname(task)
+    previous = sys.modules.get(name)
+    sys.modules[name] = module
+    try:
+        result = training.publish([name], directory, modules={name: module}, feedback=feedback)
+    finally:
+        if previous is None:
+            del sys.modules[name]
+        else:
+            sys.modules[name] = previous
+    return bool(result["published"])
+
+
+def publish(task):
+    from _sha2 import sha256
+    from subprocess import DEVNULL, TimeoutExpired, run
+    from time import time_ns
+
+    source_stamp, job = _read(task)
+    from _recompyler_run import file_stamp
+
+    directory = os.path.dirname(task)
+    parent, generation = os.path.split(directory)
+    names, inputs, retry_at = [], {}, 0
+    for name, (source, stamp, _, _) in job.items():
+        if file_stamp(source) != stamp:
+            return
+        inputs[source] = stamp
+        # A pathological compiler input must not prevent other observed modules
+        # from publishing. The timeout and any cleanup happen off the app's path.
+        try:
+            result = run([sys.executable, "-I", "-S", __file__, task, name], timeout=8,
+                         stdin=DEVNULL, stdout=DEVNULL, stderr=DEVNULL)
+        except TimeoutExpired:
+            retry_at = time_ns() + 86_400_000_000_000
+            continue
+        if result.returncode not in (0, 2):
+            retry_at = time_ns() + 3_600_000_000_000
+        if result.returncode == 0:
+            names.append(name)
+            pack = sha256(name.encode("utf-8")).hexdigest() + ".typed-module"
+            inputs[pack] = file_stamp(os.path.join(directory, pack))
+    if any(file_stamp(os.path.join(directory, path)) != stamp for path, stamp in inputs.items()):
+        return
+
+    manifest = os.path.join(directory, "manifest")
+    with open(manifest, "wb") as stream:
+        marshal.dump((source_stamp, generation, tuple(names), tuple(inputs.items()), retry_at), stream)
+    for attempt in range(5):
+        try:
+            os.replace(manifest, os.path.join(parent, "ready"))
+            break
+        except OSError as error:
+            if error.winerror not in (5, 32) or attempt == 4:
+                raise
+            from time import sleep
+
+            sleep(.01)
+    _prune(parent, generation)
+
+
+def _prune(parent, generation):
+    from shutil import rmtree
+    from stat import FILE_ATTRIBUTE_REPARSE_POINT
+    from time import time
+
+    # Keep recent generations for readers that still hold an older manifest.
+    # Older readers can interpret an import if its pack has been pruned.
+    cutoff = time() - 86400
+    with os.scandir(parent) as entries:
+        for entry in entries:
+            try:
+                if entry.name == generation or not entry.name.isdecimal():
+                    continue
+                info = entry.stat(follow_symlinks=False)
+                if (entry.is_dir(follow_symlinks=False)
+                        and not info.st_file_attributes & FILE_ATTRIBUTE_REPARSE_POINT
+                        and info.st_mtime < cutoff):
+                    rmtree(entry.path, ignore_errors=True)
+            except OSError:
+                pass
+
+
+def _wait_for_feedback(task):
+    if os.path.isfile(task):
+        return True
+    import _winapi
+
+    generation = os.path.basename(os.path.dirname(task))
+    parent = int(generation[-10:])
+    try:
+        handle = _winapi.OpenProcess(_winapi.SYNCHRONIZE, False, parent)
+    except OSError:
+        return os.path.isfile(task)
+    try:
+        while not os.path.isfile(task):
+            if _winapi.WaitForSingleObject(handle, 50) != _winapi.WAIT_TIMEOUT:
+                return os.path.isfile(task)
+        return True
+    finally:
+        _winapi.CloseHandle(handle)
+
+
+if __name__ == "__main__":
+    task = sys.argv[1]
+    if len(sys.argv) == 3:
+        sys.exit(0 if compile_module(task, sys.argv[2]) else 2)
+    if _wait_for_feedback(task):
+        try:
+            publish(task)
+        finally:
+            os.unlink(task)

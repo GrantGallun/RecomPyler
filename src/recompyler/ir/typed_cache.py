@@ -397,7 +397,7 @@ class TrainingRun:
             return self._record(code, 4, offset)
         return sys.monitoring.DISABLE
 
-    def publish(self, names, directory):
+    def publish(self, names, directory, *, modules=None, feedback=None):
         """Compile and publish feedback observed during the completed run."""
         from dis import get_instructions
         from tempfile import TemporaryDirectory
@@ -416,17 +416,20 @@ class TrainingRun:
             hot = {entry for entry, count in record[1].items() if count >= self._HOT}
             # The direct guarded ratio leaf is selected by source shape in
             # the emitter. A specialized method lookup marks it as trained.
-            if hot and any(typed._uses_adaptive_type(op.opname)
-                           or (op.opname == 'LOAD_ATTR_METHOD_NO_DICT'
-                               and op.argval == 'as_integer_ratio')
-                           for op in get_instructions(code, adaptive=True)):
+            if not hot:
                 return hot
+            specialization = feedback.get(id(code), {}) if feedback is not None else {}
+            for op in get_instructions(code, adaptive=feedback is None):
+                opname = specialization.get(op.offset, op.opname)
+                if (typed._uses_adaptive_type(opname)
+                        or (opname == 'LOAD_ATTR_METHOD_NO_DICT' and op.argval == 'as_integer_ratio')):
+                    return hot
             return set()
 
         # Never read an object from an earlier, potentially cold, compile.
         with TemporaryDirectory(prefix='typed-training-') as objects:
             for name in dict.fromkeys(names):
-                module = sys.modules.get(name)
+                module = (sys.modules if modules is None else modules).get(name)
                 if type(module) is not ModuleType:
                     # Replace stale output without importing an unused target.
                     module = ModuleType(name)
@@ -442,7 +445,7 @@ class TrainingRun:
                                      for _, code in codes)
                     try:
                         typed.compile_typed(function, install=False, generators=generators,
-                                            cache=objects, _observed=observed)
+                                            cache=objects, _observed=observed, _feedback=feedback)
                     except typed.UnsupportedBytecode:
                         result['declined'] += 1
                     else:

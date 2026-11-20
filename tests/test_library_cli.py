@@ -110,19 +110,23 @@ def test_bare_run_resolves_script_and_leaves_cli_modules_unloaded(tmp_path, monk
     monkeypatch.setenv('RECOMPYLER_LIBRARY_CACHE', str(tmp_path / 'empty-cache'))
     (tmp_path / 'bare_run_helper.py').write_text('value = 42\n')
     app = tmp_path / 'app with spaces.py'
+    from ctypes import pythonapi
+
+    fork = hasattr(pythonapi, 'PyUnstable_RPCode_SetNative')
     app.write_text(
         'import atexit, os, sys, bare_run_helper\n'
         'assert not {"argparse", "json", "pathlib", "subprocess", "recompyler.runner"} & sys.modules.keys()\n'
-        'assert sys._jit.is_enabled()\n'
+        f'assert sys._jit.is_enabled() is {not fork}\n'
         'assert "RECOMPYLER_ENTRY_REEXEC" not in os.environ\n'
         'assert __name__ == "__main__"\n'
-        'assert __package__ is __spec__ is __loader__ is __cached__ is None\n'
-        'assert __file__ == sys.argv[0]\n'
+        'assert __package__ is __spec__ is __cached__ is None\n'
+        f'assert (__loader__ is not None) is {fork}\n'
+        'assert __file__ == os.path.abspath(sys.argv[0])\n'
         'assert sys.path[0] == os.path.dirname(__file__)\n'
         'assert bare_run_helper.value == 42\n'
         'def shutdown():\n'
         '    import __main__\n'
-        '    assert __main__.__file__ == sys.argv[0]\n'
+        '    assert __main__.__file__ == os.path.abspath(sys.argv[0])\n'
         '    print(sys.argv[1:])\n'
         'atexit.register(shutdown)\n'
         'raise SystemExit("application exit")\n'
@@ -130,5 +134,6 @@ def test_bare_run_resolves_script_and_leaves_cli_modules_unloaded(tmp_path, monk
     relative_app = os.path.relpath(app)
     result = cli('run', relative_app, '--', '--input', 'argument with spaces', no_site=True)
     assert result.returncode == 1
-    assert result.stdout == "['--input', 'argument with spaces']\n", result.stderr
+    expected_args = ['--', '--input', 'argument with spaces'] if fork else ['--input', 'argument with spaces']
+    assert result.stdout == f"{expected_args}\n", result.stderr
     assert result.stderr == 'application exit\n'

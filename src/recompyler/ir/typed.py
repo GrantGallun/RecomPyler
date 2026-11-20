@@ -185,7 +185,7 @@ def _resolve_global(function, name):
 class Plan:
     """Kinds for every SSA value, block parameter and local slot."""
 
-    def __init__(self, function, graph=None, *, depth=0):
+    def __init__(self, function, graph=None, *, depth=0, feedback=None):
         self.function = function
         self.graph = graph = graph or build(function)
         self.code = graph.code
@@ -196,7 +196,10 @@ class Plan:
             instructions = tuple(dis.get_instructions(self.code))
             self.resume_offsets = {i.offset: i.arg for i in instructions if i.opname == 'RESUME'}
             self.cell_slots = {i.arg for i in instructions if i.opname == 'MAKE_CELL'}
-        self.feedback = {i.offset: i.opname for i in dis.get_instructions(self.code, adaptive=True)}
+        self._feedback = feedback
+        self.feedback = feedback.get(id(self.code), {}) if feedback is not None else {
+            i.offset: i.opname for i in dis.get_instructions(self.code, adaptive=True)
+        }
         self.list_method_loads = {
             op.results[0].id: op.attributes['argval']
             for block in self.graph.blocks.values()
@@ -669,7 +672,7 @@ class Plan:
             if code.co_argcount != len(args) or callee.__defaults__ and code.co_argcount != len(args):
                 raise UnsupportedBytecode('typed tier: callee arity')
             existing = self.calls.get(op.offset)
-            sub = existing[2] if existing else Plan(callee, depth=self.depth + 1)
+            sub = existing[2] if existing else Plan(callee, depth=self.depth + 1, feedback=self._feedback)
             if len(sub.return_kinds) != 1:
                 raise UnsupportedBytecode('typed tier: callee return kind')
             self.calls[op.offset] = ('inline', r[0].id, sub, callee)
@@ -784,7 +787,7 @@ def _cache_for(directory, function, code, generators):
 
 
 def compile_typed(function, *, install=True, seed=None, generators=False, cache=None, cache_only=False,
-                  _observed=None):
+                  _observed=None, _feedback=None):
     """Compile the native entries of a function and (by default) install them.
 
     Partial compilation: any op the tier cannot run natively is left to the interpreter.
@@ -808,7 +811,7 @@ def compile_typed(function, *, install=True, seed=None, generators=False, cache=
     if cache_only and cache is None:
         raise ValueError('cache_only requires a cache directory')
     code = function.__code__
-    nested = (_compile_nested_generators(function, install, cache, cache_only, _observed)
+    nested = (_compile_nested_generators(function, install, cache, cache_only, _observed, _feedback)
               if fork and generators else [])
     selected = None if _observed is None else _observed.get(id(code), ())
     if selected is not None and not selected:
@@ -831,7 +834,7 @@ def compile_typed(function, *, install=True, seed=None, generators=False, cache=
             return nested
         raise UnsupportedBytecode('typed tier: no cached native region')
     try:
-        plan = Plan(function)
+        plan = Plan(function) if _feedback is None else Plan(function, feedback=_feedback)
     except UnsupportedBytecode:
         if nested:
             return nested
@@ -906,7 +909,7 @@ def _nested_generator_codes(code):
             yield from _nested_generator_codes(constant)
 
 
-def _compile_nested_generators(function, install, directory, cache_only, observed=None):
+def _compile_nested_generators(function, install, directory, cache_only, observed=None, feedback=None):
     entries = []
     for code in _nested_generator_codes(function.__code__):
         selected = None if observed is None else observed.get(id(code), ())
@@ -921,7 +924,7 @@ def _compile_nested_generators(function, install, directory, cache_only, observe
             if cache_only:
                 continue
             try:
-                lowered = _compile_generator_entries(Plan(function, build_code(code)), native_cache, selected)
+                lowered = _compile_generator_entries(Plan(function, build_code(code), feedback=feedback), native_cache, selected)
             except UnsupportedBytecode as error:
                 DECLINES[str(error)] += 1
                 continue

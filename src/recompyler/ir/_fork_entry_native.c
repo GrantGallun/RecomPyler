@@ -503,12 +503,16 @@ fail:
 #ifdef MS_WINDOWS
 #include "_typed_warm_inputs.h"
 #include "_typed_warm.h"
+#include "_typed_run.h"
 #endif
 
 static PyMethodDef methods[]={
     {"install",install,METH_VARARGS,NULL},{"stats",stats,METH_O,NULL},
 #ifdef MS_WINDOWS
     {"open_warm_cache",warm_open,METH_VARARGS,NULL},
+    {"run_file",typed_run_file,METH_VARARGS,NULL},
+    {"run_cache_build",typed_run_build,METH_NOARGS,NULL},
+    {"spawn_run_compiler",typed_run_spawn,METH_VARARGS,NULL},
     {"python_image",python_image,METH_NOARGS,NULL},
     {"cache_signature",warm_cache_signature,METH_VARARGS,NULL},
     {"cache_payload_digest",warm_payload_digest,METH_O,NULL},

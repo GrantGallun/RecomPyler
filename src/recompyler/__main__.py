@@ -88,6 +88,19 @@ def run_library(script, arguments, *, reexec, **options):
     return run_script(script, arguments, restore=False, **options)
 
 
+def fork_run(script, arguments, cache_dir=None):
+    if sys.platform == "win32" and hasattr(sys, "_jit"):
+        try:
+            from _recompyler_adapter import adapter
+        except ImportError:
+            return None
+        if hasattr(adapter, "run_file"):
+            from _recompyler_run import run
+
+            return run(adapter, script, arguments, cache_dir)
+    return None
+
+
 def library_exit_status(report):
     if report["exit_message"] is not None:
         print(report["exit_message"], file=sys.stderr)
@@ -102,6 +115,10 @@ def main(argv=None):
         # Options and invalid paths still use argparse's normal diagnostics.
         if isfile(arguments[1]):
             forwarded = arguments[2:]
+            if argv is None:
+                status = fork_run(arguments[1], forwarded)
+                if status is not None:
+                    return status
             if forwarded[:1] == ["--"]:
                 forwarded = forwarded[1:]
             return library_exit_status(run_library(arguments[1], forwarded, reexec=argv is None))
@@ -176,6 +193,10 @@ def main(argv=None):
         forwarded = args.script_args[1:] if args.script_args[:1] == ["--"] else args.script_args
         if args.plan is None:
             if args.force: parser.error('--force requires --plan')
+            if argv is None and not (args.json or args.library_package or args.library_profile):
+                status = fork_run(str(args.script), args.script_args, args.cache_dir)
+                if status is not None:
+                    return status
             report = run_library(script, forwarded, reexec=argv is None, cache_dir=args.cache_dir,
                                  packages=args.library_package, profile=args.library_profile)
         else:

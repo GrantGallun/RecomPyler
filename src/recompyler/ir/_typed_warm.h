@@ -342,7 +342,8 @@ typedef struct {
     PyObject_HEAD
     PyObject *names, *directory, *adapter, *runtime_owner, *handles;
     PyObject *path_finder, *source_loader, *sourceless_loader;
-    int closed;
+    PyObject *main_globals, *main_name, *main_pack, *main_index;
+    int closed, main_watcher;
 } WarmSession;
 
 typedef struct {
@@ -488,13 +489,45 @@ close:
     Py_DECREF(handle);
 }
 
+static void warm_install_function(WarmSession *session, WarmRuntime *runtime, PyObject *pack,
+                                  PyObject *index, PyObject *function, PyObject *seen) {
+    PyCodeObject *root = (PyCodeObject *)Py_NewRef(PyFunction_GET_CODE(function));
+    PyObject *selector = Py_BuildValue("(Oi)", root->co_qualname, root->co_firstlineno);
+    PyObject *record = selector ? PyDict_GetItemWithError(index, selector) : NULL;
+    if (record && warm_tuple(record, 2) &&
+        (!seen || (PySet_Contains(seen, function) == 0 && PySet_Add(seen, function) == 0))) {
+        PyObject *expected = PyTuple_GET_ITEM(record, 0), *groups = PyTuple_GET_ITEM(record, 1);
+        if (PyUnicode_CheckExact(expected) && PyTuple_CheckExact(groups)) {
+            for (Py_ssize_t i = 0; i < PyTuple_GET_SIZE(groups); i++) {
+                warm_install_group(session, runtime, pack, function, (PyObject *)root,
+                                   expected, PyTuple_GET_ITEM(groups, i));
+                PyErr_Clear();
+            }
+        }
+    }
+    Py_XDECREF(selector);
+    Py_DECREF(root);
+}
+
+static void warm_scan_function(WarmSession *session, WarmRuntime *runtime, PyObject *pack,
+                               PyObject *index, PyObject *function, PyObject *name, PyObject *seen) {
+    if (PyFunction_Check(function)) {
+        PyFunctionObject *func = (PyFunctionObject *)function;
+        if (func->func_module && PyUnicode_CheckExact(func->func_module) &&
+            PyUnicode_Compare(func->func_module, name) == 0) {
+            warm_install_function(session, runtime, pack, index, function, seen);
+        }
+    }
+    PyErr_Clear();
+}
+
 static void warm_scan(WarmSession *session, WarmRuntime *runtime, PyObject *pack, PyObject *index,
                       PyObject *dict, PyObject *name, PyObject *seen, int in_class) {
     PyObject *values = PyDict_Values(dict);
     if (!values) return;
     for (Py_ssize_t i = 0; i < PyList_GET_SIZE(values); i++) {
         PyObject *value = PyList_GET_ITEM(values, i);
-        if (Py_IS_TYPE(value, &PyType_Type) && !in_class) {
+        if (PyType_Check(value) && !in_class) {
             PyObject *attributes = PyType_GetDict((PyTypeObject *)value);
             if (attributes) {
                 warm_scan(session, runtime, pack, index, attributes, name, seen, 1);
@@ -509,30 +542,19 @@ static void warm_scan(WarmSession *session, WarmRuntime *runtime, PyObject *pack
             PyErr_Clear();
             continue;
         }
-        if (PyFunction_Check(function)) {
-            PyFunctionObject *func = (PyFunctionObject *)function;
-            if (func->func_module && PyUnicode_CheckExact(func->func_module) &&
-                PyUnicode_Compare(func->func_module, name) == 0) {
-                PyCodeObject *root = (PyCodeObject *)Py_NewRef(func->func_code);
-                PyObject *selector = Py_BuildValue("(Oi)", root->co_qualname, root->co_firstlineno);
-                PyObject *record = selector ? PyDict_GetItemWithError(index, selector) : NULL;
-                if (record && warm_tuple(record, 2) && PySet_Contains(seen, function) == 0 &&
-                    PySet_Add(seen, function) == 0) {
-                    PyObject *expected = PyTuple_GET_ITEM(record, 0), *groups = PyTuple_GET_ITEM(record, 1);
-                    if (PyUnicode_CheckExact(expected) && PyTuple_CheckExact(groups)) {
-                        for (Py_ssize_t i = 0; i < PyTuple_GET_SIZE(groups); i++) {
-                            warm_install_group(session, runtime, pack, function, (PyObject *)root,
-                                               expected, PyTuple_GET_ITEM(groups, i));
-                            PyErr_Clear();
-                        }
-                    }
+        if (Py_IS_TYPE(function, &PyProperty_Type)) {
+            static const char *accessors[] = {"fget", "fset", "fdel"};
+            for (size_t j = 0; j < Py_ARRAY_LENGTH(accessors); j++) {
+                PyObject *accessor = PyObject_GetAttrString(function, accessors[j]);
+                if (accessor) {
+                    warm_scan_function(session, runtime, pack, index, accessor, name, seen);
+                    Py_DECREF(accessor);
                 }
-                Py_XDECREF(selector);
-                Py_DECREF(root);
+                else PyErr_Clear();
             }
         }
+        else warm_scan_function(session, runtime, pack, index, function, name, seen);
         Py_DECREF(function);
-        PyErr_Clear();
     }
     Py_DECREF(values);
 }
@@ -572,6 +594,70 @@ static int warm_register(WarmSession *session, PyObject *module, PyObject *name)
     return 0;
 }
 
+static const char warm_main_session_key[] = "_recompyler.typed_main";
+
+static int warm_main_function(PyFunction_WatchEvent event, PyFunctionObject *function,
+                              PyObject *unused) {
+    if (event != PyFunction_EVENT_CREATE) return 0;
+    PyObject *state = PyInterpreterState_GetDict(PyInterpreterState_Get());
+    WarmSession *session = state ? (WarmSession *)PyDict_GetItemString(state, warm_main_session_key) : NULL;
+    if (session && session->main_globals == function->func_globals && session->main_index &&
+        function->func_module == session->main_name) {
+        WarmRuntime *runtime = PyCapsule_GetPointer(session->runtime_owner, "typed_cache.runtime");
+        PyTime_t start = warm_now();
+        warm_install_function(session, runtime, session->main_pack, session->main_index,
+                              (PyObject *)function, NULL);
+        runtime->register_ns += warm_now() - start;
+    }
+    PyErr_Clear();
+    return 0;
+}
+
+static void warm_remove_main(WarmSession *self) {
+    if (self->main_watcher >= 0) {
+        PyObject *state = PyInterpreterState_GetDict(PyInterpreterState_Get());
+        int watcher = self->main_watcher;
+        self->main_watcher = -1;
+        if (PyFunction_ClearWatcher(watcher) < 0) PyErr_Clear();
+        if (state && PyDict_GetItemString(state, warm_main_session_key) == (PyObject *)self &&
+            PyDict_DelItemString(state, warm_main_session_key) < 0) PyErr_Clear();
+    }
+    Py_CLEAR(self->main_globals);
+    Py_CLEAR(self->main_name);
+    Py_CLEAR(self->main_index);
+    Py_CLEAR(self->main_pack);
+}
+
+static PyObject *warm_watch_main(WarmSession *self, PyObject *unused) {
+    if (self->closed || self->main_watcher >= 0) Py_RETURN_NONE;
+    WarmRuntime *runtime = PyCapsule_GetPointer(self->runtime_owner, "typed_cache.runtime");
+    if (!runtime->loads) Py_RETURN_NONE;
+    PyObject *state = PyInterpreterState_GetDict(PyInterpreterState_Get());
+    if (!state || PyDict_GetItemString(state, warm_main_session_key)) Py_RETURN_NONE;
+
+    PyObject *main = PyImport_AddModule("__main__");
+    if (!main) return NULL;
+    self->main_name = PyModule_GetNameObject(main);
+    if (!self->main_name) return NULL;
+    self->main_globals = Py_NewRef(PyModule_GetDict(main));
+
+    PyTime_t start = warm_now(), signature_before = runtime->signature_ns;
+    self->main_pack = warm_map_pack(self, self->main_name);
+    if (self->main_pack) {
+        WarmPack *pack = PyCapsule_GetPointer(self->main_pack, "typed_cache.pack");
+        self->main_index = warm_index(self, self->main_name, pack);
+    }
+    runtime->pack_ns += warm_now() - start - (runtime->signature_ns - signature_before);
+    if (self->main_index) {
+        self->main_watcher = PyFunction_AddWatcher(warm_main_function);
+        if (self->main_watcher >= 0 &&
+            PyDict_SetItemString(state, warm_main_session_key, (PyObject *)self) == 0) Py_RETURN_NONE;
+    }
+    PyErr_Clear();
+    warm_remove_main(self);
+    Py_RETURN_NONE;
+}
+
 static int warm_session_traverse(WarmSession *self, visitproc visit, void *arg) {
     Py_VISIT(self->names);
     Py_VISIT(self->directory);
@@ -581,6 +667,10 @@ static int warm_session_traverse(WarmSession *self, visitproc visit, void *arg) 
     Py_VISIT(self->path_finder);
     Py_VISIT(self->source_loader);
     Py_VISIT(self->sourceless_loader);
+    Py_VISIT(self->main_globals);
+    Py_VISIT(self->main_name);
+    Py_VISIT(self->main_index);
+    Py_VISIT(self->main_pack);
     return 0;
 }
 
@@ -597,6 +687,7 @@ static void warm_remove_finder(WarmSession *self) {
 
 static void warm_remove_entries(WarmSession *self) {
     self->closed = 1;
+    warm_remove_main(self);
     if (!self->handles) return;
     for (Py_ssize_t i = PyList_GET_SIZE(self->handles); i > 0; i--) {
         if (PyUnstable_RPNative_Close(PyList_GET_ITEM(self->handles, i-1)) < 0) PyErr_Clear();
@@ -765,6 +856,7 @@ static PyObject *warm_find_spec(WarmSession *self, PyObject *args) {
 static PyMethodDef warm_session_methods[] = {
     {"find_spec", (PyCFunction)warm_find_spec, METH_VARARGS, NULL},
     {"close", (PyCFunction)warm_close, METH_NOARGS, NULL},
+    {"watch_main", (PyCFunction)warm_watch_main, METH_NOARGS, NULL},
     {NULL}
 };
 
@@ -827,6 +919,8 @@ static PyObject *warm_open(PyObject *adapter, PyObject *args) {
     session->runtime_owner = owner;
     session->handles = PyList_New(0);
     session->path_finder = session->source_loader = session->sourceless_loader = NULL;
+    session->main_globals = session->main_name = session->main_pack = session->main_index = NULL;
+    session->main_watcher = -1;
     session->closed = 0;
     if (!session->names || !session->handles) goto fail;
     PyObject_GC_Track(session);
