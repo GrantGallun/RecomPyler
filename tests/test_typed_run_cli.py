@@ -208,3 +208,38 @@ print(result)
     wait_for_publication(tmp_path)
     warm = invoke(tmp_path, script)
     assert (warm.returncode, warm.stdout, warm.stderr) == (0, plain.stdout, plain.stderr)
+
+
+def test_warm_run_preserves_ownership_at_copied_argument(tmp_path):
+    script = tmp_path / "settings.py"
+    script.write_text("""\
+class Level(int):
+    pass
+
+class Settings:
+    def __init__(self, level=2):
+        self.level = level
+
+    @property
+    def level(self):
+        return self._level
+
+    @level.setter
+    def level(self, value):
+        if not 0 <= value <= 3:
+            raise ValueError('invalid level')
+        self._level = value
+
+for _ in range(200):
+    settings = Settings()
+    settings.level = Level(3)
+    assert type(settings.level) is Level
+    settings.level = Level(0)
+print(settings.level)
+""")
+    plain = invoke(tmp_path, script, plain=True)
+    cold = invoke(tmp_path, script)
+    assert (cold.returncode, cold.stdout, cold.stderr) == (0, plain.stdout, plain.stderr)
+    wait_for_publication(tmp_path)
+    warm = invoke(tmp_path, script)
+    assert (warm.returncode, warm.stdout, warm.stderr) == (0, plain.stdout, plain.stderr)

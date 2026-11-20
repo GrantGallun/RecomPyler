@@ -452,8 +452,8 @@ class Plan:
         elif name in LOAD_OPS:
             for slot, result in zip(op.attributes.get('slots', (arg,)), r):
                 kind = self.locals.get(slot)
-                if kind == OWN:
-                    # A strong LOAD_FAST takes its own reference; a borrow does not.
+                if kind == OWN or (kind == OBJ and not self.depth):
+                    # Frame-backed object slots own their references even when inferred as OBJ.
                     kind = OWN if name in ('frame.load', 'frame.load_load', 'frame.load_check') else OBJ
                 v[result.id] = kind
                 if slot in self.local_method:
@@ -467,7 +467,7 @@ class Plan:
             stored, loaded = op.attributes['slots']
             stores.setdefault(stored, set()).add(self.kind(op.arguments[0]))
             kind = self.locals.get(loaded)
-            v[r[0].id] = OWN if kind == OWN else kind
+            v[r[0].id] = OWN if kind in (OBJ, OWN) and not self.depth else kind
         elif name == 'list_append':
             if self.kind(op.arguments[1]) in (VTUP, VSLICE, VSUB, VCOPY, None):
                 raise UnsupportedBytecode('typed tier: append of a virtual value')
