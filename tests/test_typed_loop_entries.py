@@ -197,3 +197,25 @@ def test_typed_sync_yields_to_monitor_enabled_by_python_callback(monkeypatch):
         assert observed == reference
     finally:
         monitoring.free_tool_id(tool)
+
+
+def test_exit_resumes_at_extended_argument_prefix():
+    # Resuming at FOR_ITER itself would drop EXTENDED_ARG; an exhausted
+    # iterator would then jump into the loop body instead of past END_FOR.
+    from types import SimpleNamespace
+    from recompyler.ir import bytecode
+    from recompyler.ir.typed import _Root
+
+    padding = "\n".join("            part = low.partition('-')[0]" for _ in range(40))
+    source = f"def scan(names):\n    for low in names:\n        if low:\n{padding}\n    return 0\n"
+    namespace = {}
+    exec(source, namespace)
+    code = namespace["scan"].__code__
+    ops = list(bytecode.get_instructions(code))
+    loop = next(op for op in ops if op.opname == "FOR_ITER")
+    assert loop.start_offset < loop.offset          # an EXTENDED_ARG precedes it
+    root = SimpleNamespace(plan=SimpleNamespace(code=code))
+    assert _Root.resume_pc(root, loop.offset) == loop.start_offset
+    plain = next(op for op in ops if op.opname == "RETURN_VALUE")
+    assert _Root.resume_pc(root, plain.offset) == plain.offset
+

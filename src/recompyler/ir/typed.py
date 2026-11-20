@@ -4420,11 +4420,19 @@ class _Root:
         b.store(b.gep(self.stack_base, [self.const(len(words))]),
                 b.bitcast(b.gep(self.frame, [self.const(layout['stackpointer_offset'])]), self.word.as_pointer().as_pointer()))
 
+    def resume_pc(self, pc):
+        """The offset the interpreter resumes at for an exit to pc: the first EXTENDED_ARG
+        of the instruction, so a resumed jump still reads its complete argument."""
+        starts = self.__dict__.get('_resume_starts')
+        if starts is None:
+            starts = self._resume_starts = {i.offset: i.start_offset for i in dis.get_instructions(self.plan.code)}
+        return starts.get(pc, pc)
+
     def leave(self, pc, words):
         """Publish owned stack words, set the PC and return to the interpreter."""
         self.publish_stack(words)
         b, layout = self.b, self.layout
-        destination = b.gep(self.addr(self.plan.code), [self.const(layout['code_data_offset'] + pc)])
+        destination = b.gep(self.addr(self.plan.code), [self.const(layout['code_data_offset'] + self.resume_pc(pc))])
         b.store(destination, self.field(self.frame, layout['instrptr_offset'], self.p))
         self.clear_executor()
         b.ret(destination)
@@ -4759,7 +4767,7 @@ class _Root:
             words = [owner.materialize(i) for i in stack_ids]
             for n, w in enumerate(words):
                 b.store(w, b.gep(self.stack_base, [self.const(n)]))
-            destination.add_incoming(b.gep(self.addr(code), [self.const(layout['code_data_offset'] + pc)]), b.block)
+            destination.add_incoming(b.gep(self.addr(code), [self.const(layout['code_data_offset'] + self.resume_pc(pc))]), b.block)
             depth.add_incoming(self.const(len(words)), b.block)
             b.branch(tail)
         b.position_at_end(tail)
