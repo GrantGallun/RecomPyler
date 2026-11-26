@@ -116,9 +116,9 @@ class Relocations:
         for value, anchor in _source_paths(plan.code, descriptor):
             self._anchors.setdefault(id(value), []).append(anchor)
         for detail in plan.calls.values():
-            if detail[0] != 'inline':
+            if detail[0] not in ('inline', 'inline_method'):
                 continue
-            _, _, sub, function = detail
+            sub, function = detail[2], detail[3]
             try:
                 owner = _qualified(function)
                 code = ('function-code', owner, _code_digest(sub.code))

@@ -70,6 +70,9 @@ def _select():
                     module = builtin
                 sys.modules[_NAME] = module
                 return module
+    import ctypes
+    if not hasattr(ctypes.pythonapi, 'PyUnstable_RPCode_SetNative'):
+        raise ImportError('_recompyler_fork requires the RecomPyler CPython fork')
     import _recompyler_fork as module
     return module
 

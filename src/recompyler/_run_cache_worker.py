@@ -36,8 +36,16 @@ def compile_module(task, name):
             training._counts[id(child)] = lambda value=child: value, dict.fromkeys(locations, training._HOT)
             feedback[id(child)] = {op.offset: _all_opname[adaptive[op.offset]]
                                    for op in get_instructions(child)}
-    namespace.update((key, entries[value] if reference else value)
-                     for key, (reference, value) in bindings.items() if key not in namespace)
+    for key, (reference, value) in bindings.items():
+        if key in namespace:
+            continue
+        if reference is True:
+            namespace[key] = entries[value]
+        elif reference == 2:
+            mod_name, attr_name = value
+            namespace[key] = getattr(__import__(mod_name), attr_name)
+        else:
+            namespace[key] = value
     directory = os.path.dirname(task)
     previous = sys.modules.get(name)
     sys.modules[name] = module
@@ -69,7 +77,7 @@ def publish(task):
         # A pathological compiler input must not prevent other observed modules
         # from publishing. The timeout and any cleanup happen off the app's path.
         try:
-            result = run([sys.executable, "-I", "-S", __file__, task, name], timeout=8,
+            result = run([sys.executable, "-I", "-S", __file__, task, name], timeout=20,
                          stdin=DEVNULL, stdout=DEVNULL, stderr=DEVNULL)
         except TimeoutExpired:
             retry_at = time_ns() + 86_400_000_000_000

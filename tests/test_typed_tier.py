@@ -1048,3 +1048,1008 @@ def test_typed_side_exit_preserves_false_stack_word():
     typed.compile_typed(round_is_over)
     assert round_is_over([False, True], [1, 1]) == 23
     assert round_is_over([True, True], [1, 1]) == 17
+
+
+def test_typed_readonly_list_loop_skips_shadow_adoption():
+    from llvmlite import binding
+    from recompyler.ir import typed
+
+    def dot(a, b):
+        s = 0.0
+        for i in range(len(a)):
+            s += a[i] * b[i]
+        return s
+
+    xs = [float(i) * 0.25 for i in range(64)]
+    ys = [float(i) * 0.5 for i in range(64)]
+    expected = dot(xs, ys)
+    for _ in range(10):
+        assert dot(xs, ys) == expected
+    entries = typed.compile_typed(dot)
+    try:
+        assert dot(xs, ys) == expected
+        # Tuple fallback and non-float element must still deopt cleanly.
+        assert dot(tuple(xs), tuple(ys)) == expected
+        assert dot([1, 2, 3], [4.0, 5.0, 6.0]) == 32.0
+        with pytest.raises(IndexError):
+            dot([1.0, 2.0], [1.0])
+        binding.initialize_native_target()
+        binding.initialize_native_asmprinter()
+        tm = binding.Target.from_default_triple().create_target_machine(opt=3)
+        asm = tm.emit_assembly(entries[0][2].native_module)
+        body = asm[asm.index('body:'):]
+        assert 'typed_adopt' not in body
+        assert '__chkstk' not in body
+    finally:
+        typed._HANDLES.pop(dot).close()
+
+
+def test_typed_nonneg_index_preserves_negative_wrap_and_bounds():
+    from recompyler.ir import typed
+
+    def indexed(lst, idx):
+        total = lst[0] + lst[-1]
+        for i in range(len(lst)):
+            total += lst[i]
+        return total + lst[idx]
+
+    data = [1.5, 2.5, 3.5, 4.5]
+    expected = {k: indexed(data, k) for k in range(-len(data), len(data))}
+    for _ in range(10):
+        indexed(data, 1)
+    typed.compile_typed(indexed)
+    try:
+        for k, want in expected.items():
+            assert indexed(data, k) == want
+        for bad in (-5, 4):
+            with pytest.raises(IndexError):
+                indexed(data, bad)
+    finally:
+        typed._HANDLES.pop(indexed).close()
+
+
+def test_typed_unboxed_list_pop_deopts_before_mutation_and_avoids_memmove():
+    from llvmlite import binding
+    from recompyler.ir import typed
+
+    def pop_plus_one(lst):
+        pop = lst.pop
+        return pop(0) + 1
+
+    for _ in range(10):
+        assert pop_plus_one([10, 20, 30]) == 11
+    entries = typed.compile_typed(pop_plus_one)
+    try:
+        assert pop_plus_one([10, 20, 30]) == 11
+        # Non-compact int must deopt BEFORE mutating and pop only once.
+        big = [1 << 40, 2, 3]
+        assert pop_plus_one(big) == (1 << 40) + 1
+        assert big == [2, 3]
+        # Non-int element must pop once and raise TypeError on + 1.
+        mixed = ['x', 2, 3]
+        with pytest.raises(TypeError):
+            pop_plus_one(mixed)
+        assert mixed == [2, 3]
+        binding.initialize_native_target()
+        binding.initialize_native_asmprinter()
+        tm = binding.Target.from_default_triple().create_target_machine(opt=3)
+        asm = tm.emit_assembly(entries[0][2].native_module)
+        assert 'memmove' not in asm
+    finally:
+        typed._HANDLES.pop(pop_plus_one).close()
+
+
+def test_typed_float_modulo_and_minmax_abs_bit_exact():
+    import math
+    import struct
+    from recompyler.ir import typed
+
+    def bits(x):
+        return struct.unpack('!Q', struct.pack('!d', x))[0]
+
+    def fmod_fn(x, y):
+        return x % y
+
+    def minmax_abs_f(a, b, c):
+        return min(a, b, c), max(a, b, c), abs(a)
+
+    def minmax_abs_i(a, b):
+        return min(a, b), max(a, b), abs(a)
+
+    for _ in range(10):
+        fmod_fn(3.5, 1.0)
+        minmax_abs_f(1.0, 2.0, 3.0)
+        minmax_abs_i(1, 2)
+
+    typed.compile_typed(fmod_fn)
+    typed.compile_typed(minmax_abs_f)
+    typed.compile_typed(minmax_abs_i)
+    try:
+        fvals = [0.0, -0.0, 1.0, -1.0, 3.0, -3.0, 1e-17, -1e-17, 5e-324, -5e-324,
+                 math.pi, -math.pi, float('inf'), float('-inf'), float('nan')]
+        for x in fvals:
+            for y in fvals:
+                if y == 0.0:
+                    with pytest.raises(ZeroDivisionError):
+                        fmod_fn(x, y)
+                else:
+                    want = x % y
+                    got = fmod_fn(x, y)
+                    if math.isnan(want):
+                        assert math.isnan(got)
+                    else:
+                        assert bits(got) == bits(want)
+        mm_vals = [0.0, -0.0, 1.0, -1.0, float('inf'), float('-inf'), float('nan')]
+        for a in mm_vals:
+            for b in mm_vals:
+                for c in mm_vals:
+                    want = (min(a, b, c), max(a, b, c), abs(a))
+                    got = minmax_abs_f(a, b, c)
+                    for w, g in zip(want, got):
+                        if math.isnan(w):
+                            assert math.isnan(g)
+                        else:
+                            assert bits(g) == bits(w)
+        for a in (0, 1, -1, -(1 << 63), (1 << 63) - 1, -(1 << 70)):
+            for b in (0, 1, -1, -(1 << 63), (1 << 63) - 1, 1 << 70):
+                assert minmax_abs_i(a, b) == (min(a, b), max(a, b), abs(a))
+    finally:
+        for fn in (fmod_fn, minmax_abs_f, minmax_abs_i):
+            typed._HANDLES.pop(fn).close()
+
+
+def test_typed_pow2_floordiv_mod_unbox_int_and_bitmask_locals():
+    from recompyler.ir import typed
+
+    def pow2_ops(x):
+        return x // 2, x % 2, x // 4, x % 4, x // 8, x % 8
+
+    def sum_signed_ints(lst):
+        total = 0
+        for i in range(len(lst)):
+            total += lst[i]
+        return total
+
+    def maybe_unbound(flag):
+        if flag:
+            x = 1.5
+        return x
+
+    for _ in range(10):
+        pow2_ops(7)
+        sum_signed_ints([0, 1, -1, 5])
+        maybe_unbound(True)
+
+    typed.compile_typed(pow2_ops)
+    typed.compile_typed(sum_signed_ints)
+    typed.compile_typed(maybe_unbound)
+    try:
+        for x in (0, 1, -1, 2, -2, 3, -3, 7, -7, 8, -8, -9, (1 << 30) - 1, -((1 << 30) - 1),
+                  -(1 << 63), (1 << 63) - 1):
+            assert pow2_ops(x) == (x // 2, x % 2, x // 4, x % 4, x // 8, x % 8)
+        edge_ints = [0, int('0'), 1, -1, 256, -5, (1 << 30) - 1, -((1 << 30) - 1)]
+        assert sum_signed_ints(edge_ints) == sum(edge_ints)
+        # Non-compact ints (>= 2**30) must deopt cleanly and stay exact.
+        big_ints = [0, 1 << 30, -(1 << 30), 1 << 70]
+        assert sum_signed_ints(big_ints) == sum(big_ints)
+        assert maybe_unbound(True) == 1.5
+        with pytest.raises(UnboundLocalError):
+            maybe_unbound(False)
+    finally:
+        for fn in (pow2_ops, sum_signed_ints, maybe_unbound):
+            typed._HANDLES.pop(fn).close()
+
+
+def test_typed_contiguous_buffers_array_bytes_bytearray():
+    import array
+    from recompyler.ir import typed
+
+    def dot_d(a, b):
+        s = 0.0
+        for i in range(len(a)):
+            s += a[i] * b[i]
+        return s
+
+    def saxpy_d(alpha, x, y):
+        for i in range(len(x)):
+            y[i] = alpha * x[i] + y[i]
+
+    def sum_buf(buf):
+        s = 0
+        for i in range(len(buf)):
+            s += buf[i]
+        return s
+
+    def write_buf(buf, delta):
+        for i in range(len(buf)):
+            buf[i] = buf[i] + delta
+
+    def neg_idx_buf(buf, idx):
+        return buf[idx] + buf[-1]
+
+    ad = array.array('d', [1.25, -2.5, 3.75, 4.0])
+    bd = array.array('d', [2.0, 4.0, -1.0, 0.5])
+    aq = array.array('q', [-10, 0, 1 << 40, -(1 << 45)])
+    ai = array.array('i', [-100, 0, 42, (1 << 31) - 1])
+    ab = array.array('B', [0, 1, 127, 255])
+    bs = bytes([5, 10, 200, 255])
+    ba = bytearray([1, 2, 3, 250])
+
+    for _ in range(10):
+        dot_d(ad, bd)
+        saxpy_d(0.5, ad, array.array('d', bd))
+        sum_buf(aq)
+        write_buf(array.array('q', [1, 2]), 1)
+        neg_idx_buf(aq, 0)
+
+    for fn in (dot_d, saxpy_d, sum_buf, write_buf, neg_idx_buf):
+        typed.compile_typed(fn)
+    try:
+        assert dot_d(ad, bd) == sum(x * y for x, y in zip(ad, bd))
+        y = array.array('d', bd)
+        saxpy_d(0.5, ad, y)
+        assert list(y) == [0.5 * x + y0 for x, y0 in zip(ad, bd)]
+
+        for buf in (aq, ai, ab, bs, ba):
+            assert sum_buf(buf) == sum(buf)
+            assert neg_idx_buf(buf, -2) == buf[-2] + buf[-1]
+        # Unsupported array typecode ('h') must deopt cleanly.
+        ah = array.array('h', [-3, 7, 11])
+        assert sum_buf(ah) == 15
+
+        wq = array.array('q', [10, -20, 30])
+        write_buf(wq, 5)
+        assert list(wq) == [15, -15, 35]
+        wi = array.array('i', [10, -20, 30])
+        write_buf(wi, -5)
+        assert list(wi) == [5, -25, 25]
+        wb = array.array('B', [1, 2, 3])
+        write_buf(wb, 2)
+        assert list(wb) == [3, 4, 5]
+        wba = bytearray([10, 20, 30])
+        write_buf(wba, 5)
+        assert list(wba) == [15, 25, 35]
+
+        # Out-of-range writes and out-of-bounds reads must raise exact exceptions.
+        with pytest.raises(ValueError):
+            write_buf(bytearray([250]), 10)
+        with pytest.raises(ValueError):
+            write_buf(bytearray([0]), -1)
+        with pytest.raises(OverflowError):
+            write_buf(array.array('B', [250]), 10)
+        with pytest.raises(OverflowError):
+            write_buf(array.array('i', [(1 << 31) - 1]), 1)
+        with pytest.raises(IndexError):
+            neg_idx_buf(bs, 99)
+    finally:
+        for fn in (dot_d, saxpy_d, sum_buf, write_buf, neg_idx_buf):
+            typed._HANDLES.pop(fn).close()
+
+
+def test_typed_len_sqrt_casts_bitwise_and_2digit_ints():
+    import array
+    import math
+    import struct
+    from math import sqrt
+    from recompyler.ir import typed
+
+    def bits(x):
+        return struct.unpack('!Q', struct.pack('!d', x))[0]
+
+    def all_lens(a, b, c, d, e, f, g, h, k):
+        return len(a) + len(b) + len(c) + len(d) + len(e) + len(f) + len(g) + len(h) + len(k)
+
+    def sqrt_fn(x):
+        return sqrt(x)
+
+    def cast_fn(i, f):
+        return float(i) + float(int(f))
+
+    def bitwise_fn(a, b, s):
+        return (a & b), (a | b), (a ^ b), (~a), (a << s), (a >> s)
+
+    def xorshift(seed, n):
+        x = seed
+        acc = 0
+        for _ in range(n):
+            x ^= (x << 13) & 0xffffffff
+            x ^= x >> 17
+            x ^= (x << 5) & 0xffffffff
+            acc += x
+        return acc
+
+    def set_and(a, b):
+        return a & b
+
+    sample = ([1], (1, 2), 'abc', b'abcd', bytearray(5), {1: 1, 2: 2}, {1, 2, 3}, frozenset({1}), array.array('d', [1.0, 2.0]))
+    for _ in range(10):
+        all_lens(*sample)
+        sqrt_fn(4.0)
+        cast_fn(3, 2.75)
+        bitwise_fn(0x12345678, 0x0f0f0f0f, 3)
+        xorshift(2463534242, 20)
+        set_and({1, 2}, {2, 3})
+
+    want_xor = xorshift(2463534242, 500)
+    deopts = typed.trace_deopts()
+    for fn in (all_lens, sqrt_fn, cast_fn, bitwise_fn, xorshift, set_and):
+        typed.compile_typed(fn)
+    try:
+        assert all_lens(*sample) == sum(len(x) for x in sample)
+        assert xorshift(2463534242, 500) == want_xor
+        assert not deopts, f'unexpected deopts: {dict(deopts)}'
+
+        # sqrt bit-exactness + ValueError on negative inputs
+        for x in (0.0, -0.0, 1.0, 2.0, 1e-300, 1e300, float('inf'), float('nan')):
+            got = sqrt_fn(x)
+            want = math.sqrt(x)
+            if math.isnan(want):
+                assert math.isnan(got)
+            else:
+                assert bits(got) == bits(want)
+        for bad in (-1.0, -1e-300, float('-inf')):
+            with pytest.raises(ValueError):
+                sqrt_fn(bad)
+
+        # float()/int() casts including i64 boundaries and NaN/inf deopt
+        assert cast_fn(1 << 40, -3.9) == float(1 << 40) + float(int(-3.9))
+        assert cast_fn(-5, float(-(1 << 63))) == -5.0 + float(-(1 << 63))
+        assert cast_fn(0, float(1 << 63)) == float(1 << 63)
+        with pytest.raises(ValueError):
+            cast_fn(0, float('nan'))
+        with pytest.raises(OverflowError):
+            cast_fn(0, float('inf'))
+
+        # Bitwise ops including 2-digit ints, overflow deopt, large right-shift, negative shift ValueError
+        for a in (0, 1, -1, 2463534242, (1 << 59) - 1, -((1 << 59) - 1), 1 << 70):
+            for b in (0, -1, 0xffffffff, 0x5555555555):
+                for s in (0, 1, 5, 31, 62, 64, 100):
+                    assert bitwise_fn(a, b, s) == (a & b, a | b, a ^ b, ~a, a << s, a >> s)
+        with pytest.raises(ValueError):
+            bitwise_fn(10, 5, -1)
+        # set & set must remain generic and exact.
+        assert set_and({1, 2, 3}, {2, 3, 4}) == {2, 3}
+    finally:
+        typed._DEOPT_TRACE = None
+        for fn in (all_lens, sqrt_fn, cast_fn, bitwise_fn, xorshift, set_and):
+            typed._HANDLES.pop(fn).close()
+
+
+def test_typed_virtual_range_shapes_and_midloop_deopt():
+    from recompyler.ir import typed
+
+    def sum_range1(n):
+        s = 0
+        for i in range(n):
+            s += i
+        return s
+
+    def sum_range2(a, b):
+        s = 0
+        for i in range(a, b):
+            s += i
+        return s
+
+    def sum_range3(a, b, step):
+        s = 0
+        for i in range(a, b, step):
+            s += i
+        return s
+
+    def sum_with_deopt(xs):
+        # Mid-loop deopt when hitting a non-int/non-float must materialize exact range_iterator.
+        s = 0
+        for i in range(0, len(xs), 2):
+            s += xs[i]
+        return s
+
+    for _ in range(10):
+        sum_range1(10)
+        sum_range2(2, 10)
+        sum_range3(0, 10, 2)
+        sum_with_deopt([1, 2, 3, 4, 5, 6])
+
+    for fn in (sum_range1, sum_range2, sum_range3, sum_with_deopt):
+        typed.compile_typed(fn)
+    try:
+        for n in (-5, 0, 1, 17, 100):
+            assert sum_range1(n) == sum(range(n))
+        with pytest.raises(TypeError):
+            sum_range1(3.5)
+
+        for a, b in ((0, 0), (5, 2), (-5, 5), (3, 19)):
+            assert sum_range2(a, b) == sum(range(a, b))
+
+        for a, b, st in ((0, 10, 1), (0, 10, 3), (0, 9, 3), (10, 0, -1), (10, 0, -3), (5, 5, -2), (-10, 10, 4)):
+            assert sum_range3(a, b, st) == sum(range(a, b, st))
+        with pytest.raises(ValueError):
+            sum_range3(0, 10, 0)
+        # >32-bit range arguments must deopt cleanly to CPython longrange.
+        big = 1 << 35
+        assert sum_range2(big, big + 5) == sum(range(big, big + 5))
+
+        # Mid-loop deopt on huge int inside list must continue from the exact next index.
+        mixed = [10, 0, 20, 0, 1 << 70, 0, 30, 0, 40]
+        assert sum_with_deopt(mixed) == 10 + 20 + (1 << 70) + 30 + 40
+    finally:
+        for fn in (sum_range1, sum_range2, sum_range3, sum_with_deopt):
+            typed._HANDLES.pop(fn).close()
+
+
+def test_typed_math_library_bytes_iter_ord_and_dict_subscr():
+    import array
+    import math
+    import struct
+    from math import atan2, ceil, cos, exp, fabs, floor, log, sin, trunc
+    from recompyler.ir import typed
+
+    def bits(x):
+        return struct.unpack('!Q', struct.pack('!d', x))[0]
+
+    def math_all(x, y):
+        return (fabs(x), sin(x), cos(x), exp(x), log(y), atan2(y, x),
+                floor(x), ceil(x), trunc(x))
+
+    def fnv_iter(data):
+        h = 2166136261
+        for b in data:
+            h = ((h ^ b) * 16777619) & 0xffffffff
+        return h
+
+    def ord_sum(chars):
+        s = 0
+        for c in chars:
+            s += ord(c)
+        return s
+
+    def dict_vals(keys, fdict, idict):
+        fs = 0.0
+        isum = 0
+        for k in keys:
+            fs += fdict[k]
+            isum += idict[k]
+        return fs, isum
+
+    for _ in range(10):
+        math_all(0.5, 2.0)
+        fnv_iter(b'hello world')
+        ord_sum(['a', 'b', 'c'])
+        dict_vals(['a', 'b'], {'a': 1.5, 'b': 2.5}, {'a': 10, 'b': 20})
+
+    deopts = typed.trace_deopts()
+    for fn in (math_all, fnv_iter, ord_sum, dict_vals):
+        typed.compile_typed(fn)
+    try:
+        for x in (-2.75, -0.0, 0.0, 0.5, 1.25, 3.0):
+            for y in (0.25, 1.0, 2.5):
+                got = math_all(x, y)
+                want = (fabs(x), sin(x), cos(x), exp(x), log(y), atan2(y, x),
+                        floor(x), ceil(x), trunc(x))
+                for g, w in zip(got[:6], want[:6]):
+                    assert bits(g) == bits(w)
+                assert got[6:] == want[6:]
+        assert fnv_iter(b'recompyler') == fnv_iter(bytearray(b'recompyler'))
+        assert ord_sum(['A', 'z', '0', '~']) == sum(ord(c) for c in ('A', 'z', '0', '~'))
+        assert dict_vals(['a', 'b', 'a'], {'a': 1.5, 'b': 2.5}, {'a': 10, 'b': 20}) == (5.5, 40)
+        assert not deopts, f'unexpected hot deopts: {dict(deopts)}'
+
+        # Domain/range errors and non-ASCII/missing-key fallbacks must match CPython exactly.
+        with pytest.raises(ValueError):
+            math_all(0.5, 0.0)
+        with pytest.raises(ValueError):
+            math_all(0.5, -1.0)
+        with pytest.raises(OverflowError):
+            math_all(1000.0, 2.0)
+        with pytest.raises(ValueError):
+            math_all(float('inf'), 2.0)
+        with pytest.raises(ValueError):
+            math_all(float('nan'), 2.0)
+
+        assert fnv_iter(b'') == 2166136261
+        assert fnv_iter(bytearray()) == 2166136261
+        assert ord_sum(['A', '\xe9', '\u03b1', '\U0001f600']) == sum(ord(c) for c in ('A', '\xe9', '\u03b1', '\U0001f600'))
+        with pytest.raises(TypeError):
+            ord_sum(['ab'])
+        with pytest.raises(KeyError):
+            dict_vals(['missing'], {'a': 1.0}, {'a': 1})
+    finally:
+        typed._DEOPT_TRACE = None
+        for fn in (math_all, fnv_iter, ord_sum, dict_vals):
+            typed._HANDLES.pop(fn).close()
+
+
+def test_typed_inline_dict_probe_contains_and_store():
+    from recompyler.ir import typed
+
+    def word_tally(words, counts, weights):
+        total = 0.0
+        for w in words:
+            if w in counts:
+                counts[w] = counts[w] + 1
+            else:
+                counts[w] = 1
+            if w not in weights:
+                weights[w] = 0.5
+            else:
+                weights[w] = weights[w] + 0.25
+            total += weights[w]
+        return total
+
+    # Include >300 keys to exercise both i8 (log2_size < 8) and i16 (log2_size >= 8) index tables,
+    # deletions (DKIX_DUMMY), non-interned strings, shared floats, and non-ASCII keys.
+    warm_w = [f'k_{i}' for i in range(40)]
+    for _ in range(10):
+        word_tally(warm_w, {'k_0': 1}, {'k_0': 1.0})
+
+    typed.compile_typed(word_tally)
+    try:
+        # Large dict (>300 entries) with deletions (dummy slots) and non-interned keys
+        keys = [f'item_{i}' for i in range(350)]
+        counts_rp = {f'item_{i}': i for i in range(350)}
+        weights_rp = {f'item_{i}': float(i) * 0.5 for i in range(350)}
+        for i in range(0, 100, 2):
+            del counts_rp[f'item_{i}']
+            del weights_rp[f'item_{i}']
+        shared_f = 3.25
+        weights_rp['item_1'] = shared_f  # shared float must not be mutated in place
+        counts_py = dict(counts_rp)
+        weights_py = dict(weights_rp)
+
+        probe = [f'item_{i % 360}' for i in range(500)] + ['caf\xe9', 'caf\xe9', '\U0001f600']
+        got = word_tally(probe, counts_rp, weights_rp)
+        # Reference pure Python computation
+        want = 0.0
+        for w in probe:
+            counts_py[w] = counts_py[w] + 1 if w in counts_py else 1
+            weights_py[w] = weights_py[w] + 0.25 if w in weights_py else 0.5
+            want += weights_py[w]
+        assert got == want
+        assert counts_rp == counts_py
+        assert weights_rp == weights_py
+        assert shared_f == 3.25
+    finally:
+        typed._HANDLES.pop(word_tally).close()
+
+
+def test_typed_str_loops_vchar_and_ord_subscr():
+    from recompyler.ir import typed
+
+    def scan_csv(text):
+        commas = 0
+        digits = 0
+        for c in text:
+            if c == ',':
+                commas += 1
+            elif '0' <= c <= '9':
+                digits += 1
+        return commas, digits
+
+    def hash_str_idx(text):
+        h = 2166136261
+        for i in range(len(text)):
+            h = ((h ^ ord(text[i])) * 16777619) & 0xffffffff
+        return h
+
+    def last_char_or_none(text):
+        last = None
+        for c in text:
+            if c == 'Z':
+                return c
+            last = c
+        return last
+
+    for _ in range(10):
+        scan_csv('12,34,ab')
+        hash_str_idx('hello')
+        last_char_or_none('abcZ')
+
+    for fn in (scan_csv, hash_str_idx, last_char_or_none):
+        typed.compile_typed(fn)
+    try:
+        for s in ('', '1234,abcd,5678,90', 'a,1,\xe9,\U0001f600,9'):
+            assert scan_csv(s) == (s.count(','), sum('0' <= c <= '9' for c in s))
+            want_h = 2166136261
+            for ch in s:
+                want_h = ((want_h ^ ord(ch)) * 16777619) & 0xffffffff
+            assert hash_str_idx(s) == want_h
+        # VCHAR returned / stored into mixed local must box to exact 1-char str.
+        res = last_char_or_none('abZcd')
+        assert type(res) is str and res == 'Z'
+        res2 = last_char_or_none('xyz')
+        assert type(res2) is str and res2 == 'z'
+    finally:
+        for fn in (scan_csv, hash_str_idx, last_char_or_none):
+            typed._HANDLES.pop(fn).close()
+
+
+def test_typed_instance_attrs_and_float32_array():
+    import array
+    from recompyler.ir import typed
+
+    class Body:
+        def __init__(self, x, vx, tag):
+            self.x = x
+            self.vx = vx
+            self.tag = tag
+
+    def advance(bodies, dt, n):
+        total_tag = 0
+        for _ in range(n):
+            for b in bodies:
+                b.x = b.x + b.vx * dt
+                b.tag = b.tag + 1
+                total_tag += b.tag
+        return total_tag
+
+    def f32_kernel(a, x, y):
+        for i in range(len(x)):
+            y[i] = a * x[i] + y[i]
+        s = 0.0
+        for i in range(len(x)):
+            s += x[i] * y[i]
+        return s
+
+    for _ in range(15):
+        advance([Body(1.0, 0.5, 0)], 0.1, 3)
+        f32_kernel(0.5, array.array('f', [1.0, 2.0]), array.array('f', [3.0, 4.0]))
+
+    typed.compile_typed(advance)
+    typed.compile_typed(f32_kernel)
+    try:
+        shared_x = 1.5
+        b1 = Body(shared_x, 0.25, 10)
+        b2 = Body(2.0, -0.5, 20)
+        got_t = advance([b1, b2], 0.5, 4)
+        assert shared_x == 1.5  # shared float must not be overwritten in place
+        assert b1.x == 1.5 + 4 * 0.25 * 0.5
+        assert b2.x == 2.0 - 4 * 0.5 * 0.5
+        assert b1.tag == 14 and b2.tag == 24
+        assert got_t == (11 + 12 + 13 + 14) + (21 + 22 + 23 + 24)
+
+        # Managed __dict__ creation, deleted attribute, and dynamic property must all deopt cleanly.
+        b_dict = Body(1.0, 2.0, 0)
+        _ = b_dict.__dict__
+        advance([b_dict], 0.5, 2)
+        assert b_dict.x == 3.0 and b_dict.tag == 2
+
+        b_del = Body(1.0, 2.0, 0)
+        del b_del.vx
+        with pytest.raises(AttributeError):
+            advance([b_del], 0.5, 1)
+
+        # float32 array exactness
+        xf = array.array('f', [float(i) * 0.25 for i in range(64)])
+        yf_rp = array.array('f', [float(i) * 0.5 for i in range(64)])
+        yf_py = array.array('f', yf_rp)
+        for i in range(len(xf)):
+            yf_py[i] = 0.75 * xf[i] + yf_py[i]
+        want_dot = sum(xf[i] * yf_py[i] for i in range(len(xf)))
+        assert f32_kernel(0.75, xf, yf_rp) == want_dot
+        assert yf_rp.tobytes() == yf_py.tobytes()
+    finally:
+        for fn in (advance, f32_kernel):
+            typed._HANDLES.pop(fn).close()
+
+
+def test_typed_simd_stripmining_exactness_and_overflow_fallback():
+    import array
+    from recompyler.ir import typed
+
+    def sum_with_i(buf):
+        s = 0
+        i = -1
+        for i in range(len(buf)):
+            s += buf[i]
+        return s, i
+
+    def dot_arr(a, b):
+        s = 0.0
+        for i in range(len(a)):
+            s += a[i] * b[i]
+        return s
+
+    def saxpy_arr(alpha, x, y):
+        for i in range(len(x)):
+            y[i] = alpha * x[i] + y[i]
+
+    for _ in range(10):
+        sum_with_i(array.array('q', range(300)))
+        dot_arr(array.array('d', [1.0] * 300), array.array('d', [2.0] * 300))
+        saxpy_arr(0.5, array.array('d', [1.0] * 300), array.array('d', [2.0] * 300))
+
+    for fn in (sum_with_i, dot_arr, saxpy_arr):
+        typed.compile_typed(fn)
+    try:
+        # Exact int sums across array('q'/'i'/'B'), bytes, bytearray + post-loop i value
+        for buf in (
+            array.array('q', range(-400, 600)),
+            array.array('i', range(-300, 300)),
+            array.array('B', [i & 255 for i in range(600)]),
+            bytes(i & 255 for i in range(600)),
+            bytearray(i & 255 for i in range(600)),
+            array.array('q', []),
+        ):
+            want_i = len(buf) - 1 if len(buf) else -1
+            assert sum_with_i(buf) == (sum(buf), want_i)
+
+        # Large values (>= 2**53) and true i64 overflow to Python bigint must fall back cleanly!
+        near_big = array.array('q', [1 << 55] * 300)
+        assert sum_with_i(near_big) == ((1 << 55) * 300, 299)
+        overflow_arr = array.array('q', [1 << 62] * 300)
+        assert sum_with_i(overflow_arr) == ((1 << 62) * 300, 299)
+
+        # Bit-exact float64 dot product (including aliasing a is b and short-b IndexError)
+        ad = array.array('d', [float(i) * 0.123456789 for i in range(600)])
+        bd = array.array('d', [float(i) * 0.987654321 for i in range(600)])
+        want_dot = 0.0
+        for i in range(len(ad)):
+            want_dot += ad[i] * bd[i]
+        assert dot_arr(ad, bd) == want_dot
+        want_self = 0.0
+        for i in range(len(ad)):
+            want_self += ad[i] * ad[i]
+        assert dot_arr(ad, ad) == want_self
+        with pytest.raises(IndexError):
+            dot_arr(ad, array.array('d', [1.0] * 10))
+
+        # Bit-exact saxpy (disjoint AND aliased x is y AND short-y IndexError)
+        y_rp = array.array('d', bd)
+        y_py = array.array('d', bd)
+        for i in range(len(ad)):
+            y_py[i] = 0.3333333333333333 * ad[i] + y_py[i]
+        saxpy_arr(0.3333333333333333, ad, y_rp)
+        assert y_rp.tobytes() == y_py.tobytes()
+
+        alias_rp = array.array('d', ad)
+        alias_py = array.array('d', ad)
+        for i in range(len(alias_py)):
+            alias_py[i] = 0.5 * alias_py[i] + alias_py[i]
+        saxpy_arr(0.5, alias_rp, alias_rp)
+        assert alias_rp.tobytes() == alias_py.tobytes()
+        with pytest.raises(IndexError):
+            saxpy_arr(0.5, ad, array.array('d', [1.0] * 10))
+    finally:
+        for fn in (sum_with_i, dot_arr, saxpy_arr):
+            typed._HANDLES.pop(fn).close()
+
+
+from math import sqrt as _mod_sqrt
+
+
+def _mod_sq(v):
+    return v * v
+
+
+def _mod_dist2d(x, y):
+    return _mod_sqrt(_mod_sq(x) + _mod_sq(y))
+
+
+def _mod_sum_dists(xs, ys):
+    s = 0.0
+    for i in range(len(xs)):
+        s += _mod_dist2d(xs[i], ys[i])
+    return s
+
+
+def _mod_fib(n):
+    if n < 2:
+        return n
+    return _mod_fib(n - 1) + _mod_fib(n - 2)
+
+
+def _mod_tak(x, y, z):
+    if y < x:
+        return _mod_tak(_mod_tak(x - 1, y, z), _mod_tak(y - 1, z, x), _mod_tak(z - 1, x, y))
+    return z
+
+
+def _mod_bsearch(arr, target, lo, hi):
+    if lo > hi:
+        return -1
+    mid = (lo + hi) >> 1
+    v = arr[mid]
+    if v == target:
+        return mid
+    if v < target:
+        return _mod_bsearch(arr, target, mid + 1, hi)
+    return _mod_bsearch(arr, target, lo, mid - 1)
+
+
+class _ModVec3:
+    def __init__(self, x, y, z):
+        self.x = x
+        self.y = y
+        self.z = z
+
+    def norm(self):
+        return (self.x * self.x + self.y * self.y + self.z * self.z) ** 0.5
+
+    def dot(self, other):
+        return self.x * other.x + self.y * other.y + self.z * other.z
+
+
+class _ModBody:
+    def __init__(self, x, y, vx, vy):
+        self.x = x
+        self.y = y
+        self.vx = vx
+        self.vy = vy
+
+    def step(self, dt):
+        self.x = self.x + self.vx * dt
+        return self.x
+
+
+def _mod_vec_work(vs):
+    s = 0.0
+    n = len(vs)
+    for i in range(n - 1):
+        a = vs[i]
+        b = vs[i + 1]
+        s += a.norm() + a.dot(b)
+    return s
+
+
+def _mod_step_all(bs, dt, steps):
+    s = 0.0
+    for _ in range(steps):
+        for b in bs:
+            s += b.step(dt)
+    return s
+
+
+def test_typed_multilevel_pure_inlining():
+    import array
+    from recompyler.ir import typed
+
+    xs = array.array('d', [float(i) * 0.25 for i in range(60)])
+    ys = array.array('d', [float(i) * 0.5 + 1.0 for i in range(60)])
+    for _ in range(10):
+        want = _mod_sum_dists(xs, ys)
+
+    plan = typed.Plan(_mod_sum_dists)
+    assert any(d[0] == 'inline' for d in plan.calls.values())
+
+    typed.compile_typed(_mod_sum_dists)
+    try:
+        assert _mod_sum_dists(xs, ys) == want
+        assert _mod_sum_dists(list(xs), list(ys)) == want
+        # Global rebind of a nested callee must deopt cleanly and use the new binding.
+        orig_sq = globals()['_mod_sq']
+        try:
+            globals()['_mod_sq'] = lambda v: v * v + 1.0
+            want_rebound = 0.0
+            for i in range(len(xs)):
+                want_rebound += _mod_sqrt((xs[i] * xs[i] + 1.0) + (ys[i] * ys[i] + 1.0))
+            assert _mod_sum_dists(xs, ys) == want_rebound
+        finally:
+            globals()['_mod_sq'] = orig_sq
+    finally:
+        typed._HANDLES.pop(_mod_sum_dists).close()
+
+
+def test_typed_direct_self_recursion():
+    import array
+    from recompyler.ir import typed
+
+    arr = array.array('q', [i * 3 for i in range(128)])
+    for _ in range(10):
+        _mod_fib(10)
+        _mod_tak(8, 4, 2)
+        _mod_bsearch(arr, 150, 0, len(arr) - 1)
+
+    for fn in (_mod_fib, _mod_tak, _mod_bsearch):
+        typed.compile_typed(fn)
+    try:
+        assert _mod_fib(24) == 46368
+        assert _mod_tak(18, 12, 6) == 7
+        assert _mod_bsearch(arr, 150, 0, len(arr) - 1) == 50
+        assert _mod_bsearch(arr, 151, 0, len(arr) - 1) == -1
+        # Exact RecursionError on deep recursion.
+        with pytest.raises(RecursionError):
+            _mod_fib(2000)
+        # Global rebind of the recursive function must deopt cleanly.
+        orig_fib = globals()['_mod_fib']
+        try:
+            globals()['_mod_fib'] = lambda n: 100 + n
+            assert orig_fib(5) == (100 + 4) + (100 + 3)
+        finally:
+            globals()['_mod_fib'] = orig_fib
+    finally:
+        for fn in (_mod_fib, _mod_tak, _mod_bsearch):
+            typed._HANDLES.pop(fn).close()
+
+
+def test_typed_user_class_method_inlining():
+    from recompyler.ir import typed
+
+    vs = [_ModVec3(float(i), float(i) + 1.0, float(i) + 2.0) for i in range(30)]
+    bs = [_ModBody(float(i), 0.0, 0.5, -0.25) for i in range(20)]
+    for _ in range(10):
+        _mod_vec_work(vs)
+        _mod_step_all([_ModBody(0.0, 0.0, 1.0, 0.0)], 0.1, 10)
+
+    want_vec = _mod_vec_work(vs)
+    bs_py = [_ModBody(b.x, b.y, b.vx, b.vy) for b in bs]
+    want_step = _mod_step_all(bs_py, 0.25, 15)
+
+    for fn in (_mod_vec_work, _mod_step_all):
+        typed.compile_typed(fn)
+    try:
+        assert _mod_vec_work(vs) == want_vec
+        bs_rp = [_ModBody(b.x, b.y, b.vx, b.vy) for b in bs]
+        assert _mod_step_all(bs_rp, 0.25, 15) == want_step
+        assert [b.x for b in bs_rp] == [b.x for b in bs_py]
+
+        # Instance method shadowing must deopt cleanly.
+        shadow = _ModBody(1.0, 2.0, 3.0, 4.0)
+        shadow.step = lambda dt: 42.0 + dt
+        assert _mod_step_all([shadow], 0.5, 2) == 85.0
+
+        # Subclass method override must deopt cleanly.
+        class _SubBody(_ModBody):
+            def step(self, dt):
+                self.x = self.x - self.vx * dt
+                return self.x
+
+        sub = _SubBody(10.0, 0.0, 2.0, 0.0)
+        assert _mod_step_all([sub], 0.5, 2) == 9.0 + 8.0
+        assert sub.x == 8.0
+    finally:
+        for fn in (_mod_vec_work, _mod_step_all):
+            typed._HANDLES.pop(fn).close()
+
+
+def test_typed_native_cache_recursion_and_methods(tmp_path):
+    import array
+    import sys
+    from recompyler.ir import typed, typed_cache, typed_loader
+
+    if not typed._on_fork():
+        pytest.skip('native cache requires fork runtime')
+
+    xs = array.array('d', [float(i) * 0.25 for i in range(40)])
+    ys = array.array('d', [float(i) * 0.5 + 1.0 for i in range(40)])
+    arr = array.array('q', [i * 2 for i in range(64)])
+    vs = [_ModVec3(float(i), float(i) + 1.0, float(i) + 2.0) for i in range(20)]
+    bs = [_ModBody(float(i), 0.0, 0.5, -0.25) for i in range(10)]
+    for _ in range(10):
+        _mod_sum_dists(xs, ys)
+        _mod_fib(10)
+        _mod_bsearch(arr, 40, 0, len(arr) - 1)
+        _mod_vec_work(vs)
+        _mod_step_all([_ModBody(0.0, 0.0, 1.0, 0.0)], 0.1, 10)
+
+    cache_dir = tmp_path / 'native-cache'
+    targets = (_mod_sum_dists, _mod_fib, _mod_bsearch, _mod_vec_work, _mod_step_all)
+    for fn in targets:
+        typed_cache.UNCACHEABLE.clear()
+        typed_cache.CACHE_STATS.clear()
+        typed.compile_typed(fn, install=False, cache=cache_dir)
+        assert not typed_cache.UNCACHEABLE, f'{fn.__name__} uncacheable: {typed_cache.UNCACHEABLE}'
+        assert typed_cache.CACHE_STATS['written'] == 1
+        typed_cache.CACHE_STATS.clear()
+        typed.compile_typed(fn, cache=cache_dir, cache_only=True)
+        try:
+            assert typed_cache.CACHE_STATS['hit'] == 1
+        finally:
+            typed._HANDLES.pop(fn).close()
+
+    mod = sys.modules[__name__]
+    published = typed_cache.publish_module(mod, cache_dir)
+    assert published >= len(targets)
+    with typed_loader.install_module(mod, cache_dir) as session:
+        assert session.stats['registered'] >= len(targets)
+        assert _mod_fib(20) == 6765
+        assert _mod_bsearch(arr, 40, 0, len(arr) - 1) == 20
+        assert _mod_sum_dists(xs, ys) > 0.0
+        assert _mod_vec_work(vs) > 0.0
+        assert _mod_step_all(bs, 0.1, 5) > 0.0
+        assert session.stats['loaded'] >= len(targets)
+        assert session.stats['rejected'] == 0
+
+
+
+
+
+

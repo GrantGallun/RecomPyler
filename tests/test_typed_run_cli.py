@@ -243,3 +243,90 @@ print(settings.level)
     wait_for_publication(tmp_path)
     warm = invoke(tmp_path, script)
     assert (warm.returncode, warm.stdout, warm.stderr) == (0, plain.stdout, plain.stderr)
+
+
+def test_warm_run_multi_module_numeric_oop_recursion(tmp_path):
+    (tmp_path / "kernels.py").write_text("""\
+import array
+from math import sin, cos, exp, log
+
+class Particle:
+    def __init__(self, x, y, vx, vy):
+        self.x = x
+        self.y = y
+        self.vx = vx
+        self.vy = vy
+
+def saxpy_d(alpha, x, y):
+    for i in range(len(x)):
+        y[i] = alpha * x[i] + y[i]
+
+def trig_sum(a):
+    s = 0.0
+    for i in range(len(a)):
+        x = a[i]
+        s += sin(x) * cos(x) + log(1.0 + exp(-x))
+    return s
+
+def scan_text(text):
+    hits = 0
+    for c in text:
+        if c == ',' or '0' <= c <= '9':
+            hits += 1
+    return hits
+
+def dict_tally(words, counts, weights):
+    total = 0.0
+    for w in words:
+        if w in counts:
+            counts[w] = counts[w] + 1
+        else:
+            counts[w] = 1
+        total += weights[w]
+    return total
+
+def step_particles(ps, dt, steps):
+    for _ in range(steps):
+        for p in ps:
+            p.x = p.x + p.vx * dt
+            p.y = p.y + p.vy * dt
+    s = 0.0
+    for p in ps:
+        s += p.x + p.y
+    return s
+
+def fib(n):
+    if n < 2:
+        return n
+    return fib(n - 1) + fib(n - 2)
+""")
+    script = tmp_path / "app.py"
+    script.write_text("""\
+import array, sys
+import kernels as k
+
+x = array.array('d', [float(i) * 0.1 for i in range(500)])
+y = array.array('d', [float(i) * 0.2 for i in range(500)])
+for _ in range(80):
+    k.saxpy_d(0.5, x, y)
+t = sum(k.trig_sum(x) for _ in range(5))
+c = sum(k.scan_text('1234,abcd,5678,90' * 40) for _ in range(5))
+vocab = [f'w_{i}' for i in range(40)]
+weights = {w: float(i) * 0.25 for i, w in enumerate(vocab)}
+words = [vocab[(i * 7) % len(vocab)] for i in range(400)]
+counts = {}
+d = sum(k.dict_tally(words, counts, weights) for _ in range(3))
+ps = [k.Particle(float(i), float(i) * 0.5, 0.1, -0.2) for i in range(40)]
+o = k.step_particles(ps, 0.05, 25)
+f = k.fib(18)
+print(f'{y[5]:.4f} {t:.4f} {c} {d:.2f} {o:.4f} {f}')
+""")
+    plain = invoke(tmp_path, script, plain=True)
+    cold = invoke(tmp_path, script)
+    assert (cold.returncode, cold.stdout, cold.stderr) == (0, plain.stdout, plain.stderr)
+    wait_for_publication(tmp_path)
+    packs = list((tmp_path / "cache").rglob("*.typed-module"))
+    assert packs, "expected kernels.typed-module to be published"
+    warm = invoke(tmp_path, script)
+    assert (warm.returncode, warm.stdout, warm.stderr) == (0, plain.stdout, plain.stderr)
+

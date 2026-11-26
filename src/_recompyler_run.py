@@ -97,6 +97,11 @@ def _snapshot(counts, limit, script):
                             and len(value.__code__.co_code) <= _MAX_CODE):
                         bindings[global_name] = True, id(value)
                         pending.append(value)
+                    elif (type(value).__name__ == "builtin_function_or_method"
+                          and getattr(value, "__module__", None) in ("math", "builtins")
+                          and (getattr(value, "__self__", None) is None
+                               or type(getattr(value, "__self__", None)) is ModuleType)):
+                        bindings[global_name] = 2, (value.__module__, value.__name__)
                     else:
                         # Preserve shadowing without persisting application data.
                         bindings[global_name] = False, None

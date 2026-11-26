@@ -38,9 +38,17 @@ static PyTypeObject WarmIntList = {
     .tp_flags = Py_TPFLAGS_DEFAULT,
 };
 
+static PyTypeObject WarmNoArray = {
+    PyVarObject_HEAD_INIT(NULL, 0)
+    .tp_name = "recompyler.ir._typed_cache_bindings._NoArrayType",
+    .tp_basicsize = sizeof(PyObject),
+    .tp_flags = Py_TPFLAGS_DEFAULT,
+};
+
 static int warm_init_types(PyObject *module) {
     return PyModule_AddType(module, &WarmFloatList) < 0 ||
-           PyModule_AddType(module, &WarmIntList) < 0 ? -1 : 0;
+           PyModule_AddType(module, &WarmIntList) < 0 ||
+           PyType_Ready(&WarmNoArray) < 0 ? -1 : 0;
 }
 
 static PyTime_t warm_now(void) {

@@ -1206,7 +1206,7 @@ def lower(graph,*,structure_calls=None,readonly_loops=False,frame_entry=False,en
 
 
 def _finish(graph,module,structure_calls,symbols,*,frame_entry=False,entry_offset=None,reference_plan=None,refcount_stats=None,numeric_ops=None,abi=None,execution_owners=(),compile_options=(),_emit_only=False,_object_callback=None,_symbol_mappings=None):
-    target=binding.Target.from_default_triple().create_target_machine(opt=3)
+    target=binding.Target.from_default_triple().create_target_machine(cpu=binding.get_host_cpu_name(),features='-fma',opt=3)
     module.data_layout=str(target.target_data)
     providers=(provider,symbols)+execution_owners
     execution_providers=(provider,symbols.library)+execution_owners

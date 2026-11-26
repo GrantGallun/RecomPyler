@@ -419,9 +419,15 @@ static PyObject *cache_export(PyObject *module, PyObject *args) {
     const char *name;
     if (!PyArg_ParseTuple(args, "Ks", &image, &name)) return NULL;
     HMODULE library = (HMODULE)(uintptr_t)image;
-    if (!strcmp(name, "rc_typed_pow")) {
-        library = GetModuleHandleW(L"ucrtbase.dll");
-        name = "pow";
+    if (!strncmp(name, "rc_typed_", 9)) {
+        const char *math_name = name + 9;
+        if (!strcmp(math_name, "pow") || !strcmp(math_name, "fmod") ||
+            !strcmp(math_name, "sin") || !strcmp(math_name, "cos") ||
+            !strcmp(math_name, "exp") || !strcmp(math_name, "log") ||
+            !strcmp(math_name, "atan2")) {
+            library = GetModuleHandleW(L"ucrtbase.dll");
+            name = math_name;
+        }
     }
     FARPROC address = library ? GetProcAddress(library, name) : NULL;
     if (!address) {

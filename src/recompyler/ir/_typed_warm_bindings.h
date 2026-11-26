@@ -122,6 +122,36 @@ static PyObject *warm_runtime_object(WarmBindings *bindings, PyObject *role) {
     if (!PyUnicode_CheckExact(role)) return warm_miss();
     if (warm_is(role, "shadow-float-list")) return Py_NewRef((PyObject *)&WarmFloatList);
     if (warm_is(role, "shadow-int-list")) return Py_NewRef((PyObject *)&WarmIntList);
+    if (warm_is(role, "empty-range")) {
+        PyObject *zero = PyLong_FromLong(0);
+        if (!zero) return NULL;
+        PyObject *rng = PyObject_Vectorcall((PyObject *)&PyRange_Type, &zero, 1, NULL);
+        Py_DECREF(zero);
+        return rng ? rng : warm_miss();
+    }
+    if (warm_is(role, "array.array")) {
+        PyObject *mod_key = PyUnicode_FromString("array");
+        if (!mod_key) return NULL;
+        PyObject *mod = warm_module(mod_key);
+        if (!mod) {
+            Py_DECREF(mod_key);
+            return Py_NewRef((PyObject *)&WarmNoArray);
+        }
+        PyObject *cls = warm_lookup(PyModule_GetDict(mod), mod_key);
+        Py_DECREF(mod_key);
+        Py_DECREF(mod);
+        if (cls && Py_IS_TYPE(cls, &PyType_Type)) {
+            PyTypeObject *tp = (PyTypeObject *)cls;
+            if (tp->tp_name && strcmp(tp->tp_name, "array.array") == 0 &&
+                tp->tp_as_buffer && tp->tp_as_buffer->bf_getbuffer) {
+                uintptr_t fn = (uintptr_t)tp->tp_as_buffer->bf_getbuffer;
+                if (fn >= bindings->runtime->image_low && fn < bindings->runtime->image_high)
+                    return cls;
+            }
+        }
+        Py_XDECREF(cls);
+        return warm_miss();
+    }
 
     Py_ssize_t next;
     PyObject *module_name = warm_split(role, 0, &next);

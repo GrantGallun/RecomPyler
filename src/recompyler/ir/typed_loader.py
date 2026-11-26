@@ -100,6 +100,10 @@ def _nested_code(code, path):
     return code
 
 
+class _NoArrayType:
+    """Sentinel when the array module is not loaded in this process."""
+
+
 class _RuntimeObjects:
     def __init__(self, expected, identity):
         self.expected = expected
@@ -110,6 +114,19 @@ class _RuntimeObjects:
             return _bindings()._ShadowFloatList
         if role == 'shadow-int-list':
             return _bindings()._ShadowIntList
+        if role == 'empty-range':
+            return range(0)
+        if role == 'array.array':
+            source = sys.modules.get('array')
+            if source is None:
+                return _NoArrayType
+            if type(source) is not ModuleType:
+                raise ValueError('typed cache runtime module changed')
+            result = vars(source).get('array')
+            if (type(result) is not type or result.__module__ != 'array'
+                    or result.__qualname__ != 'array'):
+                raise ValueError('typed cache runtime binding changed')
+            return result
         module, name = role.split('.', 1)
         if module not in ('builtins', 'math'):
             raise ValueError('unsupported typed cache runtime binding')
