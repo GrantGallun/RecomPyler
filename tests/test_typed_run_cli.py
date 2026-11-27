@@ -1442,6 +1442,49 @@ def test_automatic_numpy_chain_fusion(tmp_path):
     assert strict_run.stdout == ref_run.stdout
 
 
+def test_cli_product_commands_and_stats(tmp_path):
+    env = dict(
+        os.environ,
+        PYTHONPATH=str(ROOT),
+        PYTHON_JIT="0",
+        RECOMPYLER_LIBRARY_CACHE=str(tmp_path / "cache"),
+    )
+
+    ver = subprocess.run([sys.executable, "-m", "recompyler", "--version"], env=env, capture_output=True, text=True)
+    assert ver.returncode == 0 and ver.stdout.strip().startswith("recompyler ")
+
+    doc = subprocess.run([sys.executable, "-m", "recompyler", "doctor"], env=env, capture_output=True, text=True)
+    assert doc.returncode == 0
+    assert "Native hook:   available" in doc.stdout
+    assert "Tier-0 Stencils + Generator Fusion" in doc.stdout
+    assert "NumPy AVX2 DAG Fusion" in doc.stdout
+
+    script = tmp_path / "hello_gen.py"
+    script.write_text(
+        "import array\n"
+        "def f_sum(a):\n"
+        "    return sum(x * 2.0 for x in a)\n"
+        "print(f_sum(array.array('d', [1.0, 2.0, 3.0, 4.0])))\n",
+        encoding="utf-8",
+    )
+
+    # Drop-in shorthand `recompyler script.py`
+    short = subprocess.run([sys.executable, "-m", "recompyler", str(script)], env=env, capture_output=True, text=True)
+    assert short.returncode == 0 and short.stdout.strip() == "20.0"
+
+    # `--stats` telemetry on stderr without polluting stdout
+    st = subprocess.run([sys.executable, "-m", "recompyler", "run", "--stats", str(script)], env=env, capture_output=True, text=True)
+    assert st.returncode == 0 and st.stdout.strip() == "20.0"
+    assert "[recompyler]" in st.stderr and "stencils=1(f_sum)" in st.stderr
+
+    # `cache info` & `cache clean`
+    cinfo = subprocess.run([sys.executable, "-m", "recompyler", "cache", "info"], env=env, capture_output=True, text=True)
+    assert cinfo.returncode == 0 and "Cache dir:" in cinfo.stdout
+    cclean = subprocess.run([sys.executable, "-m", "recompyler", "cache", "clean"], env=env, capture_output=True, text=True)
+    assert cclean.returncode == 0 and ("Cleared" in cclean.stdout or "already empty" in cclean.stdout)
+
+
+
 
 
 

@@ -1,6 +1,7 @@
 """Measured optimization with lazy, cached native delivery."""
 
-__all__ = ["optimize", "enable", "disable"]
+__version__ = "0.2.0"
+__all__ = ["__version__", "optimize", "enable", "disable"]
 _startup = None
 
 

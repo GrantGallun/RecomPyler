@@ -88,7 +88,7 @@ def run_library(script, arguments, *, reexec, **options):
     return run_script(script, arguments, restore=False, **options)
 
 
-def fork_run(script, arguments, cache_dir=None, *, jit="auto"):
+def fork_run(script, arguments, cache_dir=None, *, jit="auto", stats=False):
     if sys.platform == "win32" and hasattr(sys, "_jit"):
         try:
             from _recompyler_adapter import adapter
@@ -97,8 +97,103 @@ def fork_run(script, arguments, cache_dir=None, *, jit="auto"):
         if hasattr(adapter, "run_file"):
             from _recompyler_run import run
 
-            return run(adapter, script, arguments, cache_dir, jit=jit)
+            return run(adapter, script, arguments, cache_dir, jit=jit, stats=stats)
     return None
+
+
+def _default_cache_root(cache_dir=None):
+    import os
+    from pathlib import Path
+    if cache_dir is not None:
+        return Path(cache_dir).resolve()
+    env = os.environ.get("RECOMPYLER_LIBRARY_CACHE")
+    if env:
+        return Path(env).resolve()
+    base = os.environ.get("RECOMPYLER_CACHE") or os.environ.get("LOCALAPPDATA") or os.path.expanduser("~/.cache")
+    return (Path(base) / "recompyler" / "typed-run").resolve()
+
+
+def _dir_stats(path):
+    total_bytes = 0
+    file_count = 0
+    if not path.exists():
+        return 0, 0
+    for item in path.rglob("*"):
+        if item.is_file():
+            file_count += 1
+            try:
+                total_bytes += item.stat().st_size
+            except OSError:
+                pass
+    return file_count, total_bytes
+
+
+def run_doctor(cache_dir=None):
+    import ctypes
+    import importlib.util
+    from . import __version__
+
+    print(f"RecomPyler {__version__}")
+    print(f"  Python:        {sys.version.split()[0]} ({sys.executable})")
+    has_hook = hasattr(ctypes.pythonapi, "PyUnstable_RPCode_SetNative")
+    print(f"  Native hook:   {'available' if has_hook else 'unavailable (stock CPython; library/profile mode only)'}")
+    adapter_status = "unavailable"
+    features = []
+    if has_hook:
+        try:
+            from _recompyler_adapter import adapter
+            adapter_status = getattr(adapter, "__file__", "built-in")
+            if hasattr(adapter, "install_tier0"):
+                features.append("Tier-0 C kernels")
+            if hasattr(adapter, "install_stencil"):
+                features.append("Tier-0 Stencils + Generator Fusion")
+            if hasattr(adapter, "install_fused_np"):
+                features.append("NumPy AVX2 DAG Fusion")
+            if hasattr(adapter, "open_warm_cache"):
+                features.append("Tier-2 Warm Cache")
+        except Exception as exc:
+            adapter_status = f"error ({exc})"
+    print(f"  Fork adapter:  {adapter_status}")
+    if features:
+        print(f"  Capabilities:  {', '.join(features)}")
+    for pkg in ("llvmlite", "numpy", "numba"):
+        spec = importlib.util.find_spec(pkg)
+        if spec is not None:
+            try:
+                mod = __import__(pkg)
+                ver = getattr(mod, "__version__", "installed")
+            except Exception:
+                ver = "installed"
+            print(f"  {pkg + ':':14s} {ver}")
+        else:
+            print(f"  {pkg + ':':14s} not installed")
+    croot = _default_cache_root(cache_dir)
+    run_dir = croot / "run"
+    entries = sum(1 for p in run_dir.iterdir() if p.is_dir()) if run_dir.is_dir() else 0
+    files, nbytes = _dir_stats(croot)
+    print(f"  Cache dir:     {croot} ({entries} cached scripts, {files} files, {nbytes / (1024 * 1024):.2f} MiB)")
+    return 0
+
+
+def run_cache_cmd(action, cache_dir=None):
+    import shutil
+    croot = _default_cache_root(cache_dir)
+    run_dir = croot / "run"
+    if action == "clean":
+        if not croot.exists():
+            print(f"Cache already empty: {croot}")
+            return 0
+        files, nbytes = _dir_stats(croot)
+        shutil.rmtree(croot, ignore_errors=True)
+        print(f"Cleared {files} files ({nbytes / (1024 * 1024):.2f} MiB) from {croot}")
+        return 0
+    entries = sum(1 for p in run_dir.iterdir() if p.is_dir()) if run_dir.is_dir() else 0
+    files, nbytes = _dir_stats(croot)
+    print(f"Cache dir:      {croot}")
+    print(f"Cached scripts: {entries}")
+    print(f"Files:          {files}")
+    print(f"Size:           {nbytes / (1024 * 1024):.2f} MiB")
+    return 0
 
 
 def library_exit_status(report):
@@ -109,14 +204,28 @@ def library_exit_status(report):
 
 def main(argv=None):
     arguments = sys.argv[1:] if argv is None else list(argv)
+    if arguments in (["--version"], ["-V"]):
+        from . import __version__
+        print(f"recompyler {__version__}")
+        return 0
+    # Drop-in shorthand: `recompyler script.py [args...]` -> `recompyler run script.py [args...]`
+    if arguments and not arguments[0].startswith("-") and arguments[0] not in (
+        "run", "profile", "compile", "map", "benchmark", "doctor", "cache"
+    ):
+        from os.path import isfile
+        if isfile(arguments[0]):
+            arguments = ["run", *arguments]
     if len(arguments) >= 2 and arguments[0] == "run":
         import os
         from os.path import isfile
 
         jit_mode = "auto"
         strict_np_reduce = False
+        show_stats = False
         script_idx = 1
-        while script_idx < len(arguments) and arguments[script_idx] in ("--jit", "--no-jit", "--strict-np-reduce"):
+        while script_idx < len(arguments) and arguments[script_idx] in (
+            "--jit", "--no-jit", "--strict-np-reduce", "--stats"
+        ):
             fl = arguments[script_idx]
             if fl == "--jit":
                 jit_mode = "eager"
@@ -124,13 +233,15 @@ def main(argv=None):
                 jit_mode = "off"
             elif fl == "--strict-np-reduce":
                 strict_np_reduce = True
+            elif fl == "--stats":
+                show_stats = True
             script_idx += 1
         if script_idx < len(arguments) and not arguments[script_idx].startswith("-") and isfile(arguments[script_idx]):
             if strict_np_reduce:
                 os.environ["RECOMPYLER_STRICT_NP_REDUCE"] = "1"
             forwarded = arguments[script_idx + 1:]
             if argv is None:
-                status = fork_run(arguments[script_idx], forwarded, jit=jit_mode)
+                status = fork_run(arguments[script_idx], forwarded, jit=jit_mode, stats=show_stats)
                 if status is not None:
                     return status
             if forwarded[:1] == ["--"]:
@@ -144,7 +255,11 @@ def main(argv=None):
     import argparse
     from pathlib import Path
 
-    parser = argparse.ArgumentParser(prog="recompyler", description="Profile Python and test verified speedups.")
+    parser = argparse.ArgumentParser(
+        prog="recompyler",
+        description="Automatic multi-tier native compiler and fusion engine for Python and NumPy.",
+    )
+    parser.add_argument("-V", "--version", action="store_true", help="print version and exit")
     commands = parser.add_subparsers(dest="command", required=True)
     profile = commands.add_parser("profile", help="run a Python script and report its hotspots")
     profile.add_argument("--json", type=Path, help="also save the report as JSON")
@@ -179,8 +294,15 @@ def main(argv=None):
                      help="disable automatic mid-run Tier-1 JIT on cold executions")
     run.add_argument("--strict-np-reduce", action="store_true",
                      help="disable SIMD reassociation for NumPy sum/mean/dot reductions")
+    run.add_argument("--stats", action="store_true",
+                     help="print native compilation and fusion summary to stderr at exit")
     run.add_argument("script", type=Path)
     run.add_argument("script_args", nargs=argparse.REMAINDER)
+    doc = commands.add_parser("doctor", help="inspect RecomPyler runtime, native adapter, and cache status")
+    doc.add_argument("--cache-dir", type=Path, help="override cache directory")
+    cache_cmd = commands.add_parser("cache", help="inspect or clean the compiled script cache")
+    cache_cmd.add_argument("action", nargs="?", choices=("info", "clean"), default="info")
+    cache_cmd.add_argument("--cache-dir", type=Path, help="override cache directory")
     aot = commands.add_parser("compile", help="prepare native artifacts for loaded package definitions")
     aot.add_argument("--cache-dir", type=Path)
     aot.add_argument("--json", type=Path)
@@ -195,7 +317,11 @@ def main(argv=None):
     bench.add_argument("--repeats", type=positive, default=3)
     bench.add_argument("--cpu-only", action="store_true")
     args = parser.parse_args(arguments)
-    if args.json:
+    if args.command == "doctor":
+        return run_doctor(args.cache_dir)
+    if args.command == "cache":
+        return run_cache_cmd(args.action, args.cache_dir)
+    if getattr(args, "json", None):
         args.json = args.json.resolve()
         if args.command in ("run", "map"):
             conflict = report_conflict(args.json, args.script, args.plan)
@@ -203,7 +329,7 @@ def main(argv=None):
                 parser.error(f"the report path must differ from the {conflict} path")
 
     compact = args.command == "profile" and args.format == "compact"
-    if args.json or compact:
+    if getattr(args, "json", None) or compact:
         import json
 
     if args.command == "run":
@@ -218,7 +344,8 @@ def main(argv=None):
                     import os
                     os.environ["RECOMPYLER_STRICT_NP_REDUCE"] = "1"
                 jit_mode = "eager" if args.jit else "off" if args.no_jit else "auto"
-                status = fork_run(str(args.script), args.script_args, args.cache_dir, jit=jit_mode)
+                status = fork_run(str(args.script), args.script_args, args.cache_dir,
+                                  jit=jit_mode, stats=args.stats)
                 if status is not None:
                     return status
             report = run_library(script, forwarded, reexec=argv is None, cache_dir=args.cache_dir,

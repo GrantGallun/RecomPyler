@@ -196,10 +196,12 @@ def _find_function(code, cache):
     return None
 
 
-def arm(adapter, script, cache_dir, paths, *, jit="auto"):
+def arm(adapter, script, cache_dir, paths, *, jit="auto", stats=False):
     """Set up warm delivery, Tier-0 C kernels, auto Tier-1 JIT, and exit training."""
     if sys._jit.is_enabled():
         return
+    show_stats = bool(stats or os.environ.get("RECOMPYLER_STATS") == "1")
+    t_start_ns = time_ns()
     env_jit = os.environ.get("RECOMPYLER_JIT")
     if jit is True or env_jit == "1":
         jit_mode = "eager"
@@ -234,6 +236,13 @@ def arm(adapter, script, cache_dir, paths, *, jit="auto"):
             session = adapter.open_warm_cache(names, pack)
             if "__main__" in names:
                 session.watch_main()
+            if show_stats:
+                from atexit import register as _reg
+                def _print_warm_stats():
+                    ms = (time_ns() - t_start_ns) / 1e6
+                    mods = ", ".join(names)
+                    print(f"[recompyler] mode=warm-cache modules=[{mods}] wall={ms:.1f}ms", file=sys.stderr)
+                _reg(_print_warm_stats)
             return
         # Empty Tier-2 pack: still allow zero-LLVM Tier-0 stencils / NumPy fusion without re-training at exit.
         if not (hasattr(adapter, "install_tier0") or hasattr(adapter, "install_stencil")
@@ -268,6 +277,10 @@ def arm(adapter, script, cache_dir, paths, *, jit="auto"):
     tier0_live_retried = set()
     np_checked = set()
     tier0_handles = []
+    tier0_names = []
+    stencil_names = []
+    np_fused_names = []
+    jit_names = []
     tier0_feedback = {}
     tier0_obs = []  # (code_id, obs_buf, seq_subscrs)
     caller_scanned = set()
@@ -336,14 +349,18 @@ def arm(adapter, script, cache_dir, paths, *, jit="auto"):
                 if res is not None:
                     spec, sfb, backedges = res
                     handle = adapter.install_tier0(fn, *spec)
+                    if handle is not None:
+                        tier0_names.append(code.co_name)
             if handle is None and has_stencil:
                 from recompyler._stencil_compile import compile_stencil_with_feedback
                 sres = compile_stencil_with_feedback(fn, frame=frame, require_loop=True)
                 if sres is not None:
                     sspec, sfb, backedges, extra_fbs, obs_buf, seq_subscrs = sres
                     handle = adapter.install_stencil(fn, *sspec)
-                    if handle is not None and seq_subscrs:
-                        tier0_obs.append((key, obs_buf, seq_subscrs))
+                    if handle is not None:
+                        stencil_names.append(code.co_name)
+                        if seq_subscrs:
+                            tier0_obs.append((key, obs_buf, seq_subscrs))
             if handle is not None:
                 tier0_handles.append(handle)
                 jit_attempted.add(key)
@@ -416,6 +433,7 @@ def arm(adapter, script, cache_dir, paths, *, jit="auto"):
                 handle = adapter.install_fused_np(fn, *nspec)
                 if handle is not None:
                     tier0_handles.append(handle)
+                    np_fused_names.append(code.co_name)
                     jit_attempted.add(key)
                     np_checked.add(key)
                     monitor.set_events(tool, 0)
@@ -476,6 +494,7 @@ def arm(adapter, script, cache_dir, paths, *, jit="auto"):
                 handle = typed._HANDLES.get(fn)
                 if handle is not None:
                     jit_handles.append(fn)
+                    jit_names.append(code.co_name)
                     installed = True
             _watch_caller_for_rearm(code, 3)
         except Exception:
@@ -618,6 +637,21 @@ def arm(adapter, script, cache_dir, paths, *, jit="auto"):
                         handle.close()
             except Exception:
                 pass
+        if show_stats:
+            ms = (time_ns() - t_start_ns) / 1e6
+            parts = [f"mode={'tier0' if tier0_only else 'cold'}"]
+            if tier0_names:
+                parts.append(f"tier0_c={len(tier0_names)}({','.join(tier0_names)})")
+            if stencil_names:
+                parts.append(f"stencils={len(stencil_names)}({','.join(stencil_names)})")
+            if np_fused_names:
+                parts.append(f"numpy_fused={len(np_fused_names)}({','.join(np_fused_names)})")
+            if jit_names:
+                parts.append(f"tier1_jit={len(jit_names)}({','.join(jit_names)})")
+            if not (tier0_names or stencil_names or np_fused_names or jit_names):
+                parts.append("accelerated=0")
+            parts.append(f"wall={ms:.1f}ms")
+            print("[recompyler] " + " ".join(parts), file=sys.stderr)
         if tier0_only:
             return
         for cid, obs_buf, seq_subscrs in tier0_obs:
@@ -665,7 +699,7 @@ def arm_console(adapter, script):
     arm(adapter, os.path.abspath(script), None, sys.path)
 
 
-def run(adapter, script, arguments, cache_dir=None, *, jit="auto"):
+def run(adapter, script, arguments, cache_dir=None, *, jit="auto", stats=False):
     original = sys.orig_argv
     module = next((index for index in range(1, len(original) - 1)
                    if original[index:index + 2] == ["-m", "recompyler"]), None)
@@ -686,7 +720,7 @@ def run(adapter, script, arguments, cache_dir=None, *, jit="auto"):
     namespace.update(__name__="__main__", __doc__=None, __package__=None,
                      __loader__=None, __spec__=None)
     try:
-        arm(adapter, script, cache_dir, paths, jit=jit)
+        arm(adapter, script, cache_dir, paths, jit=jit, stats=stats)
     except _MISS:
         pass
     skip_first_line = module is not None and "-x" in original[1:module]

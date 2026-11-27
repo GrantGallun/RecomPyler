@@ -1,0 +1,345 @@
+"""Build a standalone portable Windows release bundle for RecomPyler.
+
+Packages:
+- Patched PGO CPython 3.14 runtime (`runtime/python.exe`, `python314.dll`, stdlib `Lib/`, `.pyd` extensions)
+- Prebuilt `_recompyler_fork.cp314-win_amd64.pyd` + `recompyler` package in `runtime/Lib/site-packages/`
+- Optional bundled `llvmlite` & `numpy` (enabled by default when present) for offline Tier-1/Tier-2/NumPy fusion
+- Native C drop-in launcher `recompyler.exe` (compiled via MSVC) + `recompyler.cmd` / `python-rp.cmd`
+- Examples (`examples/workload.py`), benchmark suite (`tools/bench_suite.py`), and `README.md`
+- Compressed `.zip` archive in `dist/` and automated clean-environment smoke verification.
+
+Usage:
+    python tools/build_release.py [--minimal] [--no-zip] [--out-dir dist]
+"""
+import argparse
+import os
+from pathlib import Path
+import shutil
+import subprocess
+import sys
+import tempfile
+import zipfile
+
+ROOT = Path(__file__).resolve().parents[1]
+DEFAULT_FORK = ROOT.parent / "cpython-rp-pgo"
+
+LAUNCHER_C = r"""
+#define UNICODE
+#define _UNICODE
+#define WIN32_LEAN_AND_MEAN
+#include <windows.h>
+#include <wchar.h>
+#include <stdlib.h>
+
+static void append_quoted(wchar_t **buf, size_t *len, size_t *cap, const wchar_t *arg) {
+    int need_quotes = (*arg == L'\0');
+    for (const wchar_t *p = arg; *p; p++) {
+        if (*p == L' ' || *p == L'\t' || *p == L'"') { need_quotes = 1; break; }
+    }
+    size_t extra = wcslen(arg) * 2 + 8;
+    if (*len + extra >= *cap) {
+        *cap = (*cap + extra) * 2;
+        *buf = (wchar_t *)realloc(*buf, (*cap) * sizeof(wchar_t));
+    }
+    wchar_t *out = *buf + *len;
+    if (*len > 0) *out++ = L' ';
+    if (!need_quotes) {
+        wcscpy(out, arg);
+        *len = (size_t)(out - *buf) + wcslen(arg);
+        return;
+    }
+    *out++ = L'"';
+    for (const wchar_t *p = arg; *p; ) {
+        size_t bs = 0;
+        while (*p == L'\\') { bs++; p++; }
+        if (*p == L'\0') {
+            for (size_t i = 0; i < bs * 2; i++) *out++ = L'\\';
+            break;
+        } else if (*p == L'"') {
+            for (size_t i = 0; i < bs * 2 + 1; i++) *out++ = L'\\';
+            *out++ = L'"';
+            p++;
+        } else {
+            for (size_t i = 0; i < bs; i++) *out++ = L'\\';
+            *out++ = *p++;
+        }
+    }
+    *out++ = L'"';
+    *out = L'\0';
+    *len = (size_t)(out - *buf);
+}
+
+int wmain(int argc, wchar_t **argv) {
+    wchar_t exe_path[MAX_PATH * 4];
+    DWORD n = GetModuleFileNameW(NULL, exe_path, MAX_PATH * 4);
+    if (n == 0 || n >= MAX_PATH * 4) return 2;
+    wchar_t *slash = wcsrchr(exe_path, L'\\');
+    if (!slash) return 2;
+    *slash = L'\0';
+
+    wchar_t runtime_dir[MAX_PATH * 4];
+    wchar_t py_exe[MAX_PATH * 4];
+    _snwprintf(runtime_dir, MAX_PATH * 4, L"%s\\runtime", exe_path);
+    _snwprintf(py_exe, MAX_PATH * 4, L"%s\\runtime\\python.exe", exe_path);
+
+    SetEnvironmentVariableW(L"PYTHON_JIT", L"0");
+    SetEnvironmentVariableW(L"PYTHONHOME", runtime_dir);
+
+    size_t cap = 4096, len = 0;
+    wchar_t *cmd = (wchar_t *)malloc(cap * sizeof(wchar_t));
+    cmd[0] = L'\0';
+    append_quoted(&cmd, &len, &cap, py_exe);
+    append_quoted(&cmd, &len, &cap, L"-m");
+    append_quoted(&cmd, &len, &cap, L"recompyler");
+    for (int i = 1; i < argc; i++) {
+        append_quoted(&cmd, &len, &cap, argv[i]);
+    }
+
+    STARTUPINFOW si;
+    PROCESS_INFORMATION pi;
+    ZeroMemory(&si, sizeof(si));
+    ZeroMemory(&pi, sizeof(pi));
+    si.cb = sizeof(si);
+    if (!CreateProcessW(py_exe, cmd, NULL, NULL, TRUE, 0, NULL, NULL, &si, &pi)) {
+        fwprintf(stderr, L"recompyler: failed to launch %s (error %lu)\n", py_exe, GetLastError());
+        free(cmd);
+        return 2;
+    }
+    WaitForSingleObject(pi.hProcess, INFINITE);
+    DWORD exit_code = 0;
+    GetExitCodeProcess(pi.hProcess, &exit_code);
+    CloseHandle(pi.hProcess);
+    CloseHandle(pi.hThread);
+    free(cmd);
+    return (int)exit_code;
+}
+"""
+
+
+def _read_version():
+    sys.path.insert(0, str(ROOT / "src"))
+    from recompyler import __version__
+    return __version__
+
+
+def _find_vcvars():
+    candidates = [
+        Path(r"C:\Program Files (x86)\Microsoft Visual Studio\18\BuildTools\VC\Auxiliary\Build\vcvars64.bat"),
+        Path(r"C:\Program Files\Microsoft Visual Studio\2022\BuildTools\VC\Auxiliary\Build\vcvars64.bat"),
+        Path(r"C:\Program Files\Microsoft Visual Studio\2022\Community\VC\Auxiliary\Build\vcvars64.bat"),
+        Path(r"C:\Program Files (x86)\Microsoft Visual Studio\2022\BuildTools\VC\Auxiliary\Build\vcvars64.bat"),
+    ]
+    for p in candidates:
+        if p.is_file():
+            return p
+    return None
+
+
+def _compile_launcher(out_exe: Path):
+    vcvars = _find_vcvars()
+    if vcvars is None:
+        print("  [warn] MSVC vcvars64.bat not found; skipping native recompyler.exe (recompyler.cmd still created)")
+        return False
+    with tempfile.TemporaryDirectory() as tmp:
+        src = Path(tmp) / "recompyler_launcher.c"
+        src.write_text(LAUNCHER_C, encoding="utf-8")
+        cmd = f'call "{vcvars}" >nul && cl.exe /nologo /O2 /MT "{src}" /Fe:"{out_exe}" /link /SUBSYSTEM:CONSOLE'
+        res = subprocess.run(f'cmd.exe /d /s /c "{cmd}"', shell=True, cwd=tmp, capture_output=True, text=True)
+        if res.returncode != 0:
+            print(f"  [warn] cl.exe failed ({res.returncode}): {res.stdout}\n{res.stderr}")
+            return False
+    return out_exe.is_file()
+
+
+def _copy_pkg_from_site(pkg_name: str, dest_site: Path, py_exe: Path):
+    res = subprocess.run(
+        [str(py_exe), "-c", f"import {pkg_name}, pathlib; print(pathlib.Path({pkg_name}.__file__).parent)"],
+        capture_output=True, text=True,
+    )
+    if res.returncode != 0:
+        return False
+    pkg_dir = Path(res.stdout.strip())
+    if not pkg_dir.is_dir():
+        return False
+    target = dest_site / pkg_dir.name
+    shutil.copytree(
+        pkg_dir, target,
+        ignore=shutil.ignore_patterns("__pycache__", "*.pyc", "*.pyo", "tests", "testing"),
+    )
+    # Also copy companion `.libs` directory if present (e.g. numpy.libs on Windows!)
+    libs_dir = pkg_dir.parent / f"{pkg_dir.name}.libs"
+    if libs_dir.is_dir():
+        shutil.copytree(libs_dir, dest_site / libs_dir.name)
+    # Copy dist-info metadata if present
+    for di in pkg_dir.parent.glob(f"{pkg_dir.name}-*.dist-info"):
+        shutil.copytree(di, dest_site / di.name)
+    return True
+
+
+def build_release(fork_dir: Path, out_dir: Path, *, minimal=False, make_zip=True):
+    version = _read_version()
+    pcbuild = fork_dir / "PCbuild" / "amd64"
+    py_exe = pcbuild / "python.exe"
+    if not py_exe.is_file():
+        raise FileNotFoundError(f"Patched CPython fork not found at {py_exe}")
+
+    # 1. Ensure _recompyler_fork extension is freshly built against the PGO fork
+    print("[1/6] Ensuring _recompyler_fork native adapter is up to date...")
+    env = dict(os.environ, PYTHONPATH=str(ROOT / "src"), PYTHON_JIT="0")
+    subprocess.run([str(py_exe), str(ROOT / "tools" / "build_ir_fork_entry.py")], cwd=ROOT, env=env, check=True)
+    pyd_src = ROOT / ".cache" / "ir-fork-entry" / "lib" / "_recompyler_fork.cp314-win_amd64.pyd"
+    stamp_src = pyd_src.with_name(pyd_src.name + ".stamp")
+    if not pyd_src.is_file():
+        raise FileNotFoundError(f"Built adapter not found at {pyd_src}")
+
+    bundle_name = f"recompyler-{version}-win-amd64"
+    bundle_dir = out_dir / bundle_name
+    if bundle_dir.exists():
+        shutil.rmtree(bundle_dir)
+    runtime_dir = bundle_dir / "runtime"
+    dlls_dir = runtime_dir / "DLLs"
+    site_dir = runtime_dir / "Lib" / "site-packages"
+    dlls_dir.mkdir(parents=True)
+
+    # 2. Copy patched CPython 3.14 runtime binaries & stdlib
+    print(f"[2/6] Copying patched CPython 3.14 runtime into {runtime_dir}...")
+    for name in ("python.exe", "pythonw.exe", "python3.dll", "python314.dll",
+                 "vcruntime140.dll", "vcruntime140_1.dll", "libffi-8.dll",
+                 "zlib1.dll", "sqlite3.dll", "libcrypto-3.dll", "libssl-3.dll"):
+        src = pcbuild / name
+        if src.is_file():
+            shutil.copy2(src, runtime_dir / name)
+
+    for ext in pcbuild.glob("*.pyd"):
+        if not ext.name.startswith("_test"):
+            shutil.copy2(ext, dlls_dir / ext.name)
+
+    shutil.copytree(
+        fork_dir / "Lib",
+        runtime_dir / "Lib",
+        dirs_exist_ok=True,
+        ignore=shutil.ignore_patterns(
+            "__pycache__", "*.pyc", "*.pyo", "test", "idlelib", "tkinter",
+            "turtledemo", "ensurepip", "venv",
+        ),
+    )
+    site_dir.mkdir(parents=True, exist_ok=True)
+
+    # 3. Copy RecomPyler package & prebuilt native adapter into site-packages
+    print("[3/6] Installing RecomPyler and native adapter into bundled site-packages...")
+    shutil.copytree(
+        ROOT / "src" / "recompyler",
+        site_dir / "recompyler",
+        ignore=shutil.ignore_patterns("__pycache__", "*.pyc", "*.pyo", "*.obj", "*.lib", "*.exp"),
+    )
+    shutil.copy2(ROOT / "src" / "_recompyler_adapter.py", site_dir / "_recompyler_adapter.py")
+    shutil.copy2(ROOT / "src" / "_recompyler_run.py", site_dir / "_recompyler_run.py")
+    shutil.copy2(pyd_src, site_dir / pyd_src.name)
+    if stamp_src.is_file():
+        shutil.copy2(stamp_src, site_dir / stamp_src.name)
+
+    # Copy any optional compiled C extensions from src/recompyler if present
+    for sub_pyd in (ROOT / "src" / "recompyler").rglob("*.pyd"):
+        rel = sub_pyd.relative_to(ROOT / "src")
+        dst = site_dir / rel
+        dst.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copy2(sub_pyd, dst)
+
+    if not minimal:
+        for pkg in ("llvmlite", "numpy"):
+            if _copy_pkg_from_site(pkg, site_dir, py_exe):
+                print(f"      bundled optional package: {pkg}")
+
+    # 4. Build native launcher + batch helpers + docs/examples
+    print("[4/6] Building native recompyler.exe launcher and docs...")
+    has_exe = _compile_launcher(bundle_dir / "recompyler.exe")
+    (bundle_dir / "recompyler.cmd").write_text(
+        '@echo off\r\n'
+        'setlocal\r\n'
+        'set "PYTHON_JIT=0"\r\n'
+        'set "PYTHONHOME=%~dp0runtime"\r\n'
+        '"%~dp0runtime\\python.exe" -m recompyler %*\r\n',
+        encoding="utf-8",
+    )
+    (bundle_dir / "python-rp.cmd").write_text(
+        '@echo off\r\n'
+        'setlocal\r\n'
+        'set "PYTHON_JIT=0"\r\n'
+        'set "PYTHONHOME=%~dp0runtime"\r\n'
+        '"%~dp0runtime\\python.exe" %*\r\n',
+        encoding="utf-8",
+    )
+    shutil.copy2(ROOT / "README.md", bundle_dir / "README.md")
+    ex_dir = bundle_dir / "examples"
+    ex_dir.mkdir(exist_ok=True)
+    for ex_name in ("workload.py",):
+        src_ex = ROOT / "examples" / ex_name
+        if src_ex.is_file():
+            shutil.copy2(src_ex, ex_dir / ex_name)
+    if (ROOT / "tools" / "bench_suite.py").is_file():
+        shutil.copy2(ROOT / "tools" / "bench_suite.py", ex_dir / "bench_suite.py")
+
+    # 5. Clean-environment end-to-end smoke test of the standalone bundle!
+    print("[5/6] Verifying standalone bundle in clean environment (no PYTHONPATH)...")
+    launcher = bundle_dir / ("recompyler.exe" if has_exe else "recompyler.cmd")
+    clean_env = {
+        k: v for k, v in os.environ.items()
+        if k.upper() not in ("PYTHONPATH", "PYTHONHOME", "RECOMPYLER_LIBRARY_CACHE", "RECOMPYLER_CACHE")
+    }
+    with tempfile.TemporaryDirectory() as tmp:
+        clean_env["RECOMPYLER_LIBRARY_CACHE"] = str(Path(tmp) / "cache")
+        doc = subprocess.run([str(launcher), "doctor"], env=clean_env, capture_output=True, text=True, check=True)
+        print("      --- recompyler doctor ---")
+        for line in doc.stdout.splitlines():
+            print("     ", line)
+
+        smoke = Path(tmp) / "smoke.py"
+        smoke.write_text(
+            "import array, math\n"
+            "def f_gen(a, t):\n"
+            "    return sum(x * x for x in a if x > t)\n"
+            "arr = array.array('d', [math.sin(i * 0.01) * 5.0 for i in range(5000)])\n"
+            "print(f'{f_gen(arr, 1.0):.6f}')\n",
+            encoding="utf-8",
+        )
+        r1 = subprocess.run([str(launcher), "run", "--stats", str(smoke)], env=clean_env, capture_output=True, text=True, check=True)
+        print("      smoke run stdout:", r1.stdout.strip())
+        print("      smoke run stderr:", r1.stderr.strip())
+        assert "stencils=1(f_gen)" in r1.stderr, f"expected stencil hit, got: {r1.stderr}"
+
+        # Shorthand `recompyler smoke.py`
+        r2 = subprocess.run([str(launcher), str(smoke)], env=clean_env, capture_output=True, text=True, check=True)
+        assert r2.stdout == r1.stdout, "shorthand output mismatch"
+
+    # 6. Optional zip archive
+    zip_path = None
+    if make_zip:
+        print("[6/6] Packaging portable zip archive...")
+        zip_path = out_dir / f"{bundle_name}.zip"
+        if zip_path.exists():
+            zip_path.unlink()
+        with zipfile.ZipFile(zip_path, "w", compression=zipfile.ZIP_DEFLATED, compresslevel=6) as zf:
+            for item in sorted(bundle_dir.rglob("*")):
+                if item.is_file():
+                    zf.write(item, item.relative_to(out_dir))
+        size_mb = zip_path.stat().st_size / (1024 * 1024)
+        print(f"      created {zip_path} ({size_mb:.1f} MiB)")
+    else:
+        print("[6/6] Skipping zip (--no-zip).")
+
+    print(f"Release ready: {bundle_dir}")
+    return bundle_dir, zip_path
+
+
+def main():
+    p = argparse.ArgumentParser(description="Build standalone portable Windows release for RecomPyler.")
+    p.add_argument("--fork-dir", type=Path, default=DEFAULT_FORK)
+    p.add_argument("--out-dir", type=Path, default=ROOT / "dist")
+    p.add_argument("--minimal", action="store_true", help="skip bundling optional llvmlite/numpy packages")
+    p.add_argument("--no-zip", action="store_true", help="skip creating .zip archive")
+    args = p.parse_args()
+    build_release(args.fork_dir.resolve(), args.out_dir.resolve(), minimal=args.minimal, make_zip=not args.no_zip)
+
+
+if __name__ == "__main__":
+    main()

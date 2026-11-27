@@ -4,14 +4,15 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "recompyler"
-version = "0.1.0"
-description = "Profile Python scripts and test verified CPU and GPU speedups"
+version = "0.2.0"
+description = "Automatic multi-tier native compiler and fusion engine for Python and NumPy"
 readme = "README.md"
 requires-python = ">=3.10"
-keywords = ["python", "profiler", "compiler", "numba", "cuda", "gpu", "performance"]
+keywords = ["python", "compiler", "jit", "numpy", "fusion", "copy-and-patch", "llvm", "performance"]
 
 [project.optional-dependencies]
-compile = ["numba>=0.61", "numpy>=1.24"]
+compile = ["llvmlite>=0.43", "numpy>=1.24", "numba>=0.61"]
+fusion = ["llvmlite>=0.43", "numpy>=1.24"]
 
 [project.scripts]
 recompyler = "recompyler.__main__:main"
