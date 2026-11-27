@@ -101,6 +101,10 @@ ST_GUARD_MAX = 64
 ST_GUARD_MIN = 128
 ST_GUARD_ANY = 256
 ST_GUARD_ALL = 512
+ST_GUARD_ZIP = 1024
+ST_GUARD_ENUMERATE = 2048
+ST_GUARD_MAP = 4096
+ST_GUARD_FILTER = 8192
 
 # C math table IDs (sync with _typed_stencil_rt.h)
 _MATH_1_IDS = {
@@ -139,14 +143,28 @@ T_OBJ_LIST = "obj_list"
 T_OBJ_PTR = "obj_ptr"
 T_SINGLE_LIST = "single_list"
 T_I64_PAIR = "i64_pair"
+T_VTUP = "vtup"
 T_CMP = "cmp"
 T_GLOBAL = "global"
 T_USER_FN = "user_fn"
 T_CODE = "code"
 T_CLOSURE = "closure"
 T_GEN_FN = "gen_fn"
+T_LAMBDA = "lambda"
 T_GENEXPR = "genexpr"
+T_LISTCOMP_BUILD = "listcomp_build"
+T_LISTCOMP_STREAM = "listcomp_stream"
+T_SAVED_LOCAL = "saved_local"
+T_ZIP_STREAM = "zip_stream"
+T_ENUM_STREAM = "enum_stream"
+T_MAP_STREAM = "map_stream"
+T_FILTER_STREAM = "filter_stream"
 T_NONE = "none"
+
+_STREAM_TYPES = (
+    T_GENEXPR, T_LISTCOMP_STREAM, T_ZIP_STREAM,
+    T_ENUM_STREAM, T_MAP_STREAM, T_FILTER_STREAM,
+)
 
 _F64_ARRS = (T_F64_ARR_RO, T_F64_ARR_RW, T_F64_ARR_LOCAL)
 _I64_ARRS = (T_I64_ARR_RO, T_I64_ARR_RW, T_I64_ARR_LOCAL)
@@ -254,7 +272,10 @@ def _collect_genexpr_codes(code, out, depth=0):
     if depth > 4:
         return
     for c in code.co_consts:
-        if type(c) is CodeType and (c.co_flags & 0x20) and c.co_name == "<genexpr>":
+        if type(c) is CodeType and (
+            ((c.co_flags & 0x20) and c.co_name == "<genexpr>")
+            or (not (c.co_flags & 0x2AC) and c.co_name == "<lambda>")
+        ):
             out.append(c)
             _collect_genexpr_codes(c, out, depth + 1)
 
@@ -276,7 +297,7 @@ def _analyze_usage(code, ops):
     all_codes = [code] + child_codes
     all_op_lists = [ops]
     for cc in child_codes:
-        cops, _, _ = _expand_bytecode(cc, is_genexpr=True)
+        cops, _, _ = _expand_bytecode(cc, is_genexpr=bool(cc.co_flags & 0x20))
         all_op_lists.append(cops)
 
     has_float_context = any(type(c) is float for ac in all_codes for c in ac.co_consts)
@@ -310,7 +331,7 @@ def _analyze_usage(code, ops):
                     if type(gc) is CodeType:
                         gen_iter_arg[gc] = src_arg
 
-        elif op == "CALL" and argval in (1, 2):
+        elif op == "CALL" and argval in (1, 2, 3):
             if i >= argval + 1 and ops[i - argval - 1][1] == "LOAD_GLOBAL":
                 gname = ops[i - argval - 1][3]
                 if gname == "range":
@@ -323,6 +344,24 @@ def _analyze_usage(code, ops):
                 elif gname in ("sum", "max", "min", "any", "all"):
                     if ops[i - argval][1] == "LOAD_FAST" and ops[i - argval][3] in arg_names:
                         iterated.add(ops[i - argval][3])
+                elif gname == "zip":
+                    for k in range(1, argval + 1):
+                        if ops[i - k][1] == "LOAD_FAST" and ops[i - k][3] in arg_names:
+                            iterated.add(ops[i - k][3])
+                elif gname == "enumerate":
+                    if ops[i - argval][1] == "LOAD_FAST" and ops[i - argval][3] in arg_names:
+                        iterated.add(ops[i - argval][3])
+                    if argval == 2 and ops[i - 1][1] == "LOAD_FAST" and ops[i - 1][3] in arg_names:
+                        int_args.add(ops[i - 1][3])
+                elif gname in ("map", "filter") and argval == 2:
+                    if ops[i - 1][1] == "LOAD_FAST" and ops[i - 1][3] in arg_names:
+                        iterated.add(ops[i - 1][3])
+            elif i >= 1 and ops[i - 1][1] == "LOAD_FAST" and ops[i - 1][3] in arg_names:
+                # e.g. map(lambda ..., a) / filter(lambda ..., a) where lambda spans multiple ops before arg
+                for back in range(2, min(i + 1, 10)):
+                    if ops[i - back][1] == "LOAD_GLOBAL" and ops[i - back][3] in ("map", "filter"):
+                        iterated.add(ops[i - 1][3])
+                        break
 
         elif op == "BINARY_OP" and arg == 26:  # []
             seq_nm = None
@@ -500,8 +539,16 @@ def _compile_stencil_impl(fn, frame=None, arg_kinds=None, *, require_loop=False)
     # Reject *args (0x04), **kwargs (0x08), generator (0x20), coroutine (0x80), async gen (0x200).
     if code.co_flags & 0x2AC:
         return None
-    if code.co_kwonlyargcount or code.co_freevars or code.co_exceptiontable:
+    if code.co_kwonlyargcount or code.co_freevars:
         return None
+    if code.co_exceptiontable:
+        # Allow PEP 709 inlined list-comprehension cleanup tables ONLY (no user try/except/with).
+        insns = list(dis.get_instructions(code))
+        if not any(ins.opname == "LIST_APPEND" for ins in insns):
+            return None
+        if any(ins.opname in ("PUSH_EXC_INFO", "CHECK_EXC_MATCH", "BEFORE_WITH", "WITH_EXCEPT_START", "SETUP_FINALLY")
+               for ins in insns):
+            return None
     nargs = code.co_argcount
     if nargs > 16:
         return None
@@ -511,10 +558,11 @@ def _compile_stencil_impl(fn, frame=None, arg_kinds=None, *, require_loop=False)
         return None
     if require_loop and not any(
         op in ("FOR_ITER", "JUMP_BACKWARD", "JUMP_BACKWARD_NO_INTERRUPT", "MAKE_FUNCTION")
-        or (op == "LOAD_GLOBAL" and argval in ("sum", "max", "min", "any", "all"))
+        or (op == "LOAD_GLOBAL" and argval in ("sum", "max", "min", "any", "all", "zip", "enumerate", "map", "filter"))
         for _, op, _, argval in ops
     ):
         return None
+    has_heap_writes = any(op in ("STORE_SUBSCR", "STORE_ATTR") for _, op, _, _ in ops)
 
     field_names = ()
     if arg_kinds is None:
@@ -782,20 +830,238 @@ def _compile_stencil_impl(fn, frame=None, arg_kinds=None, *, require_loop=False)
             )
             return ok_g
 
+        def apply_unary_callable(fn_item, arg_t, arg_v, *, for_predicate=False):
+            nonlocal guard_flags
+            ft, fv = fn_item
+            if ft == T_NONE and for_predicate:
+                return (arg_t, arg_v)
+            if ft == T_GLOBAL:
+                if fv == "abs":
+                    if arg_t not in (T_I64, T_F64):
+                        return None
+                    dst = alloc_slot(1)
+                    if dst is None:
+                        return None
+                    guard_flags |= ST_GUARD_ABS
+                    emit(ST_IABS if arg_t == T_I64 else ST_FABS, sa=arg_v, sd=dst)
+                    return (arg_t, dst)
+                if fv == "ord":
+                    if arg_t != T_CHAR:
+                        return None
+                    guard_flags |= ST_GUARD_ORD
+                    return (T_I64, arg_v)
+                if fv == "sqrt" or fv in _MATH_1_IDS:
+                    if arg_t not in (T_I64, T_F64):
+                        return None
+                    dst = alloc_slot(1)
+                    if dst is None:
+                        return None
+                    src = arg_v
+                    if arg_t == T_I64:
+                        conv = alloc_slot(1)
+                        if conv is None:
+                            return None
+                        emit(ST_I64_TO_F64, sa=arg_v, sd=conv)
+                        src = conv
+                    if fv == "sqrt":
+                        emit(ST_FSQRT, sa=src, sd=dst)
+                    else:
+                        emit(ST_CALL_F64_1, sa=src, sd=dst, imm=_MATH_1_IDS[fv][0])
+                    return (T_F64, dst)
+                return None
+            if ft in (T_LAMBDA, T_USER_FN):
+                if ft == T_USER_FN:
+                    cname, cfn = fv
+                    ccode = cfn.__code__
+                    if not add_gguard(cname, cfn):
+                        return None
+                    fv_map = None
+                else:
+                    ccode, citems = fv
+                    fv_map = {nm: citems[k] for k, nm in enumerate(ccode.co_freevars)}
+                if ccode.co_argcount != 1 or arg_t not in (T_I64, T_F64, T_BOOL, T_CHAR, T_OBJ_PTR):
+                    return None
+                in_ops, in_o2i, in_ret = _expand_bytecode(ccode)
+                if not in_ops or in_ret is None:
+                    return None
+                ps = alloc_slot(1)
+                if ps is None:
+                    return None
+                emit(ST_MOV, sa=arg_v, sd=ps)
+                anm = ccode.co_varnames[0]
+                in_lslot = {anm: ps}
+                in_ltype = {anm: arg_t}
+                if for_predicate:
+                    ok_p, pred_res = compile_body(
+                        in_ops, in_o2i, in_lslot, in_ltype,
+                        depth=depth + 1, fb_dict=None, record_be=False,
+                        inline_ret_slot="PREDICATE", freevars=fv_map,
+                    )
+                    if not ok_p or pred_res is None:
+                        return None
+                    return pred_res
+                ret_slot = alloc_slot(1)
+                if ret_slot is None:
+                    return None
+                ok_m, rtype = compile_body(
+                    in_ops, in_o2i, in_lslot, in_ltype,
+                    depth=depth + 1, fb_dict=None, record_be=False,
+                    inline_ret_slot=ret_slot, freevars=fv_map,
+                )
+                if not ok_m or rtype not in (T_I64, T_F64, T_BOOL):
+                    return None
+                return (rtype, ret_slot)
+            return None
+
         def emit_iterable_reduce(iter_item, on_elem):
+            if depth >= 8:
+                return False
             it_t, it_v = iter_item
             if it_t == T_GENEXPR:
                 return run_genexpr(it_v, on_elem)
-            if it_t in _ALL_ARRS:
-                cur_s = alloc_slot(1)
+            if it_t == T_LISTCOMP_STREAM:
+                if it_v[6]:  # already consumed
+                    return False
+                it_v[6] = True
+                src_iter, lc_ops, lc_o2i, lc_start, lc_end, lc_hdr, _, lc_lslot, lc_ltype, lc_fvs = it_v
+
+                def _on_lc_elem(et, es):
+                    sub_lslot = dict(lc_lslot)
+                    sub_ltype = dict(lc_ltype)
+                    ok_lc, _ = compile_body(
+                        lc_ops, lc_o2i, sub_lslot, sub_ltype,
+                        depth=depth + 1, fb_dict=None, record_be=False,
+                        inline_ret_slot=inline_ret_slot,
+                        yield_cb=on_elem, freevars=lc_fvs,
+                        idx_start=lc_start, idx_end=lc_end,
+                        init_stack=((T_LISTCOMP_BUILD, None), (T_NONE, -1), (et, es)),
+                        continue_op=lc_hdr,
+                    )
+                    return ok_lc
+
+                return emit_iterable_reduce(src_iter, _on_lc_elem)
+            if it_t == T_ENUM_STREAM:
+                inner_iter, start_s = it_v
+                idx_s = alloc_slot(1)
+                one_s = get_const_slot(T_I64, 1)
+                if idx_s is None or one_s is None:
+                    return False
+                emit(ST_MOV, sa=start_s, sd=idx_s)
+
+                def _on_enum_elem(et, es):
+                    if not on_elem(T_VTUP, ((T_I64, idx_s), (et, es))):
+                        return False
+                    emit(ST_IADD, sa=idx_s, sb=one_s, sd=idx_s)
+                    return True
+
+                return emit_iterable_reduce(inner_iter, _on_enum_elem)
+            if it_t == T_MAP_STREAM:
+                fn_item, inner_iter = it_v
+
+                def _on_map_elem(et, es):
+                    mapped = apply_unary_callable(fn_item, et, es, for_predicate=False)
+                    if mapped is None:
+                        return False
+                    return on_elem(mapped[0], mapped[1])
+
+                return emit_iterable_reduce(inner_iter, _on_map_elem)
+            if it_t == T_FILTER_STREAM:
+                fn_item, inner_iter = it_v
+
+                def _on_filter_elem(et, es):
+                    pred = apply_unary_callable(fn_item, et, es, for_predicate=True)
+                    if pred is None:
+                        return False
+                    skip_jumps = []
+                    if not emit_truthy_raw(pred[0], pred[1], False, skip_jumps):
+                        return False
+                    if not on_elem(et, es):
+                        return False
+                    after_pos = len(body_ir)
+                    for sj in skip_jumps:
+                        body_ir[sj][5] = after_pos
+                    return True
+
+                return emit_iterable_reduce(inner_iter, _on_filter_elem)
+            if it_t == T_ZIP_STREAM:
+                srcs = it_v
+                zero_s = get_const_slot(T_I64, 0)
+                if zero_s is None:
+                    return False
+                # Prepare cursor & elem slots for each zipped sequence/range/str/obj_list
+                prep = []
+                for st, sv in srcs:
+                    es = alloc_slot(1)
+                    if es is None:
+                        return False
+                    if st in _ALL_ARRS:
+                        cs = alloc_slot(1)
+                        if cs is None:
+                            return False
+                        emit(ST_MOV, sa=zero_s, sd=cs)
+                        prep.append(("seq", sv, cs, es, T_F64 if st in _F64_ARRS else T_I64))
+                    elif st == T_SEQ_ITER:
+                        arr_t, arr_s, cs = sv
+                        emit(ST_MOV, sa=zero_s, sd=cs)
+                        prep.append(("seq", arr_s, cs, es, T_F64 if arr_t in _F64_ARRS else T_I64))
+                    elif st == T_RANGE:
+                        s_cur, s_stop, _ = sv
+                        prep.append(("range", s_cur, s_stop, es, T_I64))
+                    elif st == T_STR:
+                        emit(ST_MOV, sa=zero_s, sd=sv + 1)
+                        prep.append(("str", sv, sv + 2, es, T_CHAR))
+                    elif st == T_STR_ITER:
+                        emit(ST_MOV, sa=zero_s, sd=sv + 1)
+                        prep.append(("str", sv, sv + 2, es, T_CHAR))
+                    elif st == T_OBJ_LIST:
+                        cs = alloc_slot(1)
+                        ix = alloc_slot(1)
+                        if cs is None or ix is None:
+                            return False
+                        emit(ST_MOV, sa=zero_s, sd=cs)
+                        prep.append(("obj", sv, cs, es, ix))
+                    else:
+                        return False
+                hdr = len(body_ir)
+                exits = []
+                vtup_elems = []
+                for kind, a_s, b_s, e_s, extra in prep:
+                    if kind == "seq":
+                        exits.append(emit(ST_SEQ_NEXT, sa=a_s, sb=b_s, sd=e_s))
+                        vtup_elems.append((extra, e_s))
+                    elif kind == "range":
+                        exits.append(emit(ST_RANGE_NEXT, sa=a_s, sb=b_s, sd=e_s))
+                        vtup_elems.append((T_I64, e_s))
+                    elif kind == "str":
+                        exits.append(emit(ST_STR_NEXT, sa=a_s, sb=b_s, sd=e_s))
+                        vtup_elems.append((T_CHAR, e_s))
+                    elif kind == "obj":
+                        exits.append(emit(ST_RANGE_NEXT, sa=b_s, sb=a_s + 1, sd=extra))
+                        emit(ST_OBJ_ELEM, sa=a_s, sb=extra, sd=e_s, imm=len(field_names) * 8)
+                        vtup_elems.append((T_OBJ_PTR, e_s))
+                if not on_elem(T_VTUP, tuple(vtup_elems)):
+                    return False
+                emit(ST_POLL_BREAKER)
+                j_back = emit(ST_JMP)
+                body_ir[j_back][5] = hdr
+                end_pos = len(body_ir)
+                for ex in exits:
+                    body_ir[ex][5] = end_pos
+                return True
+            if it_t in _ALL_ARRS or it_t == T_SEQ_ITER:
+                if it_t == T_SEQ_ITER:
+                    arr_t, arr_s, cur_s = it_v
+                else:
+                    arr_t, arr_s = it_t, it_v
+                    cur_s = alloc_slot(1)
                 elem_s = alloc_slot(1)
                 zero_s = get_const_slot(T_I64, 0)
                 if cur_s is None or elem_s is None or zero_s is None:
                     return False
                 emit(ST_MOV, sa=zero_s, sd=cur_s)
                 hdr = len(body_ir)
-                br_exit = emit(ST_SEQ_NEXT, sa=it_v, sb=cur_s, sd=elem_s)
-                elem_t = T_F64 if it_t in _F64_ARRS else T_I64
+                br_exit = emit(ST_SEQ_NEXT, sa=arr_s, sb=cur_s, sd=elem_s)
+                elem_t = T_F64 if arr_t in _F64_ARRS else T_I64
                 if not on_elem(elem_t, elem_s):
                     return False
                 emit(ST_POLL_BREAKER)
@@ -817,7 +1083,46 @@ def _compile_stencil_impl(fn, frame=None, arg_kinds=None, *, require_loop=False)
                 body_ir[j_back][5] = hdr
                 body_ir[br_exit][5] = len(body_ir)
                 return True
+            if it_t in (T_STR, T_STR_ITER):
+                elem_s = alloc_slot(1)
+                zero_s = get_const_slot(T_I64, 0)
+                if elem_s is None or zero_s is None:
+                    return False
+                emit(ST_MOV, sa=zero_s, sd=it_v + 1)
+                hdr = len(body_ir)
+                br_exit = emit(ST_STR_NEXT, sa=it_v, sb=it_v + 2, sd=elem_s)
+                if not on_elem(T_CHAR, elem_s):
+                    return False
+                emit(ST_POLL_BREAKER)
+                j_back = emit(ST_JMP)
+                body_ir[j_back][5] = hdr
+                body_ir[br_exit][5] = len(body_ir)
+                return True
+            if it_t in (T_OBJ_LIST, T_OBJ_ITER):
+                if it_t == T_OBJ_ITER:
+                    list_s, cur_s = it_v
+                else:
+                    list_s = it_v
+                    cur_s = alloc_slot(1)
+                idx_s = alloc_slot(1)
+                elem_s = alloc_slot(1)
+                zero_s = get_const_slot(T_I64, 0)
+                if cur_s is None or idx_s is None or elem_s is None or zero_s is None:
+                    return False
+                emit(ST_MOV, sa=zero_s, sd=cur_s)
+                hdr = len(body_ir)
+                br_exit = emit(ST_RANGE_NEXT, sa=cur_s, sb=list_s + 1, sd=idx_s)
+                emit(ST_OBJ_ELEM, sa=list_s, sb=idx_s, sd=elem_s, imm=len(field_names) * 8)
+                if not on_elem(T_OBJ_PTR, elem_s):
+                    return False
+                emit(ST_POLL_BREAKER)
+                j_back = emit(ST_JMP)
+                body_ir[j_back][5] = hdr
+                body_ir[br_exit][5] = len(body_ir)
+                return True
             return False
+
+        frozen_lc_vars = set()
 
         for idx in range(idx_start, idx_end):
             off, op, arg, argval = c_ops[idx]
@@ -859,11 +1164,13 @@ def _compile_stencil_impl(fn, frame=None, arg_kinds=None, *, require_loop=False)
                     stack.append((T_BOOL, cs))
                 elif argval is None:
                     stack.append((T_NONE, -1))
-                elif (tv is CodeType and (argval.co_flags & 0x20)
-                      and argval.co_name == "<genexpr>"
-                      and not (argval.co_flags & 0x28C)
-                      and not argval.co_kwonlyargcount
-                      and len(argval.co_code) <= STENCIL_MAX_CODE):
+                elif (tv is CodeType and (
+                      ((argval.co_flags & 0x20) and argval.co_name == "<genexpr>"
+                       and not (argval.co_flags & 0x28C) and not argval.co_kwonlyargcount)
+                      or (argval.co_name == "<lambda>" and not (argval.co_flags & 0x2AC)
+                          and argval.co_argcount == 1 and not argval.co_kwonlyargcount
+                          and not argval.co_exceptiontable)
+                      ) and len(argval.co_code) <= STENCIL_MAX_CODE):
                     stack.append((T_CODE, argval))
                 else:
                     return False, None
@@ -873,6 +1180,16 @@ def _compile_stencil_impl(fn, frame=None, arg_kinds=None, *, require_loop=False)
                 if nm not in c_local_slot:
                     return False, None
                 stack.append((c_local_type[nm], c_local_slot[nm]))
+
+            elif op == "LOAD_FAST_AND_CLEAR":
+                nm = argval
+                if nm in c_local_slot:
+                    prev_entry = (c_local_type[nm], c_local_slot[nm])
+                    del c_local_slot[nm]
+                    del c_local_type[nm]
+                else:
+                    prev_entry = None
+                stack.append((T_SAVED_LOCAL, (nm, prev_entry)))
 
             elif op == "LOAD_DEREF":
                 nm = argval
@@ -888,7 +1205,19 @@ def _compile_stencil_impl(fn, frame=None, arg_kinds=None, *, require_loop=False)
                     return False, None
                 typ, val = stack.pop()
                 nm = argval
-                if typ in _LOCAL_ARRS or typ == T_GENEXPR:
+                if typ == T_SAVED_LOCAL:
+                    saved_nm, prev_entry = val
+                    if saved_nm != nm:
+                        return False, None
+                    if prev_entry is None:
+                        c_local_slot.pop(nm, None)
+                        c_local_type.pop(nm, None)
+                    else:
+                        c_local_type[nm], c_local_slot[nm] = prev_entry
+                    continue
+                if nm in frozen_lc_vars:
+                    return False, None
+                if typ in _LOCAL_ARRS or typ in _STREAM_TYPES:
                     if nm in c_local_slot:
                         return False, None
                     c_local_slot[nm] = val
@@ -911,7 +1240,8 @@ def _compile_stencil_impl(fn, frame=None, arg_kinds=None, *, require_loop=False)
 
             elif op == "LOAD_GLOBAL":
                 name = argval
-                if name in ("range", "ord", "abs", "len", "list", "sum", "max", "min", "any", "all"):
+                if name in ("range", "ord", "abs", "len", "list", "sum", "max", "min", "any", "all",
+                            "zip", "enumerate", "map", "filter"):
                     stack.append((T_GLOBAL, name))
                 elif name == "sqrt" and fn_globals.get("sqrt") is math_sqrt:
                     if not add_gguard("sqrt", math_sqrt):
@@ -977,12 +1307,32 @@ def _compile_stencil_impl(fn, frame=None, arg_kinds=None, *, require_loop=False)
                 stack[-1], stack[-d] = stack[-d], stack[-1]
 
             elif op == "BUILD_LIST":
-                if argval != 1 or not stack:
+                if argval == 0:
+                    stack.append((T_LISTCOMP_BUILD, None))
+                elif argval == 1 and stack:
+                    et, es = stack.pop()
+                    if et not in (T_I64, T_F64):
+                        return False, None
+                    stack.append((T_SINGLE_LIST, (et, es)))
+                else:
                     return False, None
-                et, es = stack.pop()
-                if et not in (T_I64, T_F64):
+
+            elif op == "UNPACK_SEQUENCE":
+                cnt = argval
+                if not stack or stack[-1][0] != T_VTUP:
                     return False, None
-                stack.append((T_SINGLE_LIST, (et, es)))
+                _, elems = stack.pop()
+                if len(elems) != cnt:
+                    return False, None
+                # CPython UNPACK_SEQUENCE pushes elems in reverse so elems[0] is TOS
+                stack.extend(reversed(elems))
+
+            elif op == "LIST_APPEND":
+                if yield_cb is None or argval != 2 or not stack:
+                    return False, None
+                yt, yv = stack.pop()
+                if not yield_cb(yt, yv):
+                    return False, None
 
             elif op == "BUILD_TUPLE":
                 cnt = argval
@@ -1003,14 +1353,17 @@ def _compile_stencil_impl(fn, frame=None, arg_kinds=None, *, require_loop=False)
                 ct, cv = stack.pop()
                 if ct != T_CODE:
                     return False, None
-                stack.append((T_GEN_FN, (cv, ())))
+                if cv.co_flags & 0x20:
+                    stack.append((T_GEN_FN, (cv, ())))
+                else:
+                    stack.append((T_LAMBDA, (cv, ())))
 
             elif op == "SET_FUNCTION_ATTRIBUTE":
                 if arg != 8 or len(stack) < 2:
                     return False, None
                 ft, fv = stack.pop()
                 ct, cv = stack.pop()
-                if ft != T_GEN_FN:
+                if ft not in (T_GEN_FN, T_LAMBDA):
                     return False, None
                 if ct == T_CLOSURE:
                     citems = cv
@@ -1018,10 +1371,10 @@ def _compile_stencil_impl(fn, frame=None, arg_kinds=None, *, require_loop=False)
                     citems = ((T_I64, cv[0]), (T_I64, cv[1]))
                 else:
                     return False, None
-                gen_code, _ = fv
-                if len(citems) != len(gen_code.co_freevars):
+                fn_code, _ = fv
+                if len(citems) != len(fn_code.co_freevars):
                     return False, None
-                stack.append((T_GEN_FN, (gen_code, citems)))
+                stack.append((ft, (fn_code, citems)))
 
             elif op == "LOAD_ATTR":
                 if not stack:
@@ -1292,7 +1645,7 @@ def _compile_stencil_impl(fn, frame=None, arg_kinds=None, *, require_loop=False)
                     iter_arg = stack.pop()
                     _, (gen_code, citems) = stack.pop()
                     if (len(citems) != len(gen_code.co_freevars)
-                            or iter_arg[0] not in (T_RANGE, T_STR_ITER, T_SEQ_ITER, T_OBJ_ITER, T_GENEXPR)):
+                            or iter_arg[0] not in ((T_RANGE, T_STR_ITER, T_SEQ_ITER, T_OBJ_ITER) + _STREAM_TYPES)):
                         return False, None
                     fv_map = {nm: citems[k] for k, nm in enumerate(gen_code.co_freevars)}
                     stack.append((T_GENEXPR, [gen_code, iter_arg, fv_map, False]))
@@ -1498,16 +1851,70 @@ def _compile_stencil_impl(fn, frame=None, arg_kinds=None, *, require_loop=False)
                     local_arr_slots.append(arr_slot)
                     emit(ST_INIT_RANGE, sa=arr_slot, sb=av[1])
                     stack.append((T_I64_ARR_LOCAL, arr_slot))
+                elif callee_nm == "zip" and argc in (2, 3):
+                    if any(t not in (_ALL_ARRS + (T_RANGE, T_STR, T_OBJ_LIST, T_SEQ_ITER, T_STR_ITER))
+                           for t, _ in call_args):
+                        return False, None
+                    guard_flags |= ST_GUARD_ZIP
+                    stack.append((T_ZIP_STREAM, tuple(call_args)))
+                elif callee_nm == "enumerate" and argc in (1, 2):
+                    seq_item = call_args[0]
+                    if seq_item[0] not in (_ALL_ARRS + (T_RANGE, T_STR, T_OBJ_LIST) + _STREAM_TYPES):
+                        return False, None
+                    if argc == 2:
+                        if call_args[1][0] != T_I64:
+                            return False, None
+                        start_s = call_args[1][1]
+                    else:
+                        start_s = get_const_slot(T_I64, 0)
+                        if start_s is None:
+                            return False, None
+                    guard_flags |= ST_GUARD_ENUMERATE
+                    stack.append((T_ENUM_STREAM, (seq_item, start_s)))
+                elif callee_nm == "map" and argc == 2:
+                    fn_item, seq_item = call_args
+                    if fn_item[0] not in (T_GLOBAL, T_USER_FN, T_LAMBDA):
+                        return False, None
+                    if seq_item[0] not in (_ALL_ARRS + (T_RANGE, T_STR, T_OBJ_LIST) + _STREAM_TYPES):
+                        return False, None
+                    guard_flags |= ST_GUARD_MAP
+                    stack.append((T_MAP_STREAM, (fn_item, seq_item)))
+                elif callee_nm == "filter" and argc == 2:
+                    fn_item, seq_item = call_args
+                    if fn_item[0] not in (T_NONE, T_USER_FN, T_LAMBDA):
+                        return False, None
+                    if seq_item[0] not in (_ALL_ARRS + (T_RANGE, T_STR, T_OBJ_LIST) + _STREAM_TYPES):
+                        return False, None
+                    guard_flags |= ST_GUARD_FILTER
+                    stack.append((T_FILTER_STREAM, (fn_item, seq_item)))
                 elif callee_nm == "len" and argc == 1:
                     at, av = call_args[0]
-                    dst = get_temp_slot(("ln", depth, len(stack)), stack)
-                    if dst is None:
-                        return False, None
                     guard_flags |= ST_GUARD_LEN
-                    if at in _ALL_ARRS or at == T_OBJ_LIST:
+                    if at == T_LISTCOMP_STREAM:
+                        cnt_s = alloc_slot(1)
+                        zero_s = get_const_slot(T_I64, 0)
+                        one_s = get_const_slot(T_I64, 1)
+                        if cnt_s is None or zero_s is None or one_s is None:
+                            return False, None
+                        emit(ST_MOV, sa=zero_s, sd=cnt_s)
+
+                        def _on_len_elem(yt, yv):
+                            emit(ST_IADD, sa=cnt_s, sb=one_s, sd=cnt_s)
+                            return True
+
+                        if not emit_iterable_reduce((at, av), _on_len_elem):
+                            return False, None
+                        stack.append((T_I64, cnt_s))
+                    elif at in _ALL_ARRS or at == T_OBJ_LIST:
+                        dst = get_temp_slot(("ln", depth, len(stack)), stack)
+                        if dst is None:
+                            return False, None
                         emit(ST_MOV, sa=av + 1, sd=dst)
                         stack.append((T_I64, dst))
                     elif at == T_STR:
+                        dst = get_temp_slot(("ln", depth, len(stack)), stack)
+                        if dst is None:
+                            return False, None
                         emit(ST_MOV, sa=av + 2, sd=dst)
                         stack.append((T_I64, dst))
                     else:
@@ -1569,7 +1976,7 @@ def _compile_stencil_impl(fn, frame=None, arg_kinds=None, *, require_loop=False)
                 if not stack:
                     return False, None
                 it_t, it_v = stack.pop()
-                if it_t in (T_RANGE, T_GENEXPR):
+                if it_t == T_RANGE or it_t in _STREAM_TYPES:
                     stack.append((it_t, it_v))
                 elif it_t == T_STR:
                     zero_s = get_const_slot(T_I64, 0)
@@ -1611,9 +2018,51 @@ def _compile_stencil_impl(fn, frame=None, arg_kinds=None, *, require_loop=False)
                 if target_idx is None or target_idx <= idx or target_idx > idx_end:
                     return False, None
                 it_t, it_v = stack[-1]
-                if it_t == T_GENEXPR:
-                    # Automatic recursive generator deforestation:
-                    # Inline the consumer loop body directly at producer's YIELD_VALUE!
+
+                # PEP 709 non-escaping list comprehension deforestation:
+                # `[expr for x in src [if cond]]` -> virtual T_LISTCOMP_STREAM!
+                if (len(stack) >= 2 and stack[-2][0] == T_LISTCOMP_BUILD
+                        and not has_heap_writes
+                        and it_t in ((T_RANGE, T_STR_ITER, T_SEQ_ITER, T_OBJ_ITER) + _STREAM_TYPES)):
+                    has_append = False
+                    lc_ok = True
+                    for sub_i in range(idx + 1, target_idx):
+                        _, sop, _, sav = c_ops[sub_i]
+                        if sop == "LIST_APPEND":
+                            if sav != 2:
+                                lc_ok = False
+                                break
+                            has_append = True
+                        elif sop == "RETURN_VALUE":
+                            lc_ok = False
+                            break
+                        elif sop in ("JUMP_FORWARD", "JUMP_BACKWARD", "JUMP_BACKWARD_NO_INTERRUPT",
+                                     "POP_JUMP_IF_FALSE", "POP_JUMP_IF_TRUE"):
+                            dst_i = c_off_to_idx.get(sav)
+                            if dst_i is None or dst_i < idx or dst_i >= target_idx:
+                                lc_ok = False
+                                break
+                    if has_append and lc_ok:
+                        # Freeze any outer locals read inside the deferred comprehension against later mutation.
+                        for sub_i in range(idx + 1, target_idx):
+                            _, sop, _, sav = c_ops[sub_i]
+                            if sop == "LOAD_FAST" and sav in c_local_slot:
+                                frozen_lc_vars.add(sav)
+                        src_iter = stack.pop()
+                        stack.pop()  # T_LISTCOMP_BUILD
+                        lc_stream = (T_LISTCOMP_STREAM, [
+                            src_iter, c_ops, c_off_to_idx, idx + 1, target_idx, idx,
+                            False, dict(c_local_slot), dict(c_local_type), freevars,
+                        ])
+                        # At L5 (`END_FOR; POP_ITER`), stack expects [..., listcomp_val, dummy_iter]
+                        if not record_target_stack(target_idx, tuple(stack) + (lc_stream, (T_NONE, -1))):
+                            return False, None
+                        stack = None
+                        continue
+
+                if it_t in _STREAM_TYPES:
+                    # Unified recursive stream deforestation (genexpr, listcomp, zip, enumerate, map, filter):
+                    # Inline the consumer loop body directly at the producer's yield point!
                     if not record_target_stack(target_idx, tuple(stack)):
                         return False, None
                     saved_stack = tuple(stack)
@@ -1642,7 +2091,7 @@ def _compile_stencil_impl(fn, frame=None, arg_kinds=None, *, require_loop=False)
                         )
                         return ok_sub
 
-                    if not run_genexpr(it_v, _on_for_yield):
+                    if not emit_iterable_reduce((it_t, it_v), _on_for_yield):
                         return False, None
                     # Drop newly-introduced loop-body locals so post-loop reads can't see uninit slots on 0-iter.
                     for new_nm in list(c_local_slot.keys()):
@@ -1688,7 +2137,7 @@ def _compile_stencil_impl(fn, frame=None, arg_kinds=None, *, require_loop=False)
                     return False, None
 
             elif op == "POP_ITER":
-                if not stack or stack[-1][0] not in (T_RANGE, T_STR_ITER, T_SEQ_ITER, T_OBJ_ITER, T_GENEXPR):
+                if not stack or stack[-1][0] not in ((T_RANGE, T_STR_ITER, T_SEQ_ITER, T_OBJ_ITER, T_NONE) + _STREAM_TYPES):
                     return False, None
                 stack.pop()
 
@@ -1712,8 +2161,12 @@ def _compile_stencil_impl(fn, frame=None, arg_kinds=None, *, require_loop=False)
                         j_idx = len(body_ir)
                         body_ir.append([ST_JMP, 0, 0, 0, 0, -1])
                         inline_ret_jumps.append(j_idx)
+                elif inline_ret_slot == "PREDICATE":
+                    if rt not in (T_CMP, T_BOOL, T_I64, T_F64) or inline_ret_type is not None or idx < idx_end - 1:
+                        return False, None
+                    inline_ret_type = (rt, rv)
                 elif inline_ret_slot is not None:
-                    if rt not in (T_I64, T_F64):
+                    if rt not in (T_I64, T_F64, T_BOOL):
                         return False, None
                     if inline_ret_type is None:
                         inline_ret_type = rt

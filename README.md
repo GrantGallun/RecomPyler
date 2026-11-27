@@ -37,7 +37,7 @@ On stock CPython, `recompyler` supports `profile`, `map`, `run --plan`, and `opt
 | Tier / Engine | Cold Startup Cost | What It Accelerates | Exactness |
 |---|---:|---|---|
 | **Tier-0 C Kernels & Copy-and-Patch Stencils** | **< 1.5 ms** (zero LLVM) | Numeric loops, branches, ASCII strings, 1D `list`/`array`/`memoryview`, local arrays, pure helper inlining, homogeneous object-attribute lists | **100% bit-exact** (`-fma`, transactional shadow buffers, exact `int64` overflow/div-by-zero/OOB bailout) |
-| **Automatic Generator / Stream Deforestation** | **< 1.5 ms** (zero LLVM) | `sum`/`max`/`min`/`any`/`all` over `<genexpr>`, filters, closure captures, `for y in (gen):`, nested & arbitrarily chained generators | **100% bit-exact** (exact CPython 3.14 Neumaier `sum()`, empty/NaN/shadowed-builtin fallbacks) |
+| **Automatic General Stream Deforestation** | **< 1.5 ms** (zero LLVM) | Generators (`sum`/`max`/`min`/`any`/`all`, filters, closures, nested & chained), non-escaping list comprehensions (`xs = [...]; ys = [... for y in xs]; sum(ys)`, `len([...])`), `zip`, `enumerate`, `map`, `filter` (with `lambda`/builtins/user fns) | **100% bit-exact** (exact CPython 3.14 Neumaier `sum()`, escape & mutation analysis, empty/NaN/shadowed-builtin fallbacks) |
 | **Automatic NumPy Expression-Chain DAG Fusion** | ~15–35 ms (lazy LLVM) | Non-escaping `float64` ndarray DAGs (`+ - * / **2 sqrt exp sin cos log maximum minimum where < <= == != > >= & \| ~ y[mask]` into arrays, `.sum`/`.mean`/`.max`/`.min`/`.any`/`.all`, `np.dot`) | **100% bit-exact by default** (fused AVX2 compute + exact NumPy `.sum()`/`.mean()`, exact `np.errstate`/FP-exception & 2D `np.dot` guards); `--fast` enables register-fused SIMD `.sum`/`.mean`/`np.dot` |
 | **Tier-1 Auto-JIT & Tier-2 Warm Cache** | Auto after 250 ms / background at exit | General typed Python functions compiled with LLVM `-O3` (`-fma`) and cached across runs | **100% bit-exact** with deoptimization back to CPython |
 
@@ -58,11 +58,15 @@ Measured on Windows x86-64 (CPython 3.14.4 PGO baseline, zero CLI flags):
   - `04_mandelbrot`: **11.1× cold** / **66.1× warm**
   - `01_nbody`: **9.7× cold** / **10.5× warm**
 
-### Automatic Generator Deforestation (200k `array('d')`, zero LLVM)
+### Automatic General Stream Deforestation (200k `array('d')`, zero LLVM)
 | Pattern | Plain CPython 3.14 | Fused Tier-0 | Speedup |
 |---|---:|---:|---:|
+| `len([x for x in a if x > 2.0])` (listcomp deforested) | 9.72 ms | 0.41 ms | **23.6×** |
+| `sum(i * x for i, x in enumerate(a, 1))` | 13.77 ms | 0.60 ms | **22.9×** |
+| `sum(map(lambda x: x*x, filter(lambda x: x > t, a)))` | 21.60 ms | 0.98 ms | **22.1×** |
+| `sum(x * y for x, y in zip(a, b))` | 15.11 ms | 0.70 ms | **21.6×** |
+| Chained listcomps `xs = [...]; ys = [... for y in xs]; sum(ys)` | 13.87 ms | 0.82 ms | **17.0×** |
 | `sum(x * x for x in a if x > 2.0)` | 9.52 ms | 0.50 ms | **19.2×** |
-| Chained `g1 -> g2 -> sum(g2)` | 9.91 ms | 0.47 ms | **21.2×** |
 | `max(x * x - x for x in a)` | 11.92 ms | 0.51 ms | **23.2×** |
 | `any(x > 999.0 for x in a)` | 8.01 ms | 0.34 ms | **23.4×** |
 

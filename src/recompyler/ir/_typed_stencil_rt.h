@@ -21,16 +21,20 @@ enum {
 };
 
 enum {
-    ST_GUARD_RANGE = 1,
-    ST_GUARD_ORD   = 2,
-    ST_GUARD_ABS   = 4,
-    ST_GUARD_LEN   = 8,
-    ST_GUARD_LIST  = 16,
-    ST_GUARD_SUM   = 32,
-    ST_GUARD_MAX   = 64,
-    ST_GUARD_MIN   = 128,
-    ST_GUARD_ANY   = 256,
-    ST_GUARD_ALL   = 512,
+    ST_GUARD_RANGE     = 1,
+    ST_GUARD_ORD       = 2,
+    ST_GUARD_ABS       = 4,
+    ST_GUARD_LEN       = 8,
+    ST_GUARD_LIST      = 16,
+    ST_GUARD_SUM       = 32,
+    ST_GUARD_MAX       = 64,
+    ST_GUARD_MIN       = 128,
+    ST_GUARD_ANY       = 256,
+    ST_GUARD_ALL       = 512,
+    ST_GUARD_ZIP       = 1024,
+    ST_GUARD_ENUMERATE = 2048,
+    ST_GUARD_MAP       = 4096,
+    ST_GUARD_FILTER    = 8192,
 };
 
 enum {
@@ -82,6 +86,10 @@ typedef struct {
     PyObject *str_min;
     PyObject *str_any;
     PyObject *str_all;
+    PyObject *str_zip;
+    PyObject *str_enumerate;
+    PyObject *str_map;
+    PyObject *str_filter;
     PyObject *orig_ord;
     PyObject *orig_abs;
     PyObject *orig_len;
@@ -90,6 +98,10 @@ typedef struct {
     PyObject *orig_min;
     PyObject *orig_any;
     PyObject *orig_all;
+    PyObject *orig_zip;
+    PyObject *orig_enumerate;
+    PyObject *orig_map;
+    PyObject *orig_filter;
     int n_gguards;
     PyObject *gguard_names[STENCIL_MAX_GGUARDS];
     PyObject *gguard_objs[STENCIL_MAX_GGUARDS];
@@ -122,6 +134,10 @@ static void stencil_owner_dealloc(StencilOwner *self) {
     Py_XDECREF(self->str_min);
     Py_XDECREF(self->str_any);
     Py_XDECREF(self->str_all);
+    Py_XDECREF(self->str_zip);
+    Py_XDECREF(self->str_enumerate);
+    Py_XDECREF(self->str_map);
+    Py_XDECREF(self->str_filter);
     Py_XDECREF(self->orig_ord);
     Py_XDECREF(self->orig_abs);
     Py_XDECREF(self->orig_len);
@@ -130,6 +146,10 @@ static void stencil_owner_dealloc(StencilOwner *self) {
     Py_XDECREF(self->orig_min);
     Py_XDECREF(self->orig_any);
     Py_XDECREF(self->orig_all);
+    Py_XDECREF(self->orig_zip);
+    Py_XDECREF(self->orig_enumerate);
+    Py_XDECREF(self->orig_map);
+    Py_XDECREF(self->orig_filter);
     for (int i = 0; i < self->n_gguards; i++) {
         Py_XDECREF(self->gguard_names[i]);
         Py_XDECREF(self->gguard_objs[i]);
@@ -192,6 +212,22 @@ static int stencil_guards_ok(StencilOwner *self, _PyInterpreterFrame *frame) {
     if (self->guard_flags & ST_GUARD_ALL) {
         if (PyDict_GetItemWithError(g, self->str_all) != NULL || PyErr_Occurred()) return 0;
         if (PyDict_GetItemWithError(b, self->str_all) != self->orig_all) return 0;
+    }
+    if (self->guard_flags & ST_GUARD_ZIP) {
+        if (PyDict_GetItemWithError(g, self->str_zip) != NULL || PyErr_Occurred()) return 0;
+        if (PyDict_GetItemWithError(b, self->str_zip) != self->orig_zip) return 0;
+    }
+    if (self->guard_flags & ST_GUARD_ENUMERATE) {
+        if (PyDict_GetItemWithError(g, self->str_enumerate) != NULL || PyErr_Occurred()) return 0;
+        if (PyDict_GetItemWithError(b, self->str_enumerate) != self->orig_enumerate) return 0;
+    }
+    if (self->guard_flags & ST_GUARD_MAP) {
+        if (PyDict_GetItemWithError(g, self->str_map) != NULL || PyErr_Occurred()) return 0;
+        if (PyDict_GetItemWithError(b, self->str_map) != self->orig_map) return 0;
+    }
+    if (self->guard_flags & ST_GUARD_FILTER) {
+        if (PyDict_GetItemWithError(g, self->str_filter) != NULL || PyErr_Occurred()) return 0;
+        if (PyDict_GetItemWithError(b, self->str_filter) != self->orig_filter) return 0;
     }
     for (int i = 0; i < self->n_gguards; i++) {
         if (PyDict_GetItemWithError(g, self->gguard_names[i]) != self->gguard_objs[i])
@@ -771,16 +807,24 @@ static PyObject *install_stencil(PyObject *module, PyObject *args) {
     self->str_sum   = (guard_flags & ST_GUARD_SUM)   ? PyUnicode_InternFromString("sum") : NULL;
     self->str_max   = (guard_flags & ST_GUARD_MAX)   ? PyUnicode_InternFromString("max") : NULL;
     self->str_min   = (guard_flags & ST_GUARD_MIN)   ? PyUnicode_InternFromString("min") : NULL;
-    self->str_any   = (guard_flags & ST_GUARD_ANY)   ? PyUnicode_InternFromString("any") : NULL;
-    self->str_all   = (guard_flags & ST_GUARD_ALL)   ? PyUnicode_InternFromString("all") : NULL;
-    self->orig_ord  = (guard_flags & ST_GUARD_ORD) && builtins ? Py_XNewRef(PyDict_GetItemString(builtins, "ord")) : NULL;
-    self->orig_abs  = (guard_flags & ST_GUARD_ABS) && builtins ? Py_XNewRef(PyDict_GetItemString(builtins, "abs")) : NULL;
-    self->orig_len  = (guard_flags & ST_GUARD_LEN) && builtins ? Py_XNewRef(PyDict_GetItemString(builtins, "len")) : NULL;
-    self->orig_sum  = (guard_flags & ST_GUARD_SUM) && builtins ? Py_XNewRef(PyDict_GetItemString(builtins, "sum")) : NULL;
-    self->orig_max  = (guard_flags & ST_GUARD_MAX) && builtins ? Py_XNewRef(PyDict_GetItemString(builtins, "max")) : NULL;
-    self->orig_min  = (guard_flags & ST_GUARD_MIN) && builtins ? Py_XNewRef(PyDict_GetItemString(builtins, "min")) : NULL;
-    self->orig_any  = (guard_flags & ST_GUARD_ANY) && builtins ? Py_XNewRef(PyDict_GetItemString(builtins, "any")) : NULL;
-    self->orig_all  = (guard_flags & ST_GUARD_ALL) && builtins ? Py_XNewRef(PyDict_GetItemString(builtins, "all")) : NULL;
+    self->str_any       = (guard_flags & ST_GUARD_ANY)       ? PyUnicode_InternFromString("any") : NULL;
+    self->str_all       = (guard_flags & ST_GUARD_ALL)       ? PyUnicode_InternFromString("all") : NULL;
+    self->str_zip       = (guard_flags & ST_GUARD_ZIP)       ? PyUnicode_InternFromString("zip") : NULL;
+    self->str_enumerate = (guard_flags & ST_GUARD_ENUMERATE) ? PyUnicode_InternFromString("enumerate") : NULL;
+    self->str_map       = (guard_flags & ST_GUARD_MAP)       ? PyUnicode_InternFromString("map") : NULL;
+    self->str_filter    = (guard_flags & ST_GUARD_FILTER)    ? PyUnicode_InternFromString("filter") : NULL;
+    self->orig_ord       = (guard_flags & ST_GUARD_ORD) && builtins ? Py_XNewRef(PyDict_GetItemString(builtins, "ord")) : NULL;
+    self->orig_abs       = (guard_flags & ST_GUARD_ABS) && builtins ? Py_XNewRef(PyDict_GetItemString(builtins, "abs")) : NULL;
+    self->orig_len       = (guard_flags & ST_GUARD_LEN) && builtins ? Py_XNewRef(PyDict_GetItemString(builtins, "len")) : NULL;
+    self->orig_sum       = (guard_flags & ST_GUARD_SUM) && builtins ? Py_XNewRef(PyDict_GetItemString(builtins, "sum")) : NULL;
+    self->orig_max       = (guard_flags & ST_GUARD_MAX) && builtins ? Py_XNewRef(PyDict_GetItemString(builtins, "max")) : NULL;
+    self->orig_min       = (guard_flags & ST_GUARD_MIN) && builtins ? Py_XNewRef(PyDict_GetItemString(builtins, "min")) : NULL;
+    self->orig_any       = (guard_flags & ST_GUARD_ANY) && builtins ? Py_XNewRef(PyDict_GetItemString(builtins, "any")) : NULL;
+    self->orig_all       = (guard_flags & ST_GUARD_ALL) && builtins ? Py_XNewRef(PyDict_GetItemString(builtins, "all")) : NULL;
+    self->orig_zip       = (guard_flags & ST_GUARD_ZIP) && builtins ? Py_XNewRef(PyDict_GetItemString(builtins, "zip")) : NULL;
+    self->orig_enumerate = (guard_flags & ST_GUARD_ENUMERATE) && builtins ? Py_XNewRef(PyDict_GetItemString(builtins, "enumerate")) : NULL;
+    self->orig_map       = (guard_flags & ST_GUARD_MAP) && builtins ? Py_XNewRef(PyDict_GetItemString(builtins, "map")) : NULL;
+    self->orig_filter    = (guard_flags & ST_GUARD_FILTER) && builtins ? Py_XNewRef(PyDict_GetItemString(builtins, "filter")) : NULL;
     self->n_gguards = 0;
     self->n_fields = 0;
     self->dirty_field_mask = dirty_mask;

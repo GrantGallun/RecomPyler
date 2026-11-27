@@ -1503,6 +1503,137 @@ def test_cli_product_commands_and_stats(tmp_path):
     assert cclean.returncode == 0 and ("Cleared" in cclean.stdout or "already empty" in cclean.stdout)
 
 
+def test_tier0_general_stream_fusion(tmp_path):
+    import array
+    from math import sqrt
+    from _recompyler_adapter import adapter
+    from recompyler._stencil_compile import compile_stencil
+
+    if not hasattr(adapter, "install_stencil"):
+        pytest.skip("requires fork adapter with Tier-0 stencil engine")
+
+    def f_listcomp_chain(a, t):
+        xs = [x * x for x in a if x > 0.0]
+        ys = [y + 1.0 for y in xs if y < t]
+        return sum(ys)
+
+    def f_listcomp_len(a, t):
+        return len([x for x in a if x > t])
+
+    def f_zip_dot(a, b):
+        return sum(x * y for x, y in zip(a, b))
+
+    def f_zip_listcomp(a, b):
+        return sum([x * y for x, y in zip(a, b) if x > 0.0])
+
+    def f_enum_sum(a):
+        return sum(i * x for i, x in enumerate(a, 1))
+
+    def f_map_filter_lam(a, t):
+        return sum(map(lambda x: x * x, filter(lambda x: x > t, a)))
+
+    ns_sqrt = {"sqrt": sqrt}
+    exec("def f_map_sqrt(a): return max(map(sqrt, filter(lambda x: x > 0.0, a)))\n", ns_sqrt)
+    f_map_sqrt = ns_sqrt["f_map_sqrt"]
+
+    def f_filter_none(a):
+        return sum(filter(None, a))
+
+    def f_escape(a):
+        xs = [x * 2.0 for x in a]
+        return xs
+
+    def f_mut_var(a, t):
+        xs = [x for x in a if x > t]
+        t = -999.0
+        return sum(xs)
+
+    assert compile_stencil(f_escape) is None
+    assert compile_stencil(f_mut_var) is None
+
+    xs = [float(i) * 0.25 - 10.0 for i in range(200)]
+    ys = [float(i) * 0.1 - 5.0 for i in range(150)]  # shorter length for zip!
+    arr_x = array.array("d", xs)
+    arr_y = array.array("d", ys)
+
+    for fn, args in [
+        (f_listcomp_chain, (xs, 50.0)),
+        (f_listcomp_chain, (arr_x, 50.0)),
+        (f_listcomp_len, (xs, 2.0)),
+        (f_zip_dot, (xs, ys)),
+        (f_zip_dot, (arr_x, arr_y)),
+        (f_zip_listcomp, (xs, ys)),
+        (f_enum_sum, (xs,)),
+        (f_map_filter_lam, (xs, 2.0)),
+        (f_map_sqrt, (xs,)),
+        (f_filter_none, (xs,)),
+    ]:
+        expected = fn(*args)
+        spec = compile_stencil(fn, require_loop=True)
+        assert spec is not None, fn.__name__
+        obs = spec[5][4]
+        h = adapter.install_stencil(fn, *spec)
+        try:
+            got = fn(*args)
+            assert type(got) is type(expected) and got == expected
+            assert obs[0] == 1, fn.__name__
+        finally:
+            h.close()
+
+    # Shadowing zip / enumerate / map / filter must invalidate guards cleanly
+    ns = {}
+    exec(
+        "def z_fn(a, b): return sum(x * y for x, y in zip(a, b))\n"
+        "def e_fn(a): return sum(i * x for i, x in enumerate(a))\n"
+        "def m_fn(a): return sum(map(abs, a))\n"
+        "def f_fn(a): return sum(filter(None, a))\n",
+        ns,
+    )
+    handles = [adapter.install_stencil(ns[k], *compile_stencil(ns[k], require_loop=True))
+               for k in ("z_fn", "e_fn", "m_fn", "f_fn")]
+    try:
+        assert ns["z_fn"]([2.0, 3.0], [4.0, 5.0]) == 23.0
+        assert ns["e_fn"]([2.0, 3.0]) == 3.0
+        assert ns["m_fn"]([-2.0, 3.0]) == 5.0
+        assert ns["f_fn"]([0.0, 3.0]) == 3.0
+        ns["zip"] = lambda a, b: [(10.0, 10.0)]
+        ns["enumerate"] = lambda a: [(7, 2.0)]
+        ns["map"] = lambda fn, a: [99.0]
+        ns["filter"] = lambda fn, a: [42.0]
+        assert ns["z_fn"]([2.0, 3.0], [4.0, 5.0]) == 100.0
+        assert ns["e_fn"]([2.0, 3.0]) == 14.0
+        assert ns["m_fn"]([-2.0, 3.0]) == 99.0
+        assert ns["f_fn"]([0.0, 3.0]) == 42.0
+    finally:
+        for h in handles:
+            h.close()
+
+    # End-to-end zero-flag CLI run with chained listcomps + zip + map/filter
+    script = tmp_path / "stream_fusion.py"
+    script.write_text(
+        "import array, math\n"
+        "def f_lc(a, t):\n"
+        "    xs = [x * x for x in a if x > 0.0]\n"
+        "    ys = [y + 1.0 for y in xs if y < t]\n"
+        "    return sum(ys)\n"
+        "def f_zip(a, b):\n"
+        "    return sum(x * y for x, y in zip(a, b))\n"
+        "def f_mf(a, t):\n"
+        "    return sum(map(lambda x: x * x, filter(lambda x: x > t, a)))\n"
+        "a = array.array('d', [math.sin(i * 0.01) * 5.0 for i in range(2000)])\n"
+        "b = array.array('d', [math.cos(i * 0.01) * 5.0 for i in range(2000)])\n"
+        "print(f_lc(a, 10.0).hex(), f_zip(a, b).hex(), f_mf(a, 1.0).hex())\n",
+        encoding="utf-8",
+    )
+    ref_run = invoke(tmp_path, str(script), plain=True)
+    got_run = invoke(tmp_path, "--stats", str(script))
+    assert ref_run.returncode == 0 and got_run.returncode == 0
+    assert got_run.stdout == ref_run.stdout
+    err = got_run.stderr.decode("utf-8", errors="replace")
+    assert "f_lc" in err and "f_zip" in err and "f_mf" in err
+
+
+
 
 
 
