@@ -48,7 +48,8 @@ On stock CPython, `recompyler` supports `profile`, `map`, `run --plan`, and `opt
 Measured on Windows x86-64 (CPython 3.14.4 PGO baseline, zero CLI flags):
 
 ### 12-Workload Pure-Python Suite (`tools/bench_suite.py`)
-- **Warm Geomean across all 12 workloads:** **`14.05×`** (`12/12` bit-exact, `0` rejections)
+*In-process `m.run()` timings (excluding Python startup/imports):*
+- **Warm Geomean across all 12 workloads:** **`14.05×`** (`12/12` exact, `0` rejections)
 - **Zero-LLVM Cold Run #1** (`7/12` workloads accelerated on the very first call):
   - `07_monte_carlo`: **42.5× cold** / **121.6× warm**
   - `06_text_lexer`: **26.7× cold** / **86.1× warm**
@@ -57,6 +58,11 @@ Measured on Windows x86-64 (CPython 3.14.4 PGO baseline, zero CLI flags):
   - `03_fannkuch`: **13.1× cold** / **13.6× warm**
   - `04_mandelbrot`: **11.1× cold** / **66.1× warm**
   - `01_nbody`: **9.7× cold** / **10.5× warm**
+
+*Whole-process CLI timings (`recompyler.exe script.py`, including startup and imports):*
+- **Tiny 200-item JSON script:** `85.9 ms` vs `93.9 ms` stock Python 3.14 (zero startup penalty)
+- **N-body (25,000 steps mutating `Body` objects):** `98 ms` Cold #1 vs `195 ms` stock Python 3.14 (~2× whole-process speedup, bit-exact final energy)
+- **Long one-shot compute script:** `202 ms` Cold #1 / `178 ms` Warm #2 vs `3,345 ms` stock Python 3.14 (**16.6×** / **18.8×**)
 
 ### Automatic General Stream Deforestation (200k `array('d')`, zero LLVM)
 | Pattern | Plain CPython 3.14 | Fused Tier-0 | Speedup |

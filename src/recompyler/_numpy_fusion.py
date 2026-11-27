@@ -43,13 +43,22 @@ FUSED_NP_MAX_CODE = 1024
 FUSED_NP_MAX_GGUARDS = 8
 
 _BINOP_MAP = {
-    0: "add", 13: "add",
-    10: "sub", 23: "sub",
-    5: "mul", 18: "mul",
-    11: "div", 24: "div",
-    8: "pow", 21: "pow",
-    1: "and", 14: "and",
-    7: "or", 20: "or",
+    0: "add",
+    10: "sub",
+    5: "mul",
+    11: "div",
+    8: "pow",
+    1: "and",
+    7: "or",
+}
+_INPLACE_BINOP_MAP = {
+    13: "add",
+    23: "sub",
+    18: "mul",
+    24: "div",
+    21: "pow",
+    14: "and",
+    20: "or",
 }
 _CMP_OPS = {"<", "<=", "==", "!=", ">", ">="}
 
@@ -134,6 +143,29 @@ def _expand_np_bytecode(code):
                 ret_pc = off
             ops.append((off, op, ins.arg or 0, ins.argval))
     return ops, ret_pc
+
+
+def _has_trapping_op(node):
+    """Return True if evaluating node can trigger an IEEE-754 warning / np.errstate trap."""
+    if node is None:
+        return False
+    seen = set()
+
+    def walk(n):
+        nid = id(n)
+        if nid in seen:
+            return False
+        seen.add(nid)
+        if n.op == "binary" and n.val in ("add", "sub", "mul", "div"):
+            return True
+        if n.op == "unary" and n.val in ("square", "sqrt", "exp", "sin", "cos", "log"):
+            return True
+        for a in n.args:
+            if isinstance(a, _Node) and walk(a):
+                return True
+        return False
+
+    return walk(node)
 
 
 def _count_dag_ops(root):
@@ -393,7 +425,13 @@ def extract_numpy_dag(fn, *, frame=None, min_size=0, fast_math=None, strict_redu
                 continue
             bname = _BINOP_MAP.get(arg)
             if bname is None:
-                return None
+                # In-place ops (+=, -=, *=, /=, ...) mutate ndarray buffers in caller memory!
+                # Allow only on pure scalars; reject immediately on arrays so mutations are never dropped.
+                if lhs.is_arr:
+                    return None
+                bname = _INPLACE_BINOP_MAP.get(arg)
+                if bname is None:
+                    return None
             if bname in ("and", "or"):
                 if lhs.kind != "bool" or rhs.kind != "bool":
                     return None
@@ -866,16 +904,22 @@ def _build_llvm_kernel(dag, np, binding, ir, tm):
         b.store(ir.Constant(v4i1, [0, 0, 0, 0]), has_v_ptr)
         b.store(c0_i64, has_s_ptr)
     elif red_kind in ("any", "all"):
-        # Short-circuit exit block (still checks fp_err so div/0 or domain traps emit exact NumPy errstate!)
-        hit_bb = kfn.append_basic_block("bool_hit")
-        hit_ok_bb = kfn.append_basic_block("bool_hit_ok")
-        b_hit = ir.IRBuilder(hit_bb)
-        hv_err = b_hit.icmp_unsigned("!=", b_hit.bitcast(b_hit.load(fp_err_v_ptr), i4), c0_i4)
-        hs_err = b_hit.load(fp_err_s_ptr)
-        b_hit.cbranch(b_hit.or_(hv_err, hs_err), bail_bb, hit_ok_bb)
-        b_hit.position_at_end(hit_ok_bb)
-        b_hit.store(c1_f64 if red_kind == "any" else c0_f64, ret_val_arg)
-        b_hit.ret(c0_i64)
+        # Only short-circuit early when neither value nor mask can trigger an FP trap later in the array!
+        # Otherwise eager NumPy evaluates the entire array first (e.g. `((a / b) > 0).any()` with b[-1]==0).
+        can_short_circuit = not (_has_trapping_op(val_node) or _has_trapping_op(mask_node))
+        if can_short_circuit:
+            hit_bb = kfn.append_basic_block("bool_hit")
+            hit_ok_bb = kfn.append_basic_block("bool_hit_ok")
+            b_hit = ir.IRBuilder(hit_bb)
+            hv_err = b_hit.icmp_unsigned("!=", b_hit.bitcast(b_hit.load(fp_err_v_ptr), i4), c0_i4)
+            hs_err = b_hit.load(fp_err_s_ptr)
+            b_hit.cbranch(b_hit.or_(hv_err, hs_err), bail_bb, hit_ok_bb)
+            b_hit.position_at_end(hit_ok_bb)
+            b_hit.store(c1_f64 if red_kind == "any" else c0_f64, ret_val_arg)
+            b_hit.ret(c0_i64)
+        else:
+            bool_hit_ptr = b.alloca(i1, name="bool_hit_flag")
+            b.store(c0_i1, bool_hit_ptr)
 
     # Chunked outer loop: i0 = 0; while i0 < n: poll breaker; chunk_end = min(i0 + 4096, n); ...
     i0_ptr = b.alloca(i64, name="i0")
@@ -1011,9 +1055,12 @@ def _build_llvm_kernel(dag, np, binding, ir, tm):
         else:
             bits = b.bitcast(tv, i4)
             trig = b.icmp_unsigned("!=", bits, c0_i4) if red_kind == "any" else b.icmp_unsigned("!=", bits, c15_i4)
-        v_cont = kfn.append_basic_block("v_bool_cont")
-        b.cbranch(trig, hit_bb, v_cont)
-        b.position_at_end(v_cont)
+        if can_short_circuit:
+            v_cont = kfn.append_basic_block("v_bool_cont")
+            b.cbranch(trig, hit_bb, v_cont)
+            b.position_at_end(v_cont)
+        else:
+            b.store(b.or_(b.load(bool_hit_ptr), trig), bool_hit_ptr)
     b.store(b.add(iv, c4_i64), idx_ptr)
     b.branch(v_cond)
 
@@ -1069,12 +1116,13 @@ def _build_llvm_kernel(dag, np, binding, ir, tm):
             b.store(b.fadd(b.load(acc_s_ptr), val_s), acc_s_ptr)
         b.branch(s_next)
     else:
+        # Always evaluate val_s BEFORE masking so FP traps on masked-out tail elements match eager NumPy!
+        val_s = eval_node(b, val_node, is_v, False, memo_s)
         if mask_node is not None:
             m_s = eval_node(b, mask_node, is_v, False, memo_s)
             active_bb = kfn.append_basic_block("m_active")
             b.cbranch(m_s, active_bb, s_next)
             b.position_at_end(active_bb)
-        val_s = eval_node(b, val_node, is_v, False, memo_s)
         if red_kind in ("max", "min"):
             is_nan = b.fcmp_unordered("uno", val_s, val_s)
             not_nan_bb = kfn.append_basic_block("not_nan")
@@ -1090,10 +1138,12 @@ def _build_llvm_kernel(dag, np, binding, ir, tm):
             b.branch(s_next)
         elif red_kind in ("any", "all"):
             truthy = val_s if val_node.kind == "bool" else b.fcmp_unordered("!=", val_s, c0_f64)
-            if red_kind == "any":
-                b.cbranch(truthy, hit_bb, s_next)
+            trig_s = truthy if red_kind == "any" else b.xor(truthy, ir.Constant(i1, 1))
+            if can_short_circuit:
+                b.cbranch(trig_s, hit_bb, s_next)
             else:
-                b.cbranch(truthy, s_next, hit_bb)
+                b.store(b.or_(b.load(bool_hit_ptr), trig_s), bool_hit_ptr)
+                b.branch(s_next)
 
     b.position_at_end(s_next)
     b.store(b.add(is_v, c1_i64), idx_ptr)
@@ -1161,7 +1211,12 @@ def _build_llvm_kernel(dag, np, binding, ir, tm):
         b.store(cur_best, ret_val_arg)
         b.ret(c0_i64)
     elif red_kind in ("any", "all"):
-        b.store(c0_f64 if red_kind == "any" else c1_f64, ret_val_arg)
+        if can_short_circuit:
+            b.store(c0_f64 if red_kind == "any" else c1_f64, ret_val_arg)
+        else:
+            hit_any = b.load(bool_hit_ptr)
+            out_b = b.select(hit_any, c1_f64, c0_f64) if red_kind == "any" else b.select(hit_any, c0_f64, c1_f64)
+            b.store(out_b, ret_val_arg)
         b.ret(c0_i64)
 
     ir_str = str(mod)

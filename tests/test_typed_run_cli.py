@@ -1416,6 +1416,56 @@ def test_automatic_numpy_chain_fusion(tmp_path):
         finally:
             h_t.close()
 
+    # 4b. In-place ndarray mutation (+=, -=, *=, /=) MUST NOT be fused (must preserve caller mutation!)
+    #     and trapping ops inside .any()/.all() or masked scalar tail MUST NOT skip late FP exceptions!
+    exec(
+        "def f_inplace(a, b):\n"
+        "    a += b\n"
+        "    return np.square(a) + b\n"
+        "def f_any_div(a, b):\n"
+        "    return ((a / b) > 0.0).any()\n"
+        "def f_masked_tail_div(a, b, c):\n"
+        "    y = a / b\n"
+        "    return y[c > 0.0].max()\n",
+        ns,
+    )
+    assert compile_fused_np(ns["f_inplace"], frame=_Frame({"a": a[:16], "b": b[:16]})) is None
+
+    # ((a / b) > 0).any() with zero in LAST denominator must raise FloatingPointError (even after earlier True!)
+    spec_ad, obs_ad = compile_fused_np(ns["f_any_div"], frame=_Frame({"a": a[:17], "b": b[:17]}))
+    h_ad = adapter.install_fused_np(ns["f_any_div"], *spec_ad)
+    try:
+        # Valid non-zero denominators still fuse cleanly
+        assert ns["f_any_div"](a[:17], b[:17]) == np.bool_(True)
+        assert obs_ad[0] == 1
+        obs_ad[0] = 0
+        for sz in (16, 17):
+            da = np.ones(sz, dtype=np.float64)
+            db = np.ones(sz, dtype=np.float64)
+            db[-1] = 0.0
+            with np.errstate(divide="raise"):
+                with pytest.raises(FloatingPointError):
+                    ns["f_any_div"](da, db)
+            assert obs_ad[0] == 0
+    finally:
+        h_ad.close()
+
+    # Masked max scalar tail must still detect b[-1] == 0.0 even when c[-1] <= 0.0
+    spec_mt, obs_mt = compile_fused_np(ns["f_masked_tail_div"], frame=_Frame({"a": a[:17], "b": b[:17], "c": c[:17]}))
+    h_mt = adapter.install_fused_np(ns["f_masked_tail_div"], *spec_mt)
+    try:
+        da = np.ones(17, dtype=np.float64)
+        db = np.ones(17, dtype=np.float64)
+        dc = np.ones(17, dtype=np.float64)
+        db[-1] = 0.0
+        dc[-1] = -1.0
+        with np.errstate(divide="raise"):
+            with pytest.raises(FloatingPointError):
+                ns["f_masked_tail_div"](da, db, dc)
+        assert obs_mt[0] == 0
+    finally:
+        h_mt.close()
+
     # 5. Default mode keeps sum/mean bit-exact (NP_RET_EXACT_*), declines np.dot; --fast enables register reductions
     assert compile_fused_np(f_dot_expr) is None
     assert compile_fused_np(f_dot_expr, fast_math=True) is not None
