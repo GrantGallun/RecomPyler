@@ -11,6 +11,7 @@ _COMPILER_FILES = (
     'bytecode.py', 'semantics.py', 'symbols.py', '_fork_entry_build.py',
     '_fork_entry_native.c', '_typed_warm.h', '_typed_warm_inputs.h',
     '_typed_warm_bindings.h', '_typed_run.h', '_typed_tier0.h',
+    '_typed_stencils_gen.h', '_typed_stencil_rt.h',
 )
 _FRAME_MODULE = 'recompyler._source_frames_native'
 _WINDOWS_ADAPTER = '_recompyler_fork'
@@ -74,7 +75,8 @@ def fork_extension():
         _WINDOWS_ADAPTER if windows else 'recompyler.ir._fork_entry_native',
         sources,
         depends=[base + 'ir/' + name for name in
-                 ('_typed_warm.h', '_typed_warm_inputs.h', '_typed_warm_bindings.h', '_typed_run.h', '_typed_tier0.h', 'generator_ops.h')],
+                 ('_typed_warm.h', '_typed_warm_inputs.h', '_typed_warm_bindings.h', '_typed_run.h',
+                  '_typed_tier0.h', '_typed_stencils_gen.h', '_typed_stencil_rt.h', 'generator_ops.h')],
         define_macros=[('RECOMPYLER_WARM_FRAMES', None)] if windows else [],
         libraries=['bcrypt'] if windows else [],
         optional=True,

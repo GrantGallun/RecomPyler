@@ -177,3 +177,28 @@ def match_tier0(fn):
                         if ret_none or ret_target == dst:
                             return (op_map[body[6][1]], slot_of[seq_x], slot_of[seq_y], slot_of[dst], ret_none, ret_pc)
     return None
+
+
+def match_tier0_with_feedback(fn):
+    """Return (spec, synth_feedback_items, backedge_offsets) or None."""
+    spec = match_tier0(fn)
+    if spec is None:
+        return None
+    kind = spec[0]
+    is_int = (kind == TIER0_SUM_INT)
+    fb = {}
+    backedges = []
+    for ins in dis.get_instructions(fn.__code__):
+        op = ins.opname
+        if op == "FOR_ITER":
+            fb[ins.offset] = "FOR_ITER_RANGE"
+        elif op.startswith("JUMP_BACKWARD"):
+            backedges.append(ins.offset)
+        elif op == "BINARY_OP":
+            if ins.arg in (0, 13):
+                fb[ins.offset] = "BINARY_OP_ADD_INT" if is_int else "BINARY_OP_ADD_FLOAT"
+            elif ins.arg in (10, 23):
+                fb[ins.offset] = "BINARY_OP_SUBTRACT_INT" if is_int else "BINARY_OP_SUBTRACT_FLOAT"
+            elif ins.arg in (5, 18):
+                fb[ins.offset] = "BINARY_OP_MULTIPLY_INT" if is_int else "BINARY_OP_MULTIPLY_FLOAT"
+    return spec, tuple(fb.items()), tuple(backedges)

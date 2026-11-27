@@ -514,6 +514,7 @@ fail:
 #include "_typed_warm.h"
 #include "_typed_run.h"
 #include "_typed_tier0.h"
+#include "_typed_stencil_rt.h"
 #endif
 
 static PyMethodDef methods[]={
@@ -524,6 +525,7 @@ static PyMethodDef methods[]={
     {"run_cache_build",typed_run_build,METH_NOARGS,NULL},
     {"spawn_run_compiler",typed_run_spawn,METH_VARARGS,NULL},
     {"install_tier0",install_tier0,METH_VARARGS,NULL},
+    {"install_stencil",install_stencil,METH_VARARGS,NULL},
     {"python_image",python_image,METH_NOARGS,NULL},
     {"cache_signature",warm_cache_signature,METH_VARARGS,NULL},
     {"cache_payload_digest",warm_payload_digest,METH_O,NULL},

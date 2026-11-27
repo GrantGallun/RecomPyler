@@ -531,5 +531,178 @@ def test_tier0_zero_llvm_kernels_exactness_and_fallbacks():
             handle.close()
 
 
+def test_tier0_stencil_engine_exactness_and_fallbacks():
+    from _recompyler_adapter import adapter
+    from recompyler._stencil_compile import ST_ARG_F64, ST_ARG_I64, compile_stencil
+
+    if not hasattr(adapter, "install_stencil"):
+        pytest.skip("requires fork adapter with Tier-0 stencil engine")
+
+    sqrt_ns = {}
+    exec("from math import sqrt\ndef my_sqrt(x):\n    return sqrt(x)\n", sqrt_ns)
+    my_sqrt = sqrt_ns["my_sqrt"]
+
+    def mandel_small(w, h, max_iter):
+        total = 0
+        inv_w = 3.0 / w
+        inv_h = 2.0 / h
+        for py in range(h):
+            ci = py * inv_h - 1.0
+            for px in range(w):
+                cr = px * inv_w - 2.0
+                zr = 0.0
+                zi = 0.0
+                it = 0
+                while it < max_iter:
+                    zr2 = zr * zr
+                    zi2 = zi * zi
+                    if zr2 + zi2 > 4.0:
+                        break
+                    zi = 2.0 * zr * zi + ci
+                    zr = zr2 - zi2 + cr
+                    it += 1
+                total += it
+        return total
+
+    def scan_ascii(text):
+        digits = 0
+        alpha = 0
+        other = 0
+        for c in text:
+            o = ord(c)
+            if 48 <= o <= 57:
+                digits += 1
+            elif (65 <= o <= 90) or (97 <= o <= 122):
+                alpha += 1
+            else:
+                other += 1
+        return digits * 11 + alpha * 17 + other * 3
+
+    def xor_mix(n, seed):
+        s = seed
+        inside = 0
+        scale = 1.0 / 4294967296.0
+        for _ in range(n):
+            s ^= (s << 13) & 0xFFFFFFFF
+            s ^= (s >> 17)
+            s ^= (s << 5) & 0xFFFFFFFF
+            x = s * scale
+            if x <= 0.5:
+                inside += 1
+        return 2.0 * inside / n
+
+    def ovf_add(a, b):
+        return a + b
+
+    def div_mod(a, b):
+        return (a // b) * 100 + (a % b)
+
+    def nan_cmp(x, y):
+        if x < y:
+            return 1
+        if x <= y:
+            return 2
+        if x > y:
+            return 3
+        if x == y:
+            return 4
+        if x != y:
+            return 5
+        return 6
+
+    want_mandel = mandel_small(40, 30, 30)
+    sample = '{"id":12345,"name":"Alpha_Beta"}\n' * 20
+    want_ascii = scan_ascii(sample)
+    want_non_ascii = scan_ascii('{"k":"caf\xe9"}')
+    want_mix = xor_mix(2000, 2463534242)
+
+    handles = []
+    try:
+        for fn, ak in (
+            (mandel_small, None),
+            (scan_ascii, None),
+            (xor_mix, None),
+            (ovf_add, [ST_ARG_I64, ST_ARG_I64]),
+            (div_mod, [ST_ARG_I64, ST_ARG_I64]),
+            (my_sqrt, [ST_ARG_F64]),
+            (nan_cmp, [ST_ARG_F64, ST_ARG_F64]),
+        ):
+            spec = compile_stencil(fn, arg_kinds=ak)
+            assert spec is not None, fn.__name__
+            handles.append(adapter.install_stencil(fn, *spec))
+
+        assert mandel_small(40, 30, 30) == want_mandel
+        assert scan_ascii(sample) == want_ascii
+        assert scan_ascii('{"k":"caf\xe9"}') == want_non_ascii
+        assert xor_mix(2000, 2463534242) == want_mix
+        assert ovf_add(10, 20) == 30
+        assert ovf_add(1 << 62, 1 << 62) == (1 << 63)
+        assert ovf_add(1 << 100, 1) == (1 << 100) + 1
+        for a, b in ((7, 3), (-7, 3), (7, -3), (-7, -3)):
+            assert div_mod(a, b) == (a // b) * 100 + (a % b)
+        with pytest.raises(ZeroDivisionError):
+            div_mod(7, 0)
+        assert my_sqrt(9.0) == 3.0
+        with pytest.raises(ValueError):
+            my_sqrt(-1.0)
+        assert nan_cmp(float("nan"), 1.0) == 5
+        assert nan_cmp(1.0, float("nan")) == 5
+        assert nan_cmp(1.0, 2.0) == 1
+        assert nan_cmp(2.0, 2.0) == 2
+    finally:
+        for handle in handles:
+            handle.close()
+
+
+def test_tier0_stencil_cold_no_llvm_and_warm_tier2_promotion(tmp_path):
+    script = tmp_path / "stencil_run.py"
+    script.write_text("""\
+import sys
+
+def mc_pi(n, seed):
+    s = seed
+    inside = 0
+    scale = 1.0 / 4294967296.0
+    for _ in range(n):
+        s ^= (s << 13) & 0xFFFFFFFF
+        s ^= (s >> 17)
+        s ^= (s << 5) & 0xFFFFFFFF
+        x = s * scale
+        s ^= (s << 13) & 0xFFFFFFFF
+        s ^= (s >> 17)
+        s ^= (s << 5) & 0xFFFFFFFF
+        y = s * scale
+        if x * x + y * y <= 1.0:
+            inside += 1
+    return 4.0 * inside / n
+
+def run():
+    return f"{mc_pi(20000, 2463534242):.6f}"
+
+print(run(), "llvmlite" in sys.modules)
+for finder in sys.meta_path:
+    if type(finder).__name__ == '_TypedCacheSession':
+        print(finder.stats['loaded'], finder.stats['rejected'], file=sys.stderr)
+""")
+    plain = invoke(tmp_path, script, plain=True)
+    env = dict(os.environ, PYTHONPATH=str(ROOT), PYTHON_JIT="0",
+               RECOMPYLER_LIBRARY_CACHE=str(tmp_path / "cache"))
+    cold = subprocess.run(
+        [sys.executable, "-m", "recompyler", "run", "--no-jit", str(script)],
+        cwd=tmp_path, env=env, capture_output=True, timeout=30,
+    )
+    assert (cold.returncode, cold.stdout, cold.stderr) == (0, plain.stdout, plain.stderr)
+    assert b"False" in cold.stdout  # zero runtime llvmlite on cold Run #1
+    wait_for_publication(tmp_path)
+    warm = subprocess.run(
+        [sys.executable, "-m", "recompyler", "run", str(script)],
+        cwd=tmp_path, env=env, capture_output=True, timeout=30,
+    )
+    assert (warm.returncode, warm.stdout) == (0, plain.stdout)
+    loaded, rejected = map(int, warm.stderr.decode().strip().split())
+    assert loaded >= 1 and rejected == 0
+
+
+
 
 

@@ -33,15 +33,24 @@ def compile_module(task, name):
         function = entries[key] = FunctionType(code, namespace, closure=cells or None)
         namespace[f"__recompyler_{key}"] = function
         for item in observations:
-            if len(item) == 4:
+            if len(item) == 5:
+                child, locations, adaptive, hints, synth = item
+            elif len(item) == 4:
                 child, locations, adaptive, hints = item
+                synth = ()
             else:
                 child, locations, adaptive = item
                 hints = ()
+                synth = ()
             if locations:
                 training._counts[id(child)] = lambda value=child: value, dict.fromkeys(locations, training._HOT)
-            feedback[id(child)] = {op.offset: _all_opname[adaptive[op.offset]]
-                                   for op in get_instructions(child)}
+            fb_map = {op.offset: _all_opname[adaptive[op.offset]]
+                      for op in get_instructions(child)}
+            for soff, sopname in synth:
+                cur = fb_map.get(soff)
+                if cur in ("BINARY_OP", "COMPARE_OP", "FOR_ITER"):
+                    fb_map[soff] = sopname
+            feedback[id(child)] = fb_map
             for off, fid in hints:
                 method_hints.append((id(child), off, fid))
     for child_id, off, fid in method_hints:

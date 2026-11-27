@@ -40,7 +40,7 @@ def _functions(namespace):
             yield value
 
 
-def _snapshot(counts, limit, script):
+def _snapshot(counts, limit, script, synth_feedback=None):
     hot = {}
     for weak, entries in counts.values():
         code = weak()
@@ -124,7 +124,8 @@ def _snapshot(counts, limit, script):
                                 class_methods.setdefault(cls_name, {})[attr_name] = ptr
                                 pending.append(mfn)
                 if locs or child is code:
-                    observed.append((child, locs, adaptive, tuple(hints)))
+                    sfb = synth_feedback.get(id(child), ()) if synth_feedback else ()
+                    observed.append((child, locs, adaptive, tuple(hints), sfb))
             functions[key] = code, tuple(observed)
             for child in _sources(code):
                 for global_name in child.co_names:
@@ -253,8 +254,13 @@ def arm(adapter, script, cache_dir, paths, *, jit="auto"):
     events = monitor.events
     root = None
     has_tier0 = hasattr(adapter, "install_tier0")
+    has_stencil = hasattr(adapter, "install_stencil")
+    has_fast_tier0 = has_tier0 or has_stencil
     tier0_checked = set()
+    tier0_live_retried = set()
     tier0_handles = []
+    tier0_feedback = {}
+    caller_scanned = set()
     jit_attempted = set()
     jit_handles = []
     fn_cache = {}
@@ -266,6 +272,14 @@ def arm(adapter, script, cache_dir, paths, *, jit="auto"):
     done_lock = allocate_lock()
     done_lock.acquire()
 
+    def _watch_code_for_rearm(ccode):
+        if id(ccode) not in jit_active_callers:
+            jit_active_callers.add(id(ccode))
+            local_ev = events.CALL
+            if ccode is root:
+                local_ev |= events.PY_RETURN
+            monitor.set_local_events(tool, ccode, local_ev)
+
     def _watch_caller_for_rearm(code, skip_frames):
         try:
             caller = sys._getframe(skip_frames)
@@ -273,44 +287,110 @@ def arm(adapter, script, cache_dir, paths, *, jit="auto"):
                 ccode = caller.f_code
                 if (ccode is not code and ccode.co_filename != __file__
                         and id(ccode) not in jit_attempted):
-                    if id(ccode) not in jit_active_callers:
-                        jit_active_callers.add(id(ccode))
-                        local_ev = events.CALL
-                        if ccode is root:
-                            local_ev |= events.PY_RETURN
-                        monitor.set_local_events(tool, ccode, local_ev)
+                    _watch_code_for_rearm(ccode)
                     break
                 caller = caller.f_back
         except ValueError:
             pass
 
-    def _try_tier0(code):
+    def _try_tier0_fn(fn, *, frame=None, caller_code=None, allow_retry=False):
         nonlocal compiling
+        if not has_fast_tier0 or compiling or finished:
+            return False
+        code = getattr(fn, "__code__", None)
+        if code is None or len(code.co_code) > 1024:
+            return False
         key = id(code)
-        if not has_tier0 or compiling or key in tier0_checked or key in jit_attempted or len(code.co_code) > 256:
+        if key in jit_attempted:
+            return False
+        if not allow_retry and key in tier0_checked:
+            return False
+        if allow_retry and key in tier0_live_retried:
+            return False
+        mod = getattr(fn, "__module__", None)
+        if type(mod) is str and mod.startswith(("recompyler", "_recompyler")):
+            tier0_checked.add(key)
             return False
         tier0_checked.add(key)
-        fn = _find_function(code, fn_cache)
-        if fn is None or (fn.__module__ or "").startswith("recompyler"):
-            return False
+        if allow_retry:
+            tier0_live_retried.add(key)
         compiling = True
         try:
-            from recompyler._tier0_match import match_tier0
-            spec = match_tier0(fn)
-            if spec is None:
-                return False
-            handle = adapter.install_tier0(fn, *spec)
+            handle = None
+            sfb = ()
+            backedges = ()
+            if has_tier0 and len(code.co_code) <= 256:
+                from recompyler._tier0_match import match_tier0_with_feedback
+                res = match_tier0_with_feedback(fn)
+                if res is not None:
+                    spec, sfb, backedges = res
+                    handle = adapter.install_tier0(fn, *spec)
+            if handle is None and has_stencil:
+                from recompyler._stencil_compile import compile_stencil_with_feedback
+                sres = compile_stencil_with_feedback(fn, frame=frame, require_loop=True)
+                if sres is not None:
+                    sspec, sfb, backedges = sres
+                    handle = adapter.install_stencil(fn, *sspec)
             if handle is not None:
                 tier0_handles.append(handle)
                 jit_attempted.add(key)
+                if sfb:
+                    tier0_feedback[key] = sfb
+                # Ensure Tier-2 exit trainer publishes an -O3 warm entry for Run #2.
+                titem = counts.get(key)
+                if titem is None or titem[0]() is not code:
+                    counts[key] = titem = ref(code), {}
+                if titem[1].get((1, None), 0) < limit:
+                    titem[1][(1, None)] = limit
+                for boff in backedges:
+                    if titem[1].get((4, boff), 0) < limit:
+                        titem[1][(4, boff)] = limit
                 monitor.set_events(tool, 0)
-                _watch_caller_for_rearm(code, 3)
+                if caller_code is not None and caller_code is not code:
+                    _watch_code_for_rearm(caller_code)
+                else:
+                    _watch_caller_for_rearm(code, 3)
                 return True
         except Exception:
             pass
         finally:
             compiling = False
         return False
+
+    def _try_tier0(code, *, frame=None, allow_retry=False):
+        if not has_fast_tier0 or compiling or len(code.co_code) > 1024:
+            return False
+        key = id(code)
+        if key in jit_attempted:
+            return False
+        if not allow_retry and key in tier0_checked:
+            return False
+        fn = _find_function(code, fn_cache)
+        if fn is None:
+            tier0_checked.add(key)
+            return False
+        return _try_tier0_fn(fn, frame=frame, allow_retry=allow_retry)
+
+    def _precompile_callees(caller_code):
+        if not has_fast_tier0 or compiling or finished:
+            return
+        ckey = id(caller_code)
+        if ckey in caller_scanned:
+            return
+        caller_scanned.add(ckey)
+        caller_fn = _find_function(caller_code, fn_cache)
+        if caller_fn is None:
+            return
+        mod = getattr(caller_fn, "__module__", None)
+        if type(mod) is str and mod.startswith(("recompyler", "_recompyler")):
+            return
+        g = caller_fn.__globals__
+        if type(g) is not dict:
+            return
+        for nm in caller_code.co_names:
+            callee = g.get(nm)
+            if type(callee) is FunctionType and callee.__code__ is not caller_code:
+                _try_tier0_fn(callee, caller_code=caller_code)
 
     def _try_jit_compile(code, trigger_entry):
         nonlocal compiling
@@ -374,6 +454,10 @@ def arm(adapter, script, cache_dir, paths, *, jit="auto"):
         mod = getattr(callable_obj, "__module__", None)
         if type(mod) is str and mod.startswith(("recompyler", "_recompyler")):
             return None
+        if (has_fast_tier0 and type(callable_obj) is FunctionType
+                and tid not in tier0_checked and len(target.co_code) <= 1024):
+            if _try_tier0_fn(callable_obj, caller_code=code):
+                return None
         monitor.set_events(tool, global_events)
         return None
 
@@ -385,9 +469,14 @@ def arm(adapter, script, cache_dir, paths, *, jit="auto"):
         locations = item[1]
         entry = event, offset
         locations[entry] = count = locations.get(entry, 0) + 1
-        if count == limit and has_tier0 and key not in tier0_checked and len(code.co_code) <= 256:
-            if _try_tier0(code):
-                return disable
+        if count == limit and has_fast_tier0 and key not in jit_attempted and len(code.co_code) <= 1024:
+            if key not in tier0_checked or key not in tier0_live_retried:
+                try:
+                    live_frame = sys._getframe(2)
+                except ValueError:
+                    live_frame = None
+                if _try_tier0(code, frame=live_frame, allow_retry=(key in tier0_checked)):
+                    return disable
         if auto_armed and key not in jit_attempted:
             threshold = (jit_backedges if jit_mode == "eager" else 256) if event == 4 else (
                 jit_starts if jit_mode == "eager" else 32)
@@ -402,12 +491,14 @@ def arm(adapter, script, cache_dir, paths, *, jit="auto"):
         if root is None:
             if code.co_name == "<module>" and code.co_filename == script:
                 root = code
-                use_call = jit_mode != "off" or has_tier0
+                use_call = jit_mode != "off" or has_fast_tier0
                 local_ev = events.PY_RETURN | (events.CALL if use_call else 0)
                 monitor.set_local_events(tool, code, local_ev)
                 if use_call:
                     jit_active_callers.add(id(code))
             return disable
+        if has_fast_tier0 and id(code) not in caller_scanned and code.co_names:
+            _precompile_callees(code)
         return record(code, 1, offset if code.co_flags & 0x20 else None)
 
     def end(code, *_):
@@ -454,7 +545,7 @@ def arm(adapter, script, cache_dir, paths, *, jit="auto"):
         try:
             if adapter.run_cache_build() is None or file_stamp(script) != source_stamp:
                 return
-            job = _snapshot(counts, limit, script)
+            job = _snapshot(counts, limit, script, tier0_feedback)
             os.makedirs(staging)
             with open(pending, "wb") as stream:
                 marshal.dump((source_stamp, paths, job), stream)
@@ -470,7 +561,7 @@ def arm(adapter, script, cache_dir, paths, *, jit="auto"):
     monitor.register_callback(tool, events.PY_UNWIND, end)
     monitor.register_callback(tool, events.PY_RESUME, resume)
     monitor.register_callback(tool, events.JUMP, jump)
-    if jit_mode != "off" or has_tier0:
+    if jit_mode != "off" or has_fast_tier0:
         monitor.register_callback(tool, events.CALL, on_call)
     register(finish)
     monitor.set_events(tool, global_events)
