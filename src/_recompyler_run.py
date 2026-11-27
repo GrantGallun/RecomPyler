@@ -343,9 +343,19 @@ def arm(adapter, script, cache_dir, paths, *, jit="auto", stats=False):
                     print(f"[recompyler] mode=warm-cache modules=[{mods}]{extra} wall={ms:.1f}ms", file=sys.stderr)
                 _reg(_print_warm_stats)
             return
-        # Empty Tier-2 pack: still allow zero-LLVM Tier-0 stencils / NumPy fusion without re-training at exit.
-        if not (hasattr(adapter, "install_tier0") or hasattr(adapter, "install_stencil")
-                or hasattr(adapter, "install_fused_np")):
+        # Empty Tier-2 pack: only arm zero-LLVM Tier-0/NumPy hooks if Cold #1 actually
+        # used Tier-0 stencils or NumPy fusion; otherwise return immediately with ZERO
+        # sys.monitoring overhead on uncompilable scripts (e.g. regex/OOP libraries)!
+        use_tier0_marker = os.path.join(directory, "use-tier0")
+        if (not os.path.isfile(use_tier0_marker)
+                or not (hasattr(adapter, "install_tier0") or hasattr(adapter, "install_stencil")
+                        or hasattr(adapter, "install_fused_np"))):
+            if show_stats:
+                from atexit import register as _reg
+                def _print_pass_stats():
+                    ms = (time_ns() - t_start_ns) / 1e6
+                    print(f"[recompyler] mode=warm-passthrough accelerated=0 wall={ms:.1f}ms", file=sys.stderr)
+                _reg(_print_pass_stats)
             return
         tier0_only = True
         jit_mode = "off"
@@ -857,6 +867,11 @@ def arm(adapter, script, cache_dir, paths, *, jit="auto", stats=False):
                 return
             if not _acquire_build_lock(directory):
                 return
+            if tier0_names or stencil_names or np_fused_names:
+                try:
+                    open(os.path.join(directory, "use-tier0"), "wb").close()
+                except OSError:
+                    pass
             os.makedirs(staging)
             with open(pending, "wb") as stream:
                 marshal.dump((source_stamp, paths, job), stream)

@@ -1961,6 +1961,63 @@ def test_call_monitor_bounded_and_build_lock(tmp_path):
     assert "tier1_jit=" not in err, err
 
 
+def test_binary_slice_extend_and_bigint_count_warm_cache(tmp_path):
+    from recompyler.ir import typed
+
+    # 1. Exhaustive binary_slice edge cases on list, tuple, and str
+    def slice_fn(seq, a, b):
+        return seq[a:b]
+
+    for seq in ([10, 20, 30, 40, 50], (1, 2, 3, 4, 5), "abcdefg"):
+        for a, b in [(None, None), (1, 4), (2, None), (None, 3), (-3, None), (None, -2), (-100, 100), (4, 1)]:
+            assert slice_fn(seq, a, b) == seq[a:b]
+
+    typed.compile_typed(slice_fn)
+    try:
+        for seq in ([10, 20, 30, 40, 50], (1, 2, 3, 4, 5), "abcdefg"):
+            for a, b in [(None, None), (1, 4), (2, None), (None, 3), (-3, None), (None, -2), (-100, 100), (4, 1)]:
+                assert slice_fn(seq, a, b) == seq[a:b]
+    finally:
+        h = typed._HANDLES.pop(slice_fn, None)
+        if h is not None:
+            h.close()
+
+    # 2. Integer partitions with itertools.count(1) and >64-bit bigints must publish
+    #    to warm cache and run with ZERO deopts and ZERO retirements!
+    script = tmp_path / "partitions_bigint.py"
+    script.write_text(
+        "import itertools\n"
+        "def partitions(n):\n"
+        "    p = [1]\n"
+        "    for m in range(1, n + 1):\n"
+        "        s = 0\n"
+        "        for k in itertools.count(1):\n"
+        "            g1 = k * (3 * k - 1) // 2\n"
+        "            if g1 > m:\n"
+        "                break\n"
+        "            sign = 1 if (k & 1) else -1\n"
+        "            s += sign * p[m - g1]\n"
+        "            g2 = k * (3 * k + 1) // 2\n"
+        "            if g2 <= m:\n"
+        "                s += sign * p[m - g2]\n"
+        "        p.append(s)\n"
+        "    return p[n]\n"
+        "print(partitions(1000))\n",
+        encoding="utf-8",
+    )
+    ref = invoke(tmp_path, str(script), plain=True)
+    cold = invoke(tmp_path, "--stats", str(script))
+    assert ref.returncode == 0 and cold.returncode == 0 and cold.stdout == ref.stdout
+    wait_for_publication(tmp_path)
+    warm = invoke(tmp_path, "--stats", str(script))
+    assert warm.returncode == 0 and warm.stdout == ref.stdout
+    werr = warm.stderr.decode("utf-8", errors="replace")
+    assert "mode=warm-cache" in werr and "__main__" in werr, werr
+    assert "hits=" in werr and "hits=0" not in werr, werr
+    assert "deopts=" not in werr and "retired=" not in werr, werr
+
+
+
 
 
 

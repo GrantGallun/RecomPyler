@@ -127,6 +127,17 @@ class _RuntimeObjects:
                     or result.__qualname__ != 'array'):
                 raise ValueError('typed cache runtime binding changed')
             return result
+        if role == 'itertools.count':
+            source = sys.modules.get('itertools')
+            if source is None:
+                return _NoArrayType
+            if type(source) is not ModuleType:
+                raise ValueError('typed cache runtime module changed')
+            result = vars(source).get('count')
+            if (type(result) is not type or result.__module__ != 'itertools'
+                    or result.__qualname__ != 'count'):
+                raise ValueError('typed cache runtime binding changed')
+            return result
         module, name = role.split('.', 1)
         if module not in ('builtins', 'math'):
             raise ValueError('unsupported typed cache runtime binding')

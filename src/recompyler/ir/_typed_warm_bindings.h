@@ -152,6 +152,27 @@ static PyObject *warm_runtime_object(WarmBindings *bindings, PyObject *role) {
         Py_XDECREF(cls);
         return warm_miss();
     }
+    if (warm_is(role, "itertools.count")) {
+        PyObject *mod_key = PyUnicode_FromString("itertools");
+        if (!mod_key) return NULL;
+        PyObject *mod = warm_module(mod_key);
+        Py_DECREF(mod_key);
+        if (!mod) return Py_NewRef((PyObject *)&WarmNoArray);
+        PyObject *attr_key = PyUnicode_FromString("count");
+        PyObject *cls = attr_key ? warm_lookup(PyModule_GetDict(mod), attr_key) : NULL;
+        Py_XDECREF(attr_key);
+        Py_DECREF(mod);
+        if (cls && Py_IS_TYPE(cls, &PyType_Type)) {
+            PyTypeObject *tp = (PyTypeObject *)cls;
+            if (tp->tp_name && strcmp(tp->tp_name, "itertools.count") == 0 && tp->tp_iternext) {
+                uintptr_t fn = (uintptr_t)tp->tp_iternext;
+                if (fn >= bindings->runtime->image_low && fn < bindings->runtime->image_high)
+                    return cls;
+            }
+        }
+        Py_XDECREF(cls);
+        return warm_miss();
+    }
 
     Py_ssize_t next;
     PyObject *module_name = warm_split(role, 0, &next);
