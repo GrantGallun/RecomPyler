@@ -38,7 +38,7 @@ On stock CPython, `recompyler` supports `profile`, `map`, `run --plan`, and `opt
 |---|---:|---|---|
 | **Tier-0 C Kernels & Copy-and-Patch Stencils** | **< 1.5 ms** (zero LLVM) | Numeric loops, branches, ASCII strings, 1D `list`/`array`/`memoryview`, local arrays, pure helper inlining, homogeneous object-attribute lists | **100% bit-exact** (`-fma`, transactional shadow buffers, exact `int64` overflow/div-by-zero/OOB bailout) |
 | **Automatic Generator / Stream Deforestation** | **< 1.5 ms** (zero LLVM) | `sum`/`max`/`min`/`any`/`all` over `<genexpr>`, filters, closure captures, `for y in (gen):`, nested & arbitrarily chained generators | **100% bit-exact** (exact CPython 3.14 Neumaier `sum()`, empty/NaN/shadowed-builtin fallbacks) |
-| **Automatic NumPy Expression-Chain DAG Fusion** | ~15–35 ms (lazy LLVM) | Non-escaping `float64` ndarray DAGs (`+ - * / **2 sqrt exp sin cos log maximum minimum where < <= == != > >= & \| ~ y[mask]` into arrays, `.sum`/`.mean`/`.max`/`.min`/`.any`/`.all`, `np.dot`) | **Bit-exact** elementwise & `.max`/`.min`/`.any`/`.all`; exact `np.errstate`/FP-exception & 2D `np.dot` guards (`--strict-np-reduce` for bit-locked sum/dot) |
+| **Automatic NumPy Expression-Chain DAG Fusion** | ~15–35 ms (lazy LLVM) | Non-escaping `float64` ndarray DAGs (`+ - * / **2 sqrt exp sin cos log maximum minimum where < <= == != > >= & \| ~ y[mask]` into arrays, `.sum`/`.mean`/`.max`/`.min`/`.any`/`.all`, `np.dot`) | **100% bit-exact by default** (fused AVX2 compute + exact NumPy `.sum()`/`.mean()`, exact `np.errstate`/FP-exception & 2D `np.dot` guards); `--fast` enables register-fused SIMD `.sum`/`.mean`/`np.dot` |
 | **Tier-1 Auto-JIT & Tier-2 Warm Cache** | Auto after 250 ms / background at exit | General typed Python functions compiled with LLVM `-O3` (`-fma`) and cached across runs | **100% bit-exact** with deoptimization back to CPython |
 
 ---
@@ -86,7 +86,7 @@ Measured on Windows x86-64 (CPython 3.14.4 PGO baseline, zero CLI flags):
 | `recompyler script.py [args...]` | Drop-in shorthand for `recompyler run script.py [args...]` |
 | `recompyler run [flags] script.py [args...]` | Run a script with automatic Tier-0/1/2 compilation and fusion |
 | `  --stats` | Print native acceleration summary (`stencils`, `numpy_fused`, `tier1_jit`, `warm-cache`, wall time) to `stderr` |
-| `  --strict-np-reduce` | Disable SIMD reassociation for NumPy `.sum()`/`.mean()`/`np.dot()` |
+| `  --fast` | Opt in to register-fused SIMD reassociation for NumPy `.sum()`/`.mean()`/`np.dot()` (maximum speed) |
 | `  --jit` / `--no-jit` | Force eager mid-run Tier-1 JIT or disable mid-run JIT |
 | `  --cache-dir PATH` | Override the compiled artifact cache directory |
 | `recompyler doctor` | Inspect Python runtime, native fork adapter capabilities, optional dependencies, and cache status |

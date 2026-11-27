@@ -10,6 +10,44 @@ from types import CodeType, FunctionType, ModuleType
 _MISS = (EOFError, OSError, TypeError, ValueError)
 _ROOT = os.path.dirname(os.path.abspath(__file__))
 _WORKER = os.path.join(_ROOT, "recompyler", "_run_cache_worker.py")
+_STDLIB_DIR = os.path.normcase(os.path.dirname(os.path.abspath(os.__file__))) + os.sep
+_USER_SITE_DIR = None
+try:
+    import site as _site
+    _us = _site.getusersitepackages()
+    if type(_us) is str and _us:
+        _USER_SITE_DIR = os.path.normcase(os.path.abspath(_us)) + os.sep
+except Exception:
+    _USER_SITE_DIR = None
+_INTERNAL_MOD_PREFIXES = (
+    "recompyler", "_recompyler", "importlib", "_frozen_importlib",
+    "encodings", "pkgutil", "zipimport", "numpy", "llvmlite", "numba",
+    "ctypes", "typing", "inspect", "warnings", "logging", "json", "re",
+    "_distutils_hack", "setuptools", "pkg_resources", "packaging", "pip",
+)
+_IMPORT_HOOK_NAMES = frozenset(("find_spec", "find_module", "exec_module", "create_module", "load_module"))
+
+
+def _is_internal_file(filename):
+    if not filename or filename[0] == "<":
+        return True
+    nc = os.path.normcase(filename)
+    if nc.startswith(_STDLIB_DIR):
+        return True
+    if _USER_SITE_DIR is not None and nc.startswith(_USER_SITE_DIR):
+        return True
+    if "site-packages" in nc:
+        return True
+    return False
+
+
+def _is_internal_module(name):
+    if type(name) is not str:
+        return True
+    for pref in _INTERNAL_MOD_PREFIXES:
+        if name == pref or name.startswith(pref + "."):
+            return True
+    return False
 
 
 def file_stamp(path):
@@ -55,13 +93,12 @@ def _snapshot(counts, limit, script, synth_feedback=None):
     filenames = {code.co_filename for code, _ in hot.values()}
     result = {}
     for name, module in tuple(sys.modules.items()):
-        if (type(module) is not ModuleType or type(name) is not str
-                or name.startswith(("recompyler", "_recompyler"))):
+        if type(module) is not ModuleType or _is_internal_module(name):
             continue
         namespace = vars(module)
         source = script if name == "__main__" else namespace.get("__file__")
-        if type(source) is not str or (
-                name != "__main__" and source not in filenames and f"<frozen {name}>" not in filenames):
+        if type(source) is not str or _is_internal_file(source) or (
+                name != "__main__" and source not in filenames):
             continue
         module_name = namespace.get("__name__")
         if type(module_name) is not str or module_name != name:
@@ -180,8 +217,7 @@ def _find_function(code, cache):
             return fn
     from _weakref import ref
     for name, module in tuple(sys.modules.items()):
-        if (type(module) is not ModuleType or type(name) is not str
-                or name.startswith(("recompyler", "_recompyler"))):
+        if type(module) is not ModuleType or _is_internal_module(name):
             continue
         namespace = vars(module)
         for value in _functions(namespace):
@@ -295,6 +331,17 @@ def arm(adapter, script, cache_dir, paths, *, jit="auto", stats=False):
     done_lock = allocate_lock()
     done_lock.acquire()
 
+    skip_cache = {}
+
+    def _skip_code(code):
+        cid = id(code)
+        res = skip_cache.get(cid)
+        if res is not None:
+            return res
+        res = code.co_name in _IMPORT_HOOK_NAMES or _is_internal_file(code.co_filename)
+        skip_cache[cid] = res
+        return res
+
     def _watch_code_for_rearm(ccode):
         if id(ccode) not in jit_active_callers:
             jit_active_callers.add(id(ccode))
@@ -309,8 +356,9 @@ def arm(adapter, script, cache_dir, paths, *, jit="auto", stats=False):
             while caller is not None:
                 ccode = caller.f_code
                 if (ccode is not code and ccode.co_filename != __file__
-                        and id(ccode) not in jit_attempted):
+                        and not _skip_code(ccode) and id(ccode) not in jit_attempted):
                     _watch_code_for_rearm(ccode)
+                if ccode is root:
                     break
                 caller = caller.f_back
         except ValueError:
@@ -321,7 +369,7 @@ def arm(adapter, script, cache_dir, paths, *, jit="auto", stats=False):
         if not has_fast_tier0 or compiling or finished:
             return False
         code = getattr(fn, "__code__", None)
-        if code is None or len(code.co_code) > 2048:
+        if code is None or len(code.co_code) > 2048 or _skip_code(code):
             return False
         key = id(code)
         if key in jit_attempted:
@@ -331,7 +379,7 @@ def arm(adapter, script, cache_dir, paths, *, jit="auto", stats=False):
         if allow_retry and key in tier0_live_retried:
             return False
         mod = getattr(fn, "__module__", None)
-        if type(mod) is str and mod.startswith(("recompyler", "_recompyler")):
+        if _is_internal_module(mod):
             tier0_checked.add(key)
             return False
         tier0_checked.add(key)
@@ -380,10 +428,9 @@ def arm(adapter, script, cache_dir, paths, *, jit="auto", stats=False):
                     if titem[1].get((4, outer_boff), 0) < limit:
                         titem[1][(4, outer_boff)] = limit
                 monitor.set_events(tool, 0)
-                if caller_code is not None and caller_code is not code:
+                if caller_code is not None and caller_code is not code and not _skip_code(caller_code):
                     _watch_code_for_rearm(caller_code)
-                else:
-                    _watch_caller_for_rearm(code, 3)
+                _watch_caller_for_rearm(code, 3)
                 return True
         except Exception:
             pass
@@ -409,7 +456,7 @@ def arm(adapter, script, cache_dir, paths, *, jit="auto", stats=False):
         nonlocal compiling
         if not has_fused_np or compiling or finished or "numpy" not in sys.modules:
             return False
-        if len(code.co_code) > 1024:
+        if len(code.co_code) > 1024 or _skip_code(code):
             return False
         key = id(code)
         if key in jit_attempted:
@@ -421,7 +468,7 @@ def arm(adapter, script, cache_dir, paths, *, jit="auto", stats=False):
             np_checked.add(key)
             return False
         mod = getattr(fn, "__module__", None)
-        if type(mod) is str and mod.startswith(("recompyler", "_recompyler", "numpy")):
+        if _is_internal_module(mod):
             np_checked.add(key)
             return False
         compiling = True
@@ -448,7 +495,7 @@ def arm(adapter, script, cache_dir, paths, *, jit="auto", stats=False):
         return False
 
     def _precompile_callees(caller_code):
-        if not has_fast_tier0 or compiling or finished:
+        if not has_fast_tier0 or compiling or finished or _skip_code(caller_code):
             return
         ckey = id(caller_code)
         if ckey in caller_scanned:
@@ -458,7 +505,7 @@ def arm(adapter, script, cache_dir, paths, *, jit="auto", stats=False):
         if caller_fn is None:
             return
         mod = getattr(caller_fn, "__module__", None)
-        if type(mod) is str and mod.startswith(("recompyler", "_recompyler")):
+        if _is_internal_module(mod):
             return
         g = caller_fn.__globals__
         if type(g) is not dict:
@@ -471,7 +518,8 @@ def arm(adapter, script, cache_dir, paths, *, jit="auto", stats=False):
     def _try_jit_compile(code, trigger_entry):
         nonlocal compiling
         key = id(code)
-        if compiling or finished or key in jit_attempted or len(code.co_code) > _MAX_CODE:
+        if (compiling or finished or key in jit_attempted or len(code.co_code) > _MAX_CODE
+                or _skip_code(code) or len(jit_handles) >= 4):
             return
         jit_attempted.add(key)
         compiling = True
@@ -480,7 +528,7 @@ def arm(adapter, script, cache_dir, paths, *, jit="auto", stats=False):
             # Pause global monitoring while compiling on the main thread so native code runs unobserved.
             monitor.set_events(tool, 0)
             fn = _find_function(code, fn_cache)
-            if fn is not None and not (fn.__module__ or "").startswith(("recompyler", "_recompyler")):
+            if fn is not None and not _is_internal_module(getattr(fn, "__module__", None)):
                 from recompyler.ir import typed
                 item = counts.get(key)
                 # Compile ONLY the single outermost observed loop (or function start) at
@@ -524,7 +572,7 @@ def arm(adapter, script, cache_dir, paths, *, jit="auto", stats=False):
         if compiling or finished:
             return None
         target = getattr(callable_obj, "__code__", None)
-        if target is None:
+        if target is None or _skip_code(target):
             return None
         tid = id(target)
         if tid in jit_attempted:
@@ -533,7 +581,7 @@ def arm(adapter, script, cache_dir, paths, *, jit="auto", stats=False):
         if len(target.co_code) > _MAX_CODE:
             return None
         mod = getattr(callable_obj, "__module__", None)
-        if type(mod) is str and mod.startswith(("recompyler", "_recompyler")):
+        if _is_internal_module(mod):
             return None
         if (has_fast_tier0 and type(callable_obj) is FunctionType
                 and tid not in tier0_checked and len(target.co_code) <= 2048):
@@ -543,6 +591,8 @@ def arm(adapter, script, cache_dir, paths, *, jit="auto", stats=False):
         return None
 
     def record(code, event, offset):
+        if _skip_code(code):
+            return disable
         key = id(code)
         item = counts.get(key)
         if item is None or item[0]() is not code:
@@ -585,6 +635,8 @@ def arm(adapter, script, cache_dir, paths, *, jit="auto", stats=False):
                 if use_call:
                     jit_active_callers.add(id(code))
             return disable
+        if _skip_code(code):
+            return disable
         if has_fast_tier0 and id(code) not in caller_scanned and code.co_names:
             _precompile_callees(code)
         if has_fused_np and "numpy" in sys.modules and id(code) not in jit_attempted and id(code) not in np_checked:
@@ -601,9 +653,11 @@ def arm(adapter, script, cache_dir, paths, *, jit="auto", stats=False):
             monitor.set_events(tool, 0)
 
     def resume(code, offset):
-        return record(code, 2, offset)
+        return disable if _skip_code(code) else record(code, 2, offset)
 
     def jump(code, offset, destination):
+        if _skip_code(code):
+            return disable
         return record(code, 4, offset) if destination < offset else disable
 
     generation = f"{time_ns()}{os.getpid():010}"
@@ -640,6 +694,8 @@ def arm(adapter, script, cache_dir, paths, *, jit="auto", stats=False):
         if show_stats:
             ms = (time_ns() - t_start_ns) / 1e6
             parts = [f"mode={'tier0' if tier0_only else 'cold'}"]
+            if os.environ.get("RECOMPYLER_FAST") == "1":
+                parts.append("fast=on")
             if tier0_names:
                 parts.append(f"tier0_c={len(tier0_names)}({','.join(tier0_names)})")
             if stencil_names:
@@ -652,7 +708,7 @@ def arm(adapter, script, cache_dir, paths, *, jit="auto", stats=False):
                 parts.append("accelerated=0")
             parts.append(f"wall={ms:.1f}ms")
             print("[recompyler] " + " ".join(parts), file=sys.stderr)
-        if tier0_only:
+        if tier0_only or not counts:
             return
         for cid, obs_buf, seq_subscrs in tier0_obs:
             if obs_buf[0]:
@@ -669,6 +725,8 @@ def arm(adapter, script, cache_dir, paths, *, jit="auto", stats=False):
             if adapter.run_cache_build() is None or file_stamp(script) != source_stamp:
                 return
             job = _snapshot(counts, limit, script, tier0_feedback)
+            if not job:
+                return
             os.makedirs(staging)
             with open(pending, "wb") as stream:
                 marshal.dump((source_stamp, paths, job), stream)

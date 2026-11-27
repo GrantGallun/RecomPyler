@@ -900,10 +900,12 @@ fail_parse:
    ============================================================================ */
 
 enum {
-    NP_RET_ARRAY  = 0,
-    NP_RET_F64    = 1,
-    NP_RET_BOOL   = 2,
-    NP_RET_F64_1D = 3,
+    NP_RET_ARRAY      = 0,
+    NP_RET_F64        = 1,
+    NP_RET_BOOL       = 2,
+    NP_RET_F64_1D     = 3,
+    NP_RET_EXACT_SUM  = 4,
+    NP_RET_EXACT_MEAN = 5,
 };
 
 #define FUSED_NP_MAX_ARRS    8
@@ -1049,13 +1051,25 @@ static int fused_np_dispatch(PyThreadState *thread, _PyInterpreterFrame *frame, 
     int64_t n = (int64_t)(views[0].len / 8);
     double *out_ptr = NULL;
 
-    if (self->ret_kind == NP_RET_ARRAY) {
-        PyObject *shape_tuple = PyTuple_New(views[0].ndim);
-        if (!shape_tuple) { PyErr_Clear(); goto cleanup; }
-        for (int d = 0; d < views[0].ndim; d++) {
-            PyObject *dim = PyLong_FromSsize_t(views[0].shape[d]);
+    if (self->ret_kind == NP_RET_ARRAY ||
+        self->ret_kind == NP_RET_EXACT_SUM ||
+        self->ret_kind == NP_RET_EXACT_MEAN) {
+        PyObject *shape_tuple = NULL;
+        if (self->ret_kind == NP_RET_ARRAY) {
+            shape_tuple = PyTuple_New(views[0].ndim);
+            if (!shape_tuple) { PyErr_Clear(); goto cleanup; }
+            for (int d = 0; d < views[0].ndim; d++) {
+                PyObject *dim = PyLong_FromSsize_t(views[0].shape[d]);
+                if (!dim) { Py_DECREF(shape_tuple); PyErr_Clear(); goto cleanup; }
+                PyTuple_SET_ITEM(shape_tuple, d, dim);
+            }
+        } else {
+            /* 1D compacted buffer of size (n + 4) so branchless 4-lane masked compaction never OOBs. */
+            shape_tuple = PyTuple_New(1);
+            if (!shape_tuple) { PyErr_Clear(); goto cleanup; }
+            PyObject *dim = PyLong_FromLongLong((long long)n + 4);
             if (!dim) { Py_DECREF(shape_tuple); PyErr_Clear(); goto cleanup; }
-            PyTuple_SET_ITEM(shape_tuple, d, dim);
+            PyTuple_SET_ITEM(shape_tuple, 0, dim);
         }
         out_arr = PyObject_CallFunctionObjArgs(self->np_empty_fn, shape_tuple, self->np_float64_dtype, NULL);
         Py_DECREF(shape_tuple);
@@ -1084,6 +1098,22 @@ static int fused_np_dispatch(PyThreadState *thread, _PyInterpreterFrame *frame, 
     if (self->ret_kind == NP_RET_ARRAY) {
         ret_obj = out_arr;
         out_arr = NULL;
+    }
+    else if (self->ret_kind == NP_RET_EXACT_SUM || self->ret_kind == NP_RET_EXACT_MEAN) {
+        Py_ssize_t k = (Py_ssize_t)ret_val;
+        if (k < 0 || k > (Py_ssize_t)n) goto cleanup;
+        if (k == 0 && self->ret_kind == NP_RET_EXACT_MEAN) goto cleanup;
+        PyObject *stop_obj = PyLong_FromSsize_t(k);
+        if (!stop_obj) { PyErr_Clear(); goto cleanup; }
+        PyObject *sl = PySlice_New(NULL, stop_obj, NULL);
+        Py_DECREF(stop_obj);
+        if (!sl) { PyErr_Clear(); goto cleanup; }
+        PyObject *sub = PyObject_GetItem(out_arr, sl);
+        Py_DECREF(sl);
+        if (!sub) { PyErr_Clear(); goto cleanup; }
+        ret_obj = PyObject_CallMethod(sub, self->ret_kind == NP_RET_EXACT_SUM ? "sum" : "mean", NULL);
+        Py_DECREF(sub);
+        if (!ret_obj) { PyErr_Clear(); goto cleanup; }
     }
     else if (self->ret_kind == NP_RET_F64 || self->ret_kind == NP_RET_F64_1D) {
         PyObject *pyf = PyFloat_FromDouble(ret_val);

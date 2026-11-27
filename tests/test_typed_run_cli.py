@@ -1281,24 +1281,24 @@ def test_automatic_numpy_chain_fusion(tmp_path):
             self.f_locals = locs
 
     cases = [
-        (f_hypot, (a, b), None),
-        (f_masked_sum, (a, b, 3.0), None),
-        (f_masked_mean, (a, b, 3.0), None),
-        (f_masked_max, (a, b, 3.0), None),
-        (f_unmasked_max, (a, b), None),
-        (f_where_exp, (a, b), None),
-        (f_dot_expr, (a, b), None),
-        (f_poly_div, (a, b, c, d), _Frame({"a": a, "b": b, "c": c, "d": d})),
-        (f_any_cmp, (a, 4.99), None),
-        (f_any_cmp, (a, 99.0), None),
-        (f_all_cmp, (a, 0.0), None),
-        (f_all_cmp, (a, 3.0), None),
-        (f_maxmin, (a, b), None),
+        (f_hypot, (a, b), None, False),
+        (f_masked_sum, (a, b, 3.0), None, False),
+        (f_masked_mean, (a, b, 3.0), None, False),
+        (f_masked_max, (a, b, 3.0), None, False),
+        (f_unmasked_max, (a, b), None, False),
+        (f_where_exp, (a, b), None, False),
+        (f_dot_expr, (a, b), None, True),
+        (f_poly_div, (a, b, c, d), _Frame({"a": a, "b": b, "c": c, "d": d}), False),
+        (f_any_cmp, (a, 4.99), None, False),
+        (f_any_cmp, (a, 99.0), None, False),
+        (f_all_cmp, (a, 0.0), None, False),
+        (f_all_cmp, (a, 3.0), None, False),
+        (f_maxmin, (a, b), None, False),
     ]
 
-    for fn, args, fr in cases:
+    for fn, args, fr, use_fast in cases:
         ref = fn(*args)
-        res = compile_fused_np(fn, frame=fr)
+        res = compile_fused_np(fn, frame=fr, fast_math=use_fast)
         assert res is not None, fn.__name__
         spec, obs = res
         h = adapter.install_fused_np(fn, *spec)
@@ -1310,6 +1310,9 @@ def test_automatic_numpy_chain_fusion(tmp_path):
                 assert np.array_equal(got, ref), fn.__name__
             elif isinstance(ref, (np.bool_, bool)):
                 assert got == ref
+            elif not use_fast:
+                # Default mode MUST be 100% bit-exact (0 ULP diff) even for masked sum/mean!
+                assert np.float64(got).view(np.uint64) == np.float64(ref).view(np.uint64), f"{fn.__name__}: {got!r} != {ref!r}"
             else:
                 rel = abs(float(got) - float(ref)) / max(1.0, abs(float(ref)))
                 assert rel < 1e-13, f"{fn.__name__}: {got} vs {ref}"
@@ -1317,10 +1320,11 @@ def test_automatic_numpy_chain_fusion(tmp_path):
             h.close()
 
     # Soundness edge cases:
-    # 1. 2D np.dot must decline cleanly to NumPy matmul
+    # 1. 2D np.dot must decline cleanly to NumPy matmul (and default mode declines np.dot)
     m1 = np.ones((4, 4), dtype=np.float64)
     m2 = np.ones((4, 4), dtype=np.float64) * 2.0
-    spec_dot, obs_dot = compile_fused_np(f_dot_expr)
+    assert compile_fused_np(f_dot_expr) is None
+    spec_dot, obs_dot = compile_fused_np(f_dot_expr, fast_math=True)
     h_dot = adapter.install_fused_np(f_dot_expr, *spec_dot)
     try:
         r2d = f_dot_expr(m1, m2)
@@ -1412,34 +1416,49 @@ def test_automatic_numpy_chain_fusion(tmp_path):
         finally:
             h_t.close()
 
-    # 5. strict_reduce=True disables ONLY reassociating sum/mean/dot while keeping exact fusions
-    assert compile_fused_np(f_masked_sum, strict_reduce=True) is None
-    assert compile_fused_np(f_masked_mean, strict_reduce=True) is None
-    assert compile_fused_np(f_dot_expr, strict_reduce=True) is None
-    assert compile_fused_np(f_hypot, strict_reduce=True) is not None
-    assert compile_fused_np(f_masked_max, strict_reduce=True) is not None
-    assert compile_fused_np(f_any_cmp, strict_reduce=True) is not None
+    # 5. Default mode keeps sum/mean bit-exact (NP_RET_EXACT_*), declines np.dot; --fast enables register reductions
+    assert compile_fused_np(f_dot_expr) is None
+    assert compile_fused_np(f_dot_expr, fast_math=True) is not None
+    assert compile_fused_np(f_masked_sum)[0][2] == 4   # NP_RET_EXACT_SUM
+    assert compile_fused_np(f_masked_mean)[0][2] == 5  # NP_RET_EXACT_MEAN
+    assert compile_fused_np(f_masked_sum, fast_math=True)[0][2] == 1  # NP_RET_F64
 
-    # 6. End-to-end zero-flag CLI run with NumPy fusion (and --strict-np-reduce)
-    script = tmp_path / "np_fusion.py"
+    # 6. End-to-end zero-flag CLI run: multi-workload script with `import numpy` must NEVER
+    #    compile importlib internals AND must accelerate BOTH generator AND NumPy pipelines bit-exactly!
+    script = tmp_path / "np_and_gen.py"
     script.write_text(
-        "import numpy as np\n"
-        "def f_masked_sum(a, b, t):\n"
-        "    y = np.sqrt(a * a + b * b)\n"
-        "    return y[y > t].sum()\n"
+        "import array, math, numpy as np\n"
+        "def gen_pipe(arr, t):\n"
+        "    g1 = (x * x for x in arr if x > 0.0)\n"
+        "    g2 = (y + 1.0 for y in g1 if y < t)\n"
+        "    return sum(g2)\n"
+        "def np_pipe(a, b, c, d, t):\n"
+        "    mag = np.sqrt(a * a + b * b)\n"
+        "    score = (mag * c + d) / (mag + 1.0)\n"
+        "    return score[score > t].mean()\n"
+        "arr = array.array('d', [math.sin(i * 0.01) * 5.0 for i in range(5000)])\n"
         "rng = np.random.default_rng(7)\n"
         "a = rng.uniform(0.1, 5.0, 70000)\n"
         "b = rng.uniform(0.1, 5.0, 70000)\n"
-        "vals = [float(f_masked_sum(a, b, 3.0)) for _ in range(4)]\n"
-        "print(f'{vals[0]:.6f}', f'{vals[-1]:.6f}')\n",
+        "c = rng.uniform(0.1, 5.0, 70000)\n"
+        "d = rng.uniform(0.1, 5.0, 70000)\n"
+        "g = gen_pipe(arr, 10.0)\n"
+        "m1 = float(np_pipe(a, b, c, d, 1.0))\n"
+        "m2 = float(np_pipe(a, b, c, d, 1.0))\n"
+        "print(g.hex(), m1.hex(), m2.hex())\n",
         encoding="utf-8",
     )
     ref_run = invoke(tmp_path, str(script), plain=True)
-    got_run = invoke(tmp_path, str(script))
-    strict_run = invoke(tmp_path, "--strict-np-reduce", str(script))
-    assert ref_run.returncode == 0 and got_run.returncode == 0 and strict_run.returncode == 0
+    got_run = invoke(tmp_path, "--stats", str(script))
+    fast_run = invoke(tmp_path, "--fast", "--stats", str(script))
+    assert ref_run.returncode == 0 and got_run.returncode == 0 and fast_run.returncode == 0
+    # Default mode: 100% hex-bit-identical to stock Python + NumPy!
     assert got_run.stdout == ref_run.stdout
-    assert strict_run.stdout == ref_run.stdout
+    err = got_run.stderr.decode("utf-8", errors="replace")
+    assert "stencils=1(gen_pipe)" in err, err
+    assert "numpy_fused=1(np_pipe)" in err, err
+    assert "tier1_jit=" not in err, f"importlib leaked into tier1_jit: {err}"
+    assert "fast=on" in fast_run.stderr.decode("utf-8", errors="replace")
 
 
 def test_cli_product_commands_and_stats(tmp_path):

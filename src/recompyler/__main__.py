@@ -221,22 +221,27 @@ def main(argv=None):
 
         jit_mode = "auto"
         strict_np_reduce = False
+        fast_mode = False
         show_stats = False
         script_idx = 1
         while script_idx < len(arguments) and arguments[script_idx] in (
-            "--jit", "--no-jit", "--strict-np-reduce", "--stats"
+            "--jit", "--no-jit", "--fast", "--strict-np-reduce", "--stats"
         ):
             fl = arguments[script_idx]
             if fl == "--jit":
                 jit_mode = "eager"
             elif fl == "--no-jit":
                 jit_mode = "off"
+            elif fl == "--fast":
+                fast_mode = True
             elif fl == "--strict-np-reduce":
                 strict_np_reduce = True
             elif fl == "--stats":
                 show_stats = True
             script_idx += 1
         if script_idx < len(arguments) and not arguments[script_idx].startswith("-") and isfile(arguments[script_idx]):
+            if fast_mode:
+                os.environ["RECOMPYLER_FAST"] = "1"
             if strict_np_reduce:
                 os.environ["RECOMPYLER_STRICT_NP_REDUCE"] = "1"
             forwarded = arguments[script_idx + 1:]
@@ -258,6 +263,7 @@ def main(argv=None):
     parser = argparse.ArgumentParser(
         prog="recompyler",
         description="Automatic multi-tier native compiler and fusion engine for Python and NumPy.",
+        epilog="Shorthand: `recompyler script.py [args...]` runs a script directly (same as `recompyler run script.py [args...]`).",
     )
     parser.add_argument("-V", "--version", action="store_true", help="print version and exit")
     commands = parser.add_subparsers(dest="command", required=True)
@@ -280,7 +286,7 @@ def main(argv=None):
     deps.add_argument("--plan", type=Path, help="a JSON report from recompyler profile, for calls and times")
     deps.add_argument("--json", type=Path, help="also save the map as JSON")
     deps.add_argument("script", type=Path)
-    run = commands.add_parser("run", help="run a script with the compiled versions a profile recommended")
+    run = commands.add_parser("run", help="run a script with automatic native compilation and fusion")
     run.add_argument("--plan", type=Path, help="a JSON report from recompyler profile")
     run.add_argument("--cache-dir", type=Path, help="library decision and native artifact cache")
     run.add_argument("--library-package", action="append", default=[], help="limit opt-in imports to this package (repeatable)")
@@ -292,8 +298,10 @@ def main(argv=None):
                      help="compile hot loops eagerly mid-run on cold executions")
     run.add_argument("--no-jit", action="store_true",
                      help="disable automatic mid-run Tier-1 JIT on cold executions")
+    run.add_argument("--fast", action="store_true",
+                     help="opt in to register-fused SIMD reassociation for NumPy sum/mean/dot reductions")
     run.add_argument("--strict-np-reduce", action="store_true",
-                     help="disable SIMD reassociation for NumPy sum/mean/dot reductions")
+                     help="enforce strict bit-exact NumPy reductions (default)")
     run.add_argument("--stats", action="store_true",
                      help="print native compilation and fusion summary to stderr at exit")
     run.add_argument("script", type=Path)
@@ -340,8 +348,10 @@ def main(argv=None):
         if args.plan is None:
             if args.force: parser.error('--force requires --plan')
             if argv is None and not (args.json or args.library_package or args.library_profile):
+                import os
+                if args.fast:
+                    os.environ["RECOMPYLER_FAST"] = "1"
                 if args.strict_np_reduce:
-                    import os
                     os.environ["RECOMPYLER_STRICT_NP_REDUCE"] = "1"
                 jit_mode = "eager" if args.jit else "off" if args.no_jit else "auto"
                 status = fork_run(str(args.script), args.script_args, args.cache_dir,

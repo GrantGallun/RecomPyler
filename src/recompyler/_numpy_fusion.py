@@ -34,6 +34,8 @@ NP_RET_ARRAY = 0
 NP_RET_F64 = 1
 NP_RET_BOOL = 2
 NP_RET_F64_1D = 3
+NP_RET_EXACT_SUM = 4
+NP_RET_EXACT_MEAN = 5
 
 FUSED_NP_MAX_ARRS = 8
 FUSED_NP_MAX_SCALARS = 8
@@ -154,16 +156,23 @@ def _count_dag_ops(root):
     return compute
 
 
-def extract_numpy_dag(fn, *, frame=None, min_size=0, strict_reduce=None):
+def extract_numpy_dag(fn, *, frame=None, min_size=0, fast_math=None, strict_reduce=None):
     """Pure-Python bytecode DAG extractor (ZERO llvmlite import).
 
-    Returns a dict describing the fused NumPy DAG, or None if not eligible.
+    Default (fast_math=False): 100% bit-exact to NumPy! Elementwise ops,
+    .max()/.min()/.any()/.all() fuse completely, and .sum()/.mean() (masked
+    or multi-op) fuse all compute + compaction in AVX2 then run NumPy's exact
+    final reduction.
+    With fast_math=True (`--fast` / RECOMPYLER_FAST=1): also register-fuses
+    .sum()/.mean()/np.dot() with 4-lane AVX2 SIMD reduction.
     """
     np = sys.modules.get("numpy")
     if np is None:
         return None
-    if strict_reduce is None:
-        strict_reduce = (os.environ.get("RECOMPYLER_STRICT_NP_REDUCE") == "1")
+    if strict_reduce is True or os.environ.get("RECOMPYLER_STRICT_NP_REDUCE") == "1":
+        fast_math = False
+    elif fast_math is None:
+        fast_math = (os.environ.get("RECOMPYLER_FAST") == "1")
     code = getattr(fn, "__code__", None)
     if code is None or len(code.co_code) > FUSED_NP_MAX_CODE:
         return None
@@ -502,13 +511,18 @@ def extract_numpy_dag(fn, *, frame=None, min_size=0, strict_reduce=None):
             return None
         ret_kind = NP_RET_ARRAY
     elif terminal.kind == "term_f64":
-        if strict_reduce and terminal.val in ("sum", "mean"):
-            return None
         recv = terminal.args[0]
         n_ops = _count_dag_ops(recv)
         if n_ops < 1:
             return None
-        ret_kind = NP_RET_F64
+        if terminal.val in ("sum", "mean") and not fast_math:
+            # Bit-exact default: fuse all upstream compute + masked compaction into one buffer,
+            # then run NumPy's exact sum()/mean(). Require >=2 ops (or masked filter) so we save DRAM!
+            if recv.op != "masked" and n_ops < 2:
+                return None
+            ret_kind = NP_RET_EXACT_SUM if terminal.val == "sum" else NP_RET_EXACT_MEAN
+        else:
+            ret_kind = NP_RET_F64
     elif terminal.kind == "term_bool":
         recv = terminal.args[0]
         n_ops = _count_dag_ops(recv)
@@ -516,7 +530,7 @@ def extract_numpy_dag(fn, *, frame=None, min_size=0, strict_reduce=None):
             return None
         ret_kind = NP_RET_BOOL
     elif terminal.kind == "term_dot":
-        if strict_reduce:
+        if not fast_math:
             return None
         n_ops = _count_dag_ops(terminal.args[0]) + _count_dag_ops(terminal.args[1])
         if n_ops < 1:
@@ -570,12 +584,12 @@ _CMP_LLVM = {
 }
 
 
-def compile_fused_np(fn, *, frame=None, min_size=0, strict_reduce=None):
+def compile_fused_np(fn, *, frame=None, min_size=0, fast_math=None, strict_reduce=None):
     """Analyze & compile a NumPy expression-chain function into an AVX2 LLVM kernel.
 
     Returns (args_tuple_for_install_fused_np, obs_buf) or None.
     """
-    dag = extract_numpy_dag(fn, frame=frame, min_size=min_size, strict_reduce=strict_reduce)
+    dag = extract_numpy_dag(fn, frame=frame, min_size=min_size, fast_math=fast_math, strict_reduce=strict_reduce)
     if dag is None:
         return None
 
@@ -807,13 +821,14 @@ def _build_llvm_kernel(dag, np, binding, ir, tm):
     red_kind = None
     val_node = None
     mask_node = None
+    is_exact_compact = ret_kind in (NP_RET_EXACT_SUM, NP_RET_EXACT_MEAN)
     if ret_kind == NP_RET_ARRAY:
         val_node = term
     elif term.op == "dot":
         red_kind = "sum"
         val_node = _Node("f64", "binary", args=(term.args[0], term.args[1]), val="mul", is_arr=True)
     else:
-        red_kind = term.val
+        red_kind = "compact" if is_exact_compact else term.val
         recv = term.args[0]
         if recv.op == "masked":
             val_node, mask_node = recv.args
@@ -831,7 +846,10 @@ def _build_llvm_kernel(dag, np, binding, ir, tm):
     v_posinf = ir.Constant(v4f64, [float("inf")] * 4)
 
     # Accumulator allocas for reductions (promoted to registers by mem2reg/O3!)
-    if red_kind in ("sum", "mean"):
+    if red_kind == "compact":
+        out_k_ptr = b.alloca(i64, name="out_k")
+        b.store(c0_i64, out_k_ptr)
+    elif red_kind in ("sum", "mean"):
         acc_v_ptr = b.alloca(v4f64, name="acc_v")
         acc_s_ptr = b.alloca(f64, name="acc_s")
         b.store(v0_f64, acc_v_ptr)
@@ -911,6 +929,43 @@ def _build_llvm_kernel(dag, np, binding, ir, tm):
     if ret_kind == NP_RET_ARRAY:
         op_ptr = b.bitcast(b.gep(out_ptr_arg, [iv], inbounds=True), p_v4f64)
         b.store(val_v, op_ptr, align=8)
+    elif red_kind == "compact":
+        if mask_node is None:
+            op_ptr = b.bitcast(b.gep(out_ptr_arg, [iv], inbounds=True), p_v4f64)
+            b.store(val_v, op_ptr, align=8)
+        else:
+            # Fast-path skip/full-store + branchless 4-lane masked compaction into (n+4) buffer!
+            m_v = eval_node(b, mask_node, iv, True, memo_v)
+            mbits = b.bitcast(m_v, i4)
+            cmp_skip = b.icmp_unsigned("==", mbits, c0_i4)
+            c_nonzero = kfn.append_basic_block("cmp_nz")
+            c_done = kfn.append_basic_block("cmp_done")
+            b.cbranch(cmp_skip, c_done, c_nonzero)
+
+            b.position_at_end(c_nonzero)
+            cmp_all = b.icmp_unsigned("==", mbits, c15_i4)
+            c_full = kfn.append_basic_block("cmp_full")
+            c_part = kfn.append_basic_block("cmp_part")
+            b.cbranch(cmp_all, c_full, c_part)
+
+            b.position_at_end(c_full)
+            k0 = b.load(out_k_ptr)
+            b.store(val_v, b.bitcast(b.gep(out_ptr_arg, [k0], inbounds=True), p_v4f64), align=8)
+            b.store(b.add(k0, c4_i64), out_k_ptr)
+            b.branch(c_done)
+
+            b.position_at_end(c_part)
+            kp = b.load(out_k_ptr)
+            for lane in range(4):
+                c_l = ir.Constant(ir.IntType(32), lane)
+                lv = b.extract_element(val_v, c_l)
+                lm = b.extract_element(m_v, c_l)
+                b.store(lv, b.gep(out_ptr_arg, [kp], inbounds=True), align=8)
+                kp = b.add(kp, b.zext(lm, i64))
+            b.store(kp, out_k_ptr)
+            b.branch(c_done)
+
+            b.position_at_end(c_done)
     elif red_kind in ("sum", "mean"):
         if mask_node is not None:
             m_v = eval_node(b, mask_node, iv, True, memo_v)
@@ -992,6 +1047,16 @@ def _build_llvm_kernel(dag, np, binding, ir, tm):
         val_s = eval_node(b, val_node, is_v, False, memo_s)
         b.store(val_s, b.gep(out_ptr_arg, [is_v], inbounds=True), align=8)
         b.branch(s_next)
+    elif red_kind == "compact":
+        val_s = eval_node(b, val_node, is_v, False, memo_s)
+        if mask_node is None:
+            b.store(val_s, b.gep(out_ptr_arg, [is_v], inbounds=True), align=8)
+        else:
+            m_s = eval_node(b, mask_node, is_v, False, memo_s)
+            kp = b.load(out_k_ptr)
+            b.store(val_s, b.gep(out_ptr_arg, [kp], inbounds=True), align=8)
+            b.store(b.add(kp, b.zext(m_s, i64)), out_k_ptr)
+        b.branch(s_next)
     elif red_kind in ("sum", "mean"):
         val_s = eval_node(b, val_node, is_v, False, memo_s)
         if mask_node is not None:
@@ -1048,6 +1113,10 @@ def _build_llvm_kernel(dag, np, binding, ir, tm):
     # Finalize return value in outer_done
     b.position_at_end(outer_done)
     if ret_kind == NP_RET_ARRAY:
+        b.ret(c0_i64)
+    elif red_kind == "compact":
+        final_k = b.load(out_k_ptr) if mask_node is not None else n_arg
+        b.store(b.sitofp(final_k, f64), ret_val_arg)
         b.ret(c0_i64)
     elif red_kind in ("sum", "mean"):
         av = b.load(acc_v_ptr)

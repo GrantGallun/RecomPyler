@@ -29,45 +29,10 @@ LAUNCHER_C = r"""
 #define WIN32_LEAN_AND_MEAN
 #include <windows.h>
 #include <wchar.h>
+#include <stdio.h>
 #include <stdlib.h>
 
-static void append_quoted(wchar_t **buf, size_t *len, size_t *cap, const wchar_t *arg) {
-    int need_quotes = (*arg == L'\0');
-    for (const wchar_t *p = arg; *p; p++) {
-        if (*p == L' ' || *p == L'\t' || *p == L'"') { need_quotes = 1; break; }
-    }
-    size_t extra = wcslen(arg) * 2 + 8;
-    if (*len + extra >= *cap) {
-        *cap = (*cap + extra) * 2;
-        *buf = (wchar_t *)realloc(*buf, (*cap) * sizeof(wchar_t));
-    }
-    wchar_t *out = *buf + *len;
-    if (*len > 0) *out++ = L' ';
-    if (!need_quotes) {
-        wcscpy(out, arg);
-        *len = (size_t)(out - *buf) + wcslen(arg);
-        return;
-    }
-    *out++ = L'"';
-    for (const wchar_t *p = arg; *p; ) {
-        size_t bs = 0;
-        while (*p == L'\\') { bs++; p++; }
-        if (*p == L'\0') {
-            for (size_t i = 0; i < bs * 2; i++) *out++ = L'\\';
-            break;
-        } else if (*p == L'"') {
-            for (size_t i = 0; i < bs * 2 + 1; i++) *out++ = L'\\';
-            *out++ = L'"';
-            p++;
-        } else {
-            for (size_t i = 0; i < bs; i++) *out++ = L'\\';
-            *out++ = *p++;
-        }
-    }
-    *out++ = L'"';
-    *out = L'\0';
-    *len = (size_t)(out - *buf);
-}
+typedef int (*PyMainFn)(int, wchar_t **);
 
 int wmain(int argc, wchar_t **argv) {
     wchar_t exe_path[MAX_PATH * 4];
@@ -79,40 +44,86 @@ int wmain(int argc, wchar_t **argv) {
 
     wchar_t runtime_dir[MAX_PATH * 4];
     wchar_t py_exe[MAX_PATH * 4];
+    wchar_t py_dll[MAX_PATH * 4];
+    wchar_t entry_py[MAX_PATH * 4];
     _snwprintf(runtime_dir, MAX_PATH * 4, L"%s\\runtime", exe_path);
     _snwprintf(py_exe, MAX_PATH * 4, L"%s\\runtime\\python.exe", exe_path);
+    _snwprintf(py_dll, MAX_PATH * 4, L"%s\\runtime\\python314.dll", exe_path);
+    _snwprintf(entry_py, MAX_PATH * 4, L"%s\\runtime\\Lib\\site-packages\\_recompyler_entry.py", exe_path);
 
     SetEnvironmentVariableW(L"PYTHON_JIT", L"0");
     SetEnvironmentVariableW(L"PYTHONHOME", runtime_dir);
+    SetDllDirectoryW(runtime_dir);
 
-    size_t cap = 4096, len = 0;
-    wchar_t *cmd = (wchar_t *)malloc(cap * sizeof(wchar_t));
-    cmd[0] = L'\0';
-    append_quoted(&cmd, &len, &cap, py_exe);
-    append_quoted(&cmd, &len, &cap, L"-m");
-    append_quoted(&cmd, &len, &cap, L"recompyler");
-    for (int i = 1; i < argc; i++) {
-        append_quoted(&cmd, &len, &cap, argv[i]);
-    }
-
-    STARTUPINFOW si;
-    PROCESS_INFORMATION pi;
-    ZeroMemory(&si, sizeof(si));
-    ZeroMemory(&pi, sizeof(pi));
-    si.cb = sizeof(si);
-    if (!CreateProcessW(py_exe, cmd, NULL, NULL, TRUE, 0, NULL, NULL, &si, &pi)) {
-        fwprintf(stderr, L"recompyler: failed to launch %s (error %lu)\n", py_exe, GetLastError());
-        free(cmd);
+    HMODULE hpy = LoadLibraryExW(py_dll, NULL, LOAD_WITH_ALTERED_SEARCH_PATH);
+    if (!hpy) {
+        fwprintf(stderr, L"recompyler: failed to load %s (error %lu)\n", py_dll, GetLastError());
         return 2;
     }
-    WaitForSingleObject(pi.hProcess, INFINITE);
-    DWORD exit_code = 0;
-    GetExitCodeProcess(pi.hProcess, &exit_code);
-    CloseHandle(pi.hProcess);
-    CloseHandle(pi.hThread);
-    free(cmd);
-    return (int)exit_code;
+    PyMainFn py_main = (PyMainFn)GetProcAddress(hpy, "Py_Main");
+    if (!py_main) {
+        fwprintf(stderr, L"recompyler: Py_Main not found in %s\n", py_dll);
+        return 2;
+    }
+
+    int new_argc = argc + 1;
+    wchar_t **new_argv = (wchar_t **)malloc((size_t)(new_argc + 1) * sizeof(wchar_t *));
+    new_argv[0] = py_exe;
+    new_argv[1] = entry_py;
+    for (int i = 1; i < argc; i++) new_argv[i + 1] = argv[i];
+    new_argv[new_argc] = NULL;
+
+    int rc = py_main(new_argc, new_argv);
+    free(new_argv);
+    return rc;
 }
+"""
+
+ENTRY_PY = """\
+\"\"\"Zero-overhead CLI fast path for the standalone RecomPyler launcher.\"\"\"
+import os
+import sys
+
+_SUBCOMMANDS = frozenset(("run", "profile", "compile", "map", "benchmark", "doctor", "cache"))
+_FAST_FLAGS = frozenset(("--jit", "--no-jit", "--fast", "--strict-np-reduce", "--stats"))
+
+
+def _fast_main():
+    args = sys.argv[1:]
+    if args and not args[0].startswith("-") and args[0] not in _SUBCOMMANDS and os.path.isfile(args[0]):
+        args = ["run", *args]
+    if len(args) >= 2 and args[0] == "run":
+        jit_mode = "auto"
+        show_stats = False
+        fast_mode = False
+        strict_np = False
+        idx = 1
+        while idx < len(args) and args[idx] in _FAST_FLAGS:
+            fl = args[idx]
+            if fl == "--jit":
+                jit_mode = "eager"
+            elif fl == "--no-jit":
+                jit_mode = "off"
+            elif fl == "--fast":
+                fast_mode = True
+            elif fl == "--strict-np-reduce":
+                strict_np = True
+            elif fl == "--stats":
+                show_stats = True
+            idx += 1
+        if idx < len(args) and not args[idx].startswith("-") and os.path.isfile(args[idx]):
+            if fast_mode:
+                os.environ["RECOMPYLER_FAST"] = "1"
+            if strict_np:
+                os.environ["RECOMPYLER_STRICT_NP_REDUCE"] = "1"
+            from _recompyler_adapter import adapter
+            from _recompyler_run import run
+            return run(adapter, args[idx], args[idx + 1:], None, jit=jit_mode, stats=show_stats)
+    from recompyler.__main__ import main
+    return main()
+
+
+raise SystemExit(_fast_main())
 """
 
 
@@ -234,9 +245,20 @@ def build_release(fork_dir: Path, out_dir: Path, *, minimal=False, make_zip=True
     )
     shutil.copy2(ROOT / "src" / "_recompyler_adapter.py", site_dir / "_recompyler_adapter.py")
     shutil.copy2(ROOT / "src" / "_recompyler_run.py", site_dir / "_recompyler_run.py")
+    (site_dir / "_recompyler_entry.py").write_text(ENTRY_PY, encoding="utf-8")
     shutil.copy2(pyd_src, site_dir / pyd_src.name)
     if stamp_src.is_file():
         shutil.copy2(stamp_src, site_dir / stamp_src.name)
+
+    # Precompile core entry modules into .pyc for fast cold startup
+    subprocess.run(
+        [str(py_exe), "-m", "compileall", "-q",
+         str(site_dir / "_recompyler_entry.py"),
+         str(site_dir / "_recompyler_adapter.py"),
+         str(site_dir / "_recompyler_run.py"),
+         str(site_dir / "recompyler")],
+        check=False,
+    )
 
     # Copy any optional compiled C extensions from src/recompyler if present
     for sub_pyd in (ROOT / "src" / "recompyler").rglob("*.pyd"):
@@ -258,7 +280,7 @@ def build_release(fork_dir: Path, out_dir: Path, *, minimal=False, make_zip=True
         'setlocal\r\n'
         'set "PYTHON_JIT=0"\r\n'
         'set "PYTHONHOME=%~dp0runtime"\r\n'
-        '"%~dp0runtime\\python.exe" -m recompyler %*\r\n',
+        '"%~dp0runtime\\python.exe" "%~dp0runtime\\Lib\\site-packages\\_recompyler_entry.py" %*\r\n',
         encoding="utf-8",
     )
     (bundle_dir / "python-rp.cmd").write_text(
