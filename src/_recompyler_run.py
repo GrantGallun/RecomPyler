@@ -227,13 +227,19 @@ def arm(adapter, script, cache_dir, paths, *, jit="auto"):
         return
 
     ready = _ready(directory, source_stamp)
+    tier0_only = False
     if ready is not None:
         names, pack = ready
         if names:
             session = adapter.open_warm_cache(names, pack)
             if "__main__" in names:
                 session.watch_main()
-        return
+            return
+        # Empty Tier-2 pack: still allow zero-LLVM Tier-0 stencils without re-training at exit.
+        if not (hasattr(adapter, "install_tier0") or hasattr(adapter, "install_stencil")):
+            return
+        tier0_only = True
+        jit_mode = "off"
 
     from atexit import register
     from _thread import allocate_lock, start_new_thread
@@ -260,6 +266,7 @@ def arm(adapter, script, cache_dir, paths, *, jit="auto"):
     tier0_live_retried = set()
     tier0_handles = []
     tier0_feedback = {}
+    tier0_obs = []  # (code_id, obs_buf, seq_subscrs)
     caller_scanned = set()
     jit_attempted = set()
     jit_handles = []
@@ -298,7 +305,7 @@ def arm(adapter, script, cache_dir, paths, *, jit="auto"):
         if not has_fast_tier0 or compiling or finished:
             return False
         code = getattr(fn, "__code__", None)
-        if code is None or len(code.co_code) > 1024:
+        if code is None or len(code.co_code) > 2048:
             return False
         key = id(code)
         if key in jit_attempted:
@@ -319,6 +326,7 @@ def arm(adapter, script, cache_dir, paths, *, jit="auto"):
             handle = None
             sfb = ()
             backedges = ()
+            extra_fbs = {}
             if has_tier0 and len(code.co_code) <= 256:
                 from recompyler._tier0_match import match_tier0_with_feedback
                 res = match_tier0_with_feedback(fn)
@@ -329,22 +337,28 @@ def arm(adapter, script, cache_dir, paths, *, jit="auto"):
                 from recompyler._stencil_compile import compile_stencil_with_feedback
                 sres = compile_stencil_with_feedback(fn, frame=frame, require_loop=True)
                 if sres is not None:
-                    sspec, sfb, backedges = sres
+                    sspec, sfb, backedges, extra_fbs, obs_buf, seq_subscrs = sres
                     handle = adapter.install_stencil(fn, *sspec)
+                    if handle is not None and seq_subscrs:
+                        tier0_obs.append((key, obs_buf, seq_subscrs))
             if handle is not None:
                 tier0_handles.append(handle)
                 jit_attempted.add(key)
                 if sfb:
                     tier0_feedback[key] = sfb
+                for cid, cfb in extra_fbs.items():
+                    if cid not in tier0_feedback:
+                        tier0_feedback[cid] = cfb
                 # Ensure Tier-2 exit trainer publishes an -O3 warm entry for Run #2.
                 titem = counts.get(key)
                 if titem is None or titem[0]() is not code:
                     counts[key] = titem = ref(code), {}
                 if titem[1].get((1, None), 0) < limit:
                     titem[1][(1, None)] = limit
-                for boff in backedges:
-                    if titem[1].get((4, boff), 0) < limit:
-                        titem[1][(4, boff)] = limit
+                if backedges:
+                    outer_boff = max(backedges)
+                    if titem[1].get((4, outer_boff), 0) < limit:
+                        titem[1][(4, outer_boff)] = limit
                 monitor.set_events(tool, 0)
                 if caller_code is not None and caller_code is not code:
                     _watch_code_for_rearm(caller_code)
@@ -358,7 +372,7 @@ def arm(adapter, script, cache_dir, paths, *, jit="auto"):
         return False
 
     def _try_tier0(code, *, frame=None, allow_retry=False):
-        if not has_fast_tier0 or compiling or len(code.co_code) > 1024:
+        if not has_fast_tier0 or compiling or len(code.co_code) > 2048:
             return False
         key = id(code)
         if key in jit_attempted:
@@ -430,13 +444,14 @@ def arm(adapter, script, cache_dir, paths, *, jit="auto"):
     def _auto_watcher():
         nonlocal auto_armed
         # Dormant for 250 ms: short scripts finish before wakeup and never import llvmlite.
-        # On long scripts, flip auto_armed and restart disabled events once so the MAIN thread
-        # compiles synchronously with zero GIL contention.
+        # On long scripts, flip auto_armed and restart disabled events once (only when global
+        # monitoring is active, so an active Tier-0 native stencil is never aborted via eval_breaker).
         if not done_lock.acquire(True, 0.25):
             if not finished:
                 auto_armed = True
                 try:
-                    monitor.restart_events()
+                    if monitor.get_events(tool) != 0:
+                        monitor.restart_events()
                 except Exception:
                     pass
         else:
@@ -449,13 +464,16 @@ def arm(adapter, script, cache_dir, paths, *, jit="auto"):
         if target is None:
             return None
         tid = id(target)
-        if tid in jit_attempted or len(target.co_code) > _MAX_CODE:
+        if tid in jit_attempted:
+            monitor.set_events(tool, 0)
+            return None
+        if len(target.co_code) > _MAX_CODE:
             return None
         mod = getattr(callable_obj, "__module__", None)
         if type(mod) is str and mod.startswith(("recompyler", "_recompyler")):
             return None
         if (has_fast_tier0 and type(callable_obj) is FunctionType
-                and tid not in tier0_checked and len(target.co_code) <= 1024):
+                and tid not in tier0_checked and len(target.co_code) <= 2048):
             if _try_tier0_fn(callable_obj, caller_code=code):
                 return None
         monitor.set_events(tool, global_events)
@@ -469,7 +487,7 @@ def arm(adapter, script, cache_dir, paths, *, jit="auto"):
         locations = item[1]
         entry = event, offset
         locations[entry] = count = locations.get(entry, 0) + 1
-        if count == limit and has_fast_tier0 and key not in jit_attempted and len(code.co_code) <= 1024:
+        if count == limit and has_fast_tier0 and key not in jit_attempted and len(code.co_code) <= 2048:
             if key not in tier0_checked or key not in tier0_live_retried:
                 try:
                     live_frame = sys._getframe(2)
@@ -542,6 +560,19 @@ def arm(adapter, script, cache_dir, paths, *, jit="auto"):
                         handle.close()
             except Exception:
                 pass
+        if tier0_only:
+            return
+        for cid, obs_buf, seq_subscrs in tier0_obs:
+            if obs_buf[0]:
+                lmask = int.from_bytes(obs_buf[4:8], "little")
+                if lmask:
+                    extra_list_fb = [
+                        (off, "STORE_SUBSCR_LIST_INT" if is_store else "BINARY_OP_SUBSCR_LIST_INT")
+                        for off, py_slot, is_store in seq_subscrs
+                        if lmask & (1 << py_slot)
+                    ]
+                    if extra_list_fb:
+                        tier0_feedback[cid] = tuple(tier0_feedback.get(cid, ())) + tuple(extra_list_fb)
         try:
             if adapter.run_cache_build() is None or file_stamp(script) != source_stamp:
                 return

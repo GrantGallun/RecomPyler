@@ -55,9 +55,18 @@ STENCIL_NAMES = [
     "ST_POLL_BREAKER",
     "ST_RANGE_NEXT",
     "ST_STR_NEXT",
+    "ST_ARR_LOAD",
+    "ST_ARR_STORE",
+    "ST_INIT_RANGE",
+    "ST_INIT_FILL",
+    "ST_OBJ_ELEM",
+    "ST_FIELD_LOAD",
+    "ST_FIELD_STORE",
+    "ST_CALL_F64_1",
     "ST_RET_I64",
     "ST_RET_F64",
     "ST_RET_NONE",
+    "ST_RET_I64_PAIR",
     "ST_DEOPT",
 ]
 
@@ -451,6 +460,183 @@ exit:
   ret i64 %r2
 }}
 
+define ghccc i64 @ST_ARR_LOAD(ptr %slots, ptr %brk) {{
+  ; slots[A] = int64_t*/double* data, slots[A+8] = i64 len, slots[B] = i64 idx, slots[D] = out
+  %pptr = getelementptr i8, ptr %slots, i64 {A}
+  %plen = getelementptr i8, ptr %pptr, i64 8
+  %pidx = getelementptr i8, ptr %slots, i64 {B}
+  %pdst = getelementptr i8, ptr %slots, i64 {D}
+  %len = load i64, ptr %plen, align 8
+  %raw = load i64, ptr %pidx, align 8
+  %neg = icmp slt i64 %raw, 0
+  %adj = add i64 %raw, %len
+  %idx = select i1 %neg, i64 %adj, i64 %raw
+  %oob = icmp uge i64 %idx, %len
+  br i1 %oob, label %bad, label %ok
+ok:
+  %base = load ptr, ptr %pptr, align 8
+  %ep = getelementptr i64, ptr %base, i64 %idx
+  %val = load i64, ptr %ep, align 8
+  store i64 %val, ptr %pdst, align 8
+  %r = musttail call ghccc i64 @__next(ptr %slots, ptr %brk)
+  ret i64 %r
+bad:
+  ret i64 -1
+}}
+
+define ghccc i64 @ST_ARR_STORE(ptr %slots, ptr %brk) {{
+  ; slots[A] = int64_t*/double* data, slots[A+8] = i64 len, slots[B] = i64 idx, slots[D] = val
+  %pptr = getelementptr i8, ptr %slots, i64 {A}
+  %plen = getelementptr i8, ptr %pptr, i64 8
+  %pidx = getelementptr i8, ptr %slots, i64 {B}
+  %pval = getelementptr i8, ptr %slots, i64 {D}
+  %len = load i64, ptr %plen, align 8
+  %raw = load i64, ptr %pidx, align 8
+  %neg = icmp slt i64 %raw, 0
+  %adj = add i64 %raw, %len
+  %idx = select i1 %neg, i64 %adj, i64 %raw
+  %oob = icmp uge i64 %idx, %len
+  br i1 %oob, label %bad, label %ok
+ok:
+  %base = load ptr, ptr %pptr, align 8
+  %ep = getelementptr i64, ptr %base, i64 %idx
+  %val = load i64, ptr %pval, align 8
+  store i64 %val, ptr %ep, align 8
+  %r = musttail call ghccc i64 @__next(ptr %slots, ptr %brk)
+  ret i64 %r
+bad:
+  ret i64 -1
+}}
+
+define ghccc i64 @ST_INIT_RANGE(ptr %slots, ptr %brk) {{
+  ; slots[A] = int64_t* local_buf, slots[A+8] = len (out), slots[B] = n, IMM = cap
+  %pptr = getelementptr i8, ptr %slots, i64 {A}
+  %plen = getelementptr i8, ptr %pptr, i64 8
+  %pn = getelementptr i8, ptr %slots, i64 {B}
+  %n = load i64, ptr %pn, align 8
+  %neg = icmp slt i64 %n, 0
+  %clamped = select i1 %neg, i64 0, i64 %n
+  %big = icmp ugt i64 %clamped, {IMM}
+  br i1 %big, label %bad, label %ok
+ok:
+  store i64 %clamped, ptr %plen, align 8
+  %base = load ptr, ptr %pptr, align 8
+  br label %hdr
+hdr:
+  %i = phi i64 [ 0, %ok ], [ %inext, %body ]
+  %cont = icmp slt i64 %i, %clamped
+  br i1 %cont, label %body, label %done, !llvm.loop !0
+body:
+  %ep = getelementptr i64, ptr %base, i64 %i
+  store i64 %i, ptr %ep, align 8
+  %inext = add nuw nsw i64 %i, 1
+  br label %hdr
+done:
+  %r = musttail call ghccc i64 @__next(ptr %slots, ptr %brk)
+  ret i64 %r
+bad:
+  ret i64 -1
+}}
+
+define ghccc i64 @ST_INIT_FILL(ptr %slots, ptr %brk) {{
+  ; slots[A] = int64_t* local_buf, slots[A+8] = len (out), slots[B] = n, slots[D] = fill_val, IMM = cap
+  %pptr = getelementptr i8, ptr %slots, i64 {A}
+  %plen = getelementptr i8, ptr %pptr, i64 8
+  %pn = getelementptr i8, ptr %slots, i64 {B}
+  %pval = getelementptr i8, ptr %slots, i64 {D}
+  %n = load i64, ptr %pn, align 8
+  %neg = icmp slt i64 %n, 0
+  %clamped = select i1 %neg, i64 0, i64 %n
+  %big = icmp ugt i64 %clamped, {IMM}
+  br i1 %big, label %bad, label %ok
+ok:
+  store i64 %clamped, ptr %plen, align 8
+  %base = load ptr, ptr %pptr, align 8
+  %val = load i64, ptr %pval, align 8
+  br label %hdr
+hdr:
+  %i = phi i64 [ 0, %ok ], [ %inext, %body ]
+  %cont = icmp slt i64 %i, %clamped
+  br i1 %cont, label %body, label %done, !llvm.loop !0
+body:
+  %ep = getelementptr i64, ptr %base, i64 %i
+  store i64 %val, ptr %ep, align 8
+  %inext = add nuw nsw i64 %i, 1
+  br label %hdr
+done:
+  %r = musttail call ghccc i64 @__next(ptr %slots, ptr %brk)
+  ret i64 %r
+bad:
+  ret i64 -1
+}}
+
+define ghccc i64 @ST_OBJ_ELEM(ptr %slots, ptr %brk) {{
+  ; slots[A] = char* mat_base, slots[A+8] = i64 len, slots[B] = i64 idx, slots[D] = char* elem_ptr, IMM = stride_bytes
+  %pptr = getelementptr i8, ptr %slots, i64 {A}
+  %plen = getelementptr i8, ptr %pptr, i64 8
+  %pidx = getelementptr i8, ptr %slots, i64 {B}
+  %pdst = getelementptr i8, ptr %slots, i64 {D}
+  %len = load i64, ptr %plen, align 8
+  %raw = load i64, ptr %pidx, align 8
+  %neg = icmp slt i64 %raw, 0
+  %adj = add i64 %raw, %len
+  %idx = select i1 %neg, i64 %adj, i64 %raw
+  %oob = icmp uge i64 %idx, %len
+  br i1 %oob, label %bad, label %ok
+ok:
+  %base = load ptr, ptr %pptr, align 8
+  %off = mul i64 %idx, {IMM}
+  %ep = getelementptr i8, ptr %base, i64 %off
+  store ptr %ep, ptr %pdst, align 8
+  %r = musttail call ghccc i64 @__next(ptr %slots, ptr %brk)
+  ret i64 %r
+bad:
+  ret i64 -1
+}}
+
+define ghccc i64 @ST_FIELD_LOAD(ptr %slots, ptr %brk) {{
+  ; slots[A] = char* obj_ptr, slots[D] = dst, IMM = field_byte_off
+  %pa = getelementptr i8, ptr %slots, i64 {A}
+  %pd = getelementptr i8, ptr %slots, i64 {D}
+  %obj = load ptr, ptr %pa, align 8
+  %pf = getelementptr i8, ptr %obj, i64 {IMM}
+  %val = load i64, ptr %pf, align 8
+  store i64 %val, ptr %pd, align 8
+  %r = musttail call ghccc i64 @__next(ptr %slots, ptr %brk)
+  ret i64 %r
+}}
+
+define ghccc i64 @ST_FIELD_STORE(ptr %slots, ptr %brk) {{
+  ; slots[A] = char* obj_ptr, slots[B] = val_slot, IMM = field_byte_off
+  %pa = getelementptr i8, ptr %slots, i64 {A}
+  %pb = getelementptr i8, ptr %slots, i64 {B}
+  %obj = load ptr, ptr %pa, align 8
+  %val = load i64, ptr %pb, align 8
+  %pf = getelementptr i8, ptr %obj, i64 {IMM}
+  store i64 %val, ptr %pf, align 8
+  %r = musttail call ghccc i64 @__next(ptr %slots, ptr %brk)
+  ret i64 %r
+}}
+
+define ghccc i64 @ST_CALL_F64_1(ptr %slots, ptr %brk) {{
+  ; slots[A] = f64 arg, slots[D] = f64 dst, IMM = win64 double(*)(double)
+  %pa = getelementptr i8, ptr %slots, i64 {A}
+  %pd = getelementptr i8, ptr %slots, i64 {D}
+  %va = load double, ptr %pa, align 8
+  %fn = inttoptr i64 {IMM} to ptr
+  %res = call double %fn(double %va)
+  %bits = bitcast double %res to i64
+  %exp = and i64 %bits, 9218868437227405312
+  %nonfin = icmp eq i64 %exp, 9218868437227405312
+  br i1 %nonfin, label %bad, label %ok
+ok:
+  store double %res, ptr %pd, align 8
+  %r = musttail call ghccc i64 @__next(ptr %slots, ptr %brk)
+  ret i64 %r
+bad:
+  ret i64 -1
+}}
+
 define ghccc i64 @ST_RET_I64(ptr %slots, ptr %brk) {{
   %pa = getelementptr i8, ptr %slots, i64 {A}
   %v = load i64, ptr %pa, align 8
@@ -469,9 +655,24 @@ define ghccc i64 @ST_RET_NONE(ptr %slots, ptr %brk) {{
   ret i64 3
 }}
 
+define ghccc i64 @ST_RET_I64_PAIR(ptr %slots, ptr %brk) {{
+  %pa = getelementptr i8, ptr %slots, i64 {A}
+  %pb = getelementptr i8, ptr %slots, i64 {B}
+  %va = load i64, ptr %pa, align 8
+  %vb = load i64, ptr %pb, align 8
+  store i64 %va, ptr %slots, align 8
+  %p1 = getelementptr i8, ptr %slots, i64 8
+  store i64 %vb, ptr %p1, align 8
+  ret i64 4
+}}
+
 define ghccc i64 @ST_DEOPT(ptr %slots, ptr %brk) {{
   ret i64 -1
 }}
+
+!0 = distinct !{{!0, !1, !2}}
+!1 = !{{!"llvm.loop.vectorize.enable", i1 false}}
+!2 = !{{!"llvm.loop.unroll.disable"}}
 ''')
     return "\n".join(parts)
 
@@ -643,24 +844,24 @@ def generate(output_path: Path):
     for nm in STENCIL_NAMES:
         code, relocs = parsed[nm]
         code = bytearray(_trim_nop_padding(code, relocs))
-        next_rel = -1
+        next_rels = []
         branch_rel = -1
         tail_next = 0
         for roff, rname, rtype in relocs:
             assert rtype == 4, f"expected IMAGE_REL_AMD64_REL32 (4) in {nm}, got {rtype} for {rname}"
             if rname == "__next":
-                assert next_rel == -1, f"multiple __next in {nm}"
-                next_rel = roff
+                next_rels.append(roff)
             elif rname == "__branch":
                 assert branch_rel == -1, f"multiple __branch in {nm}"
                 branch_rel = roff
             else:
                 raise RuntimeError(f"unexpected external reloc {rname} in {nm}")
         # If the stencil ends with `e9 <rel32 to __next>`, strip the 5-byte fallthrough jump!
-        if next_rel != -1 and next_rel == len(code) - 4 and code[next_rel - 1] == 0xE9:
+        if next_rels and next_rels[-1] == len(code) - 4 and code[next_rels[-1] - 1] == 0xE9:
             code = code[:-5]
-            next_rel = -1
+            next_rels.pop()
             tail_next = 1
+        assert len(next_rels) <= 2, f"too many __next in {nm}: {next_rels}"
         oa = _find_all(code, p_a)
         oa8 = _find_all(code, p_a8)
         ob = _find_all(code, p_b)
@@ -682,13 +883,15 @@ def generate(output_path: Path):
             od[0] if len(od) > 0 else -1,
             od[1] if len(od) > 1 else -1,
             oimm[0] if len(oimm) > 0 else -1,
-            next_rel, branch_rel, tail_next,
+            next_rels[0] if len(next_rels) > 0 else -1,
+            next_rels[1] if len(next_rels) > 1 else -1,
+            branch_rel, tail_next,
         ))
 
     lines.append("typedef struct {")
     lines.append("    uint16_t code_off, code_len;")
     lines.append("    int16_t off_a0, off_a1, off_a8_0, off_a8_1, off_b0, off_b1, off_d0, off_d1, off_imm;")
-    lines.append("    int16_t rel_next, rel_branch;")
+    lines.append("    int16_t rel_next0, rel_next1, rel_branch;")
     lines.append("    uint8_t tail_next;")
     lines.append("} StencilDesc;")
     lines.append("")
@@ -700,8 +903,8 @@ def generate(output_path: Path):
     lines.append("")
     lines.append(f"static const StencilDesc STENCIL_DESCS[STENCIL_COUNT] = {{")
     for d in descs:
-        nm, st, ln, a0, a1, a80, a81, b0, b1, d0, d1, im, rn, rb, tn = d
-        lines.append(f"    /* {nm:16s} */ {{ {st}, {ln}, {a0}, {a1}, {a80}, {a81}, {b0}, {b1}, {d0}, {d1}, {im}, {rn}, {rb}, {tn} }},")
+        nm, st, ln, a0, a1, a80, a81, b0, b1, d0, d1, im, rn0, rn1, rb, tn = d
+        lines.append(f"    /* {nm:16s} */ {{ {st}, {ln}, {a0}, {a1}, {a80}, {a81}, {b0}, {b1}, {d0}, {d1}, {im}, {rn0}, {rn1}, {rb}, {tn} }},")
     lines.append("};")
     lines.append("")
     output_path.write_text("\n".join(lines), encoding="ascii")

@@ -1,18 +1,21 @@
 """Zero-LLVM Tier-0 Copy-and-Patch bytecode-to-stencil compiler.
 
-Compiles pure numeric, loop, branch, and ASCII-string Python functions directly
-from CPython 3.14 bytecode into patched x86-64 stencil instruction sequences in
-<0.3 ms using only stdlib `dis` and `struct` (ZERO llvmlite dependency).
+Compiles numeric, loop, branch, ASCII-string, 1D typed buffer/list, local array,
+pure helper-inlined, and homogeneous object-list float-attribute Python functions
+directly from CPython 3.14 bytecode into patched x86-64 stencil sequences in
+<1.5 ms using only stdlib `dis` and `struct` (ZERO llvmlite dependency).
 
 Strict CPython 3.14 exactness:
-- Pure functions only (no list/dict/attr/global mutation), so any runtime bailout
-  (int64 overflow, div-by-zero, negative sqrt, eval_breaker, non-ASCII str, or
-  unmatched arg type) returns Py_RP_DECLINE with zero observable side effects.
+- Transactional execution: writable buffers, lists, and object attributes run on
+  shadow buffers and only commit on normal return. Any runtime bailout (int64
+  overflow, div-by-zero, OOB index, non-finite math, eval_breaker, non-ASCII str,
+  or unmatched arg type) returns Py_RP_DECLINE with zero observable side effects.
 - IEEE-754 bit-identical floats (stencils compiled with -fma, NaN-exact branches).
 """
 import dis
 import math
 import struct
+from types import FunctionType
 
 # Must stay in sync with enum in src/recompyler/ir/_typed_stencils_gen.h
 ST_CONST_I64 = 0
@@ -54,24 +57,51 @@ ST_JMP = 35
 ST_POLL_BREAKER = 36
 ST_RANGE_NEXT = 37
 ST_STR_NEXT = 38
-ST_RET_I64 = 39
-ST_RET_F64 = 40
-ST_RET_NONE = 41
-ST_DEOPT = 42
+ST_ARR_LOAD = 39
+ST_ARR_STORE = 40
+ST_INIT_RANGE = 41
+ST_INIT_FILL = 42
+ST_OBJ_ELEM = 43
+ST_FIELD_LOAD = 44
+ST_FIELD_STORE = 45
+ST_CALL_F64_1 = 46
+ST_RET_I64 = 47
+ST_RET_F64 = 48
+ST_RET_NONE = 49
+ST_RET_I64_PAIR = 50
+ST_DEOPT = 51
 
 # Argument kinds (sync with _typed_stencil_rt.h)
 ST_ARG_I64 = 0
 ST_ARG_F64 = 1
 ST_ARG_ASCII_STR = 2
+ST_ARG_F64_SEQ_RO = 3
+ST_ARG_F64_SEQ_RW = 4
+ST_ARG_I64_SEQ_RO = 5
+ST_ARG_I64_SEQ_RW = 6
+ST_ARG_OBJ_F64_LIST = 7
 
 # Guard flags (sync with _typed_stencil_rt.h)
 ST_GUARD_RANGE = 1
 ST_GUARD_ORD = 2
 ST_GUARD_ABS = 4
-ST_GUARD_SQRT = 8
+ST_GUARD_LEN = 8
+ST_GUARD_LIST = 16
 
-STENCIL_MAX_SLOTS = 64
+# C math table IDs (sync with _typed_stencil_rt.h)
+_MATH_1_IDS = {
+    "exp": (0, math.exp),
+    "sin": (1, math.sin),
+    "cos": (2, math.cos),
+    "log": (3, math.log),
+}
+
+STENCIL_MAX_SLOTS = 128
 STENCIL_MAX_INSTS = 4096
+STENCIL_MAX_CODE = 2048
+STENCIL_MAX_FIELDS = 16
+STENCIL_MAX_LOCAL_ARRS = 8
+STENCIL_MAX_GGUARDS = 8
 
 # Internal static types
 T_I64 = "i64"
@@ -80,9 +110,26 @@ T_STR = "str"
 T_CHAR = "char"
 T_RANGE = "range"
 T_STR_ITER = "str_iter"
+T_F64_ARR_RO = "f64_arr_ro"
+T_F64_ARR_RW = "f64_arr_rw"
+T_F64_ARR_LOCAL = "f64_arr_local"
+T_I64_ARR_RO = "i64_arr_ro"
+T_I64_ARR_RW = "i64_arr_rw"
+T_I64_ARR_LOCAL = "i64_arr_local"
+T_OBJ_LIST = "obj_list"
+T_OBJ_PTR = "obj_ptr"
+T_SINGLE_LIST = "single_list"
+T_I64_PAIR = "i64_pair"
 T_CMP = "cmp"
 T_GLOBAL = "global"
+T_USER_FN = "user_fn"
 T_NONE = "none"
+
+_F64_ARRS = (T_F64_ARR_RO, T_F64_ARR_RW, T_F64_ARR_LOCAL)
+_I64_ARRS = (T_I64_ARR_RO, T_I64_ARR_RW, T_I64_ARR_LOCAL)
+_ALL_ARRS = _F64_ARRS + _I64_ARRS
+_WRITABLE_ARRS = (T_F64_ARR_RW, T_F64_ARR_LOCAL, T_I64_ARR_RW, T_I64_ARR_LOCAL)
+_LOCAL_ARRS = (T_F64_ARR_LOCAL, T_I64_ARR_LOCAL)
 
 _I_BINOPS = {
     0: ST_IADD, 13: ST_IADD,
@@ -127,114 +174,19 @@ def _i64_bits(val: int) -> int:
     return val & 0xFFFFFFFFFFFFFFFF
 
 
-def _infer_arg_types_static(code, instrs):
-    """Best-effort static argument type inference when no live frame is supplied."""
-    nargs = code.co_argcount
-    names = code.co_varnames[:nargs]
-    hints = {nm: None for nm in names}
-    int_ops = {1, 2, 3, 6, 7, 9, 12, 14, 15, 16, 19, 20, 22, 25}
-    for i, ins in enumerate(instrs):
-        op = ins.opname
-        if op == "GET_ITER" and i > 0:
-            prev = instrs[i - 1]
-            if prev.opname in ("LOAD_FAST", "LOAD_FAST_BORROW", "LOAD_FAST_CHECK") and prev.argval in hints:
-                hints[prev.argval] = ST_ARG_ASCII_STR
-        elif op == "CALL" and ins.argval in (1, 2) and i >= ins.argval + 1:
-            fn_ins = instrs[i - ins.argval - 1]
-            if fn_ins.opname == "LOAD_GLOBAL":
-                for k in range(1, ins.argval + 1):
-                    a = instrs[i - k]
-                    if a.opname in ("LOAD_FAST", "LOAD_FAST_BORROW", "LOAD_FAST_CHECK") and a.argval in hints:
-                        if fn_ins.argval == "range":
-                            hints[a.argval] = ST_ARG_I64
-                        elif fn_ins.argval == "sqrt" and hints[a.argval] is None:
-                            hints[a.argval] = ST_ARG_F64
-        elif op == "BINARY_OP" and ins.arg in int_ops and i > 0:
-            for k in (1, 2):
-                if i >= k:
-                    a = instrs[i - k]
-                    if a.opname in ("LOAD_FAST", "LOAD_FAST_BORROW", "LOAD_FAST_CHECK") and a.argval in hints:
-                        if hints[a.argval] is None:
-                            hints[a.argval] = ST_ARG_I64
-                    elif a.opname in ("LOAD_FAST_LOAD_FAST", "LOAD_FAST_BORROW_LOAD_FAST_BORROW"):
-                        for nm in a.argval:
-                            if nm in hints and hints[nm] is None:
-                                hints[nm] = ST_ARG_I64
-    return [ST_ARG_I64 if hints[nm] is None else hints[nm] for nm in names]
-
-
-def _extract_live_arg_types(code, frame):
-    """Extract exact argument kinds from a live executing frame."""
-    nargs = code.co_argcount
-    f_locals = frame.f_locals
-    kinds = []
-    for nm in code.co_varnames[:nargs]:
-        if nm not in f_locals:
-            return None
-        v = f_locals[nm]
-        tv = type(v)
-        if tv is int:
-            if -(1 << 62) < v < (1 << 62):
-                kinds.append(ST_ARG_I64)
-            else:
-                return None
-        elif tv is float:
-            kinds.append(ST_ARG_F64)
-        elif tv is str and v.isascii():
-            kinds.append(ST_ARG_ASCII_STR)
-        else:
-            return None
-    return kinds
-
-
-def _compile_stencil_impl(fn, frame=None, arg_kinds=None, *, require_loop=False):
-    """Internal implementation returning (spec, synth_feedback_tuple, backedge_offsets) or None."""
-    code = getattr(fn, "__code__", None)
-    if code is None or len(code.co_code) > 1024:
-        return None
-    # Reject *args (0x04), **kwargs (0x08), generator (0x20), coroutine (0x80), async gen (0x200).
-    if code.co_flags & 0x2AC:
-        return None
-    if code.co_kwonlyargcount or code.co_cellvars or code.co_freevars or code.co_exceptiontable:
-        return None
-    nargs = code.co_argcount
-    if nargs > 16:
-        return None
-
-    raw_instrs = list(dis.get_instructions(code))
-    if not raw_instrs:
-        return None
-    if require_loop and not any(
-        ins.opname in ("FOR_ITER", "JUMP_BACKWARD", "JUMP_BACKWARD_NO_INTERRUPT")
-        for ins in raw_instrs
-    ):
-        return None
-
-    if arg_kinds is None:
-        if frame is not None:
-            arg_kinds = _extract_live_arg_types(code, frame)
-        if arg_kinds is None:
-            arg_kinds = _infer_arg_types_static(code, raw_instrs)
-    if len(arg_kinds) != nargs:
-        return None
-
-    fn_globals = getattr(fn, "__globals__", None) or {}
-    math_sqrt = math.sqrt
-
-    # Build linear list of instructions keyed by bytecode offset.
-    # Expand paired instructions (LOAD_FAST_LOAD_FAST, STORE_FAST_LOAD_FAST, etc.)
-    # using sub-offsets (offset, sub_idx) while keeping jump targets at (offset, 0).
-    ops = []  # list of (key, opname, arg, argval, raw_offset)
+def _expand_bytecode(code):
+    """Return (ops, offset_to_idx, ret_pc) with paired loads/stores expanded."""
+    ops = []
     offset_to_idx = {}
     ret_pc = None
-
-    for ins in raw_instrs:
+    for ins in dis.get_instructions(code):
         op = ins.opname
         off = ins.offset
-        if op == "EXTENDED_ARG" or op == "CACHE":
+        if op == "CACHE":
             continue
-        start_idx = len(ops)
-        offset_to_idx[off] = start_idx
+        offset_to_idx[off] = len(ops)
+        if op == "EXTENDED_ARG":
+            continue
         if op in ("LOAD_FAST_LOAD_FAST", "LOAD_FAST_BORROW_LOAD_FAST_BORROW"):
             n1, n2 = ins.argval
             ops.append((off, "LOAD_FAST", 0, n1))
@@ -257,12 +209,226 @@ def _compile_stencil_impl(fn, frame=None, arg_kinds=None, *, require_loop=False)
             if op == "RETURN_VALUE" and ret_pc is None:
                 ret_pc = off
             ops.append((off, op, ins.arg or 0, ins.argval))
+    return ops, offset_to_idx, ret_pc
 
-    if ret_pc is None:
+
+def _analyze_usage(code, ops):
+    """Statically analyze parameter usage: subscripted, mutated, object-attr fields, scalar hints."""
+    nargs = code.co_argcount
+    arg_names = set(code.co_varnames[:nargs])
+    subscr_read = set()
+    subscr_write = set()
+    iterated = set()
+    int_args = set()
+    float_hint_args = set()
+    obj_vars = {}   # local_name -> source_arg_name
+    obj_fields = {} # source_arg_name -> set of field names
+
+    has_float_context = any(type(c) is float for c in code.co_consts)
+    for _, op, arg, argval in ops:
+        if op == "BINARY_OP" and arg in _TRUEDIV_OPS:
+            has_float_context = True
+        elif op == "LOAD_GLOBAL" and argval in ("sqrt", "exp", "sin", "cos", "log"):
+            has_float_context = True
+
+    n = len(ops)
+    for i, (_, op, arg, argval) in enumerate(ops):
+        if op == "GET_ITER" and i > 0 and ops[i - 1][1] == "LOAD_FAST" and ops[i - 1][3] in arg_names:
+            iterated.add(ops[i - 1][3])
+
+        elif op == "CALL" and argval in (1, 2):
+            # Track range(...) -> int args, sqrt/exp/sin/cos/log -> float args
+            if i >= argval + 1 and ops[i - argval - 1][1] == "LOAD_GLOBAL":
+                gname = ops[i - argval - 1][3]
+                if gname == "range":
+                    for k in range(1, argval + 1):
+                        if ops[i - k][1] == "LOAD_FAST" and ops[i - k][3] in arg_names:
+                            int_args.add(ops[i - k][3])
+                elif gname in ("sqrt", "exp", "sin", "cos", "log") and argval == 1:
+                    if ops[i - 1][1] == "LOAD_FAST" and ops[i - 1][3] in arg_names:
+                        float_hint_args.add(ops[i - 1][3])
+
+        elif op == "BINARY_OP" and arg == 26:  # []
+            # Find container loaded before index (common pattern: LOAD_FAST seq, <index expr>, [])
+            # Look back 1..4 ops for LOAD_FAST of an arg_name.
+            seq_nm = None
+            if i >= 2 and ops[i - 2][1] == "LOAD_FAST" and ops[i - 2][3] in arg_names:
+                seq_nm = ops[i - 2][3]
+            elif i >= 4 and ops[i - 4][1] == "LOAD_FAST" and ops[i - 4][3] in arg_names and ops[i - 1][1] == "BINARY_OP":
+                seq_nm = ops[i - 4][3]
+            if seq_nm is not None:
+                subscr_read.add(seq_nm)
+                if i + 1 < n and ops[i + 1][1] == "STORE_FAST":
+                    obj_vars[ops[i + 1][3]] = seq_nm
+
+        elif op == "STORE_SUBSCR":
+            if i >= 2 and ops[i - 2][1] == "LOAD_FAST" and ops[i - 2][3] in arg_names:
+                subscr_write.add(ops[i - 2][3])
+
+        elif op in ("LOAD_ATTR", "STORE_ATTR") and i > 0 and ops[i - 1][1] == "LOAD_FAST":
+            v = ops[i - 1][3]
+            src_arg = obj_vars.get(v)
+            if src_arg is not None:
+                obj_fields.setdefault(src_arg, set()).add(argval)
+
+        elif op == "BINARY_OP" and arg in _INT_ONLY_OPS:
+            for k in (1, 2):
+                if i >= k and ops[i - k][1] == "LOAD_FAST" and ops[i - k][3] in arg_names:
+                    int_args.add(ops[i - k][3])
+
+    # Identify scalar args used with sequences/attrs in float context (e.g. dt in advance, k0/k1/k2 in conv1d).
+    seq_args = subscr_read | subscr_write
+    has_int_elem_ops = any(op == "BINARY_OP" and arg in _INT_ONLY_OPS for _, op, arg, _ in ops)
+    seq_is_float = has_float_context or (bool(seq_args) and not has_int_elem_ops)
+    if (seq_args or obj_fields) and seq_is_float:
+        for nm in arg_names:
+            if nm not in seq_args and nm not in iterated and nm not in int_args:
+                float_hint_args.add(nm)
+
+    return subscr_read, subscr_write, iterated, int_args, float_hint_args, obj_fields, seq_is_float
+
+
+def _infer_arg_types_static(code, ops):
+    """Statically infer (arg_kinds, obj_field_names) when no live frame is supplied."""
+    nargs = code.co_argcount
+    names = code.co_varnames[:nargs]
+    subscr_read, subscr_write, iterated, int_args, float_hint_args, obj_fields, has_float_ctx = _analyze_usage(code, ops)
+
+    if len(obj_fields) > 1:
+        return None, ()
+    field_names = ()
+    obj_arg = None
+    if obj_fields:
+        obj_arg, fset = next(iter(obj_fields.items()))
+        if len(fset) > STENCIL_MAX_FIELDS:
+            return None, ()
+        field_names = tuple(sorted(fset))
+
+    kinds = []
+    for nm in names:
+        if nm == obj_arg:
+            kinds.append(ST_ARG_OBJ_F64_LIST)
+        elif nm in subscr_write:
+            kinds.append(ST_ARG_F64_SEQ_RW if has_float_ctx else ST_ARG_I64_SEQ_RW)
+        elif nm in subscr_read:
+            kinds.append(ST_ARG_F64_SEQ_RO if has_float_ctx else ST_ARG_I64_SEQ_RO)
+        elif nm in iterated:
+            kinds.append(ST_ARG_ASCII_STR)
+        elif nm in int_args:
+            kinds.append(ST_ARG_I64)
+        elif nm in float_hint_args:
+            kinds.append(ST_ARG_F64)
+        else:
+            kinds.append(ST_ARG_I64)
+    return kinds, field_names
+
+
+def _extract_live_arg_types(code, ops, frame):
+    """Extract exact (arg_kinds, obj_field_names) from a live executing frame."""
+    nargs = code.co_argcount
+    f_locals = frame.f_locals
+    subscr_read, subscr_write, _, _, _, obj_fields, _ = _analyze_usage(code, ops)
+    if len(obj_fields) > 1:
+        return None, ()
+    field_names = ()
+    obj_arg = None
+    if obj_fields:
+        obj_arg, fset = next(iter(obj_fields.items()))
+        if len(fset) > STENCIL_MAX_FIELDS:
+            return None, ()
+        field_names = tuple(sorted(fset))
+
+    kinds = []
+    for nm in code.co_varnames[:nargs]:
+        if nm not in f_locals:
+            return None, ()
+        v = f_locals[nm]
+        tv = type(v)
+        if tv is int:
+            if -(1 << 62) < v < (1 << 62):
+                kinds.append(ST_ARG_I64)
+            else:
+                return None, ()
+        elif tv is float:
+            kinds.append(ST_ARG_F64)
+        elif tv is str and v.isascii():
+            kinds.append(ST_ARG_ASCII_STR)
+        elif nm == obj_arg and tv is list and len(v) > 0:
+            kinds.append(ST_ARG_OBJ_F64_LIST)
+        elif nm in subscr_read or nm in subscr_write:
+            rw = nm in subscr_write
+            if tv is list:
+                if len(v) == 0:
+                    return None, ()
+                t0 = type(v[0])
+                if t0 is float:
+                    kinds.append(ST_ARG_F64_SEQ_RW if rw else ST_ARG_F64_SEQ_RO)
+                elif t0 is int:
+                    kinds.append(ST_ARG_I64_SEQ_RW if rw else ST_ARG_I64_SEQ_RO)
+                else:
+                    return None, ()
+            else:
+                try:
+                    mv = memoryview(v)
+                    fmt = mv.format.lstrip("=@<")
+                    ndim = mv.ndim
+                    c_contig = mv.c_contiguous
+                    mv.release()
+                except TypeError:
+                    return None, ()
+                if ndim != 1 or not c_contig:
+                    return None, ()
+                if fmt == "d":
+                    kinds.append(ST_ARG_F64_SEQ_RW if rw else ST_ARG_F64_SEQ_RO)
+                elif fmt == "q":
+                    kinds.append(ST_ARG_I64_SEQ_RW if rw else ST_ARG_I64_SEQ_RO)
+                else:
+                    return None, ()
+        else:
+            return None, ()
+    return kinds, field_names
+
+
+def _compile_stencil_impl(fn, frame=None, arg_kinds=None, *, require_loop=False):
+    """Internal implementation returning (spec, synth_feedback_tuple, backedge_offsets) or None."""
+    code = getattr(fn, "__code__", None)
+    if code is None or len(code.co_code) > STENCIL_MAX_CODE:
+        return None
+    # Reject *args (0x04), **kwargs (0x08), generator (0x20), coroutine (0x80), async gen (0x200).
+    if code.co_flags & 0x2AC:
+        return None
+    if code.co_kwonlyargcount or code.co_cellvars or code.co_freevars or code.co_exceptiontable:
+        return None
+    nargs = code.co_argcount
+    if nargs > 16:
         return None
 
-    # Allocate slots:
-    # Slot 0 is scratch/return register (also usable as normal slot since ST_RET copies to slot 0).
+    ops, offset_to_idx, ret_pc = _expand_bytecode(code)
+    if not ops or ret_pc is None:
+        return None
+    if require_loop and not any(
+        op in ("FOR_ITER", "JUMP_BACKWARD", "JUMP_BACKWARD_NO_INTERRUPT")
+        for _, op, _, _ in ops
+    ):
+        return None
+
+    field_names = ()
+    if arg_kinds is None:
+        if frame is not None:
+            arg_kinds, field_names = _extract_live_arg_types(code, ops, frame)
+        if arg_kinds is None:
+            arg_kinds, field_names = _infer_arg_types_static(code, ops)
+    else:
+        _, _, _, _, _, obj_fields, _ = _analyze_usage(code, ops)
+        if len(obj_fields) == 1:
+            field_names = tuple(sorted(next(iter(obj_fields.values()))))
+    if arg_kinds is None or len(arg_kinds) != nargs:
+        return None
+
+    field_index = {nm: idx for idx, nm in enumerate(field_names)}
+    fn_globals = getattr(fn, "__globals__", None) or {}
+    math_sqrt = math.sqrt
+
     next_slot = 0
 
     def alloc_slot(count=1):
@@ -273,9 +439,8 @@ def _compile_stencil_impl(fn, frame=None, arg_kinds=None, *, require_loop=False)
         next_slot += count
         return s
 
-    varname_to_py_slot = {nm: idx for idx, nm in enumerate(code.co_varnames)}
-    local_slot = {}   # varname -> st_slot
-    local_type = {}   # varname -> T_I64 | T_F64 | T_STR | T_CHAR
+    local_slot = {}
+    local_type = {}
     arg_specs = []
 
     for i in range(nargs):
@@ -302,12 +467,34 @@ def _compile_stencil_impl(fn, frame=None, arg_kinds=None, *, require_loop=False)
             local_slot[nm] = s
             local_type[nm] = T_STR
             arg_specs.append((i, ST_ARG_ASCII_STR, s))
+        elif kind in (ST_ARG_F64_SEQ_RO, ST_ARG_F64_SEQ_RW, ST_ARG_I64_SEQ_RO, ST_ARG_I64_SEQ_RW):
+            s = alloc_slot(2)
+            if s is None:
+                return None
+            local_slot[nm] = s
+            tmap = {
+                ST_ARG_F64_SEQ_RO: T_F64_ARR_RO,
+                ST_ARG_F64_SEQ_RW: T_F64_ARR_RW,
+                ST_ARG_I64_SEQ_RO: T_I64_ARR_RO,
+                ST_ARG_I64_SEQ_RW: T_I64_ARR_RW,
+            }
+            local_type[nm] = tmap[kind]
+            arg_specs.append((i, kind, s))
+        elif kind == ST_ARG_OBJ_F64_LIST:
+            if not field_names:
+                return None
+            s = alloc_slot(2)
+            if s is None:
+                return None
+            local_slot[nm] = s
+            local_type[nm] = T_OBJ_LIST
+            arg_specs.append((i, ST_ARG_OBJ_F64_LIST, s))
         else:
             return None
 
     # Constant pool: (typ, bits) -> slot (initialized once in prologue!)
     const_slots = {}
-    const_inits = []  # (st_id, slot, bits)
+    const_inits = []
 
     def get_const_slot(typ, bits):
         key = (typ, bits)
@@ -321,14 +508,13 @@ def _compile_stencil_impl(fn, frame=None, arg_kinds=None, *, require_loop=False)
         const_inits.append((ST_CONST_I64 if typ == T_I64 else ST_CONST_F64, s, bits))
         return s
 
-    # Temporary stack slot pool keyed by stack depth (never aliases live stack slots!)
     temp_slots = {}
 
     def get_temp_slot(key, live_stack=None):
         live = set()
         if live_stack:
             for st_t, st_v in live_stack:
-                if st_t in (T_I64, T_F64, T_CHAR):
+                if st_t in (T_I64, T_F64, T_CHAR, T_OBJ_PTR):
                     live.add(st_v)
         k = key
         n = 0
@@ -345,455 +531,694 @@ def _compile_stencil_impl(fn, frame=None, arg_kinds=None, *, require_loop=False)
             n += 1
             k = (key, n)
 
-    # Per-FOR_ITER dedicated iterator/item slots so backedges reuse identical slots.
-    range_alloc = {}  # op_idx -> (cur_slot, stop_slot)
-    for_item_slot = {}  # for_idx -> item_slot
-
     guard_flags = 0
-    sqrt_obj = None
+    global_guards = {}  # name -> expected obj
+    dirty_field_mask = 0
+    local_arr_slots = []
     synth_fb = {}
+    extra_fbs = {}
+    seq_subscrs = []  # (bytecode_offset, py_arg_slot, is_store)
+    slot_to_py_arg = {st_s: py_s for py_s, kind, st_s in arg_specs
+                      if kind in (ST_ARG_F64_SEQ_RO, ST_ARG_F64_SEQ_RW, ST_ARG_I64_SEQ_RO, ST_ARG_I64_SEQ_RW, ST_ARG_OBJ_F64_LIST)}
     backedges = []
 
-    # First pass: collect jump targets and verify all opcodes are supported.
-    # Also do a forward-reachable simulation pass to emit stencil IR with label placeholders.
-    # Stencil IR item: [st_id, off_a, off_b, off_d, imm64, target_label_or_-1]
+    def add_gguard(name, obj):
+        prev = global_guards.get(name)
+        if prev is not None:
+            return prev is obj
+        if len(global_guards) >= STENCIL_MAX_GGUARDS:
+            return False
+        global_guards[name] = obj
+        return True
+
     body_ir = []
-    op_to_ir_start = {}     # op_idx -> ir_idx in body_ir
-    entry_stacks = {}       # op_idx -> tuple of stack items
-    pending_jumps = []      # (ir_idx, target_op_idx)
 
-    # Stack item representation:
-    #   (T_I64, slot)
-    #   (T_F64, slot)
-    #   (T_STR, base_slot)
-    #   (T_CHAR, slot)
-    #   (T_RANGE, (cur_slot, stop_slot))
-    #   (T_STR_ITER, base_slot)
-    #   (T_CMP, (cmp_str, lhs_slot, rhs_slot, elem_typ))
-    #   (T_GLOBAL, name)
-    #   (T_NONE, -1)
+    def compile_body(c_ops, c_off_to_idx, c_local_slot, c_local_type, *,
+                     depth=0, fb_dict=None, record_be=True, inline_ret_slot=None):
+        nonlocal guard_flags, dirty_field_mask
+        range_alloc = {}
+        for_item_slot = {}
+        op_to_ir_start = {}
+        entry_stacks = {0: ()}
+        pending_jumps = []
+        inline_ret_jumps = []
+        inline_ret_type = None
+        stack = None
 
-    def emit(st_id, sa=0, sb=0, sd=0, imm=0, target_op=None):
-        idx = len(body_ir)
-        body_ir.append([st_id, sa * 8, sb * 8, sd * 8, imm, -1])
-        if target_op is not None:
-            pending_jumps.append((idx, target_op))
-        return idx
+        def emit(st_id, sa=0, sb=0, sd=0, imm=0, target_op=None):
+            idx_ir = len(body_ir)
+            body_ir.append([st_id, sa * 8, sb * 8, sd * 8, imm, -1])
+            if target_op is not None:
+                pending_jumps.append((idx_ir, target_op))
+            return idx_ir
 
-    def record_target_stack(target_idx, stack_tuple):
-        prev = entry_stacks.get(target_idx)
-        if prev is None:
-            entry_stacks[target_idx] = stack_tuple
-            return True
-        return prev == stack_tuple
+        def record_target_stack(target_idx, stack_tuple):
+            prev = entry_stacks.get(target_idx)
+            if prev is None:
+                entry_stacks[target_idx] = stack_tuple
+                return True
+            return prev == stack_tuple
 
-    # Linear simulation in bytecode order (with worklist check for backward/forward joins).
-    # CPython bytecode is emitted in RPO-like order, so sequential scan with entry_stacks works
-    # cleanly for loops, if/elif/else, chained comparisons, and early returns!
-    n_ops = len(ops)
-    entry_stacks[0] = ()
-    stack = None
+        n_ops = len(c_ops)
+        for idx in range(n_ops):
+            off, op, arg, argval = c_ops[idx]
+            op_to_ir_start[idx] = len(body_ir)
 
-    for idx in range(n_ops):
-        off, op, arg, argval = ops[idx]
-        op_to_ir_start[idx] = len(body_ir)
+            if idx in entry_stacks:
+                if stack is None:
+                    stack = list(entry_stacks[idx])
+                elif tuple(stack) != entry_stacks[idx]:
+                    return False, None
+            elif stack is None:
+                continue
 
-        if idx in entry_stacks:
-            if stack is None:
-                stack = list(entry_stacks[idx])
-            else:
-                if tuple(stack) != entry_stacks[idx]:
-                    return None
-        elif stack is None:
-            # Unreachable bytecode (e.g. dead instruction after return/jump)
-            continue
+            if len(body_ir) >= STENCIL_MAX_INSTS - 32:
+                return False, None
 
-        if len(body_ir) >= STENCIL_MAX_INSTS - 32:
-            return None
+            if op == "NOP":
+                continue
 
-        if op == "NOP":
-            continue
-
-        elif op == "LOAD_CONST":
-            tv = type(argval)
-            if tv is int:
-                if -(1 << 63) <= argval < (1 << 63):
-                    cs = get_const_slot(T_I64, _i64_bits(argval))
-                    if cs is None:
-                        return None
-                    stack.append((T_I64, cs))
-                else:
-                    return None
-            elif tv is float:
-                cs = get_const_slot(T_F64, _f64_bits(argval))
-                if cs is None:
-                    return None
-                stack.append((T_F64, cs))
-            elif argval is None:
-                stack.append((T_NONE, -1))
-            else:
-                return None
-
-        elif op == "LOAD_FAST":
-            nm = argval
-            if nm not in local_slot:
-                return None
-            stack.append((local_type[nm], local_slot[nm]))
-
-        elif op == "STORE_FAST":
-            if not stack:
-                return None
-            typ, val = stack.pop()
-            if typ not in (T_I64, T_F64, T_CHAR):
-                return None
-            nm = argval
-            if nm in local_slot:
-                if local_type[nm] != typ:
-                    return None
-                dst = local_slot[nm]
-            else:
-                dst = alloc_slot(1)
-                if dst is None:
-                    return None
-                local_slot[nm] = dst
-                local_type[nm] = typ
-            if val != dst:
-                emit(ST_MOV, sa=val, sd=dst)
-
-        elif op == "LOAD_GLOBAL":
-            name = argval
-            if name in ("range", "ord", "abs"):
-                stack.append((T_GLOBAL, name))
-            elif name == "sqrt" and fn_globals.get("sqrt") is math_sqrt:
-                guard_flags |= ST_GUARD_SQRT
-                sqrt_obj = math_sqrt
-                stack.append((T_GLOBAL, "sqrt"))
-            else:
-                return None
-
-        elif op == "POP_TOP":
-            if not stack:
-                return None
-            stack.pop()
-
-        elif op == "COPY":
-            depth = argval
-            if depth < 1 or depth > len(stack):
-                return None
-            stack.append(stack[-depth])
-
-        elif op == "SWAP":
-            depth = argval
-            if depth < 2 or depth > len(stack):
-                return None
-            stack[-1], stack[-depth] = stack[-depth], stack[-1]
-
-        elif op == "UNARY_NEGATIVE":
-            if not stack:
-                return None
-            typ, val = stack.pop()
-            dst = get_temp_slot(("u", len(stack)), stack)
-            if dst is None:
-                return None
-            if typ == T_I64:
-                emit(ST_INEG, sa=val, sd=dst)
-                stack.append((T_I64, dst))
-            elif typ == T_F64:
-                emit(ST_FNEG, sa=val, sd=dst)
-                stack.append((T_F64, dst))
-            else:
-                return None
-
-        elif op == "BINARY_OP":
-            if len(stack) < 2:
-                return None
-            rt, rs = stack.pop()
-            lt, ls = stack.pop()
-            if lt not in (T_I64, T_F64) or rt not in (T_I64, T_F64):
-                return None
-            bop = arg
-            dst = get_temp_slot(("b", len(stack)), stack)
-            if dst is None:
-                return None
-            if bop in _TRUEDIV_OPS:
-                # Always float division; promote int operands to f64.
-                if lt == T_I64:
-                    conv_l = get_temp_slot(("cl", len(stack)))
-                    if conv_l is None:
-                        return None
-                    emit(ST_I64_TO_F64, sa=ls, sd=conv_l)
-                    ls = conv_l
-                if rt == T_I64:
-                    conv_r = get_temp_slot(("cr", len(stack)))
-                    if conv_r is None:
-                        return None
-                    emit(ST_I64_TO_F64, sa=rs, sd=conv_r)
-                    rs = conv_r
-                emit(ST_FDIV, sa=ls, sb=rs, sd=dst)
-                stack.append((T_F64, dst))
-            elif lt == T_I64 and rt == T_I64:
-                st = _I_BINOPS.get(bop)
-                if st is None:
-                    return None
-                emit(st, sa=ls, sb=rs, sd=dst)
-                if bop in (0, 13):
-                    synth_fb[off] = "BINARY_OP_ADD_INT"
-                elif bop in (10, 23):
-                    synth_fb[off] = "BINARY_OP_SUBTRACT_INT"
-                elif bop in (5, 18):
-                    synth_fb[off] = "BINARY_OP_MULTIPLY_INT"
-                stack.append((T_I64, dst))
-            else:
-                if bop in _INT_ONLY_OPS:
-                    return None
-                st = _F_BINOPS.get(bop)
-                if st is None:
-                    return None
-                if lt == T_I64:
-                    conv_l = get_temp_slot(("cl", len(stack)), stack)
-                    if conv_l is None:
-                        return None
-                    emit(ST_I64_TO_F64, sa=ls, sd=conv_l)
-                    ls = conv_l
-                if rt == T_I64:
-                    conv_r = get_temp_slot(("cr", len(stack)), stack)
-                    if conv_r is None:
-                        return None
-                    emit(ST_I64_TO_F64, sa=rs, sd=conv_r)
-                    rs = conv_r
-                emit(st, sa=ls, sb=rs, sd=dst)
-                if lt == T_F64 and rt == T_F64:
-                    if bop in (0, 13):
-                        synth_fb[off] = "BINARY_OP_ADD_FLOAT"
-                    elif bop in (10, 23):
-                        synth_fb[off] = "BINARY_OP_SUBTRACT_FLOAT"
-                    elif bop in (5, 18):
-                        synth_fb[off] = "BINARY_OP_MULTIPLY_FLOAT"
-                stack.append((T_F64, dst))
-
-        elif op == "COMPARE_OP":
-            if len(stack) < 2:
-                return None
-            rt, rs = stack.pop()
-            lt, ls = stack.pop()
-            if lt not in (T_I64, T_F64) or rt not in (T_I64, T_F64):
-                return None
-            cmp_str = argval
-            if cmp_str not in _I_CMP:
-                return None
-            if lt == T_I64 and rt == T_I64:
-                synth_fb[off] = "COMPARE_OP_INT"
-                stack.append((T_CMP, (cmp_str, ls, rs, T_I64)))
-            else:
-                both_f = (lt == T_F64 and rt == T_F64)
-                if lt == T_I64:
-                    conv_l = get_temp_slot(("cl", len(stack)), stack)
-                    if conv_l is None:
-                        return None
-                    emit(ST_I64_TO_F64, sa=ls, sd=conv_l)
-                    ls = conv_l
-                if rt == T_I64:
-                    conv_r = get_temp_slot(("cr", len(stack)), stack)
-                    if conv_r is None:
-                        return None
-                    emit(ST_I64_TO_F64, sa=rs, sd=conv_r)
-                    rs = conv_r
-                if both_f:
-                    synth_fb[off] = "COMPARE_OP_FLOAT"
-                stack.append((T_CMP, (cmp_str, ls, rs, T_F64)))
-
-        elif op in ("POP_JUMP_IF_FALSE", "POP_JUMP_IF_TRUE"):
-            if not stack:
-                return None
-            top_t, top_v = stack.pop()
-            target_idx = offset_to_idx.get(argval)
-            if target_idx is None:
-                return None
-            if not record_target_stack(target_idx, tuple(stack)):
-                return None
-            is_true = (op == "POP_JUMP_IF_TRUE")
-            if top_t == T_CMP:
-                cmp_str, ls, rs, etyp = top_v
-                if etyp == T_I64:
-                    st = _I_CMP[cmp_str] if is_true else _I_CMP_NEG[cmp_str]
-                    emit(st, sa=ls, sb=rs, target_op=target_idx)
-                else:
-                    st = _F_CMP[cmp_str]
-                    if is_true:
-                        emit(st, sa=ls, sb=rs, target_op=target_idx)
+            elif op == "LOAD_CONST":
+                tv = type(argval)
+                if tv is int:
+                    if -(1 << 63) <= argval < (1 << 63):
+                        cs = get_const_slot(T_I64, _i64_bits(argval))
+                        if cs is None:
+                            return False, None
+                        stack.append((T_I64, cs))
                     else:
-                        # NaN-exact false branch: if ordered-cmp holds, skip over JMP(target)!
-                        br_idx = len(body_ir)
-                        body_ir.append([st, ls * 8, rs * 8, 0, 0, br_idx + 2])
-                        emit(ST_JMP, target_op=target_idx)
-            elif top_t == T_I64:
-                zero_s = get_const_slot(T_I64, 0)
-                if zero_s is None:
-                    return None
-                st = ST_BR_INE if is_true else ST_BR_IEQ
-                emit(st, sa=top_v, sb=zero_s, target_op=target_idx)
-            else:
-                return None
-
-        elif op == "JUMP_FORWARD":
-            target_idx = offset_to_idx.get(argval)
-            if target_idx is None:
-                return None
-            if not record_target_stack(target_idx, tuple(stack)):
-                return None
-            emit(ST_JMP, target_op=target_idx)
-            stack = None
-
-        elif op in ("JUMP_BACKWARD", "JUMP_BACKWARD_NO_INTERRUPT"):
-            target_idx = offset_to_idx.get(argval)
-            if target_idx is None:
-                return None
-            if not record_target_stack(target_idx, tuple(stack)):
-                return None
-            backedges.append(off)
-            emit(ST_POLL_BREAKER)
-            emit(ST_JMP, target_op=target_idx)
-            stack = None
-
-        elif op == "CALL":
-            argc = argval
-            if len(stack) < argc + 1:
-                return None
-            call_args = [stack.pop() for _ in range(argc)]
-            call_args.reverse()
-            callee_t, callee_nm = stack.pop()
-            if callee_t != T_GLOBAL:
-                return None
-            if callee_nm == "range" and argc in (1, 2):
-                if any(t != T_I64 for t, _ in call_args):
-                    return None
-                guard_flags |= ST_GUARD_RANGE
-                pair = range_alloc.get(idx)
-                if pair is None:
-                    s_cur = alloc_slot(1)
-                    s_stop = alloc_slot(1)
-                    if s_cur is None or s_stop is None:
-                        return None
-                    pair = (s_cur, s_stop)
-                    range_alloc[idx] = pair
-                s_cur, s_stop = pair
-                if argc == 1:
-                    zero_s = get_const_slot(T_I64, 0)
-                    if zero_s is None:
-                        return None
-                    emit(ST_MOV, sa=zero_s, sd=s_cur)
-                    emit(ST_MOV, sa=call_args[0][1], sd=s_stop)
+                        return False, None
+                elif tv is float:
+                    cs = get_const_slot(T_F64, _f64_bits(argval))
+                    if cs is None:
+                        return False, None
+                    stack.append((T_F64, cs))
+                elif argval is None:
+                    stack.append((T_NONE, -1))
                 else:
-                    emit(ST_MOV, sa=call_args[0][1], sd=s_cur)
-                    emit(ST_MOV, sa=call_args[1][1], sd=s_stop)
-                stack.append((T_RANGE, pair))
-            elif callee_nm == "ord" and argc == 1:
-                at, av = call_args[0]
-                if at != T_CHAR:
-                    return None
-                guard_flags |= ST_GUARD_ORD
-                stack.append((T_I64, av))
-            elif callee_nm == "abs" and argc == 1:
-                at, av = call_args[0]
-                dst = get_temp_slot(("a", len(stack)))
+                    return False, None
+
+            elif op == "LOAD_FAST":
+                nm = argval
+                if nm not in c_local_slot:
+                    return False, None
+                stack.append((c_local_type[nm], c_local_slot[nm]))
+
+            elif op == "STORE_FAST":
+                if not stack:
+                    return False, None
+                typ, val = stack.pop()
+                nm = argval
+                if typ in _LOCAL_ARRS:
+                    if nm in c_local_slot:
+                        return False, None
+                    c_local_slot[nm] = val
+                    c_local_type[nm] = typ
+                elif typ in (T_I64, T_F64, T_CHAR, T_OBJ_PTR):
+                    if nm in c_local_slot:
+                        if c_local_type[nm] != typ:
+                            return False, None
+                        dst = c_local_slot[nm]
+                    else:
+                        dst = alloc_slot(1)
+                        if dst is None:
+                            return False, None
+                        c_local_slot[nm] = dst
+                        c_local_type[nm] = typ
+                    if val != dst:
+                        emit(ST_MOV, sa=val, sd=dst)
+                else:
+                    return False, None
+
+            elif op == "LOAD_GLOBAL":
+                name = argval
+                if name in ("range", "ord", "abs", "len", "list"):
+                    stack.append((T_GLOBAL, name))
+                elif name == "sqrt" and fn_globals.get("sqrt") is math_sqrt:
+                    if not add_gguard("sqrt", math_sqrt):
+                        return False, None
+                    stack.append((T_GLOBAL, "sqrt"))
+                elif name in _MATH_1_IDS and fn_globals.get(name) is _MATH_1_IDS[name][1]:
+                    if not add_gguard(name, _MATH_1_IDS[name][1]):
+                        return False, None
+                    stack.append((T_GLOBAL, name))
+                else:
+                    cand = fn_globals.get(name)
+                    if (depth < 1 and type(cand) is FunctionType and cand is not fn
+                            and cand.__globals__ is fn_globals
+                            and len(cand.__code__.co_code) <= 256
+                            and not (cand.__code__.co_flags & 0x2AC)
+                            and not cand.__code__.co_kwonlyargcount
+                            and not cand.__code__.co_cellvars
+                            and not cand.__code__.co_freevars
+                            and not cand.__code__.co_exceptiontable):
+                        stack.append((T_USER_FN, (name, cand)))
+                    else:
+                        return False, None
+
+            elif op == "POP_TOP":
+                if not stack:
+                    return False, None
+                stack.pop()
+
+            elif op == "COPY":
+                d = argval
+                if d < 1 or d > len(stack):
+                    return False, None
+                stack.append(stack[-d])
+
+            elif op == "SWAP":
+                d = argval
+                if d < 2 or d > len(stack):
+                    return False, None
+                stack[-1], stack[-d] = stack[-d], stack[-1]
+
+            elif op == "BUILD_LIST":
+                if argval != 1 or not stack:
+                    return False, None
+                et, es = stack.pop()
+                if et not in (T_I64, T_F64):
+                    return False, None
+                stack.append((T_SINGLE_LIST, (et, es)))
+
+            elif op == "BUILD_TUPLE":
+                if argval != 2 or len(stack) < 2:
+                    return False, None
+                t1, s1 = stack.pop()
+                t0, s0 = stack.pop()
+                if t0 != T_I64 or t1 != T_I64:
+                    return False, None
+                stack.append((T_I64_PAIR, (s0, s1)))
+
+            elif op == "LOAD_ATTR":
+                if not stack:
+                    return False, None
+                ot, os = stack.pop()
+                if ot != T_OBJ_PTR or argval not in field_index:
+                    return False, None
+                dst = get_temp_slot(("fl", depth, len(stack)), stack)
                 if dst is None:
-                    return None
-                guard_flags |= ST_GUARD_ABS
-                if at == T_I64:
-                    emit(ST_IABS, sa=av, sd=dst)
+                    return False, None
+                emit(ST_FIELD_LOAD, sa=os, sd=dst, imm=field_index[argval] * 8)
+                if fb_dict is not None:
+                    fb_dict[off] = "LOAD_ATTR_INSTANCE_VALUE"
+                stack.append((T_F64, dst))
+
+            elif op == "STORE_ATTR":
+                if len(stack) < 2:
+                    return False, None
+                ot, os = stack.pop()
+                vt, vs = stack.pop()
+                if ot != T_OBJ_PTR or argval not in field_index or vt not in (T_I64, T_F64):
+                    return False, None
+                if vt == T_I64:
+                    conv = get_temp_slot(("sa", depth, len(stack)), stack)
+                    if conv is None:
+                        return False, None
+                    emit(ST_I64_TO_F64, sa=vs, sd=conv)
+                    vs = conv
+                fidx = field_index[argval]
+                dirty_field_mask |= (1 << fidx)
+                emit(ST_FIELD_STORE, sa=os, sb=vs, imm=fidx * 8)
+                if fb_dict is not None:
+                    fb_dict[off] = "STORE_ATTR_INSTANCE_VALUE"
+
+            elif op == "STORE_SUBSCR":
+                if len(stack) < 3:
+                    return False, None
+                it, islot = stack.pop()
+                ct, cslot = stack.pop()
+                vt, vslot = stack.pop()
+                if it != T_I64 or ct not in _WRITABLE_ARRS:
+                    return False, None
+                if ct in _F64_ARRS:
+                    if vt not in (T_I64, T_F64):
+                        return False, None
+                    if vt == T_I64:
+                        conv = get_temp_slot(("ss", depth, len(stack)), stack)
+                        if conv is None:
+                            return False, None
+                        emit(ST_I64_TO_F64, sa=vslot, sd=conv)
+                        vslot = conv
+                else:
+                    if vt != T_I64:
+                        return False, None
+                emit(ST_ARR_STORE, sa=cslot, sb=islot, sd=vslot)
+                if fb_dict is not None:
+                    if ct in _LOCAL_ARRS:
+                        fb_dict[off] = "STORE_SUBSCR_LIST_INT"
+                    elif cslot in slot_to_py_arg:
+                        seq_subscrs.append((off, slot_to_py_arg[cslot], True))
+
+            elif op == "UNARY_NEGATIVE":
+                if not stack:
+                    return False, None
+                typ, val = stack.pop()
+                dst = get_temp_slot(("u", depth, len(stack)), stack)
+                if dst is None:
+                    return False, None
+                if typ == T_I64:
+                    emit(ST_INEG, sa=val, sd=dst)
                     stack.append((T_I64, dst))
-                elif at == T_F64:
-                    emit(ST_FABS, sa=av, sd=dst)
+                elif typ == T_F64:
+                    emit(ST_FNEG, sa=val, sd=dst)
                     stack.append((T_F64, dst))
                 else:
-                    return None
-            elif callee_nm == "sqrt" and argc == 1:
-                at, av = call_args[0]
-                if at not in (T_I64, T_F64):
-                    return None
-                dst = get_temp_slot(("q", len(stack)))
+                    return False, None
+
+            elif op == "BINARY_OP":
+                if len(stack) < 2:
+                    return False, None
+                rt, rs = stack.pop()
+                lt, ls = stack.pop()
+                bop = arg
+
+                # Subscript: arr[i] or obj_list[i]
+                if bop == 26:
+                    if rt != T_I64:
+                        return False, None
+                    if lt in _ALL_ARRS:
+                        dst = get_temp_slot(("al", depth, len(stack)), stack)
+                        if dst is None:
+                            return False, None
+                        emit(ST_ARR_LOAD, sa=ls, sb=rs, sd=dst)
+                        if fb_dict is not None:
+                            if lt in _LOCAL_ARRS:
+                                fb_dict[off] = "BINARY_OP_SUBSCR_LIST_INT"
+                            elif ls in slot_to_py_arg:
+                                seq_subscrs.append((off, slot_to_py_arg[ls], False))
+                        stack.append((T_F64 if lt in _F64_ARRS else T_I64, dst))
+                        continue
+                    if lt == T_OBJ_LIST:
+                        dst = get_temp_slot(("ol", depth, len(stack)), stack)
+                        if dst is None:
+                            return False, None
+                        emit(ST_OBJ_ELEM, sa=ls, sb=rs, sd=dst, imm=len(field_names) * 8)
+                        if fb_dict is not None and ls in slot_to_py_arg:
+                            seq_subscrs.append((off, slot_to_py_arg[ls], False))
+                        stack.append((T_OBJ_PTR, dst))
+                        continue
+                    return False, None
+
+                # Local list repetition: [0] * n or n * [0]
+                if bop == 5 and ((lt == T_SINGLE_LIST and rt == T_I64) or (lt == T_I64 and rt == T_SINGLE_LIST)):
+                    if len(local_arr_slots) >= STENCIL_MAX_LOCAL_ARRS:
+                        return False, None
+                    (et, es), n_slot = (ls, rs) if lt == T_SINGLE_LIST else (rs, ls)
+                    arr_slot = alloc_slot(2)
+                    if arr_slot is None:
+                        return False, None
+                    local_arr_slots.append(arr_slot)
+                    emit(ST_INIT_FILL, sa=arr_slot, sb=n_slot, sd=es)
+                    stack.append((T_I64_ARR_LOCAL if et == T_I64 else T_F64_ARR_LOCAL, arr_slot))
+                    continue
+
+                if lt not in (T_I64, T_F64) or rt not in (T_I64, T_F64):
+                    return False, None
+                dst = get_temp_slot(("b", depth, len(stack)), stack)
                 if dst is None:
-                    return None
-                if at == T_I64:
-                    conv = get_temp_slot(("qc", len(stack)))
-                    if conv is None:
-                        return None
-                    emit(ST_I64_TO_F64, sa=av, sd=conv)
-                    av = conv
-                emit(ST_FSQRT, sa=av, sd=dst)
-                stack.append((T_F64, dst))
-            else:
-                return None
+                    return False, None
+                if bop in _TRUEDIV_OPS:
+                    if lt == T_I64:
+                        conv_l = get_temp_slot(("cl", depth, len(stack)), stack)
+                        if conv_l is None:
+                            return False, None
+                        emit(ST_I64_TO_F64, sa=ls, sd=conv_l)
+                        ls = conv_l
+                    if rt == T_I64:
+                        conv_r = get_temp_slot(("cr", depth, len(stack)), stack)
+                        if conv_r is None:
+                            return False, None
+                        emit(ST_I64_TO_F64, sa=rs, sd=conv_r)
+                        rs = conv_r
+                    emit(ST_FDIV, sa=ls, sb=rs, sd=dst)
+                    stack.append((T_F64, dst))
+                elif lt == T_I64 and rt == T_I64:
+                    st = _I_BINOPS.get(bop)
+                    if st is None:
+                        return False, None
+                    emit(st, sa=ls, sb=rs, sd=dst)
+                    if fb_dict is not None:
+                        if bop in (0, 13):
+                            fb_dict[off] = "BINARY_OP_ADD_INT"
+                        elif bop in (10, 23):
+                            fb_dict[off] = "BINARY_OP_SUBTRACT_INT"
+                        elif bop in (5, 18):
+                            fb_dict[off] = "BINARY_OP_MULTIPLY_INT"
+                    stack.append((T_I64, dst))
+                else:
+                    if bop in _INT_ONLY_OPS:
+                        return False, None
+                    st = _F_BINOPS.get(bop)
+                    if st is None:
+                        return False, None
+                    both_f = (lt == T_F64 and rt == T_F64)
+                    if lt == T_I64:
+                        conv_l = get_temp_slot(("cl", depth, len(stack)), stack)
+                        if conv_l is None:
+                            return False, None
+                        emit(ST_I64_TO_F64, sa=ls, sd=conv_l)
+                        ls = conv_l
+                    if rt == T_I64:
+                        conv_r = get_temp_slot(("cr", depth, len(stack)), stack)
+                        if conv_r is None:
+                            return False, None
+                        emit(ST_I64_TO_F64, sa=rs, sd=conv_r)
+                        rs = conv_r
+                    emit(st, sa=ls, sb=rs, sd=dst)
+                    if fb_dict is not None and both_f:
+                        if bop in (0, 13):
+                            fb_dict[off] = "BINARY_OP_ADD_FLOAT"
+                        elif bop in (10, 23):
+                            fb_dict[off] = "BINARY_OP_SUBTRACT_FLOAT"
+                        elif bop in (5, 18):
+                            fb_dict[off] = "BINARY_OP_MULTIPLY_FLOAT"
+                    stack.append((T_F64, dst))
 
-        elif op == "GET_ITER":
-            if not stack:
-                return None
-            it_t, it_v = stack.pop()
-            if it_t == T_RANGE:
-                stack.append((T_RANGE, it_v))
-            elif it_t == T_STR:
-                zero_s = get_const_slot(T_I64, 0)
-                if zero_s is None:
-                    return None
-                # Reset ASCII string cursor (slot base + 1) to 0.
-                emit(ST_MOV, sa=zero_s, sd=it_v + 1)
-                stack.append((T_STR_ITER, it_v))
-            else:
-                return None
+            elif op == "COMPARE_OP":
+                if len(stack) < 2:
+                    return False, None
+                rt, rs = stack.pop()
+                lt, ls = stack.pop()
+                if lt not in (T_I64, T_F64) or rt not in (T_I64, T_F64):
+                    return False, None
+                cmp_str = argval
+                if cmp_str not in _I_CMP:
+                    return False, None
+                if lt == T_I64 and rt == T_I64:
+                    if fb_dict is not None:
+                        fb_dict[off] = "COMPARE_OP_INT"
+                    stack.append((T_CMP, (cmp_str, ls, rs, T_I64)))
+                else:
+                    both_f = (lt == T_F64 and rt == T_F64)
+                    if lt == T_I64:
+                        conv_l = get_temp_slot(("cl", depth, len(stack)), stack)
+                        if conv_l is None:
+                            return False, None
+                        emit(ST_I64_TO_F64, sa=ls, sd=conv_l)
+                        ls = conv_l
+                    if rt == T_I64:
+                        conv_r = get_temp_slot(("cr", depth, len(stack)), stack)
+                        if conv_r is None:
+                            return False, None
+                        emit(ST_I64_TO_F64, sa=rs, sd=conv_r)
+                        rs = conv_r
+                    if fb_dict is not None and both_f:
+                        fb_dict[off] = "COMPARE_OP_FLOAT"
+                    stack.append((T_CMP, (cmp_str, ls, rs, T_F64)))
 
-        elif op == "FOR_ITER":
-            if not stack:
-                return None
-            target_idx = offset_to_idx.get(argval)
-            if target_idx is None:
-                return None
-            it_t, it_v = stack[-1]
-            # Exit path jumps to END_FOR; POP_ITER with iterator still on stack.
-            if not record_target_stack(target_idx, tuple(stack)):
-                return None
-            item_s = for_item_slot.get(idx)
-            if item_s is None:
-                item_s = alloc_slot(1)
+            elif op in ("POP_JUMP_IF_FALSE", "POP_JUMP_IF_TRUE"):
+                if not stack:
+                    return False, None
+                top_t, top_v = stack.pop()
+                target_idx = c_off_to_idx.get(argval)
+                if target_idx is None or not record_target_stack(target_idx, tuple(stack)):
+                    return False, None
+                is_true = (op == "POP_JUMP_IF_TRUE")
+                if top_t == T_CMP:
+                    cmp_str, ls, rs, etyp = top_v
+                    if etyp == T_I64:
+                        st = _I_CMP[cmp_str] if is_true else _I_CMP_NEG[cmp_str]
+                        emit(st, sa=ls, sb=rs, target_op=target_idx)
+                    else:
+                        st = _F_CMP[cmp_str]
+                        if is_true:
+                            emit(st, sa=ls, sb=rs, target_op=target_idx)
+                        else:
+                            br_idx = len(body_ir)
+                            body_ir.append([st, ls * 8, rs * 8, 0, 0, br_idx + 2])
+                            emit(ST_JMP, target_op=target_idx)
+                elif top_t == T_I64:
+                    zero_s = get_const_slot(T_I64, 0)
+                    if zero_s is None:
+                        return False, None
+                    st = ST_BR_INE if is_true else ST_BR_IEQ
+                    emit(st, sa=top_v, sb=zero_s, target_op=target_idx)
+                else:
+                    return False, None
+
+            elif op == "JUMP_FORWARD":
+                target_idx = c_off_to_idx.get(argval)
+                if target_idx is None or not record_target_stack(target_idx, tuple(stack)):
+                    return False, None
+                emit(ST_JMP, target_op=target_idx)
+                stack = None
+
+            elif op in ("JUMP_BACKWARD", "JUMP_BACKWARD_NO_INTERRUPT"):
+                target_idx = c_off_to_idx.get(argval)
+                if target_idx is None or not record_target_stack(target_idx, tuple(stack)):
+                    return False, None
+                if record_be:
+                    backedges.append(off)
+                emit(ST_POLL_BREAKER)
+                emit(ST_JMP, target_op=target_idx)
+                stack = None
+
+            elif op == "CALL":
+                argc = argval
+                if len(stack) < argc + 1:
+                    return False, None
+                call_args = [stack.pop() for _ in range(argc)]
+                call_args.reverse()
+                callee_t, callee_v = stack.pop()
+
+                if callee_t == T_USER_FN:
+                    cname, cfn = callee_v
+                    ccode = cfn.__code__
+                    if argc != ccode.co_argcount or not add_gguard(cname, cfn):
+                        return False, None
+                    if any(t not in (T_I64, T_F64) for t, _ in call_args):
+                        return False, None
+                    in_ops, in_o2i, in_ret = _expand_bytecode(ccode)
+                    if not in_ops or in_ret is None:
+                        return False, None
+                    in_lslot = {}
+                    in_ltype = {}
+                    for k, (at, av) in enumerate(call_args):
+                        anm = ccode.co_varnames[k]
+                        # Copy arg into dedicated inline param slot so callee writes can't alias caller.
+                        ps = alloc_slot(1)
+                        if ps is None:
+                            return False, None
+                        emit(ST_MOV, sa=av, sd=ps)
+                        in_lslot[anm] = ps
+                        in_ltype[anm] = at
+                    ret_slot = get_temp_slot(("inret", depth, len(stack)), stack)
+                    if ret_slot is None:
+                        return False, None
+                    callee_fb = extra_fbs.setdefault(id(ccode), {})
+                    ok, rtype = compile_body(
+                        in_ops, in_o2i, in_lslot, in_ltype,
+                        depth=depth + 1, fb_dict=callee_fb, record_be=False, inline_ret_slot=ret_slot,
+                    )
+                    if not ok or rtype not in (T_I64, T_F64):
+                        return False, None
+                    stack.append((rtype, ret_slot))
+                    continue
+
+                if callee_t != T_GLOBAL:
+                    return False, None
+                callee_nm = callee_v
+                if callee_nm == "range" and argc in (1, 2):
+                    if any(t != T_I64 for t, _ in call_args):
+                        return False, None
+                    guard_flags |= ST_GUARD_RANGE
+                    pair = range_alloc.get(idx)
+                    if pair is None:
+                        s_cur = alloc_slot(1)
+                        s_stop = alloc_slot(1)
+                        if s_cur is None or s_stop is None:
+                            return False, None
+                        pair = (s_cur, s_stop)
+                        range_alloc[idx] = pair
+                    s_cur, s_stop = pair
+                    if argc == 1:
+                        zero_s = get_const_slot(T_I64, 0)
+                        if zero_s is None:
+                            return False, None
+                        emit(ST_MOV, sa=zero_s, sd=s_cur)
+                        emit(ST_MOV, sa=call_args[0][1], sd=s_stop)
+                        stack.append((T_RANGE, (s_cur, s_stop, True)))
+                    else:
+                        emit(ST_MOV, sa=call_args[0][1], sd=s_cur)
+                        emit(ST_MOV, sa=call_args[1][1], sd=s_stop)
+                        stack.append((T_RANGE, (s_cur, s_stop, False)))
+                elif callee_nm == "list" and argc == 1:
+                    at, av = call_args[0]
+                    if at != T_RANGE or not av[2]:  # only 1-arg list(range(n))
+                        return False, None
+                    if len(local_arr_slots) >= STENCIL_MAX_LOCAL_ARRS:
+                        return False, None
+                    guard_flags |= ST_GUARD_LIST
+                    arr_slot = alloc_slot(2)
+                    if arr_slot is None:
+                        return False, None
+                    local_arr_slots.append(arr_slot)
+                    emit(ST_INIT_RANGE, sa=arr_slot, sb=av[1])
+                    stack.append((T_I64_ARR_LOCAL, arr_slot))
+                elif callee_nm == "len" and argc == 1:
+                    at, av = call_args[0]
+                    dst = get_temp_slot(("ln", depth, len(stack)), stack)
+                    if dst is None:
+                        return False, None
+                    guard_flags |= ST_GUARD_LEN
+                    if at in _ALL_ARRS or at == T_OBJ_LIST:
+                        emit(ST_MOV, sa=av + 1, sd=dst)
+                        stack.append((T_I64, dst))
+                    elif at == T_STR:
+                        emit(ST_MOV, sa=av + 2, sd=dst)
+                        stack.append((T_I64, dst))
+                    else:
+                        return False, None
+                elif callee_nm == "ord" and argc == 1:
+                    at, av = call_args[0]
+                    if at != T_CHAR:
+                        return False, None
+                    guard_flags |= ST_GUARD_ORD
+                    stack.append((T_I64, av))
+                elif callee_nm == "abs" and argc == 1:
+                    at, av = call_args[0]
+                    dst = get_temp_slot(("a", depth, len(stack)), stack)
+                    if dst is None:
+                        return False, None
+                    guard_flags |= ST_GUARD_ABS
+                    if at == T_I64:
+                        emit(ST_IABS, sa=av, sd=dst)
+                        stack.append((T_I64, dst))
+                    elif at == T_F64:
+                        emit(ST_FABS, sa=av, sd=dst)
+                        stack.append((T_F64, dst))
+                    else:
+                        return False, None
+                elif callee_nm == "sqrt" and argc == 1:
+                    at, av = call_args[0]
+                    if at not in (T_I64, T_F64):
+                        return False, None
+                    dst = get_temp_slot(("q", depth, len(stack)), stack)
+                    if dst is None:
+                        return False, None
+                    if at == T_I64:
+                        conv = get_temp_slot(("qc", depth, len(stack)), stack)
+                        if conv is None:
+                            return False, None
+                        emit(ST_I64_TO_F64, sa=av, sd=conv)
+                        av = conv
+                    emit(ST_FSQRT, sa=av, sd=dst)
+                    stack.append((T_F64, dst))
+                elif callee_nm in _MATH_1_IDS and argc == 1:
+                    at, av = call_args[0]
+                    if at not in (T_I64, T_F64):
+                        return False, None
+                    dst = get_temp_slot(("m", depth, len(stack)), stack)
+                    if dst is None:
+                        return False, None
+                    if at == T_I64:
+                        conv = get_temp_slot(("mc", depth, len(stack)), stack)
+                        if conv is None:
+                            return False, None
+                        emit(ST_I64_TO_F64, sa=av, sd=conv)
+                        av = conv
+                    emit(ST_CALL_F64_1, sa=av, sd=dst, imm=_MATH_1_IDS[callee_nm][0])
+                    stack.append((T_F64, dst))
+                else:
+                    return False, None
+
+            elif op == "GET_ITER":
+                if not stack:
+                    return False, None
+                it_t, it_v = stack.pop()
+                if it_t == T_RANGE:
+                    stack.append((T_RANGE, it_v))
+                elif it_t == T_STR:
+                    zero_s = get_const_slot(T_I64, 0)
+                    if zero_s is None:
+                        return False, None
+                    emit(ST_MOV, sa=zero_s, sd=it_v + 1)
+                    stack.append((T_STR_ITER, it_v))
+                else:
+                    return False, None
+
+            elif op == "FOR_ITER":
+                if not stack:
+                    return False, None
+                target_idx = c_off_to_idx.get(argval)
+                if target_idx is None or not record_target_stack(target_idx, tuple(stack)):
+                    return False, None
+                it_t, it_v = stack[-1]
+                item_s = for_item_slot.get(idx)
                 if item_s is None:
-                    return None
-                for_item_slot[idx] = item_s
-            if it_t == T_RANGE:
-                s_cur, s_stop = it_v
-                synth_fb[off] = "FOR_ITER_RANGE"
-                emit(ST_RANGE_NEXT, sa=s_cur, sb=s_stop, sd=item_s, target_op=target_idx)
-                stack.append((T_I64, item_s))
-            elif it_t == T_STR_ITER:
-                emit(ST_STR_NEXT, sa=it_v, sb=it_v + 2, sd=item_s, target_op=target_idx)
-                stack.append((T_CHAR, item_s))
+                    item_s = alloc_slot(1)
+                    if item_s is None:
+                        return False, None
+                    for_item_slot[idx] = item_s
+                if it_t == T_RANGE:
+                    s_cur, s_stop, _ = it_v
+                    if fb_dict is not None:
+                        fb_dict[off] = "FOR_ITER_RANGE"
+                    emit(ST_RANGE_NEXT, sa=s_cur, sb=s_stop, sd=item_s, target_op=target_idx)
+                    stack.append((T_I64, item_s))
+                elif it_t == T_STR_ITER:
+                    emit(ST_STR_NEXT, sa=it_v, sb=it_v + 2, sd=item_s, target_op=target_idx)
+                    stack.append((T_CHAR, item_s))
+                else:
+                    return False, None
+
+            elif op == "POP_ITER":
+                if not stack or stack[-1][0] not in (T_RANGE, T_STR_ITER):
+                    return False, None
+                stack.pop()
+
+            elif op == "RETURN_VALUE":
+                if not stack:
+                    return False, None
+                rt, rv = stack.pop()
+                if inline_ret_slot is not None:
+                    if rt not in (T_I64, T_F64):
+                        return False, None
+                    if inline_ret_type is None:
+                        inline_ret_type = rt
+                    elif inline_ret_type != rt:
+                        return False, None
+                    if rv != inline_ret_slot:
+                        emit(ST_MOV, sa=rv, sd=inline_ret_slot)
+                    if idx < n_ops - 1:
+                        j_idx = len(body_ir)
+                        body_ir.append([ST_JMP, 0, 0, 0, 0, -1])
+                        inline_ret_jumps.append(j_idx)
+                else:
+                    if rt == T_I64:
+                        emit(ST_RET_I64, sa=rv)
+                    elif rt == T_F64:
+                        emit(ST_RET_F64, sa=rv)
+                    elif rt == T_NONE:
+                        emit(ST_RET_NONE)
+                    elif rt == T_I64_PAIR:
+                        emit(ST_RET_I64_PAIR, sa=rv[0], sb=rv[1])
+                    else:
+                        return False, None
+                stack = None
+
             else:
-                return None
+                return False, None
 
-        elif op == "POP_ITER":
-            if not stack or stack[-1][0] not in (T_RANGE, T_STR_ITER):
-                return None
-            stack.pop()
+        # Resolve local jumps for this body
+        for ir_idx, target_op in pending_jumps:
+            ir_target = op_to_ir_start.get(target_op)
+            if ir_target is None or ir_target >= len(body_ir):
+                return False, None
+            body_ir[ir_idx][5] = ir_target
 
-        elif op == "RETURN_VALUE":
-            if not stack:
-                return None
-            rt, rv = stack.pop()
-            if rt == T_I64:
-                emit(ST_RET_I64, sa=rv)
-            elif rt == T_F64:
-                emit(ST_RET_F64, sa=rv)
-            elif rt == T_NONE:
-                emit(ST_RET_NONE)
-            else:
-                return None
-            stack = None
+        # Resolve inline return jumps to the instruction immediately after this inline body
+        end_pos = len(body_ir)
+        for j_idx in inline_ret_jumps:
+            body_ir[j_idx][5] = end_pos
 
-        else:
-            return None
+        return True, inline_ret_type
 
-    if not body_ir:
+    ok, _ = compile_body(ops, offset_to_idx, local_slot, local_type, depth=0, fb_dict=synth_fb, record_be=True)
+    if not ok or not body_ir:
         return None
 
-    # Prepend constant-pool initialization prologue and resolve all jump targets!
     prologue = [
         (st_id, 0, 0, slot * 8, bits, 0)
         for st_id, slot, bits in const_inits
@@ -802,32 +1227,32 @@ def _compile_stencil_impl(fn, frame=None, arg_kinds=None, *, require_loop=False)
     if shift + len(body_ir) > STENCIL_MAX_INSTS:
         return None
 
-    # Shift any internal relative jumps (like NaN-exact false branches)
     for item in body_ir:
         if item[5] >= 0:
             item[5] += shift
 
-    # Resolve pending op_idx jumps
-    for ir_idx, target_op in pending_jumps:
-        ir_target = op_to_ir_start.get(target_op)
-        if ir_target is None or ir_target >= len(body_ir):
-            return None
-        body_ir[ir_idx][5] = ir_target + shift
-
-    # Ensure last instruction is a terminator
-    if body_ir[-1][0] not in (ST_RET_I64, ST_RET_F64, ST_RET_NONE, ST_DEOPT, ST_JMP):
+    if body_ir[-1][0] not in (ST_RET_I64, ST_RET_F64, ST_RET_NONE, ST_RET_I64_PAIR, ST_DEOPT, ST_JMP):
         body_ir.append([ST_DEOPT, 0, 0, 0, 0, 0])
 
     final_instrs = tuple(prologue) + tuple(
         (it[0], it[1], it[2], it[3], it[4], it[5] if it[5] >= 0 else 0)
         for it in body_ir
     )
-    spec = (tuple(arg_specs), max(next_slot, 1), final_instrs, guard_flags, ret_pc, sqrt_obj)
-    return spec, tuple(synth_fb.items()), tuple(backedges)
+    obs_buf = bytearray(8)
+    extra = (
+        tuple(global_guards.items()),
+        tuple(field_names),
+        dirty_field_mask,
+        tuple(local_arr_slots),
+        obs_buf,
+    )
+    spec = (tuple(arg_specs), max(next_slot, 1), final_instrs, guard_flags, ret_pc, extra)
+    extra_fb_items = {cid: tuple(fb.items()) for cid, fb in extra_fbs.items() if fb}
+    return spec, tuple(synth_fb.items()), tuple(backedges), extra_fb_items, obs_buf, tuple(seq_subscrs)
 
 
 def compile_stencil(fn, frame=None, arg_kinds=None, *, require_loop=False):
-    """Compile a pure Python function to a Tier-0 stencil specification."""
+    """Compile a Python function to a Tier-0 stencil specification."""
     res = _compile_stencil_impl(fn, frame=frame, arg_kinds=arg_kinds, require_loop=require_loop)
     return None if res is None else res[0]
 

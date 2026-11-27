@@ -48,7 +48,7 @@ def compile_module(task, name):
                       for op in get_instructions(child)}
             for soff, sopname in synth:
                 cur = fb_map.get(soff)
-                if cur in ("BINARY_OP", "COMPARE_OP", "FOR_ITER"):
+                if cur in ("BINARY_OP", "COMPARE_OP", "FOR_ITER", "STORE_SUBSCR", "LOAD_ATTR", "STORE_ATTR"):
                     fb_map[soff] = sopname
             feedback[id(child)] = fb_map
             for off, fid in hints:

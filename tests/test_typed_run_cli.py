@@ -703,6 +703,178 @@ for finder in sys.meta_path:
     assert loaded >= 1 and rejected == 0
 
 
+def test_tier0_stencil_buffers_objects_inlining_and_transactional_rollback():
+    import array
+    from _recompyler_adapter import adapter
+    from recompyler._stencil_compile import compile_stencil
+
+    if not hasattr(adapter, "install_stencil"):
+        pytest.skip("requires fork adapter with Tier-0 stencil engine")
+
+    ns = {}
+    exec("""\
+from math import exp, sqrt
+
+class Point:
+    def __init__(self, x, y, mass):
+        self.x = x
+        self.y = y
+        self.mass = mass
+
+def eval_pair(i, j):
+    ij = i + j
+    return 1.0 / (ij * (ij + 1) // 2 + i + 1)
+
+def matvec(u, out):
+    n = len(u)
+    for i in range(n):
+        s = 0.0
+        for j in range(n):
+            s += eval_pair(i, j) * u[j]
+        out[i] = s
+
+def conv1d(src, dst, k0, k1, k2):
+    n = len(src) - 1
+    for i in range(1, n):
+        dst[i] = k0 * src[i - 1] + k1 * src[i] + k2 * src[i + 1]
+
+def exp_scale(x, out):
+    n = len(x)
+    s = 0.0
+    for i in range(n):
+        v = exp(x[i])
+        out[i] = v
+        s += v
+    return s
+
+def local_perm(n):
+    a = list(range(n))
+    b = [0] * n
+    for i in range(n):
+        b[i] = a[n - 1 - i]
+    s = 0
+    for i in range(n):
+        s += b[i] * (i + 1)
+    return s, b[-1]
+
+def step_points(pts, dt, steps):
+    n = len(pts)
+    for _ in range(steps):
+        for i in range(n):
+            p1 = pts[i]
+            for j in range(i + 1, n):
+                p2 = pts[j]
+                dx = p1.x - p2.x
+                dy = p1.y - p2.y
+                d2 = dx * dx + dy * dy
+                mag = dt / (d2 * sqrt(d2))
+                p1.x = p1.x - dx * p2.mass * mag
+                p2.x = p2.x + dx * p1.mass * mag
+
+def nudge_points(pts, dx):
+    n = len(pts)
+    for i in range(n):
+        p = pts[i]
+        p.x = p.x + dx
+""", ns)
+
+    Point = ns["Point"]
+    matvec = ns["matvec"]
+    conv1d = ns["conv1d"]
+    exp_scale = ns["exp_scale"]
+    local_perm = ns["local_perm"]
+    step_points = ns["step_points"]
+    nudge_points = ns["nudge_points"]
+
+    # Reference outputs in plain CPython
+    u = [float(i + 1) * 0.25 for i in range(24)]
+    out_ref = [0.0] * 24
+    matvec(u, out_ref)
+
+    arr_x = array.array("d", [float(i % 7) * 0.2 - 0.5 for i in range(40)])
+    arr_dst_ref = array.array("d", [0.0] * 40)
+    conv1d(arr_x, arr_dst_ref, 0.25, 0.5, 0.25)
+
+    # Aliased in-place conv1d(a, a, ...)
+    alias_ref = array.array("d", arr_x)
+    conv1d(alias_ref, alias_ref, 0.25, 0.5, 0.25)
+
+    arr_out_ref = array.array("d", [0.0] * 40)
+    exp_sum_ref = exp_scale(arr_x, arr_out_ref)
+
+    perm_ref = local_perm(12)
+
+    pts_ref = [Point(0.0, 0.0, 2.0), Point(1.5, 0.5, 0.5), Point(-1.0, 2.0, 0.25)]
+    step_points(pts_ref, 0.001, 50)
+
+    # Duplicate object alias reference (must add 2 * dx to dup_p.x)
+    dup_p = Point(1.0, 2.0, 0.5)
+    dup_ref = [dup_p, Point(2.5, -0.5, 0.25), dup_p]
+    nudge_points(dup_ref, 0.25)
+    dup_expected_x = dup_p.x
+
+    handles = []
+    try:
+        for fn in (matvec, conv1d, exp_scale, local_perm, step_points, nudge_points):
+            spec = compile_stencil(fn, require_loop=True)
+            assert spec is not None, fn.__name__
+            handles.append(adapter.install_stencil(fn, *spec))
+
+        out_got = [0.0] * 24
+        matvec(u, out_got)
+        assert out_got == out_ref
+
+        arr_dst_got = array.array("d", [0.0] * 40)
+        conv1d(arr_x, arr_dst_got, 0.25, 0.5, 0.25)
+        assert arr_dst_got.tobytes() == arr_dst_ref.tobytes()
+
+        alias_got = array.array("d", arr_x)
+        conv1d(alias_got, alias_got, 0.25, 0.5, 0.25)
+        assert alias_got.tobytes() == alias_ref.tobytes()
+
+        arr_out_got = array.array("d", [0.0] * 40)
+        assert exp_scale(arr_x, arr_out_got) == exp_sum_ref
+        assert arr_out_got.tobytes() == arr_out_ref.tobytes()
+
+        assert local_perm(12) == perm_ref
+
+        pts_got = [Point(0.0, 0.0, 2.0), Point(1.5, 0.5, 0.5), Point(-1.0, 2.0, 0.25)]
+        step_points(pts_got, 0.001, 50)
+        assert [p.x for p in pts_got] == [p.x for p in pts_ref]
+
+        # Duplicate object ref in mutated list must decline cleanly and match CPython!
+        dup_p2 = Point(1.0, 2.0, 0.5)
+        dup_got = [dup_p2, Point(2.5, -0.5, 0.25), dup_p2]
+        nudge_points(dup_got, 0.25)
+        assert dup_p2.x == dup_expected_x
+
+        # Transactional rollback checks: mid-loop exceptions must match CPython exact state!
+        short_dst = array.array("d", [9.0] * 5)
+        with pytest.raises(IndexError):
+            conv1d(arr_x, short_dst, 0.25, 0.5, 0.25)
+        # CPython writes indices 1..4 before raising IndexError at index 5; verify exact match!
+        short_ref = array.array("d", [9.0] * 5)
+        handles[1].close()
+        handles.pop(1)
+        with pytest.raises(IndexError):
+            conv1d(arr_x, short_ref, 0.25, 0.5, 0.25)
+        assert short_dst.tobytes() == short_ref.tobytes()
+
+        ovf_in = array.array("d", [0.0, 1.0, 1000.0, 2.0])
+        ovf_out = array.array("d", [0.0] * 4)
+        with pytest.raises(OverflowError):
+            exp_scale(ovf_in, ovf_out)
+        assert ovf_out[0] == 1.0 and ovf_out[2] == 0.0
+
+        bad_pts = [Point(1.0, 1.0, 1.0), Point(1.0, 1.0, 1.0)]
+        with pytest.raises(ZeroDivisionError):
+            step_points(bad_pts, 0.01, 3)
+    finally:
+        for h in handles:
+            h.close()
+
+
+
 
 
 
