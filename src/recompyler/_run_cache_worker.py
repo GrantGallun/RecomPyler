@@ -27,15 +27,27 @@ def compile_module(task, name):
     training = TrainingRun()
     module = ModuleType(name)
     namespace = vars(module)
-    entries, feedback = {}, {}
+    entries, feedback, method_hints = {}, {}, []
     for key, (code, observations) in functions.items():
         cells = tuple(CellType() for _ in code.co_freevars)
         function = entries[key] = FunctionType(code, namespace, closure=cells or None)
         namespace[f"__recompyler_{key}"] = function
-        for child, locations, adaptive in observations:
-            training._counts[id(child)] = lambda value=child: value, dict.fromkeys(locations, training._HOT)
+        for item in observations:
+            if len(item) == 4:
+                child, locations, adaptive, hints = item
+            else:
+                child, locations, adaptive = item
+                hints = ()
+            if locations:
+                training._counts[id(child)] = lambda value=child: value, dict.fromkeys(locations, training._HOT)
             feedback[id(child)] = {op.offset: _all_opname[adaptive[op.offset]]
                                    for op in get_instructions(child)}
+            for off, fid in hints:
+                method_hints.append((id(child), off, fid))
+    for child_id, off, fid in method_hints:
+        target = entries.get(fid)
+        if target is not None:
+            feedback[("method", child_id, off)] = target
     for key, (reference, value) in bindings.items():
         if key in namespace:
             continue
@@ -44,6 +56,10 @@ def compile_module(task, name):
         elif reference == 2:
             mod_name, attr_name = value
             namespace[key] = getattr(__import__(mod_name), attr_name)
+        elif reference == 3:
+            cls = type(key, (), {mname: entries[fid] for mname, fid in value.items() if fid in entries})
+            cls.__module__ = name
+            namespace[key] = cls
         else:
             namespace[key] = value
     directory = os.path.dirname(task)

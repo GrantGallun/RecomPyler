@@ -159,6 +159,10 @@ static PyObject *warm_runtime_object(WarmBindings *bindings, PyObject *role) {
     if (module_name && next >= 0 &&
         (warm_is(module_name, "builtins") || warm_is(module_name, "math"))) {
         PyObject *module = warm_module(module_name);
+        if (!module && warm_is(module_name, "math")) {
+            Py_DECREF(module_name);
+            return PyObject_New(PyObject, &WarmNoArray);
+        }
         PyObject *name = PyUnicode_Substring(role, next, PyUnicode_GET_LENGTH(role));
         PyObject *builtin = module && name ? warm_lookup(PyModule_GetDict(module), name) : NULL;
         PyObject *expected = PyDict_GetItemWithError(bindings->builtin_ids, role);

@@ -14,11 +14,16 @@ _NAME = '_recompyler_fork'
 
 def _root():
     # Same rule as the adapter's stamp lookup: the first path entry that
-    # has a recompyler package directory.
-    from os.path import isdir, join
+    # has a recompyler package (or co-located adapter) directory, ignoring bare folders.
+    from os.path import isdir, isfile, join
     for entry in sys.path:
-        if type(entry) is str and isdir(join(entry or '.', 'recompyler')):
-            return entry or '.'
+        if type(entry) is not str:
+            continue
+        base = entry or '.'
+        if isdir(join(base, 'recompyler')) and (
+                isfile(join(base, 'recompyler', '__init__.py'))
+                or isfile(join(base, '_recompyler_adapter.py'))):
+            return base
     return None
 
 

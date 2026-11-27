@@ -88,7 +88,7 @@ def run_library(script, arguments, *, reexec, **options):
     return run_script(script, arguments, restore=False, **options)
 
 
-def fork_run(script, arguments, cache_dir=None):
+def fork_run(script, arguments, cache_dir=None, *, jit=False):
     if sys.platform == "win32" and hasattr(sys, "_jit"):
         try:
             from _recompyler_adapter import adapter
@@ -97,7 +97,7 @@ def fork_run(script, arguments, cache_dir=None):
         if hasattr(adapter, "run_file"):
             from _recompyler_run import run
 
-            return run(adapter, script, arguments, cache_dir)
+            return run(adapter, script, arguments, cache_dir, jit=jit)
     return None
 
 
@@ -109,19 +109,20 @@ def library_exit_status(report):
 
 def main(argv=None):
     arguments = sys.argv[1:] if argv is None else list(argv)
-    if len(arguments) >= 2 and arguments[0] == "run" and not arguments[1].startswith("-"):
+    if len(arguments) >= 2 and arguments[0] == "run":
         from os.path import isfile
 
-        # Options and invalid paths still use argparse's normal diagnostics.
-        if isfile(arguments[1]):
-            forwarded = arguments[2:]
+        jit_flag = len(arguments) >= 3 and arguments[1] == "--jit"
+        script_idx = 2 if jit_flag else 1
+        if not arguments[script_idx].startswith("-") and isfile(arguments[script_idx]):
+            forwarded = arguments[script_idx + 1:]
             if argv is None:
-                status = fork_run(arguments[1], forwarded)
+                status = fork_run(arguments[script_idx], forwarded, jit=jit_flag)
                 if status is not None:
                     return status
             if forwarded[:1] == ["--"]:
                 forwarded = forwarded[1:]
-            return library_exit_status(run_library(arguments[1], forwarded, reexec=argv is None))
+            return library_exit_status(run_library(arguments[script_idx], forwarded, reexec=argv is None))
     quick = quick_run(arguments)
     if quick is not None:
         status = run_main(quick)
@@ -159,6 +160,8 @@ def main(argv=None):
     run.add_argument("--json", type=Path, help="also save the call counts as JSON")
     run.add_argument("--force", action="store_true",
                      help="use the recommended functions even if loading the compiler costs more than they save")
+    run.add_argument("--jit", action="store_true",
+                     help="compile hot loops mid-run on cold executions for first-run speedup")
     run.add_argument("script", type=Path)
     run.add_argument("script_args", nargs=argparse.REMAINDER)
     aot = commands.add_parser("compile", help="prepare native artifacts for loaded package definitions")
@@ -194,7 +197,7 @@ def main(argv=None):
         if args.plan is None:
             if args.force: parser.error('--force requires --plan')
             if argv is None and not (args.json or args.library_package or args.library_profile):
-                status = fork_run(str(args.script), args.script_args, args.cache_dir)
+                status = fork_run(str(args.script), args.script_args, args.cache_dir, jit=args.jit)
                 if status is not None:
                     return status
             report = run_library(script, forwarded, reexec=argv is None, cache_dir=args.cache_dir,

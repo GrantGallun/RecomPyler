@@ -107,7 +107,7 @@ def prepare_image(obj, externals):
                 value = layout[section] + value + addend
                 if kind == 1:                                  # S + A
                     local.extend(_LOCAL.pack(place))
-            elif kind in (1, 25) and section == 0 and name in externals:
+            elif kind in (1, 25) and section == 0 and (name in externals or name == '__chkstk'):
                 value = addend
                 index = used.setdefault(name, len(used))
                 external.extend(_EXTERNAL.pack(place, 2 * index + (kind == 25)))

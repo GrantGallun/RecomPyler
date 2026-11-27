@@ -2049,6 +2049,82 @@ def test_typed_native_cache_recursion_and_methods(tmp_path):
         assert session.stats['rejected'] == 0
 
 
+def test_typed_dict_int_inline_probe_and_insert():
+    from recompyler.ir import typed
+
+    def collatz_memo(limit):
+        memo = {1: 0, -1: 99}
+        total = 0
+        for n in range(1, limit):
+            x = n
+            steps = 0
+            while x not in memo:
+                if (x & 1) == 0:
+                    x >>= 1
+                else:
+                    x = 3 * x + 1
+                steps += 1
+            d = steps + memo[x]
+            memo[n] = d
+            total += d
+        return total + memo[-1]
+
+    def lookup_int(d, k):
+        if k in d:
+            return d[k]
+        return -1
+
+    want = collatz_memo(600)
+    for _ in range(10):
+        lookup_int({1: 10, 2: 20}, 1)
+
+    typed.compile_typed(collatz_memo)
+    typed.compile_typed(lookup_int)
+    try:
+        assert collatz_memo(600) == want
+        # Exact Python dict equality semantics: 1 == True == 1.0 and custom __eq__.
+        assert lookup_int({True: 77}, 1) == 77
+        assert lookup_int({1.0: 88}, 1) == 88
+        assert lookup_int({-1: 55}, -1) == 55
+        assert lookup_int({1: 10}, 2) == -1
+    finally:
+        for fn in (collatz_memo, lookup_int):
+            typed._HANDLES.pop(fn).close()
+
+
+def test_typed_list_swap_shadow_propagation():
+    from recompyler.ir import typed
+
+    def copy_and_reverse(n):
+        a = list(range(n))
+        b = list(range(n))
+        total = 0
+        for _ in range(20):
+            for i in range(n):
+                a[i] = b[i]
+            i = 0
+            j = n - 1
+            while i < j:
+                t = a[i]
+                a[i] = a[j]
+                a[j] = t
+                i += 1
+                j -= 1
+            total += a[0] + a[n - 1]
+        return total
+
+    want = copy_and_reverse(32)
+    counts = typed.trace_deopts()
+    typed.compile_typed(copy_and_reverse)
+    try:
+        assert copy_and_reverse(32) == want
+        assert not counts, f'unexpected shadow-list deopts: {counts}'
+    finally:
+        typed._HANDLES.pop(copy_and_reverse).close()
+        typed._DEOPT_TRACE = None
+
+
+
 
 
 

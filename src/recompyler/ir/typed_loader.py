@@ -130,7 +130,9 @@ class _RuntimeObjects:
         module, name = role.split('.', 1)
         if module not in ('builtins', 'math'):
             raise ValueError('unsupported typed cache runtime binding')
-        source = sys.modules[module]
+        source = sys.modules.get(module)
+        if source is None and module == 'math':
+            return object()
         if type(source) is not ModuleType:
             raise ValueError('typed cache runtime module changed')
         result = vars(source)[name]

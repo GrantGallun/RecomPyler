@@ -330,3 +330,133 @@ print(f'{y[5]:.4f} {t:.4f} {c} {d:.2f} {o:.4f} {f}')
     warm = invoke(tmp_path, script)
     assert (warm.returncode, warm.stdout, warm.stderr) == (0, plain.stdout, plain.stderr)
 
+
+def test_warm_run_chkstk_mathless_dict_int_and_offline_methods(tmp_path):
+    # No `import math` anywhere: verifies WarmMathMissing sentinel, __chkstk
+    # shadow-list packs, dict[int] inline probe, and offline method inlining.
+    (tmp_path / "work.py").write_text("""\
+class Vec3:
+    def __init__(self, x, y, z):
+        self.x = x
+        self.y = y
+        self.z = z
+
+    def norm2(self):
+        return self.x * self.x + self.y * self.y + self.z * self.z
+
+def reverse_swaps(n):
+    a = list(range(n))
+    b = list(range(n))
+    total = 0
+    for _ in range(80):
+        for i in range(n):
+            a[i] = b[i]
+        i = 0
+        j = n - 1
+        while i < j:
+            t = a[i]
+            a[i] = a[j]
+            a[j] = t
+            i += 1
+            j -= 1
+        total += a[0] + a[n - 1]
+    return total
+
+def collatz_memo(limit):
+    memo = {1: 0}
+    total = 0
+    for n in range(1, limit):
+        x = n
+        steps = 0
+        while x not in memo:
+            if (x & 1) == 0:
+                x >>= 1
+            else:
+                x = 3 * x + 1
+            steps += 1
+        d = steps + memo[x]
+        memo[n] = d
+        total += d
+    return total
+
+def sum_norms(vs):
+    s = 0.0
+    for v in vs:
+        s += v.norm2()
+    return s
+""")
+    script = tmp_path / "app.py"
+    script.write_text("""\
+import sys
+import work as w
+
+r1 = w.reverse_swaps(40)
+r2 = w.collatz_memo(400)
+vs = [w.Vec3(float(i), float(i) + 1.0, float(i) + 2.0) for i in range(120)]
+r3 = sum(w.sum_norms(vs) for _ in range(2))
+print(f'{r1} {r2} {r3:.2f}')
+for finder in sys.meta_path:
+    if type(finder).__name__ == '_TypedCacheSession':
+        print(finder.stats['loaded'], finder.stats['rejected'], file=sys.stderr)
+""")
+    plain = invoke(tmp_path, script, plain=True)
+    cold = invoke(tmp_path, script)
+    assert (cold.returncode, cold.stdout, cold.stderr) == (0, plain.stdout, plain.stderr)
+    wait_for_publication(tmp_path)
+    warm = invoke(tmp_path, script)
+    assert (warm.returncode, warm.stdout) == (0, plain.stdout)
+    loaded, rejected = map(int, warm.stderr.decode().strip().split())
+    assert loaded >= 3 and rejected == 0
+
+
+def test_run_jit_flag_cold_tierup_and_warm_cache(tmp_path):
+    script = tmp_path / "jit_app.py"
+    script.write_text("""\
+import sys
+
+def mandel(w, h, max_iter):
+    total = 0
+    inv_w = 3.0 / w
+    inv_h = 2.0 / h
+    for py in range(h):
+        ci = py * inv_h - 1.0
+        for px in range(w):
+            cr = px * inv_w - 2.0
+            zr = 0.0
+            zi = 0.0
+            it = 0
+            while it < max_iter:
+                zr2 = zr * zr
+                zi2 = zi * zi
+                if zr2 + zi2 > 4.0:
+                    break
+                zi = 2.0 * zr * zi + ci
+                zr = zr2 - zi2 + cr
+                it += 1
+            total += it
+    return total
+
+print(mandel(80, 60, 40))
+for finder in sys.meta_path:
+    if type(finder).__name__ == '_TypedCacheSession':
+        print(finder.stats['loaded'], finder.stats['rejected'], file=sys.stderr)
+""")
+    plain = invoke(tmp_path, script, plain=True)
+    env = dict(os.environ, PYTHONPATH=str(ROOT), PYTHON_JIT="0",
+               RECOMPYLER_LIBRARY_CACHE=str(tmp_path / "cache"))
+    cold = subprocess.run(
+        [sys.executable, "-m", "recompyler", "run", "--jit", str(script)],
+        cwd=tmp_path, env=env, capture_output=True, timeout=60,
+    )
+    assert (cold.returncode, cold.stdout, cold.stderr) == (0, plain.stdout, plain.stderr)
+    wait_for_publication(tmp_path)
+    warm = subprocess.run(
+        [sys.executable, "-m", "recompyler", "run", "--jit", str(script)],
+        cwd=tmp_path, env=env, capture_output=True, timeout=30,
+    )
+    assert (warm.returncode, warm.stdout) == (0, plain.stdout)
+    loaded, rejected = map(int, warm.stderr.decode().strip().split())
+    assert loaded >= 1 and rejected == 0
+
+
+

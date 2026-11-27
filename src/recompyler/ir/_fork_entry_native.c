@@ -419,7 +419,10 @@ static PyObject *cache_export(PyObject *module, PyObject *args) {
     const char *name;
     if (!PyArg_ParseTuple(args, "Ks", &image, &name)) return NULL;
     HMODULE library = (HMODULE)(uintptr_t)image;
-    if (!strncmp(name, "rc_typed_", 9)) {
+    if (!strcmp(name, "__chkstk")) {
+        library = GetModuleHandleW(L"ntdll.dll");
+    }
+    else if (!strncmp(name, "rc_typed_", 9)) {
         const char *math_name = name + 9;
         if (!strcmp(math_name, "pow") || !strcmp(math_name, "fmod") ||
             !strcmp(math_name, "sin") || !strcmp(math_name, "cos") ||

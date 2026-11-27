@@ -92,8 +92,8 @@ def assume(builder,condition):
     return builder.call(function,[condition])
 
 
-def optimize_module(module,target):
-    """One full new-PM O3 pipeline, shared by JIT and AOT; strict FP stays on."""
+def optimize_module(module,target,*,speed_level=3):
+    """One full new-PM pipeline, shared by JIT and AOT; strict FP stays on."""
     module.verify()
     # llvmlite 0.50's IR attribute table lacks willreturn and strictfp, although
     # its bundled LLVM supports it through the public binding API.
@@ -102,9 +102,10 @@ def optimize_module(module,target):
             function.add_function_attribute('willreturn')
         if not function.is_declaration and 'llvm.experimental.constrained.' in str(function):
             function.add_function_attribute('strictfp')
-    with binding.create_pipeline_tuning_options(speed_level=3) as tuning:
-        with binding.create_pass_builder(target,tuning) as passes:
-            with passes.getModulePassManager() as manager:
-                manager.run(module,passes)
-    module.verify()
+    if speed_level > 0:
+        with binding.create_pipeline_tuning_options(speed_level=speed_level) as tuning:
+            with binding.create_pass_builder(target,tuning) as passes:
+                with passes.getModulePassManager() as manager:
+                    manager.run(module,passes)
+        module.verify()
     return module

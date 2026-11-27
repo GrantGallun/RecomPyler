@@ -53,6 +53,8 @@ PURE_OPS = {'resume', 'nop', 'constant', 'small_int', 'copy', 'swap', 'binary', 
 LOAD_OPS = ('frame.borrow', 'frame.load', 'frame.load_check', 'frame.borrow_borrow', 'frame.load_load')
 
 _ucrt = ctypes.CDLL('ucrtbase')
+_ntdll = ctypes.WinDLL('ntdll')
+_CHKSTK_ADDRESS = ctypes.cast(_ntdll.__chkstk, ctypes.c_void_p).value
 _POW_ADDRESS = ctypes.cast(_ucrt.pow, ctypes.c_void_p).value
 _FMOD_ADDRESS = ctypes.cast(_ucrt.fmod, ctypes.c_void_p).value
 _SIN_ADDRESS = ctypes.cast(_ucrt.sin, ctypes.c_void_p).value
@@ -61,6 +63,7 @@ _EXP_ADDRESS = ctypes.cast(_ucrt.exp, ctypes.c_void_p).value
 _LOG_ADDRESS = ctypes.cast(_ucrt.log, ctypes.c_void_p).value
 _ATAN2_ADDRESS = ctypes.cast(_ucrt.atan2, ctypes.c_void_p).value
 _MATH_C_ADDRS = {
+    '__chkstk': _CHKSTK_ADDRESS,
     'rc_typed_pow': _POW_ADDRESS, 'rc_typed_fmod': _FMOD_ADDRESS,
     'rc_typed_sin': _SIN_ADDRESS, 'rc_typed_cos': _COS_ADDRESS,
     'rc_typed_exp': _EXP_ADDRESS, 'rc_typed_log': _LOG_ADDRESS,
@@ -723,21 +726,25 @@ class Plan:
                 self.inst_attr_loads.add(op.offset)
                 return
             if ((arg & 1) and len(r) == 2 and not self.depth and not self.generator
-                    and self._feedback is None and _HT_CACHED_KEYS_OFFSET
+                    and _HT_CACHED_KEYS_OFFSET
                     and fb in ('LOAD_ATTR_METHOD_WITH_VALUES', 'LOAD_ATTR_METHOD_NO_DICT')):
-                cdo = provider.layout()['code_data_offset']
-                base = id(self.code) + cdo + op.offset
-                want_op = (_OP_LOAD_ATTR_METHOD_WITH_VALUES if fb == 'LOAD_ATTR_METHOD_WITH_VALUES'
-                           else _OP_LOAD_ATTR_METHOD_NO_DICT)
-                if ctypes.c_ubyte.from_address(base).value == want_op:
-                    descr_ptr = ctypes.c_void_p.from_address(base + 12).value
-                    if descr_ptr:
-                        descr_obj = ctypes.cast(descr_ptr, ctypes.py_object).value
-                        if type(descr_obj) is types.FunctionType and self._method_load_inlineable(op, descr_obj):
-                            self.py_method_loads[r[0].id] = (op.offset, fb, descr_obj)
-                            v[r[0].id] = OBJ
-                            v[r[1].id] = self.kind(op.arguments[0]) or OBJ
-                            return
+                descr_obj = None
+                if self._feedback is not None:
+                    descr_obj = self._feedback.get(('method', id(self.code), op.offset))
+                else:
+                    cdo = provider.layout()['code_data_offset']
+                    base = id(self.code) + cdo + op.offset
+                    want_op = (_OP_LOAD_ATTR_METHOD_WITH_VALUES if fb == 'LOAD_ATTR_METHOD_WITH_VALUES'
+                               else _OP_LOAD_ATTR_METHOD_NO_DICT)
+                    if ctypes.c_ubyte.from_address(base).value == want_op:
+                        descr_ptr = ctypes.c_void_p.from_address(base + 12).value
+                        if descr_ptr:
+                            descr_obj = ctypes.cast(descr_ptr, ctypes.py_object).value
+                if type(descr_obj) is types.FunctionType and self._method_load_inlineable(op, descr_obj):
+                    self.py_method_loads[r[0].id] = (op.offset, fb, descr_obj)
+                    v[r[0].id] = OBJ
+                    v[r[1].id] = self.kind(op.arguments[0]) or OBJ
+                    return
             if self.depth or arg & 1 or attribute not in LIST_METHODS:
                 raise UnsupportedBytecode('typed tier: attribute ' + str(attribute))
             v[r[0].id] = OWN
@@ -869,6 +876,111 @@ class Plan:
                       and self.values.get(op.results[0].id) == OWN and stores_f64(op.results[0].id)):
                     self.float_sites.add(op.offset)
                     self.values[op.results[0].id] = F64
+        if not self.depth:
+            # Propagate homogeneous list element types across copies/swaps (e.g. t = a[i]; a[i] = a[j]; a[j] = t; a[i] = b[i]).
+            subscr_by_res = {}
+            int_seq_slots, float_seq_slots = set(), set()
+            for block in self.graph.blocks.values():
+                for op in block.operations:
+                    if (op.name == 'binary' and op.attributes.get('oparg') == SUBSCR
+                            and op.offset not in self.unsupported
+                            and self.feedback.get(op.offset) != 'BINARY_OP_SUBSCR_DICT'):
+                        rk = self.values.get(op.results[0].id)
+                        if rk in (OBJ, I64, F64):
+                            subscr_by_res[op.results[0].id] = op
+                            cslot = self.loads.get(self.alias.get(op.arguments[0].id, op.arguments[0].id))
+                            if cslot is not None:
+                                if rk == I64:
+                                    int_seq_slots.add(cslot)
+                                elif rk == F64:
+                                    float_seq_slots.add(cslot)
+                    elif op.name == 'store_subscr' and op.offset not in self.unsupported:
+                        cslot = self.loads.get(self.alias.get(op.arguments[1].id, op.arguments[1].id))
+                        if cslot is not None:
+                            vk = self.kind(op.arguments[0])
+                            if vk == I64:
+                                int_seq_slots.add(cslot)
+                            elif vk == F64:
+                                float_seq_slots.add(cslot)
+            ambig = int_seq_slots & float_seq_slots
+            int_seq_slots -= ambig
+            float_seq_slots -= ambig
+            if int_seq_slots or float_seq_slots:
+                for _ in range(4):
+                    changed = False
+                    for op in subscr_by_res.values():
+                        if self.values.get(op.results[0].id) != OBJ:
+                            continue
+                        cslot = self.loads.get(self.alias.get(op.arguments[0].id, op.arguments[0].id))
+                        if cslot in int_seq_slots:
+                            self.int_sites.add(op.offset)
+                            self.values[op.results[0].id] = I64
+                            changed = True
+                        elif cslot in float_seq_slots:
+                            self.float_sites.add(op.offset)
+                            self.values[op.results[0].id] = F64
+                            changed = True
+                    for block in self.graph.blocks.values():
+                        for op in block.operations:
+                            if op.name != 'store_subscr' or op.offset in self.unsupported:
+                                continue
+                            cslot = self.loads.get(self.alias.get(op.arguments[1].id, op.arguments[1].id))
+                            vid = self.alias.get(op.arguments[0].id, op.arguments[0].id)
+                            src_op = subscr_by_res.get(vid)
+                            if src_op is None or self.values.get(src_op.results[0].id) != OBJ:
+                                continue
+                            src_slot = self.loads.get(self.alias.get(src_op.arguments[0].id, src_op.arguments[0].id))
+                            if cslot in int_seq_slots and src_slot not in float_seq_slots:
+                                self.int_sites.add(src_op.offset)
+                                self.values[src_op.results[0].id] = I64
+                                if src_slot is not None:
+                                    int_seq_slots.add(src_slot)
+                                changed = True
+                            elif cslot in float_seq_slots and src_slot not in int_seq_slots:
+                                self.float_sites.add(src_op.offset)
+                                self.values[src_op.results[0].id] = F64
+                                if src_slot is not None:
+                                    float_seq_slots.add(src_slot)
+                                changed = True
+                    if not changed:
+                        break
+                # Promote temp locals (e.g. t = perm[i]; perm[j] = t) whose only stores are newly
+                # typed I64/F64 and whose only uses are store_subscr values into matching seqs.
+                slot_stores, slot_loads = {}, {}
+                for block in self.graph.blocks.values():
+                    for op in block.operations:
+                        if op.name == 'frame.store':
+                            s = op.attributes.get('oparg')
+                            slot_stores.setdefault(s, []).append(self.kind(op.arguments[0]))
+                        elif op.name == 'frame.store_load':
+                            s = op.attributes['slots'][0]
+                            slot_stores.setdefault(s, []).append(self.kind(op.arguments[0]))
+                        elif op.name == 'frame.store_store':
+                            s1, s2 = op.attributes['slots']
+                            slot_stores.setdefault(s1, []).append(self.kind(op.arguments[1]))
+                            slot_stores.setdefault(s2, []).append(self.kind(op.arguments[0]))
+                        if op.name in LOAD_OPS:
+                            for s, r in zip(op.attributes.get('slots', (op.attributes.get('oparg'),)), op.results):
+                                slot_loads.setdefault(s, []).append(r.id)
+                for s, skinds in slot_stores.items():
+                    if (self.locals.get(s) != OBJ or s < self.bound_args
+                            or s in self.cell_slots or s in self.obj_only or not skinds):
+                        continue
+                    uniq = set(skinds)
+                    if uniq not in ({I64}, {F64}):
+                        continue
+                    target_k = next(iter(uniq))
+                    target_seqs = int_seq_slots if target_k == I64 else float_seq_slots
+                    lids = slot_loads.get(s, ())
+                    if lids and all(
+                        all(u_op is not None and u_op.name == 'store_subscr' and u_idx == 0
+                            and self.loads.get(self.alias.get(u_op.arguments[1].id, u_op.arguments[1].id)) in target_seqs
+                            for u_op, u_idx in uses.get(lid, ()))
+                        for lid in lids
+                    ):
+                        self.locals[s] = target_k
+                        for lid in lids:
+                            self.values[lid] = target_k
         if self.depth and self.inst_attr_loads:
             # Propagate inferred float/int attribute kind to `return self.x` in inlined methods.
             f_attrs, i_attrs = set(), set()
@@ -1438,7 +1550,7 @@ def _cache_for(directory, function, code, generators):
 
 
 def compile_typed(function, *, install=True, seed=None, generators=False, cache=None, cache_only=False,
-                  _observed=None, _feedback=None):
+                  opt_level=3, _observed=None, _feedback=None):
     """Compile the native entries of a function and (by default) install them.
 
     Partial compilation: any op the tier cannot run natively is left to the interpreter.
@@ -1521,7 +1633,7 @@ def compile_typed(function, *, install=True, seed=None, generators=False, cache=
     if start_region and (selected is None or (1, None) in selected):
         # The thrash guard bounds the cost of rare exits.
         lowered = _emit_with_feedback(plan, graph.entry, 1, cache=native_cache,
-                                      trained=selected is not None)
+                                      trained=selected is not None, opt_level=opt_level)
         if lowered is not None:
             entries.append((1, None, lowered))
     if fork and LOOP_ENTRIES:
@@ -1535,7 +1647,7 @@ def compile_typed(function, *, install=True, seed=None, generators=False, cache=
             if not reaches_backedge(target, src):
                 continue
             lowered = _emit_with_feedback(plan, target, 4, cache=native_cache,
-                                          trained=selected is not None)
+                                          trained=selected is not None, opt_level=opt_level)
             # Lowering can discover a forced exit and cut the path to the latch.
             if lowered is not None and reaches_backedge(target, src):
                 entries.append((4, jump_pc, lowered))
@@ -1632,12 +1744,12 @@ def _uses_adaptive_type(opname):
             or opname.startswith('BINARY_OP_') and opname.endswith(('_INT', '_FLOAT')))
 
 
-def _emit_with_feedback(plan, entry, event, attempts=12, *, cache=None, trained=False):
+def _emit_with_feedback(plan, entry, event, attempts=12, *, cache=None, trained=False, opt_level=3):
     """Emit one entry. An op the emitter declines becomes an unsupported op in the plan
     (the region exits there) and the entry is regenerated: planner and emitter can't drift."""
     for _ in range(attempts):
         try:
-            lowered = _Root(plan, entry, event, cache=cache).emit()
+            lowered = _Root(plan, entry, event, cache=cache, opt_level=opt_level).emit()
         except UnsupportedBytecode as error:
             pc = getattr(error, 'pc', None)
             if pc is None or pc in plan.unsupported:
@@ -1874,13 +1986,27 @@ class _Body:
             b.cbranch(ok, cont, self.self_rec[3]).set_weights([10000, 1])
             b.position_at_end(cont)
             return
-        exit_block = b.append_basic_block('deopt_%d' % pc)
-        b.cbranch(ok, cont, exit_block).set_weights([10000, 1])
         if self.rewind is not None:
             caller_pc, caller_stack, caller = self.rewind
-            root.pending.append((exit_block, caller_pc, caller_stack, caller, dict(getattr(caller, 'iter_state', {})), dict(caller.vals)))
+            eff_owner, eff_pc, eff_stack = caller, caller_pc, caller_stack
         else:
-            root.pending.append((exit_block, pc, list(stack), self, dict(getattr(self, 'iter_state', {})), dict(self.vals)))
+            eff_owner, eff_pc, eff_stack = self, pc, list(stack)
+        op_exits = getattr(self, '_op_exits', None)
+        exit_block = None
+        if op_exits is not None:
+            # Share one deopt block across guards of the same op with identical stack/iter state.
+            it_state = getattr(eff_owner, 'iter_state', {})
+            key = (id(eff_owner), eff_pc, tuple(eff_stack),
+                   tuple(sorted((k, tuple(v)) for k, v in it_state.items())),
+                   tuple((i, eff_owner.vals.get(eff_owner.plan.alias.get(i, i))) for i in eff_stack))
+            exit_block = op_exits.get(key)
+        if exit_block is None:
+            exit_block = b.append_basic_block('deopt_%d' % eff_pc)
+            root.pending.append((exit_block, eff_pc, eff_stack, eff_owner,
+                                 dict(getattr(eff_owner, 'iter_state', {})), dict(eff_owner.vals)))
+            if op_exits is not None:
+                op_exits[key] = exit_block
+        b.cbranch(ok, cont, exit_block).set_weights([10000, 1])
         b.position_at_end(cont)
 
     # ---- conversions --------------------------------------------------------
@@ -2129,6 +2255,7 @@ class _Body:
                 return None
             return stack
         before = list(stack)
+        self._op_exits = {}
         args = [a.id for a in op.arguments]
         res = [r.id for r in op.results]
         consumed = contract(op.instruction)[0] if name not in ('copy', 'swap') else 0
@@ -5350,8 +5477,41 @@ class _Body:
             val.add_incoming(null, umiss_end)
             val.add_incoming(slow_val, slow_end)
             return val
+        if kkind == I64:
+            slot = root.dict_find_int_slot(container, kval)
+            is_hit = b.and_(b.icmp_unsigned('!=', slot, null), b.icmp_unsigned('!=', slot, miss_sentinel))
+            is_miss = b.icmp_unsigned('==', slot, miss_sentinel)
+            hit_blk = b.append_basic_block('dict_ihit_%d' % pc)
+            miss_or_fb = b.append_basic_block('dict_ifb_%d' % pc)
+            imiss_blk = b.append_basic_block('dict_imiss_%d' % pc)
+            slow_blk = b.append_basic_block('dict_islow_%d' % pc)
+            done = b.append_basic_block('dict_idone_%d' % pc)
+            b.cbranch(is_hit, hit_blk, miss_or_fb).set_weights([100, 100])
+            b.position_at_end(hit_blk)
+            fast_val = b.load(b.bitcast(slot, root.p.as_pointer()))
+            hit_end = b.block
+            b.branch(done)
+            b.position_at_end(miss_or_fb)
+            b.cbranch(is_miss, imiss_blk, slow_blk).set_weights([1000, 1])
+            b.position_at_end(imiss_blk)
+            imiss_end = b.block
+            b.branch(done)
+            b.position_at_end(slow_blk)
+            self.guard(root.dict_lookup_safe(container), pc, before)
+            kobj = root.box(I64, kval)
+            self.guard(b.icmp_unsigned('!=', kobj, null), pc, before)
+            slow_val = root.call('PyDict_GetItemWithError', root.p, [container, kobj])
+            root.decref(kobj)
+            slow_end = b.block
+            b.branch(done)
+            b.position_at_end(done)
+            val = b.phi(root.p)
+            val.add_incoming(fast_val, hit_end)
+            val.add_incoming(null, imiss_end)
+            val.add_incoming(slow_val, slow_end)
+            return val
         self.guard(root.dict_lookup_safe(container), pc, before)
-        if kkind in (I64, F64):
+        if kkind == F64:
             kobj = root.box(kkind, kval)
             self.guard(b.icmp_unsigned('!=', kobj, null), pc, before)
             val = root.call('PyDict_GetItemWithError', root.p, [container, kobj])
@@ -5443,9 +5603,62 @@ class _Body:
             b.branch(done)
             b.position_at_end(done)
             return
+        if kkind == I64:
+            slot = root.dict_find_int_slot(container, kval)
+            is_hit = b.and_(b.icmp_unsigned('!=', slot, null), b.icmp_unsigned('!=', slot, miss_sentinel))
+            is_miss = b.icmp_unsigned('==', slot, miss_sentinel)
+            hit_blk = b.append_basic_block('distore_hit_%d' % pc)
+            miss_or_fb = b.append_basic_block('distore_mfb_%d' % pc)
+            ins_blk = b.append_basic_block('distore_ins_%d' % pc)
+            fb_blk = b.append_basic_block('distore_fb_%d' % pc)
+            done = b.append_basic_block('distore_done_%d' % pc)
+            b.cbranch(is_hit, hit_blk, miss_or_fb).set_weights([100, 100])
+            b.position_at_end(hit_blk)
+            slot_p = b.bitcast(slot, root.p.as_pointer())
+            old = b.load(slot_p)
+            self.guard(root.safe_release(old), pc, before)
+            if vkind == F64:
+                reuse = b.and_(root.type_is(old, float),
+                               b.icmp_signed('==', root.load(old, 0, root.i32), ir.Constant(root.i32, 1)))
+                in_place = b.append_basic_block('distore_reuse_%d' % pc)
+                boxed = b.append_basic_block('distore_box_%d' % pc)
+                b.cbranch(reuse, in_place, boxed)
+                b.position_at_end(in_place)
+                b.store(vval, root.field(old, FLOAT_VALUE, root.dbl))
+                b.branch(done)
+                b.position_at_end(boxed)
+                new = root.call('PyFloat_FromDouble', root.p, [vval])
+                self.guard(b.icmp_unsigned('!=', new, null), pc, before)
+                b.store(new, slot_p)
+                root.decref(old)
+                b.branch(done)
+            else:
+                new = root.box_int(vval)
+                self.guard(b.icmp_unsigned('!=', new, null), pc, before)
+                b.store(new, slot_p)
+                root.decref(old)
+                b.branch(done)
+            b.position_at_end(miss_or_fb)
+            b.cbranch(is_miss, ins_blk, fb_blk).set_weights([1000, 1])
+            b.position_at_end(ins_blk)
+            # Definite miss on combined general table: no existing value to release,
+            # no key __eq__ on probe chain. Insert directly via PyDict_SetItem.
+            kobj_i = root.box_int(kval)
+            self.guard(b.icmp_unsigned('!=', kobj_i, null), pc, before)
+            new_i = root.box(vkind, vval)
+            status_i = root.call('PyDict_SetItem', root.i32, [container, kobj_i, new_i])
+            root.decref(new_i)
+            root.decref(kobj_i)
+            with b.if_then(b.icmp_signed('<', status_i, ir.Constant(root.i32, 0)), likely=False):
+                root.call('Py_FatalError', ir.VoidType(), [root.cstring(b'typed tier: dict set failed')])
+            b.branch(done)
+            b.position_at_end(fb_blk)
+            self.exit_to(pc, before)
+            b.position_at_end(done)
+            return
         self.guard(root.dict_lookup_safe(container), pc, before)
         kowned = False
-        if kkind in (I64, F64):
+        if kkind == F64:
             kobj = root.box(kkind, kval)
             self.guard(b.icmp_unsigned('!=', kobj, null), pc, before)
             kowned = True
@@ -5686,10 +5899,9 @@ class _Body:
         kind, v = self.get(value_id)
         resolved = self.plan.alias.get(value_id, value_id)
         if kind == VRANGE_ITER:
-            obj = root.call('PyObject_GetIter', root.p, [root.addr(_EMPTY_RANGE)])
-            root.check_alloc(obj)
-            self.write_state('range', obj, self.iter_state[resolved], include_step=True)
-            return root.stack_ref(obj)
+            s = self.iter_state[resolved]
+            lt, off = self.range_offsets()
+            return root.materialize_vrange(s[0], s[1], s[2], lt, off)
         if kind == OWN and resolved in getattr(self, 'iter_state', {}):
             self.write_state(self.iter_kind[resolved], v, self.iter_state[resolved])
         if kind == OWN:
@@ -5880,8 +6092,9 @@ class _GeneratorBody(_Body):
 
 
 class _Root:
-    def __init__(self, plan, entry=None, event=1, *, cache=None):
+    def __init__(self, plan, entry=None, event=1, *, cache=None, opt_level=3):
         self.plan = plan
+        self.opt_level = opt_level
         self.cache = cache
         self.relocatable = RELOCATABLE_ADDRESSES or cache is not None
         self.relocations = None
@@ -6606,6 +6819,30 @@ class _Root:
         self.b = saved
         return fn
 
+    def materialize_vrange(self, start, length, step, lt, off):
+        """Cold outlined helper to materialize a virtual range_iterator stack word."""
+        module = self.b.module
+        name = 'typed_materialize_vrange'
+        fn = module.globals.get(name)
+        if fn is None:
+            fn = ir.Function(module, ir.FunctionType(self.word, [self.word, self.word, self.word]), name=name)
+            fn.linkage = 'internal'
+            fn.attributes.add('noinline')
+            fn.attributes.add('cold')
+            saved = self.b
+            b = self.b = ir.IRBuilder(fn.append_basic_block('entry'))
+            obj = self.call('PyObject_GetIter', self.p, [self.addr(_EMPTY_RANGE)])
+            self.check_alloc(obj)
+            s0 = b.trunc(fn.args[0], lt) if lt.width < self.word.width else fn.args[0]
+            s1 = b.trunc(fn.args[1], lt) if lt.width < self.word.width else fn.args[1]
+            s2 = b.trunc(fn.args[2], lt) if lt.width < self.word.width else fn.args[2]
+            b.store(s0, self.field(obj, off['start'], lt))
+            b.store(s1, self.field(obj, off['len'], lt))
+            b.store(s2, self.field(obj, off['step'], lt))
+            b.ret(self.stack_ref(obj))
+            self.b = saved
+        return self.b.call(fn, [start, length, step])
+
     def dict_find_unicode_slot(self, d, k):
         """Return &ep->me_value (i8*) if found in combined unicode dict, (i8*)-1 on definite miss,
         or NULL to fall back to PyDict_GetItemWithError."""
@@ -6731,6 +6968,129 @@ class _Root:
         ci_next = b.add(ci, self.const(1))
         ci.add_incoming(ci_next, cmp_body)
         b.cbranch(eq_b, cmp_head, next_step)
+
+        b.position_at_end(next_step)
+        p_next = b.lshr(perturb, self.const(5))
+        i_next = b.and_(b.add(b.add(b.mul(idx, self.const(5)), p_next), self.const(1)), mask)
+        idx.add_incoming(i_next, next_step)
+        perturb.add_incoming(p_next, next_step)
+        b.branch(loop)
+
+        b.position_at_end(fallback)
+        b.ret(null)
+        self.b = saved
+        return fn
+
+    def dict_find_int_slot(self, d, k):
+        """Return &ep->me_value (i8*) if found in combined general dict, (i8*)-1 on definite miss,
+        or NULL to fall back to CPython."""
+        return self.b.call(self._dict_find_int_slot_fn(), [d, k])
+
+    def _dict_find_int_slot_fn(self):
+        module = self.b.module
+        name = 'typed_dict_find_int_slot'
+        if name in module.globals:
+            return module.globals[name]
+        fn = ir.Function(module, ir.FunctionType(self.p, [self.p, self.word]), name=name)
+        fn.linkage = 'internal'
+        d, k = fn.args
+        saved = self.b
+        b = self.b = ir.IRBuilder(fn.append_basic_block('entry'))
+        p, word, i8, i16, i32 = self.p, self.word, ir.IntType(8), ir.IntType(16), self.i32
+        null = ir.Constant(p, None)
+        miss = self.const((1 << 64) - 1).inttoptr(p)
+        fallback = fn.append_basic_block('fallback')
+        probe_init = fn.append_basic_block('probe_init')
+        # Require combined general table (ma_values == NULL, dk_kind == 0) and |k| < 2**60.
+        ma_values = self.load(d, 40, p)
+        keys = self.load(d, 32, p)
+        dk_kind = self.load(keys, 10, i8)
+        in_range = b.and_(b.icmp_signed('>', k, self.const(-(1 << 60))),
+                          b.icmp_signed('<', k, self.const(1 << 60)))
+        ok = b.and_(b.icmp_unsigned('==', ma_values, null),
+                    b.and_(b.icmp_unsigned('==', dk_kind, ir.Constant(i8, 0)), in_range))
+        b.cbranch(ok, probe_init, fallback).set_weights([1000, 1])
+
+        b.position_at_end(probe_init)
+        # CPython 64-bit PyLong hash for |k| < 2**60: -2 if k == -1 else k.
+        h = b.select(b.icmp_signed('==', k, self.const(-1)), self.const(-2), k)
+        log2_size = b.zext(self.load(keys, 8, i8), word)
+        log2_ibytes = b.zext(self.load(keys, 9, i8), word)
+        mask = b.sub(b.shl(self.const(1), log2_size), self.const(1))
+        indices = b.gep(keys, [self.const(32)])
+        entries = b.gep(indices, [b.shl(self.const(1), log2_ibytes)])
+        init_idx = b.and_(h, mask)
+        init_end = b.block
+        loop = fn.append_basic_block('probe_loop')
+        b.branch(loop)
+
+        b.position_at_end(loop)
+        idx = b.phi(word); idx.add_incoming(init_idx, init_end)
+        perturb = b.phi(word); perturb.add_incoming(h, init_end)
+        ix_i8 = fn.append_basic_block('ix_i8')
+        ix_not8 = fn.append_basic_block('ix_not8')
+        ix_i16 = fn.append_basic_block('ix_i16')
+        ix_not16 = fn.append_basic_block('ix_not16')
+        ix_i32 = fn.append_basic_block('ix_i32')
+        ix_i64 = fn.append_basic_block('ix_i64')
+        ix_done = fn.append_basic_block('ix_done')
+        b.cbranch(b.icmp_unsigned('<', log2_size, self.const(8)), ix_i8, ix_not8)
+        b.position_at_end(ix_i8)
+        v8 = b.sext(b.load(b.gep(indices, [idx])), word)
+        b.branch(ix_done)
+        b.position_at_end(ix_not8)
+        b.cbranch(b.icmp_unsigned('<', log2_size, self.const(16)), ix_i16, ix_not16)
+        b.position_at_end(ix_i16)
+        v16 = b.sext(b.load(b.gep(b.bitcast(indices, i16.as_pointer()), [idx])), word)
+        b.branch(ix_done)
+        b.position_at_end(ix_not16)
+        b.cbranch(b.icmp_unsigned('<', log2_size, self.const(32)), ix_i32, ix_i64)
+        b.position_at_end(ix_i32)
+        v32 = b.sext(b.load(b.gep(b.bitcast(indices, i32.as_pointer()), [idx])), word)
+        b.branch(ix_done)
+        b.position_at_end(ix_i64)
+        v64 = b.load(b.gep(b.bitcast(indices, word.as_pointer()), [idx]))
+        b.branch(ix_done)
+        b.position_at_end(ix_done)
+        ix = b.phi(word)
+        ix.add_incoming(v8, ix_i8); ix.add_incoming(v16, ix_i16)
+        ix.add_incoming(v32, ix_i32); ix.add_incoming(v64, ix_i64)
+
+        chk_entry = fn.append_basic_block('chk_entry')
+        chk_empty = fn.append_basic_block('chk_empty')
+        next_step = fn.append_basic_block('probe_next')
+        b.cbranch(b.icmp_signed('>=', ix, self.const(0)), chk_entry, chk_empty).set_weights([100, 1])
+
+        b.position_at_end(chk_empty)
+        ret_miss = fn.append_basic_block('ret_miss')
+        b.cbranch(b.icmp_signed('==', ix, self.const(-1)), ret_miss, next_step).set_weights([100, 1])
+        b.position_at_end(ret_miss)
+        b.ret(miss)
+
+        b.position_at_end(chk_entry)
+        # PyDictKeyEntry is 24 bytes: {me_hash (+0), me_key (+8), me_value (+16)}.
+        ep = b.gep(entries, [b.mul(ix, self.const(24))])
+        eh = self.load(ep, 0, word)
+        chk_key = fn.append_basic_block('chk_key')
+        b.cbranch(b.icmp_unsigned('==', eh, h), chk_key, next_step).set_weights([100, 1])
+
+        b.position_at_end(chk_key)
+        ek = self.load(ep, 8, p)
+        not_null = fn.append_basic_block('key_notnull')
+        b.cbranch(b.icmp_unsigned('!=', ek, null), not_null, next_step).set_weights([1000, 1])
+
+        b.position_at_end(not_null)
+        # Unbox exact PyLong; any non-PyLong (bool/float/custom) with matching hash falls back safely.
+        ek_val, ek_ok = self.unbox_int(ek)
+        chk_eq = fn.append_basic_block('chk_eq')
+        b.cbranch(ek_ok, chk_eq, fallback).set_weights([1000, 1])
+
+        b.position_at_end(chk_eq)
+        hit_ret = fn.append_basic_block('hit_ret')
+        b.cbranch(b.icmp_signed('==', ek_val, k), hit_ret, next_step).set_weights([100, 1])
+
+        b.position_at_end(hit_ret)
+        b.ret(b.gep(ep, [self.const(16)]))
 
         b.position_at_end(next_step)
         p_next = b.lshr(perturb, self.const(5))
@@ -7401,7 +7761,7 @@ class _Root:
         lowered = _finish(plan.graph, module, None, self.symbols, frame_entry=True,
                           entry_offset=resume.offset if self.event == 1 else self.entry,
                           abi='frame', execution_owners=tuple(self.address_owners.values()),
-                          compile_options=(('typed_tier', 2),),
+                          compile_options=(('typed_tier', 2),), opt_level=self.opt_level,
                           _object_callback=objects.append if self.cache is not None else None,
                           _symbol_mappings=self.relocations.addresses if self.relocations is not None else None)
         if self.cache is not None:

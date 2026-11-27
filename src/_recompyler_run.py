@@ -67,6 +67,25 @@ def _snapshot(counts, limit, script):
             continue
 
         functions, bindings, pending = {}, {}, []
+        method_owners = {}
+        class_methods = {}
+        for cls_name, value in tuple(namespace.items()):
+            if (type(value) is type and getattr(value, "__module__", None) == name
+                    and getattr(value, "__qualname__", None) == cls_name):
+                for attr_name, member in type.__dict__["__dict__"].__get__(value).items():
+                    if (type(member) is FunctionType and member.__globals__ is namespace
+                            and member.__module__ == name
+                            and member.__qualname__ == f"{cls_name}.{attr_name}"
+                            and len(member.__code__.co_code) <= _MAX_CODE):
+                        method_owners[id(member)] = (cls_name, attr_name, member)
+        cdo = 0
+        if method_owners:
+            try:
+                import ctypes as _ct
+                from recompyler._source_frames_native import layout as _frame_layout
+                cdo = _frame_layout()["code_data_offset"]
+            except Exception:
+                cdo = 0
         for value in _functions(namespace):
             if type(value) in (staticmethod, classmethod):
                 value = value.__func__
@@ -85,9 +104,27 @@ def _snapshot(counts, limit, script):
             key = id(function)
             if key in functions:
                 continue
-            observed = tuple((child, hot[id(child)][1], child._co_code_adaptive)
-                             for child in _sources(code) if id(child) in hot)
-            functions[key] = code, observed
+            observed = []
+            for child in _sources(code):
+                adaptive = child._co_code_adaptive
+                locs = hot[id(child)][1] if id(child) in hot else ()
+                hints = []
+                if cdo and locs:
+                    base = id(child) + cdo
+                    n_bytes = len(adaptive)
+                    for off in range(0, n_bytes - 18, 2):
+                        op = adaptive[off]
+                        if op in (182, 183):  # LOAD_ATTR_METHOD_NO_DICT / WITH_VALUES
+                            ptr = _ct.c_void_p.from_address(base + off + 12).value
+                            owner = method_owners.get(ptr)
+                            if owner is not None:
+                                cls_name, attr_name, mfn = owner
+                                hints.append((off, ptr))
+                                class_methods.setdefault(cls_name, {})[attr_name] = ptr
+                                pending.append(mfn)
+                if locs or child is code:
+                    observed.append((child, locs, adaptive, tuple(hints)))
+            functions[key] = code, tuple(observed)
             for child in _sources(code):
                 for global_name in child.co_names:
                     if global_name not in namespace or global_name in bindings:
@@ -105,6 +142,8 @@ def _snapshot(counts, limit, script):
                     else:
                         # Preserve shadowing without persisting application data.
                         bindings[global_name] = False, None
+        for cls_name, methods_map in class_methods.items():
+            bindings[cls_name] = 3, methods_map
 
         try:
             source = os.path.abspath(source)
@@ -131,10 +170,35 @@ def _ready(directory, source_stamp):
     return None
 
 
-def arm(adapter, script, cache_dir, paths):
+def _find_function(code, cache):
+    fn_ref = cache.get(id(code))
+    if fn_ref is not None:
+        fn = fn_ref()
+        if fn is not None and fn.__code__ is code:
+            return fn
+    from _weakref import ref
+    for name, module in tuple(sys.modules.items()):
+        if type(module) is not ModuleType or type(name) is not str or name.startswith("recompyler"):
+            continue
+        namespace = vars(module)
+        for value in _functions(namespace):
+            if type(value) in (staticmethod, classmethod):
+                value = value.__func__
+            candidates = (value.fget, value.fset, value.fdel) if type(value) is property else (value,)
+            for fn in candidates:
+                if type(fn) is FunctionType:
+                    cache[id(fn.__code__)] = ref(fn)
+                    if fn.__code__ is code:
+                        return fn
+    return None
+
+
+def arm(adapter, script, cache_dir, paths, *, jit=False):
     """Set up delivery or collect a snapshot at interpreter shutdown."""
     if sys._jit.is_enabled():
         return
+    if not jit and os.environ.get("RECOMPYLER_JIT") == "1":
+        jit = True
     try:
         build = adapter.run_cache_build()
         if build is None:  # Keep the implicit cache invisible to audit hooks.
@@ -162,7 +226,6 @@ def arm(adapter, script, cache_dir, paths):
         return
 
     from atexit import register
-    from _thread import allocate_lock, start_new_thread
     from _weakref import ref
 
     paths = tuple(os.path.abspath(path) for path in paths if type(path) is str)
@@ -173,10 +236,80 @@ def arm(adapter, script, cache_dir, paths):
     if tool is None:
         return
     counts = {}
-    limit = 64
+    limit = 16
+    jit_backedges = 1024
+    jit_starts = 64
     disable = monitor.DISABLE
     events = monitor.events
     root = None
+    jit_attempted = set()
+    jit_handles = []
+    fn_cache = {}
+    jit_active_callers = set()
+    global_events = events.PY_START | events.PY_RESUME | events.JUMP | events.PY_UNWIND
+    compiling = False
+
+    def _try_jit_compile(code, trigger_entry):
+        nonlocal compiling
+        key = id(code)
+        if compiling or key in jit_attempted or len(code.co_code) > _MAX_CODE:
+            return
+        jit_attempted.add(key)
+        compiling = True
+        try:
+            # Pause global monitoring so newly compiled native code can run unobserved.
+            monitor.set_events(tool, 0)
+            fn = _find_function(code, fn_cache)
+            if fn is not None and not (fn.__module__ or "").startswith("recompyler"):
+                from recompyler.ir import typed
+                item = counts.get(key)
+                # Compile ONLY the single outermost observed loop (or function start) at
+                # Tier-1 opt_level=0 for sub-100ms cold-run latency; Tier-2 -O3 publishes at exit.
+                chosen = trigger_entry
+                if trigger_entry[0] == 4 and item is not None:
+                    bks = [off for (ev, off), c in item[1].items() if ev == 4 and c >= 1]
+                    if bks:
+                        chosen = (4, max(bks))
+                typed.compile_typed(fn, _observed={key: {chosen}}, opt_level=0)
+                handle = typed._HANDLES.get(fn)
+                if handle is not None:
+                    jit_handles.append(fn)
+            # Watch local CALL on the calling frame (e.g. run() or <module>) so subsequent
+            # phases/functions in the script re-arm monitoring without observing compiled code.
+            try:
+                caller = sys._getframe(2)
+                while caller is not None:
+                    ccode = caller.f_code
+                    if ccode is not code and id(ccode) not in jit_attempted:
+                        if id(ccode) not in jit_active_callers:
+                            jit_active_callers.add(id(ccode))
+                            local_ev = events.CALL
+                            if ccode is root:
+                                local_ev |= events.PY_RETURN
+                            monitor.set_local_events(tool, ccode, local_ev)
+                        break
+                    caller = caller.f_back
+            except ValueError:
+                pass
+        except Exception:
+            pass
+        finally:
+            compiling = False
+
+    def on_call(code, offset, callable_obj, arg0):
+        if compiling:
+            return None
+        target = getattr(callable_obj, "__code__", None)
+        if target is None:
+            return None
+        tid = id(target)
+        if tid in jit_attempted or len(target.co_code) > _MAX_CODE:
+            return None
+        mod = getattr(callable_obj, "__module__", None)
+        if type(mod) is str and mod.startswith("recompyler"):
+            return None
+        monitor.set_events(tool, global_events)
+        return None
 
     def record(code, event, offset):
         key = id(code)
@@ -186,6 +319,12 @@ def arm(adapter, script, cache_dir, paths):
         locations = item[1]
         entry = event, offset
         locations[entry] = count = locations.get(entry, 0) + 1
+        if jit and key not in jit_attempted:
+            threshold = jit_backedges if event == 4 else jit_starts
+            if count >= threshold:
+                _try_jit_compile(code, entry)
+                return disable
+            return None
         return disable if count >= limit else None
 
     def start(code, offset):
@@ -193,7 +332,10 @@ def arm(adapter, script, cache_dir, paths):
         if root is None:
             if code.co_name == "<module>" and code.co_filename == script:
                 root = code
-                monitor.set_local_events(tool, code, events.PY_RETURN)
+                local_ev = events.PY_RETURN | (events.CALL if jit else 0)
+                monitor.set_local_events(tool, code, local_ev)
+                if jit:
+                    jit_active_callers.add(id(code))
             return disable
         return record(code, 1, offset if code.co_flags & 0x20 else None)
 
@@ -211,24 +353,22 @@ def arm(adapter, script, cache_dir, paths):
     staging = os.path.join(directory, generation)
     task = os.path.join(staging, "feedback")
     pending = task + ".tmp"
-    spawned = allocate_lock()
-    spawned.acquire()
-    launched = False
-
-    def launch():
-        nonlocal launched
-        try:
-            launched = adapter.spawn_run_compiler(_WORKER, task)
-        except _MISS:
-            pass
-        finally:
-            spawned.release()
 
     def finish():
         if monitor.get_tool(tool) != "recompyler run":
             return
         monitor.clear_tool_id(tool)
         monitor.free_tool_id(tool)
+        if jit_handles:
+            try:
+                from recompyler.ir import typed
+                while jit_handles:
+                    fn = jit_handles.pop()
+                    handle = typed._HANDLES.pop(fn, None)
+                    if handle is not None:
+                        handle.close()
+            except Exception:
+                pass
         try:
             if adapter.run_cache_build() is None or file_stamp(script) != source_stamp:
                 return
@@ -237,33 +377,28 @@ def arm(adapter, script, cache_dir, paths):
             with open(pending, "wb") as stream:
                 marshal.dump((source_stamp, paths, job), stream)
             os.replace(pending, task)
-            # The small launcher has usually finished while the script ran.
-            # Keep it alive until CreateProcess has returned on very short runs.
-            with spawned:
-                if not launched and not adapter.spawn_run_compiler(_WORKER, task):
-                    os.unlink(task)
+            if not adapter.spawn_run_compiler(_WORKER, task):
+                os.unlink(task)
         except _MISS:
             pass  # Private cache failures never change the application's exit.
 
-    try:
-        start_new_thread(launch, ())
-    except RuntimeError:
-        spawned.release()  # Retry from finish when threads are unavailable.
     monitor.use_tool_id(tool, "recompyler run")
     monitor.register_callback(tool, events.PY_START, start)
     monitor.register_callback(tool, events.PY_RETURN, end)
     monitor.register_callback(tool, events.PY_UNWIND, end)
     monitor.register_callback(tool, events.PY_RESUME, resume)
     monitor.register_callback(tool, events.JUMP, jump)
+    if jit:
+        monitor.register_callback(tool, events.CALL, on_call)
     register(finish)
-    monitor.set_events(tool, events.PY_START | events.PY_RESUME | events.JUMP | events.PY_UNWIND)
+    monitor.set_events(tool, global_events)
 
 
 def arm_console(adapter, script):
     arm(adapter, os.path.abspath(script), None, sys.path)
 
 
-def run(adapter, script, arguments, cache_dir=None):
+def run(adapter, script, arguments, cache_dir=None, *, jit=False):
     original = sys.orig_argv
     module = next((index for index in range(1, len(original) - 1)
                    if original[index:index + 2] == ["-m", "recompyler"]), None)
@@ -284,7 +419,7 @@ def run(adapter, script, arguments, cache_dir=None):
     namespace.update(__name__="__main__", __doc__=None, __package__=None,
                      __loader__=None, __spec__=None)
     try:
-        arm(adapter, script, cache_dir, paths)
+        arm(adapter, script, cache_dir, paths, jit=jit)
     except _MISS:
         pass
     skip_first_line = module is not None and "-x" in original[1:module]

@@ -1205,8 +1205,8 @@ def lower(graph,*,structure_calls=None,readonly_loops=False,frame_entry=False,en
     return lowered
 
 
-def _finish(graph,module,structure_calls,symbols,*,frame_entry=False,entry_offset=None,reference_plan=None,refcount_stats=None,numeric_ops=None,abi=None,execution_owners=(),compile_options=(),_emit_only=False,_object_callback=None,_symbol_mappings=None):
-    target=binding.Target.from_default_triple().create_target_machine(cpu=binding.get_host_cpu_name(),features='-fma',opt=3)
+def _finish(graph,module,structure_calls,symbols,*,frame_entry=False,entry_offset=None,reference_plan=None,refcount_stats=None,numeric_ops=None,abi=None,execution_owners=(),compile_options=(),opt_level=3,_emit_only=False,_object_callback=None,_symbol_mappings=None):
+    target=binding.Target.from_default_triple().create_target_machine(cpu=binding.get_host_cpu_name(),features='-fma',opt=opt_level)
     module.data_layout=str(target.target_data)
     providers=(provider,symbols)+execution_owners
     execution_providers=(provider,symbols.library)+execution_owners
@@ -1222,7 +1222,7 @@ def _finish(graph,module,structure_calls,symbols,*,frame_entry=False,entry_offse
             refcount_stats or {'active':False,'noop_closes':0,'noop_dups':0},compile_options)
     parsed=binding.parse_assembly(str(module))
     from .llvm_semantics import optimize_module
-    optimize_module(parsed,target)
+    optimize_module(parsed,target,speed_level=opt_level)
     engine=binding.create_mcjit_compiler(binding.parse_assembly(''),target)
     engine.add_module(parsed)
     if _symbol_mappings:
