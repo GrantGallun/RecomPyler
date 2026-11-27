@@ -874,6 +874,197 @@ def nudge_points(pts, dx):
             h.close()
 
 
+def test_tier0_stencil_adversarial_soundness_and_fuzz():
+    import array
+    import math
+    import random
+    import struct
+    from _recompyler_adapter import adapter
+    from recompyler._stencil_compile import ST_ARG_F64, ST_ARG_I64, compile_stencil
+
+    if not hasattr(adapter, "install_stencil"):
+        pytest.skip("requires fork adapter with Tier-0 stencil engine")
+
+    def bits(v):
+        if type(v) is float:
+            return ("float", struct.pack("<d", v))
+        return (type(v).__name__, v)
+
+    def run_ref_and_stencil(fn, cases, arg_kinds=None):
+        refs = []
+        for args in cases:
+            try:
+                refs.append(("ok", bits(fn(*args))))
+            except Exception as e:
+                refs.append(("err", type(e).__name__))
+        spec = compile_stencil(fn, arg_kinds=arg_kinds)
+        assert spec is not None, fn.__name__
+        h = adapter.install_stencil(fn, *spec)
+        try:
+            for args, exp in zip(cases, refs):
+                try:
+                    got = ("ok", bits(fn(*args)))
+                except Exception as e:
+                    got = ("err", type(e).__name__)
+                assert got == exp, f"{fn.__name__}{args}: got {got}, expected {exp}"
+        finally:
+            h.close()
+
+    # 1. Exact int/int division at > 2^53 (1-ULP trap) + mixed int==float precision trap
+    def int_truediv(a, b):
+        return a / b
+
+    def mixed_eq(a, b):
+        return 1 if a == b else 0
+
+    def mixed_lt(a, b):
+        return 1 if a < b else 0
+
+    big = (1 << 53) + 3
+    run_ref_and_stencil(int_truediv, [
+        (big, 3), (-big, 3), (big, -3), ((1 << 60) + 1, 3),
+        (7, 2), (0, 1), (1, 0), (-(1 << 63), -1), (1 << 100, 3),
+    ], [ST_ARG_I64, ST_ARG_I64])
+    run_ref_and_stencil(mixed_eq, [
+        ((1 << 53) + 1, float(1 << 53)),
+        (1 << 53, float(1 << 53)),
+        (-(1 << 53) - 1, float(-(1 << 53))),
+        (0, -0.0), (1, float("nan")), (1, float("inf")),
+    ], [ST_ARG_I64, ST_ARG_F64])
+    run_ref_and_stencil(mixed_lt, [
+        ((1 << 53) + 1, float(1 << 53)),
+        ((1 << 53) - 1, float(1 << 53)),
+        (0, -0.0), (1, float("nan")), (1, float("-inf")),
+    ], [ST_ARG_I64, ST_ARG_F64])
+
+    # 2. All int64 boundary values across every integer op
+    int_edges = [-(1 << 63) - 1, -(1 << 63), -(1 << 63) + 1, -(1 << 62), -7, -1, 0, 1, 7, 62, 63, 64, (1 << 62), (1 << 63) - 1, (1 << 63)]
+    def i_ops(a, b, mode):
+        if mode == 0: return a + b
+        if mode == 1: return a - b
+        if mode == 2: return a * b
+        if mode == 3: return a // b
+        if mode == 4: return a % b
+        if mode == 5: return a & b
+        if mode == 6: return a | b
+        if mode == 7: return a ^ b
+        if mode == 8: return a << b
+        if mode == 9: return a >> b
+        if mode == 10: return -a
+        return abs(a)
+
+    i_cases = [(a, b, m) for m in range(12) for a in (-(1 << 63), -7, -1, 0, 1, 7, (1 << 62), (1 << 63) - 1)
+               for b in (-7, -1, 0, 1, 3, 62, 63, 64)]
+    run_ref_and_stencil(i_ops, i_cases, [ST_ARG_I64, ST_ARG_I64, ST_ARG_I64])
+
+    # 3. IEEE-754 special floats (+0.0, -0.0, inf, -inf, nan, max, subnormal)
+    ns_f = {}
+    exec("""\
+from math import exp, sin, cos, log, sqrt
+def f_ops(a, b, mode):
+    if mode == 0: return a + b
+    if mode == 1: return a - b
+    if mode == 2: return a * b
+    if mode == 3: return a / b
+    if mode == 4: return -a
+    if mode == 5: return abs(a)
+    if mode == 6: return sqrt(a)
+    if mode == 7: return exp(a)
+    if mode == 8: return sin(a)
+    if mode == 9: return cos(a)
+    return log(a)
+""", ns_f)
+    f_edges = [0.0, -0.0, 1.0, -1.0, 0.5, 1e-310, 1e308, 1000.0, -1000.0, float("inf"), float("-inf"), float("nan")]
+    f_cases = [(a, b, m) for m in range(11) for a in f_edges for b in (0.0, -0.0, 1.5, float("inf"), float("nan"))]
+    run_ref_and_stencil(ns_f["f_ops"], f_cases, [ST_ARG_F64, ST_ARG_F64, ST_ARG_F64])
+
+    # 4. No silent int->float coercion on scalar/list args, and bool must decline
+    def add_one(x):
+        return x + 1
+    run_ref_and_stencil(add_one, [(1.5,), (1,), (True,)], [ST_ARG_F64])
+
+    def copy_seq(src, dst):
+        for i in range(len(src)):
+            dst[i] = src[i]
+    spec_cp = compile_stencil(copy_seq, require_loop=True)
+    h_cp = adapter.install_stencil(copy_seq, *spec_cp)
+    try:
+        li_src, li_dst = [1, 2, 3], [0, 0, 0]
+        copy_seq(li_src, li_dst)
+        assert li_dst == [1, 2, 3] and all(type(x) is int for x in li_dst)
+        # Overlapping memoryview slice must decline cleanly and match CPython!
+        mv_base_ref = array.array("d", [1.0, 2.0, 3.0, 4.0, 5.0])
+        mv_base_got = array.array("d", [1.0, 2.0, 3.0, 4.0, 5.0])
+        # Copy overlapping slice mv[0:4] -> mv[1:5]
+        copy_seq(memoryview(mv_base_got)[:4], memoryview(mv_base_got)[1:])
+        h_cp.close()
+        h_cp = None
+        copy_seq(memoryview(mv_base_ref)[:4], memoryview(mv_base_ref)[1:])
+        assert mv_base_got.tobytes() == mv_base_ref.tobytes()
+    finally:
+        if h_cp is not None:
+            h_cp.close()
+
+    # 5. Adversarial @property / custom __getattribute__ must decline with exact side-effect counts!
+    prop_reads = [0]
+    class Tracked:
+        def __init__(self, v):
+            self._x = v
+        @property
+        def x(self):
+            prop_reads[0] += 1
+            return self._x
+        @x.setter
+        def x(self, v):
+            self._x = v
+
+    def sum_x(objs):
+        s = 0.0
+        for i in range(len(objs)):
+            o = objs[i]
+            s += o.x
+        return s
+
+    spec_sx = compile_stencil(sum_x, require_loop=True)
+    h_sx = adapter.install_stencil(sum_x, *spec_sx)
+    try:
+        items = [Tracked(1.0), Tracked(2.0), Tracked(3.0)]
+        assert sum_x(items) == 6.0
+        assert prop_reads[0] == 3  # property getter ran exact count in CPython!
+    finally:
+        h_sx.close()
+
+    # 6. Randomized differential fuzzing of generated loop+branch numeric functions (25 programs)
+    rng = random.Random(20261127)
+    for idx in range(25):
+        op1 = rng.choice(["+", "-", "*", "//", "%", "^", "&", "|"])
+        op2 = rng.choice(["+", "-", "*"])
+        cmp_op = rng.choice(["<", "<=", "==", "!=", ">", ">="])
+        src_fn = (
+            f"def fuzz_{idx}(n, a, b):\n"
+            f"    acc = 0\n"
+            f"    facc = 0.25\n"
+            f"    d = b\n"
+            f"    if d == 0:\n"
+            f"        d = 1\n"
+            f"    for i in range(n):\n"
+            f"        v = (a {op1} d) + i\n"
+            f"        if v {cmp_op} a:\n"
+            f"            acc += v\n"
+            f"        else:\n"
+            f"            acc -= i\n"
+            f"        facc = facc {op2} (i * 0.125 + 0.5)\n"
+            f"    if facc > 10.0:\n"
+            f"        return acc\n"
+            f"    return acc + 1\n"
+        )
+        fns = {}
+        exec(src_fn, fns)
+        fuzz_cases = [(rng.randint(-2, 12), rng.randint(-50, 50), rng.randint(-10, 10)) for _ in range(10)]
+        run_ref_and_stencil(fns[f"fuzz_{idx}"], fuzz_cases, [ST_ARG_I64, ST_ARG_I64, ST_ARG_I64])
+
+
+
 
 
 

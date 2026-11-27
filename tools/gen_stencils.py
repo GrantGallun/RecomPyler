@@ -20,6 +20,7 @@ STENCIL_NAMES = [
     "ST_CONST_F64",
     "ST_MOV",
     "ST_I64_TO_F64",
+    "ST_I64_TO_F64_EXACT",
     "ST_IADD",
     "ST_ISUB",
     "ST_IMUL",
@@ -120,6 +121,22 @@ define ghccc i64 @ST_I64_TO_F64(ptr %slots, ptr %brk) {{
   store double %f, ptr %pd, align 8
   %r = musttail call ghccc i64 @__next(ptr %slots, ptr %brk)
   ret i64 %r
+}}
+
+define ghccc i64 @ST_I64_TO_F64_EXACT(ptr %slots, ptr %brk) {{
+  %pa = getelementptr i8, ptr %slots, i64 {A}
+  %pd = getelementptr i8, ptr %slots, i64 {D}
+  %v = load i64, ptr %pa, align 8
+  %shifted = add i64 %v, 9007199254740992
+  %oob = icmp ugt i64 %shifted, 18014398509481984
+  br i1 %oob, label %bad, label %ok
+ok:
+  %f = sitofp i64 %v to double
+  store double %f, ptr %pd, align 8
+  %r = musttail call ghccc i64 @__next(ptr %slots, ptr %brk)
+  ret i64 %r
+bad:
+  ret i64 -1
 }}
 ''']
 

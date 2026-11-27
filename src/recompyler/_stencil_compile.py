@@ -22,54 +22,55 @@ ST_CONST_I64 = 0
 ST_CONST_F64 = 1
 ST_MOV = 2
 ST_I64_TO_F64 = 3
-ST_IADD = 4
-ST_ISUB = 5
-ST_IMUL = 6
-ST_IFLOORDIV = 7
-ST_IMOD = 8
-ST_IAND = 9
-ST_IOR = 10
-ST_IXOR = 11
-ST_ILSHIFT = 12
-ST_IRSHIFT = 13
-ST_INEG = 14
-ST_IABS = 15
-ST_FADD = 16
-ST_FSUB = 17
-ST_FMUL = 18
-ST_FDIV = 19
-ST_FNEG = 20
-ST_FABS = 21
-ST_FSQRT = 22
-ST_BR_ILT = 23
-ST_BR_ILE = 24
-ST_BR_IEQ = 25
-ST_BR_INE = 26
-ST_BR_IGT = 27
-ST_BR_IGE = 28
-ST_BR_FLT = 29
-ST_BR_FLE = 30
-ST_BR_FEQ = 31
-ST_BR_FNE = 32
-ST_BR_FGT = 33
-ST_BR_FGE = 34
-ST_JMP = 35
-ST_POLL_BREAKER = 36
-ST_RANGE_NEXT = 37
-ST_STR_NEXT = 38
-ST_ARR_LOAD = 39
-ST_ARR_STORE = 40
-ST_INIT_RANGE = 41
-ST_INIT_FILL = 42
-ST_OBJ_ELEM = 43
-ST_FIELD_LOAD = 44
-ST_FIELD_STORE = 45
-ST_CALL_F64_1 = 46
-ST_RET_I64 = 47
-ST_RET_F64 = 48
-ST_RET_NONE = 49
-ST_RET_I64_PAIR = 50
-ST_DEOPT = 51
+ST_I64_TO_F64_EXACT = 4
+ST_IADD = 5
+ST_ISUB = 6
+ST_IMUL = 7
+ST_IFLOORDIV = 8
+ST_IMOD = 9
+ST_IAND = 10
+ST_IOR = 11
+ST_IXOR = 12
+ST_ILSHIFT = 13
+ST_IRSHIFT = 14
+ST_INEG = 15
+ST_IABS = 16
+ST_FADD = 17
+ST_FSUB = 18
+ST_FMUL = 19
+ST_FDIV = 20
+ST_FNEG = 21
+ST_FABS = 22
+ST_FSQRT = 23
+ST_BR_ILT = 24
+ST_BR_ILE = 25
+ST_BR_IEQ = 26
+ST_BR_INE = 27
+ST_BR_IGT = 28
+ST_BR_IGE = 29
+ST_BR_FLT = 30
+ST_BR_FLE = 31
+ST_BR_FEQ = 32
+ST_BR_FNE = 33
+ST_BR_FGT = 34
+ST_BR_FGE = 35
+ST_JMP = 36
+ST_POLL_BREAKER = 37
+ST_RANGE_NEXT = 38
+ST_STR_NEXT = 39
+ST_ARR_LOAD = 40
+ST_ARR_STORE = 41
+ST_INIT_RANGE = 42
+ST_INIT_FILL = 43
+ST_OBJ_ELEM = 44
+ST_FIELD_LOAD = 45
+ST_FIELD_STORE = 46
+ST_CALL_F64_1 = 47
+ST_RET_I64 = 48
+ST_RET_F64 = 49
+ST_RET_NONE = 50
+ST_RET_I64_PAIR = 51
+ST_DEOPT = 52
 
 # Argument kinds (sync with _typed_stencil_rt.h)
 ST_ARG_I64 = 0
@@ -839,17 +840,20 @@ def _compile_stencil_impl(fn, frame=None, arg_kinds=None, *, require_loop=False)
                 if dst is None:
                     return False, None
                 if bop in _TRUEDIV_OPS:
+                    # int / int requires exact |v| <= 2^53 conversion to match long_true_divide bit-for-bit;
+                    # float / int and int / float use CPython's float(int) = sitofp conversion.
+                    conv_op = ST_I64_TO_F64_EXACT if (lt == T_I64 and rt == T_I64) else ST_I64_TO_F64
                     if lt == T_I64:
                         conv_l = get_temp_slot(("cl", depth, len(stack)), stack)
                         if conv_l is None:
                             return False, None
-                        emit(ST_I64_TO_F64, sa=ls, sd=conv_l)
+                        emit(conv_op, sa=ls, sd=conv_l)
                         ls = conv_l
                     if rt == T_I64:
                         conv_r = get_temp_slot(("cr", depth, len(stack)), stack)
                         if conv_r is None:
                             return False, None
-                        emit(ST_I64_TO_F64, sa=rs, sd=conv_r)
+                        emit(conv_op, sa=rs, sd=conv_r)
                         rs = conv_r
                     emit(ST_FDIV, sa=ls, sb=rs, sd=dst)
                     stack.append((T_F64, dst))
@@ -911,17 +915,18 @@ def _compile_stencil_impl(fn, frame=None, arg_kinds=None, *, require_loop=False)
                     stack.append((T_CMP, (cmp_str, ls, rs, T_I64)))
                 else:
                     both_f = (lt == T_F64 and rt == T_F64)
+                    # Mixed int cmp float requires exact |i| <= 2^53 so (2^53+1) == float(2^53) stays False.
                     if lt == T_I64:
                         conv_l = get_temp_slot(("cl", depth, len(stack)), stack)
                         if conv_l is None:
                             return False, None
-                        emit(ST_I64_TO_F64, sa=ls, sd=conv_l)
+                        emit(ST_I64_TO_F64_EXACT, sa=ls, sd=conv_l)
                         ls = conv_l
                     if rt == T_I64:
                         conv_r = get_temp_slot(("cr", depth, len(stack)), stack)
                         if conv_r is None:
                             return False, None
-                        emit(ST_I64_TO_F64, sa=rs, sd=conv_r)
+                        emit(ST_I64_TO_F64_EXACT, sa=rs, sd=conv_r)
                         rs = conv_r
                     if fb_dict is not None and both_f:
                         fb_dict[off] = "COMPARE_OP_FLOAT"

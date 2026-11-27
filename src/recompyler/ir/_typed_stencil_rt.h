@@ -216,8 +216,8 @@ static int stencil_dispatch(PyThreadState *thread, _PyInterpreterFrame *frame, i
             slots[st] = (int64_t)v;
         }
         else if (kind == ST_ARG_F64) {
-            double dv;
-            if (!tier0_as_double(obj, &dv)) goto cleanup;
+            if (!PyFloat_CheckExact(obj)) goto cleanup;
+            double dv = PyFloat_AS_DOUBLE(obj);
             memcpy(&slots[st], &dv, 8);
         }
         else if (kind == ST_ARG_ASCII_STR) {
@@ -294,7 +294,8 @@ static int stencil_dispatch(PyThreadState *thread, _PyInterpreterFrame *frame, i
                     double *dst = (double *)sh;
                     for (Py_ssize_t k = 0; k < n; k++) {
                         PyObject *it = PyList_GET_ITEM(obj, k);
-                        if (!tier0_as_double(it, &dst[k])) goto cleanup;
+                        if (!PyFloat_CheckExact(it)) goto cleanup;
+                        dst[k] = PyFloat_AS_DOUBLE(it);
                     }
                 }
             }
@@ -329,7 +330,17 @@ static int stencil_dispatch(PyThreadState *thread, _PyInterpreterFrame *frame, i
             PyTypeObject *tp0 = NULL;
             for (Py_ssize_t k = 0; k < n; k++) {
                 PyObject *elem = PyList_GET_ITEM(obj, k);
-                if (k == 0) tp0 = Py_TYPE(elem);
+                if (k == 0) {
+                    tp0 = Py_TYPE(elem);
+                    /* Require plain generic attribute dispatch with no class-level descriptors/properties. */
+                    if (tp0->tp_getattro != PyObject_GenericGetAttr ||
+                        tp0->tp_setattro != PyObject_GenericSetAttr)
+                        goto cleanup;
+                    for (int f = 0; f < nf; f++) {
+                        if (_PyType_Lookup(tp0, self->field_names[f]) != NULL)
+                            goto cleanup;
+                    }
+                }
                 else if (Py_TYPE(elem) != tp0) goto cleanup;
                 for (int f = 0; f < nf; f++) {
                     PyObject *val = PyObject_GetAttr(elem, self->field_names[f]);
@@ -337,8 +348,8 @@ static int stencil_dispatch(PyThreadState *thread, _PyInterpreterFrame *frame, i
                         PyErr_Clear();
                         goto cleanup;
                     }
-                    double dv;
-                    int ok = tier0_as_double(val, &dv);
+                    int ok = PyFloat_CheckExact(val);
+                    double dv = ok ? PyFloat_AS_DOUBLE(val) : 0.0;
                     Py_DECREF(val);
                     if (!ok) goto cleanup;
                     mat[k * nf + f] = dv;
@@ -352,15 +363,28 @@ static int stencil_dispatch(PyThreadState *thread, _PyInterpreterFrame *frame, i
         }
     }
 
-    /* Check cross-aliasing where an RO buffer points to the same underlying memory as a later RW buffer. */
+    /* Check cross-aliasing and partial byte-range overlaps (e.g. arr vs memoryview(arr)[1:]). */
     for (int i = 0; i < self->n_args; i++) {
         if (!astate[i].writable || astate[i].is_obj_list || !astate[i].shadow) continue;
-        for (int j = 0; j < i; j++) {
-            if (astate[j].is_obj_list || !astate[j].data_ptr) continue;
-            if (astate[j].obj == astate[i].obj ||
-                (astate[j].has_view && astate[i].has_view && astate[j].view.buf == astate[i].view.buf)) {
+        for (int j = 0; j < self->n_args; j++) {
+            if (j == i || astate[j].is_obj_list || !astate[j].data_ptr) continue;
+            if (astate[j].obj == astate[i].obj) {
                 if (astate[j].elem_is_i64 != astate[i].elem_is_i64) goto cleanup;
-                slots[self->args[j].st_slot] = (int64_t)(uintptr_t)astate[i].shadow;
+                if (j < i) slots[self->args[j].st_slot] = (int64_t)(uintptr_t)astate[i].shadow;
+            }
+            else if (astate[j].has_view && astate[i].has_view && astate[j].len > 0 && astate[i].len > 0) {
+                uintptr_t si = (uintptr_t)astate[i].view.buf;
+                uintptr_t ei = si + (uintptr_t)astate[i].len * 8;
+                uintptr_t sj = (uintptr_t)astate[j].view.buf;
+                uintptr_t ej = sj + (uintptr_t)astate[j].len * 8;
+                if (si < ej && sj < ei) {
+                    if (si == sj && ei == ej && astate[j].elem_is_i64 == astate[i].elem_is_i64 && !astate[j].writable) {
+                        slots[self->args[j].st_slot] = (int64_t)(uintptr_t)astate[i].shadow;
+                    } else {
+                        /* Partial overlap or dual writable alias: decline to CPython for exact order. */
+                        goto cleanup;
+                    }
+                }
             }
         }
     }
