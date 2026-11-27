@@ -1683,6 +1683,162 @@ def test_tier0_general_stream_fusion(tmp_path):
     assert "f_lc" in err and "f_zip" in err and "f_mf" in err
 
 
+def test_site_packages_dependency_acceleration(tmp_path):
+    sp_root = tmp_path / "site-packages"
+    pkg_dir = sp_root / "fastdep"
+    pkg_dir.mkdir(parents=True)
+    (pkg_dir / "__init__.py").write_text("", encoding="utf-8")
+    (pkg_dir / "scorer.py").write_text(
+        "def score_dep(n):\n"
+        "    acc = 0.0\n"
+        "    for i in range(n):\n"
+        "        acc += (i * 0.125) / (i + 1.0)\n"
+        "    return acc\n",
+        encoding="utf-8",
+    )
+    app = tmp_path / "app.py"
+    app.write_text(
+        f"import sys\n"
+        f"sys.path.insert(0, {str(sp_root)!r})\n"
+        f"from fastdep.scorer import score_dep\n"
+        f"print(score_dep(50000).hex())\n",
+        encoding="utf-8",
+    )
+
+    ref = invoke(tmp_path, str(app), plain=True)
+    cold = invoke(tmp_path, "--stats", str(app))
+    assert ref.returncode == 0 and cold.returncode == 0
+    assert cold.stdout == ref.stdout
+    err = cold.stderr.decode("utf-8", errors="replace")
+    assert "stencils=1(score_dep)" in err, err
+    assert "accelerated=0" not in err, err
+
+    wait_for_publication(tmp_path)
+    warm = invoke(tmp_path, "--stats", str(app))
+    assert warm.returncode == 0 and warm.stdout == ref.stdout
+    werr = warm.stderr.decode("utf-8", errors="replace")
+    assert "mode=warm-cache" in werr and "fastdep.scorer" in werr, werr
+
+
+def test_numpy_float32_and_multicore_fusion(tmp_path):
+    np = pytest.importorskip("numpy")
+    pytest.importorskip("llvmlite")
+    from _recompyler_adapter import adapter
+    from recompyler._numpy_fusion import (
+        NP_FLAG_F32,
+        NP_FLAG_PAR_OK,
+        NP_RET_BASE_MASK,
+        compile_fused_np,
+    )
+
+    if not hasattr(adapter, "install_fused_np"):
+        pytest.skip("requires fork adapter with NumPy DAG fusion")
+
+    class _Frame:
+        def __init__(self, loc):
+            self.f_locals = loc
+
+    rng = np.random.default_rng(123)
+    n_par = 300_000  # > FUSED_NP_PAR_MIN_N (262,144) to exercise Win32 threadpool!
+    a32 = rng.uniform(0.5, 5.0, n_par).astype(np.float32)
+    b32 = rng.uniform(0.5, 5.0, n_par).astype(np.float32)
+    c32 = rng.uniform(-2.0, 2.0, n_par).astype(np.float32)
+    d32 = rng.uniform(-1.0, 1.0, n_par).astype(np.float32)
+
+    ns = {"np": np}
+    exec(
+        "def f_hypot32(a, b): return np.sqrt(a * a + b * b)\n"
+        "def f_pipe32(a, b, c, d, t):\n"
+        "    mag = np.sqrt(a * a + b * b)\n"
+        "    score = (mag * c + d) / (mag + 1.0)\n"
+        "    return score[score > t].mean()\n"
+        "def f_unmasked_sum32(a, b): return np.sqrt(a * a + b * b).sum()\n"
+        "def f_any_div32(a, b): return ((a / b) > 0.0).any()\n"
+        "def f_exp32(a, b): return np.where(a > b, np.exp(-a), np.exp(-b))\n"
+        "def f_add_s32(a, s): return (a + s) * 2.0\n",
+        ns,
+    )
+    f_hypot32 = ns["f_hypot32"]
+    f_pipe32 = ns["f_pipe32"]
+    f_unmasked_sum32 = ns["f_unmasked_sum32"]
+    f_any_div32 = ns["f_any_div32"]
+    f_exp32 = ns["f_exp32"]
+    f_add_s32 = ns["f_add_s32"]
+
+    # float32 exp rejected in bit-exact default mode, enabled under --fast
+    assert compile_fused_np(f_exp32, dtype=np.float32, fast_math=False) is None
+    assert compile_fused_np(f_exp32, dtype=np.float32, fast_math=True) is not None
+
+    # Bit-exact float32 array (multicore), masked mean, and unmasked exact sum (multicore)
+    for fn, args, expect_par in [
+        (f_hypot32, (a32, b32), True),
+        (f_pipe32, (a32, b32, c32, d32, 0.5), False),
+        (f_unmasked_sum32, (a32, b32), True),
+    ]:
+        ref = fn(*args)
+        spec, obs = compile_fused_np(fn, dtype=np.float32, fast_math=False)
+        rk = spec[2]
+        assert (rk & NP_FLAG_F32) != 0
+        assert bool(rk & NP_FLAG_PAR_OK) is expect_par
+        h = adapter.install_fused_np(fn, *spec)
+        try:
+            got = fn(*args)
+            assert obs[0] == 1
+            if isinstance(ref, np.ndarray):
+                assert got.dtype == np.float32
+                assert np.array_equal(got.view(np.uint32), ref.view(np.uint32))
+            else:
+                assert type(got) is type(ref) and got.tobytes() == ref.tobytes()
+        finally:
+            h.close()
+
+    # NEP 50 scalar guard: Python float & np.float32 hit; np.float64 declines -> float64
+    spec_s, obs_s = compile_fused_np(f_add_s32, frame=_Frame({"a": a32[:1024], "s": 1.5}), fast_math=False)
+    h_s = adapter.install_fused_np(f_add_s32, *spec_s)
+    try:
+        out_f32 = f_add_s32(a32[:1024], np.float32(1.5))
+        assert obs_s[0] == 1 and out_f32.dtype == np.float32
+        obs_s[0] = 0
+        out_f64 = f_add_s32(a32[:1024], np.float64(1.5))
+        assert obs_s[0] == 0 and out_f64.dtype == np.float64
+    finally:
+        h_s.close()
+
+    # Late div-by-zero in float32 any() must still raise under errstate(divide="raise")
+    spec_a, obs_a = compile_fused_np(f_any_div32, dtype=np.float32, fast_math=False)
+    h_a = adapter.install_fused_np(f_any_div32, *spec_a)
+    try:
+        b32_z = b32[:4096].copy()
+        b32_z[-1] = np.float32(0.0)
+        with np.errstate(divide="raise"):
+            with pytest.raises(FloatingPointError):
+                f_any_div32(a32[:4096], b32_z)
+        assert obs_a[0] == 0
+    finally:
+        h_a.close()
+
+    # End-to-end CLI test with float32 + multicore (1-thread vs default MT bit-exact!)
+    script = tmp_path / "f32_mt.py"
+    script.write_text(
+        "import numpy as np\n"
+        "def hypot32(a, b):\n"
+        "    return np.sqrt(a * a + b * b)\n"
+        "a = np.linspace(0.5, 5.0, 300000, dtype=np.float32)\n"
+        "b = np.linspace(1.0, 4.0, 300000, dtype=np.float32)\n"
+        "r1 = hypot32(a, b)\n"
+        "r2 = hypot32(a, b)\n"
+        "print(r2.dtype, int(r2.view(np.uint32).sum()))\n",
+        encoding="utf-8",
+    )
+    ref_run = invoke(tmp_path, str(script), plain=True)
+    mt_run = invoke(tmp_path, "--stats", str(script))
+    assert ref_run.returncode == 0 and mt_run.returncode == 0
+    assert mt_run.stdout == ref_run.stdout
+    err = mt_run.stderr.decode("utf-8", errors="replace")
+    assert "numpy_fused=1(hypot32)" in err and "tier1_jit=" not in err, err
+
+
+
 
 
 

@@ -950,19 +950,164 @@ enum {
     NP_RET_F64_1D     = 3,
     NP_RET_EXACT_SUM  = 4,
     NP_RET_EXACT_MEAN = 5,
+    NP_RET_BASE_MASK  = 15,
+    NP_FLAG_F32       = 16,
+    NP_FLAG_PAR_OK    = 32,
 };
 
 #define FUSED_NP_MAX_ARRS    8
 #define FUSED_NP_MAX_SCALARS 8
+#define FUSED_NP_MAX_THREADS 8
+#define FUSED_NP_PAR_MIN_N   262144
 
 typedef int64_t (*FusedNpKernelFn)(
-    const double *const *in_ptrs,
+    const void *const *in_ptrs,
     const double *scalars,
-    double *out_ptr,
+    void *out_ptr,
     int64_t n,
     double *ret_val,
     uintptr_t *breaker
 );
+
+/* Lightweight lazy Win32 threadpool for embarrassingly parallel NumPy DAGs (zero GIL). */
+typedef struct {
+    FusedNpKernelFn kernel;
+    const void *const *base_in_ptrs;
+    int n_arrs;
+    const double *scalars;
+    void *base_out_ptr;
+    int64_t elem_size;
+    int64_t total_n;
+    uintptr_t *breaker;
+    int n_chunks;
+    volatile LONG remaining;
+    volatile LONG any_err;
+} FusedNpJob;
+
+static SRWLOCK g_np_exec_lock = SRWLOCK_INIT;
+static SRWLOCK g_np_pool_lock = SRWLOCK_INIT;
+static CONDITION_VARIABLE g_np_pool_cv_start = CONDITION_VARIABLE_INIT;
+static CONDITION_VARIABLE g_np_pool_cv_done = CONDITION_VARIABLE_INIT;
+static int g_np_pool_threads = 0; /* 0 = uninit, 1 = disabled/single-core, >=2 = active */
+static uint64_t g_np_pool_gen = 0;
+static FusedNpJob g_np_job;
+static HANDLE g_np_workers[FUSED_NP_MAX_THREADS];
+
+static void fused_np_run_chunk(const FusedNpJob *job, int tid) {
+    int64_t per = (job->total_n / job->n_chunks) & ~(int64_t)7;
+    if (per < 8) per = 8;
+    int64_t start = (int64_t)tid * per;
+    if (start >= job->total_n) return;
+    int64_t end = (tid == job->n_chunks - 1) ? job->total_n : start + per;
+    if (end > job->total_n) end = job->total_n;
+    int64_t len = end - start;
+    if (len <= 0) return;
+
+    const void *chunk_in[FUSED_NP_MAX_ARRS];
+    for (int k = 0; k < job->n_arrs; k++) {
+        chunk_in[k] = (const char *)job->base_in_ptrs[k] + start * job->elem_size;
+    }
+    void *chunk_out = (char *)job->base_out_ptr + start * job->elem_size;
+    double dummy_ret = 0.0;
+    int64_t rc = job->kernel(chunk_in, job->scalars, chunk_out, len, &dummy_ret, job->breaker);
+    if (rc != 0) {
+        InterlockedExchange(&g_np_job.any_err, 1);
+    }
+}
+
+static DWORD WINAPI fused_np_worker_proc(LPVOID arg) {
+    int tid = (int)(intptr_t)arg;
+    uint64_t seen = 0;
+    AcquireSRWLockExclusive(&g_np_pool_lock);
+    for (;;) {
+        while (g_np_pool_gen == seen) {
+            SleepConditionVariableSRW(&g_np_pool_cv_start, &g_np_pool_lock, INFINITE, 0);
+        }
+        seen = g_np_pool_gen;
+        FusedNpJob local_job = g_np_job;
+        ReleaseSRWLockExclusive(&g_np_pool_lock);
+
+        if (tid < local_job.n_chunks) {
+            fused_np_run_chunk(&local_job, tid);
+        }
+
+        AcquireSRWLockExclusive(&g_np_pool_lock);
+        if (InterlockedDecrement(&g_np_job.remaining) == 0) {
+            WakeConditionVariable(&g_np_pool_cv_done);
+        }
+    }
+    return 0;
+}
+
+static int fused_np_pool_init(void) {
+    if (g_np_pool_threads != 0) return g_np_pool_threads;
+    AcquireSRWLockExclusive(&g_np_pool_lock);
+    if (g_np_pool_threads == 0) {
+        int want = 0;
+        const char *env = getenv("RECOMPYLER_THREADS");
+        if (env && env[0]) {
+            want = atoi(env);
+        } else {
+            SYSTEM_INFO si;
+            GetSystemInfo(&si);
+            want = (int)si.dwNumberOfProcessors;
+            if (want > FUSED_NP_MAX_THREADS) want = FUSED_NP_MAX_THREADS;
+        }
+        if (want < 2) {
+            g_np_pool_threads = 1;
+        } else {
+            if (want > FUSED_NP_MAX_THREADS) want = FUSED_NP_MAX_THREADS;
+            int created = 1;
+            for (int i = 1; i < want; i++) {
+                HANDLE h = CreateThread(NULL, 0, fused_np_worker_proc, (LPVOID)(intptr_t)i, 0, NULL);
+                if (!h) break;
+                g_np_workers[created++] = h;
+            }
+            g_np_pool_threads = created;
+        }
+    }
+    int res = g_np_pool_threads;
+    ReleaseSRWLockExclusive(&g_np_pool_lock);
+    return res;
+}
+
+static int64_t fused_np_exec_parallel(FusedNpKernelFn kernel, const void *const *in_ptrs, int n_arrs,
+                                      const double *scalars, void *out_ptr, int64_t elem_size,
+                                      int64_t n, uintptr_t *breaker) {
+    int nt = fused_np_pool_init();
+    if (nt < 2 || n < FUSED_NP_PAR_MIN_N || !TryAcquireSRWLockExclusive(&g_np_exec_lock)) {
+        double dummy = 0.0;
+        return kernel(in_ptrs, scalars, out_ptr, n, &dummy, breaker);
+    }
+    AcquireSRWLockExclusive(&g_np_pool_lock);
+    g_np_job.kernel = kernel;
+    g_np_job.base_in_ptrs = in_ptrs;
+    g_np_job.n_arrs = n_arrs;
+    g_np_job.scalars = scalars;
+    g_np_job.base_out_ptr = out_ptr;
+    g_np_job.elem_size = elem_size;
+    g_np_job.total_n = n;
+    g_np_job.breaker = breaker;
+    g_np_job.n_chunks = nt;
+    g_np_job.remaining = nt - 1;
+    g_np_job.any_err = 0;
+    g_np_pool_gen++;
+    WakeAllConditionVariable(&g_np_pool_cv_start);
+    FusedNpJob local_job = g_np_job;
+    ReleaseSRWLockExclusive(&g_np_pool_lock);
+
+    /* Master executes chunk 0 concurrently with workers 1..nt-1. */
+    fused_np_run_chunk(&local_job, 0);
+
+    AcquireSRWLockExclusive(&g_np_pool_lock);
+    while (g_np_job.remaining > 0) {
+        SleepConditionVariableSRW(&g_np_pool_cv_done, &g_np_pool_lock, INFINITE, 0);
+    }
+    int64_t rc = g_np_job.any_err ? -1 : 0;
+    ReleaseSRWLockExclusive(&g_np_pool_lock);
+    ReleaseSRWLockExclusive(&g_np_exec_lock);
+    return rc;
+}
 
 typedef struct {
     PyObject_HEAD
@@ -1008,19 +1153,21 @@ static PyTypeObject FusedNpOwner_Type = {
     .tp_dealloc = (destructor)fused_np_dealloc,
 };
 
-static int fused_np_get_f64_nd(PyObject *obj, PyObject *ndarray_type, Py_buffer *view) {
+static int fused_np_get_fp_nd(PyObject *obj, PyObject *ndarray_type, int is_f32, Py_buffer *view) {
     if ((PyObject *)Py_TYPE(obj) != ndarray_type) return 0;
     if (PyObject_GetBuffer(obj, view, PyBUF_STRIDES | PyBUF_FORMAT | PyBUF_C_CONTIGUOUS) < 0) {
         PyErr_Clear();
         return 0;
     }
-    if (!view->buf || !view->format || view->itemsize != 8 || view->ndim < 1) {
+    Py_ssize_t want_sz = is_f32 ? 4 : 8;
+    char want_fmt = is_f32 ? 'f' : 'd';
+    if (!view->buf || !view->format || view->itemsize != want_sz || view->ndim < 1) {
         PyBuffer_Release(view);
         return 0;
     }
     const char *f = view->format;
     if (f[0] == '=' || f[0] == '@' || f[0] == '<') f++;
-    if (f[0] != 'd' || f[1] != '\0') {
+    if (f[0] != want_fmt || f[1] != '\0') {
         PyBuffer_Release(view);
         return 0;
     }
@@ -1045,9 +1192,14 @@ static int fused_np_dispatch(PyThreadState *thread, _PyInterpreterFrame *frame, 
         }
     }
 
+    int base_ret = self->ret_kind & NP_RET_BASE_MASK;
+    int is_f32 = (self->ret_kind & NP_FLAG_F32) != 0;
+    int par_ok = (self->ret_kind & NP_FLAG_PAR_OK) != 0;
+    int64_t elem_size = is_f32 ? 4 : 8;
+
     Py_buffer views[FUSED_NP_MAX_ARRS];
     int n_acquired = 0;
-    const double *in_ptrs[FUSED_NP_MAX_ARRS];
+    const void *in_ptrs[FUSED_NP_MAX_ARRS];
     double scalars[FUSED_NP_MAX_SCALARS];
     PyObject *out_arr = NULL;
     Py_buffer out_view;
@@ -1063,10 +1215,10 @@ static int fused_np_dispatch(PyThreadState *thread, _PyInterpreterFrame *frame, 
             obj = PyCell_GET(obj);
             if (!obj) goto cleanup;
         }
-        if (!fused_np_get_f64_nd(obj, self->np_ndarray_type, &views[i]))
+        if (!fused_np_get_fp_nd(obj, self->np_ndarray_type, is_f32, &views[i]))
             goto cleanup;
         n_acquired = i + 1;
-        if (i == 0 && self->ret_kind == NP_RET_F64_1D && views[0].ndim != 1)
+        if (i == 0 && base_ret == NP_RET_F64_1D && views[0].ndim != 1)
             goto cleanup;
         if (i > 0) {
             if (views[i].ndim != views[0].ndim) goto cleanup;
@@ -1074,7 +1226,7 @@ static int fused_np_dispatch(PyThreadState *thread, _PyInterpreterFrame *frame, 
                 if (views[i].shape[d] != views[0].shape[d]) goto cleanup;
             }
         }
-        in_ptrs[i] = (const double *)views[i].buf;
+        in_ptrs[i] = views[i].buf;
     }
 
     for (int i = 0; i < self->n_scalars; i++) {
@@ -1086,20 +1238,38 @@ static int fused_np_dispatch(PyThreadState *thread, _PyInterpreterFrame *frame, 
             obj = PyCell_GET(obj);
             if (!obj) goto cleanup;
         }
-        if (!tier0_as_double(obj, &scalars[i])) {
-            if (PyFloat_Check(obj)) scalars[i] = PyFloat_AS_DOUBLE(obj);
-            else goto cleanup;
+        if (is_f32) {
+            /* NEP 50: float32 arrays stay float32 with Python float/int or np.float32,
+               but promote to float64 with np.float64 (which is a float subclass). */
+            if (!tier0_as_double(obj, &scalars[i])) {
+                if (strcmp(Py_TYPE(obj)->tp_name, "numpy.float32") == 0) {
+                    scalars[i] = PyFloat_AsDouble(obj);
+                    if (scalars[i] == -1.0 && PyErr_Occurred()) {
+                        PyErr_Clear();
+                        goto cleanup;
+                    }
+                } else {
+                    goto cleanup;
+                }
+            } else if (isfinite(scalars[i]) && fabs(scalars[i]) > 3.4028234663852886e+38) {
+                goto cleanup;
+            }
+        } else {
+            if (!tier0_as_double(obj, &scalars[i])) {
+                if (PyFloat_Check(obj)) scalars[i] = PyFloat_AS_DOUBLE(obj);
+                else goto cleanup;
+            }
         }
     }
 
-    int64_t n = (int64_t)(views[0].len / 8);
-    double *out_ptr = NULL;
+    int64_t n = (int64_t)(views[0].len / elem_size);
+    void *out_ptr = NULL;
 
-    if (self->ret_kind == NP_RET_ARRAY ||
-        self->ret_kind == NP_RET_EXACT_SUM ||
-        self->ret_kind == NP_RET_EXACT_MEAN) {
+    if (base_ret == NP_RET_ARRAY ||
+        base_ret == NP_RET_EXACT_SUM ||
+        base_ret == NP_RET_EXACT_MEAN) {
         PyObject *shape_tuple = NULL;
-        if (self->ret_kind == NP_RET_ARRAY) {
+        if (base_ret == NP_RET_ARRAY) {
             shape_tuple = PyTuple_New(views[0].ndim);
             if (!shape_tuple) { PyErr_Clear(); goto cleanup; }
             for (int d = 0; d < views[0].ndim; d++) {
@@ -1108,10 +1278,10 @@ static int fused_np_dispatch(PyThreadState *thread, _PyInterpreterFrame *frame, 
                 PyTuple_SET_ITEM(shape_tuple, d, dim);
             }
         } else {
-            /* 1D compacted buffer of size (n + 4) so branchless 4-lane masked compaction never OOBs. */
+            /* 1D compacted buffer of size (n + 8) so branchless 4/8-lane masked compaction never OOBs. */
             shape_tuple = PyTuple_New(1);
             if (!shape_tuple) { PyErr_Clear(); goto cleanup; }
-            PyObject *dim = PyLong_FromLongLong((long long)n + 4);
+            PyObject *dim = PyLong_FromLongLong((long long)n + 8);
             if (!dim) { Py_DECREF(shape_tuple); PyErr_Clear(); goto cleanup; }
             PyTuple_SET_ITEM(shape_tuple, 0, dim);
         }
@@ -1123,13 +1293,21 @@ static int fused_np_dispatch(PyThreadState *thread, _PyInterpreterFrame *frame, 
             goto cleanup;
         }
         has_out_view = 1;
-        out_ptr = (double *)out_view.buf;
+        out_ptr = out_view.buf;
     }
 
     double ret_val = 0.0;
     int64_t rc;
     Py_BEGIN_ALLOW_THREADS
-    rc = self->kernel(in_ptrs, scalars, out_ptr, n, &ret_val, &thread->eval_breaker);
+    if (par_ok && out_ptr != NULL && n >= FUSED_NP_PAR_MIN_N) {
+        rc = fused_np_exec_parallel(self->kernel, in_ptrs, self->n_arrs,
+                                    scalars, out_ptr, elem_size, n, &thread->eval_breaker);
+        if (rc == 0 && (base_ret == NP_RET_EXACT_SUM || base_ret == NP_RET_EXACT_MEAN)) {
+            ret_val = (double)n;
+        }
+    } else {
+        rc = self->kernel(in_ptrs, scalars, out_ptr, n, &ret_val, &thread->eval_breaker);
+    }
     Py_END_ALLOW_THREADS
 
     if (has_out_view) {
@@ -1139,14 +1317,14 @@ static int fused_np_dispatch(PyThreadState *thread, _PyInterpreterFrame *frame, 
     if (rc != 0) goto cleanup;
 
     PyObject *ret_obj = NULL;
-    if (self->ret_kind == NP_RET_ARRAY) {
+    if (base_ret == NP_RET_ARRAY) {
         ret_obj = out_arr;
         out_arr = NULL;
     }
-    else if (self->ret_kind == NP_RET_EXACT_SUM || self->ret_kind == NP_RET_EXACT_MEAN) {
+    else if (base_ret == NP_RET_EXACT_SUM || base_ret == NP_RET_EXACT_MEAN) {
         Py_ssize_t k = (Py_ssize_t)ret_val;
         if (k < 0 || k > (Py_ssize_t)n) goto cleanup;
-        if (k == 0 && self->ret_kind == NP_RET_EXACT_MEAN) goto cleanup;
+        if (k == 0 && base_ret == NP_RET_EXACT_MEAN) goto cleanup;
         PyObject *stop_obj = PyLong_FromSsize_t(k);
         if (!stop_obj) { PyErr_Clear(); goto cleanup; }
         PyObject *sl = PySlice_New(NULL, stop_obj, NULL);
@@ -1155,18 +1333,18 @@ static int fused_np_dispatch(PyThreadState *thread, _PyInterpreterFrame *frame, 
         PyObject *sub = PyObject_GetItem(out_arr, sl);
         Py_DECREF(sl);
         if (!sub) { PyErr_Clear(); goto cleanup; }
-        ret_obj = PyObject_CallMethod(sub, self->ret_kind == NP_RET_EXACT_SUM ? "sum" : "mean", NULL);
+        ret_obj = PyObject_CallMethod(sub, base_ret == NP_RET_EXACT_SUM ? "sum" : "mean", NULL);
         Py_DECREF(sub);
         if (!ret_obj) { PyErr_Clear(); goto cleanup; }
     }
-    else if (self->ret_kind == NP_RET_F64 || self->ret_kind == NP_RET_F64_1D) {
+    else if (base_ret == NP_RET_F64 || base_ret == NP_RET_F64_1D) {
         PyObject *pyf = PyFloat_FromDouble(ret_val);
         if (!pyf) { PyErr_Clear(); goto cleanup; }
         ret_obj = PyObject_CallOneArg(self->np_float64_dtype, pyf);
         Py_DECREF(pyf);
         if (!ret_obj) { PyErr_Clear(); goto cleanup; }
     }
-    else if (self->ret_kind == NP_RET_BOOL) {
+    else if (base_ret == NP_RET_BOOL) {
         ret_obj = PyObject_CallOneArg(self->np_float64_dtype, ret_val != 0.0 ? Py_True : Py_False);
         if (!ret_obj) { PyErr_Clear(); goto cleanup; }
     }

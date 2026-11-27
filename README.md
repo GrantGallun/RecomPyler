@@ -36,10 +36,10 @@ On stock CPython, `recompyler` supports `profile`, `map`, `run --plan`, and `opt
 
 | Tier / Engine | Cold Startup Cost | What It Accelerates | Exactness |
 |---|---:|---|---|
-| **Tier-0 C Kernels & Copy-and-Patch Stencils** | **< 1.5 ms** (zero LLVM) | Numeric loops, branches, ASCII strings, 1D `list`/`array`/`memoryview`, local arrays, pure helper inlining, homogeneous object-attribute lists | **100% bit-exact** (`-fma`, transactional shadow buffers, exact `int64` overflow/div-by-zero/OOB bailout) |
+| **Tier-0 C Kernels & Copy-and-Patch Stencils** | **< 1.5 ms** (zero LLVM) | Numeric loops, branches, ASCII strings, 1D `list`/`array`/`memoryview`, local arrays, pure helper inlining, homogeneous object-attribute lists — across both user scripts and installed `site-packages` dependencies | **100% bit-exact** (`-fma`, transactional shadow buffers, exact `int64` overflow/div-by-zero/OOB bailout) |
 | **Automatic General Stream Deforestation** | **< 1.5 ms** (zero LLVM) | Generators (`sum`/`max`/`min`/`any`/`all`, filters, closures, nested & chained), non-escaping list comprehensions (`xs = [...]; ys = [... for y in xs]; sum(ys)`, `len([...])`), `zip`, `enumerate`, `map`, `filter` (with `lambda`/builtins/user fns) | **100% bit-exact** (exact CPython 3.14 Neumaier `sum()`, escape & mutation analysis, empty/NaN/shadowed-builtin fallbacks) |
-| **Automatic NumPy Expression-Chain DAG Fusion** | ~15–35 ms (lazy LLVM) | Non-escaping `float64` ndarray DAGs (`+ - * / **2 sqrt exp sin cos log maximum minimum where < <= == != > >= & \| ~ y[mask]` into arrays, `.sum`/`.mean`/`.max`/`.min`/`.any`/`.all`, `np.dot`) | **100% bit-exact by default** (fused AVX2 compute + exact NumPy `.sum()`/`.mean()`, exact `np.errstate`/FP-exception & 2D `np.dot` guards); `--fast` enables register-fused SIMD `.sum`/`.mean`/`np.dot` |
-| **Tier-1 Auto-JIT & Tier-2 Warm Cache** | Auto after 250 ms / background at exit | General typed Python functions compiled with LLVM `-O3` (`-fma`) and cached across runs | **100% bit-exact** with deoptimization back to CPython |
+| **Automatic NumPy Expression-Chain DAG Fusion** | ~15–35 ms (lazy LLVM) | Non-escaping `float64` (4-wide AVX2) & `float32` (8-wide AVX2) ndarray DAGs (`+ - * / **2 sqrt exp sin cos log maximum minimum where < <= == != > >= & \| ~ y[mask]` into arrays, `.sum`/`.mean`/`.max`/`.min`/`.any`/`.all`, `np.dot`) with automatic multicore execution (`>= 262,144` elements, zero GIL) | **100% bit-exact by default** (fused AVX2 + exact NumPy `.sum()`/`.mean()`, NEP 50 `float32` scalar-promotion guard, exact `np.errstate`/FP-exception & in-place mutation guards); `--fast` enables register-fused SIMD `.sum`/`.mean`/`np.dot` & `float32` transcendentals |
+| **Tier-1 Auto-JIT & Tier-2 Warm Cache** | Auto after 250 ms / background at exit | General typed Python functions (including installed third-party `site-packages` dependencies, while skipping stdlib and import hooks) compiled with LLVM `-O3` (`-fma`) and cached across runs | **100% bit-exact** with deoptimization back to CPython |
 
 ---
 
@@ -76,16 +76,17 @@ Measured on Windows x86-64 (CPython 3.14.4 PGO baseline, zero CLI flags):
 | `max(x * x - x for x in a)` | 11.92 ms | 0.51 ms | **23.2×** |
 | `any(x > 999.0 for x in a)` | 8.01 ms | 0.34 ms | **23.4×** |
 
-### Automatic NumPy Expression-Chain Fusion (1M `float64`, vs. Eager NumPy 2.4.4)
-| Pattern | Eager NumPy 2.4.4 | Fused AVX2 | Speedup |
+### Automatic NumPy Expression-Chain Fusion (1M–4M `float64` / `float32`, vs. Eager NumPy 2.4.4)
+| Pattern | Eager NumPy 2.4.4 | Fused AVX2 (+ Multicore) | Speedup |
 |---|---:|---:|---:|
-| `y = np.sqrt(a*a + b*b); y[y > t].mean()` | 9.46 ms | 0.41 ms | **23.1×** |
-| `y = np.sqrt(a*a + b*b); y[y > t].max()` | 12.57 ms | 0.89 ms | **14.1×** |
-| `np.dot(a + b, a - b)` | 3.30 ms | 0.26 ms | **12.9×** |
-| `y = np.sqrt(a*a + b*b); y[y > t].sum()` | 11.02 ms | 0.86 ms | **12.8×** |
-| `(a * b + c * d) / (a + b + 1.0)` | 9.59 ms | 1.71 ms | **5.6×** |
-| `np.sqrt(a * a + b * b)` | 6.30 ms | 1.30 ms | **4.8×** |
-| `np.where(a > b, np.exp(-a), np.exp(-b))` | 14.96 ms | 7.53 ms | **2.0×** |
+| `y = np.sqrt(a*a + b*b); y[y > t].mean()` (1M `f64`) | 9.46 ms | 0.41 ms | **23.1×** |
+| `y = np.sqrt(a*a + b*b); y[y > t].max()` (1M `f64`) | 12.57 ms | 0.89 ms | **14.1×** |
+| `np.dot(a + b, a - b)` (1M `f64`, `--fast`) | 3.30 ms | 0.26 ms | **12.9×** |
+| `y = np.sqrt(a*a + b*b); y[y > t].sum()` (1M `f64`) | 11.02 ms | 0.86 ms | **12.8×** |
+| `np.where(a > b, np.exp(-a), np.exp(-b))` (4M `f64`, multicore) | 68.41 ms | 8.22 ms | **8.3×** |
+| `np.sqrt(a * a + b * b)` (4M `f32`, 8-wide AVX2 + multicore) | 15.65 ms | 1.94 ms | **8.1×** |
+| `np.sqrt(a * a + b * b)` (4M `f64`, 4-wide AVX2 + multicore) | 26.93 ms | 4.63 ms | **5.8×** |
+| `(a * b + c * d) / (a + b + 1.0)` (1M `f64`) | 9.59 ms | 1.71 ms | **5.6×** |
 
 ---
 
@@ -107,7 +108,9 @@ Measured on Windows x86-64 (CPython 3.14.4 PGO baseline, zero CLI flags):
 
 Environment variables:
 - `RECOMPYLER_STATS=1`: always print `--stats` summary to `stderr`
-- `RECOMPYLER_STRICT_NP_REDUCE=1`: same as `--strict-np-reduce`
+- `RECOMPYLER_FAST=1`: same as `--fast`
+- `RECOMPYLER_THREADS=N`: set thread count for multicore NumPy DAG fusion (`1` disables multithreading; default: up to 8 hardware threads)
+- `RECOMPYLER_STRICT_NP_REDUCE=1`: force bit-exact NumPy reductions (default)
 - `RECOMPYLER_JIT=0|1`: disable or force eager mid-run Tier-1 JIT
 - `RECOMPYLER_CACHE` / `RECOMPYLER_LIBRARY_CACHE`: override cache location
 

@@ -26,6 +26,7 @@ Supported DAG operations:
 """
 import ctypes
 import dis
+import math
 import os
 import sys
 from types import ModuleType
@@ -36,6 +37,11 @@ NP_RET_BOOL = 2
 NP_RET_F64_1D = 3
 NP_RET_EXACT_SUM = 4
 NP_RET_EXACT_MEAN = 5
+NP_RET_BASE_MASK = 15
+NP_FLAG_F32 = 16
+NP_FLAG_PAR_OK = 32
+
+_F32_MAX = 3.4028234663852886e+38
 
 FUSED_NP_MAX_ARRS = 8
 FUSED_NP_MAX_SCALARS = 8
@@ -188,15 +194,38 @@ def _count_dag_ops(root):
     return compute
 
 
-def extract_numpy_dag(fn, *, frame=None, min_size=0, fast_math=None, strict_reduce=None):
+def _has_transcendental_op(node):
+    """Return True if node uses exp/sin/cos/log (which have 1-2 ULP SIMD approx diffs in float32 NumPy)."""
+    if node is None:
+        return False
+    seen = set()
+
+    def walk(n):
+        nid = id(n)
+        if nid in seen:
+            return False
+        seen.add(nid)
+        if n.op == "unary" and n.val in ("exp", "sin", "cos", "log"):
+            return True
+        for a in n.args:
+            if isinstance(a, _Node) and walk(a):
+                return True
+        return False
+
+    return walk(node)
+
+
+def extract_numpy_dag(fn, *, frame=None, min_size=0, fast_math=None, strict_reduce=None, dtype=None):
     """Pure-Python bytecode DAG extractor (ZERO llvmlite import).
 
+    Supports both float64 (4-wide AVX2) and float32 (8-wide AVX2).
     Default (fast_math=False): 100% bit-exact to NumPy! Elementwise ops,
     .max()/.min()/.any()/.all() fuse completely, and .sum()/.mean() (masked
     or multi-op) fuse all compute + compaction in AVX2 then run NumPy's exact
     final reduction.
     With fast_math=True (`--fast` / RECOMPYLER_FAST=1): also register-fuses
-    .sum()/.mean()/np.dot() with 4-lane AVX2 SIMD reduction.
+    .sum()/.mean()/np.dot() with AVX2 SIMD reduction and enables float32
+    exp/sin/cos/log via UCRT.
     """
     np = sys.modules.get("numpy")
     if np is None:
@@ -227,6 +256,7 @@ def extract_numpy_dag(fn, *, frame=None, min_size=0, fast_math=None, strict_redu
     fn_globals = getattr(fn, "__globals__", None) or {}
     ndarray_type = np.ndarray
     np_float64 = np.float64
+    np_float32 = np.float32
 
     # Map known numpy callable objects -> canonical name for direct `from numpy import ...`
     np_fn_by_id = {}
@@ -235,44 +265,61 @@ def extract_numpy_dag(fn, *, frame=None, min_size=0, fast_math=None, strict_redu
         if obj is not None:
             np_fn_by_id[id(obj)] = (nm, obj)
 
-    # Determine which arguments are arrays vs scalars.
+    # Determine which arguments are arrays vs scalars, and whether dtype is float32 or float64.
     arg_names = code.co_varnames[:nargs]
     arr_slots = []
     scalar_slots = []
     param_nodes = {}
+    is_f32 = (dtype is np_float32)
 
     if frame is not None:
         f_locals = frame.f_locals
         first_shape = None
+        first_dtype = None
+        scalar_vals = []
         for i, nm in enumerate(arg_names):
             if nm not in f_locals:
                 return None
             v = f_locals[nm]
             tv = type(v)
             if tv is ndarray_type:
-                if v.dtype != np_float64 or not v.flags.c_contiguous or v.ndim < 1:
+                if (v.dtype != np_float64 and v.dtype != np_float32) or not v.flags.c_contiguous or v.ndim < 1:
                     return None
                 if first_shape is None:
                     first_shape = v.shape
+                    first_dtype = v.dtype
                     if min_size and v.size < min_size:
                         return None
-                elif v.shape != first_shape:
+                elif v.shape != first_shape or v.dtype != first_dtype:
                     return None
                 aidx = len(arr_slots)
                 if aidx >= FUSED_NP_MAX_ARRS:
                     return None
                 arr_slots.append(i)
                 param_nodes[nm] = _Node("f64", "arr", val=aidx, is_arr=True)
-            elif tv is float or tv is int or tv is np_float64:
+            elif tv is float or tv is int or tv is np_float64 or tv is np_float32:
                 sidx = len(scalar_slots)
                 if sidx >= FUSED_NP_MAX_SCALARS:
                     return None
                 scalar_slots.append(i)
+                scalar_vals.append((tv, v))
                 param_nodes[nm] = _Node("f64", "scalar", val=sidx, is_arr=False)
             else:
                 return None
         if not arr_slots:
             return None
+        is_f32 = (first_dtype == np_float32)
+        for tv, v in scalar_vals:
+            if is_f32:
+                # NEP 50: np.float64 scalar promotes float32 array -> float64!
+                if tv is np_float64:
+                    return None
+                fv = float(v)
+                if math.isfinite(fv) and abs(fv) > _F32_MAX:
+                    return None
+            else:
+                if tv is np_float32:
+                    return None
     else:
         # Static classification: require explicit `np`/numpy usage in globals so we never
         # misclassify pure-Python scalar functions on Call #0 before observing live args.
@@ -348,7 +395,10 @@ def extract_numpy_dag(fn, *, frame=None, min_size=0, fast_math=None, strict_redu
         elif op == "LOAD_CONST":
             tv = type(argval)
             if tv is float or tv is int:
-                stack.append(_Node("f64", "const_f64", val=float(argval), is_arr=False))
+                fv = float(argval)
+                if is_f32 and math.isfinite(fv) and abs(fv) > _F32_MAX:
+                    return None
+                stack.append(_Node("f64", "const_f64", val=fv, is_arr=False))
             elif tv is bool:
                 stack.append(_Node("bool", "const_bool", val=bool(argval), is_arr=False))
             else:
@@ -577,6 +627,9 @@ def extract_numpy_dag(fn, *, frame=None, min_size=0, fast_math=None, strict_redu
     else:
         return None
 
+    if is_f32 and not fast_math and _has_transcendental_op(terminal):
+        return None
+
     return {
         "arr_slots": tuple(arr_slots),
         "scalar_slots": tuple(scalar_slots),
@@ -584,6 +637,7 @@ def extract_numpy_dag(fn, *, frame=None, min_size=0, fast_math=None, strict_redu
         "ret_kind": ret_kind,
         "ret_pc": ret_pc,
         "terminal": terminal,
+        "is_f32": is_f32,
     }
 
 
@@ -604,6 +658,10 @@ def _ensure_llvm():
             "rc_np_sin": ctypes.cast(ucrt.sin, ctypes.c_void_p).value,
             "rc_np_cos": ctypes.cast(ucrt.cos, ctypes.c_void_p).value,
             "rc_np_log": ctypes.cast(ucrt.log, ctypes.c_void_p).value,
+            "rc_np_expf": ctypes.cast(ucrt.expf, ctypes.c_void_p).value,
+            "rc_np_sinf": ctypes.cast(ucrt.sinf, ctypes.c_void_p).value,
+            "rc_np_cosf": ctypes.cast(ucrt.cosf, ctypes.c_void_p).value,
+            "rc_np_logf": ctypes.cast(ucrt.logf, ctypes.c_void_p).value,
             "__chkstk": ctypes.cast(ntdll.__chkstk, ctypes.c_void_p).value,
         }
         for sym, addr in _UCRT_SYMS.items():
@@ -622,12 +680,14 @@ _CMP_LLVM = {
 }
 
 
-def compile_fused_np(fn, *, frame=None, min_size=0, fast_math=None, strict_reduce=None):
+def compile_fused_np(fn, *, frame=None, min_size=0, fast_math=None, strict_reduce=None, dtype=None):
     """Analyze & compile a NumPy expression-chain function into an AVX2 LLVM kernel.
 
     Returns (args_tuple_for_install_fused_np, obs_buf) or None.
     """
-    dag = extract_numpy_dag(fn, frame=frame, min_size=min_size, fast_math=fast_math, strict_reduce=strict_reduce)
+    dag = extract_numpy_dag(
+        fn, frame=frame, min_size=min_size, fast_math=fast_math, strict_reduce=strict_reduce, dtype=dtype
+    )
     if dag is None:
         return None
 
@@ -643,33 +703,45 @@ def compile_fused_np(fn, *, frame=None, min_size=0, fast_math=None, strict_reduc
 
 
 def _build_llvm_kernel(dag, np, binding, ir, tm):
+    is_f32 = bool(dag.get("is_f32", False))
+    W = 8 if is_f32 else 4
+    align_bytes = 4 if is_f32 else 8
+
     i1 = ir.IntType(1)
+    i32 = ir.IntType(32)
     i64 = ir.IntType(64)
     f64 = ir.DoubleType()
-    v4f64 = ir.VectorType(f64, 4)
-    v4i1 = ir.VectorType(i1, 4)
-    v4i64 = ir.VectorType(i64, 4)
+    fp = ir.FloatType() if is_f32 else f64
+    ibits = i32 if is_f32 else i64
+    vWfp = ir.VectorType(fp, W)
+    vWi1 = ir.VectorType(i1, W)
+    vWibits = ir.VectorType(ibits, W)
+    vWi64 = ir.VectorType(i64, W)
+    p_fp = ir.PointerType(fp)
+    pp_fp = ir.PointerType(p_fp)
+    p_vWfp = ir.PointerType(vWfp)
     p_f64 = ir.PointerType(f64)
-    pp_f64 = ir.PointerType(p_f64)
-    p_v4f64 = ir.PointerType(v4f64)
     p_i64 = ir.PointerType(i64)
 
     mod = ir.Module(name="recompyler_fused_np")
     mod.triple = tm.triple
     mod.data_layout = str(tm.target_data)
 
-    sqrt_s = ir.Function(mod, ir.FunctionType(f64, [f64]), name="llvm.sqrt.f64")
-    sqrt_v = ir.Function(mod, ir.FunctionType(v4f64, [v4f64]), name="llvm.sqrt.v4f64")
-    fabs_s = ir.Function(mod, ir.FunctionType(f64, [f64]), name="llvm.fabs.f64")
-    fabs_v = ir.Function(mod, ir.FunctionType(v4f64, [v4f64]), name="llvm.fabs.v4f64")
+    fp_tag = "f32" if is_f32 else "f64"
+    vfp_tag = f"v{W}{fp_tag}"
+    sqrt_s = ir.Function(mod, ir.FunctionType(fp, [fp]), name=f"llvm.sqrt.{fp_tag}")
+    sqrt_v = ir.Function(mod, ir.FunctionType(vWfp, [vWfp]), name=f"llvm.sqrt.{vfp_tag}")
+    fabs_s = ir.Function(mod, ir.FunctionType(fp, [fp]), name=f"llvm.fabs.{fp_tag}")
+    fabs_v = ir.Function(mod, ir.FunctionType(vWfp, [vWfp]), name=f"llvm.fabs.{vfp_tag}")
     ucrt_fns = {}
+    ucrt_sfx = "f" if is_f32 else ""
     for mname in ("exp", "sin", "cos", "log"):
-        fdecl = ir.Function(mod, ir.FunctionType(f64, [f64]), name=f"rc_np_{mname}")
+        fdecl = ir.Function(mod, ir.FunctionType(fp, [fp]), name=f"rc_np_{mname}{ucrt_sfx}")
         fdecl.attributes.add("nounwind")
         fdecl.attributes.add("readnone")
         ucrt_fns[mname] = fdecl
 
-    fn_ty = ir.FunctionType(i64, [pp_f64, p_f64, p_f64, i64, p_f64, p_i64])
+    fn_ty = ir.FunctionType(i64, [pp_fp, p_f64, p_fp, i64, p_f64, p_i64])
     kfn = ir.Function(mod, fn_ty, name="fused_np_kernel")
     kfn.args[2].add_attribute("noalias")
     kfn.args[4].add_attribute("noalias")
@@ -686,38 +758,48 @@ def _build_llvm_kernel(dag, np, binding, ir, tm):
 
     c0_i64 = ir.Constant(i64, 0)
     c1_i64 = ir.Constant(i64, 1)
-    c4_i64 = ir.Constant(i64, 4)
+    cW_i64 = ir.Constant(i64, W)
+    cWm1_i64 = ir.Constant(i64, W - 1)
     c_chunk = ir.Constant(i64, 4096)
     c_neg1 = ir.Constant(i64, -1)
     c0_f64 = ir.Constant(f64, 0.0)
     c1_f64 = ir.Constant(f64, 1.0)
-    c_inf_bits = ir.Constant(i64, 0x7FF0000000000000)
-    c_abs_mask = ir.Constant(i64, 0x7FFFFFFFFFFFFFFF)
-    c_exp_max = ir.Constant(f64, 709.782712893384)
-    v0_f64 = ir.Constant(v4f64, [0.0, 0.0, 0.0, 0.0])
-    v0_i64 = ir.Constant(v4i64, [0, 0, 0, 0])
-    v1_i64 = ir.Constant(v4i64, [1, 1, 1, 1])
-    v_inf_bits = ir.Constant(v4i64, [0x7FF0000000000000] * 4)
-    v_abs_mask = ir.Constant(v4i64, [0x7FFFFFFFFFFFFFFF] * 4)
-    v_exp_max = ir.Constant(v4f64, [709.782712893384] * 4)
-    v0_i1 = ir.Constant(v4i1, [0, 0, 0, 0])
+    c0_fp = ir.Constant(fp, 0.0)
+    inf_bits_val = 0x7F800000 if is_f32 else 0x7FF0000000000000
+    abs_mask_val = 0x7FFFFFFF if is_f32 else 0x7FFFFFFFFFFFFFFF
+    exp_max_val = 88.72283935546875 if is_f32 else 709.782712893384
+    c_inf_bits = ir.Constant(ibits, inf_bits_val)
+    c_abs_mask = ir.Constant(ibits, abs_mask_val)
+    c_exp_max = ir.Constant(fp, exp_max_val)
+    v0_fp = ir.Constant(vWfp, [0.0] * W)
+    v0_i64 = ir.Constant(vWi64, [0] * W)
+    v1_i64 = ir.Constant(vWi64, [1] * W)
+    v_inf_bits = ir.Constant(vWibits, [inf_bits_val] * W)
+    v_abs_mask = ir.Constant(vWibits, [abs_mask_val] * W)
+    v_exp_max = ir.Constant(vWfp, [exp_max_val] * W)
+    v0_i1 = ir.Constant(vWi1, [0] * W)
+    v1_i1 = ir.Constant(vWi1, [1] * W)
     c0_i1 = ir.Constant(i1, 0)
+    c1_i1 = ir.Constant(i1, 1)
 
-    fp_err_v_ptr = b.alloca(v4i1, name="fp_err_v")
+    fp_err_v_ptr = b.alloca(vWi1, name="fp_err_v")
     fp_err_s_ptr = b.alloca(i1, name="fp_err_s")
     b.store(v0_i1, fp_err_v_ptr)
     b.store(c0_i1, fp_err_s_ptr)
 
     arr_bases = [b.load(b.gep(in_ptrs_arg, [ir.Constant(i64, k)], inbounds=True)) for k in range(n_arrs)]
-    sc_vals_s = [b.load(b.gep(scalars_arg, [ir.Constant(i64, k)], inbounds=True)) for k in range(n_scalars)]
+    sc_vals_s = []
+    for k in range(n_scalars):
+        sv64 = b.load(b.gep(scalars_arg, [ir.Constant(i64, k)], inbounds=True))
+        sc_vals_s.append(b.fptrunc(sv64, fp) if is_f32 else sv64)
 
-    def splat_f64(builder, s_val):
-        u = ir.Constant(v4f64, ir.Undefined)
-        u = builder.insert_element(u, s_val, ir.Constant(ir.IntType(32), 0))
-        return builder.shuffle_vector(u, ir.Constant(v4f64, ir.Undefined),
-                                      ir.Constant(ir.VectorType(ir.IntType(32), 4), [0, 0, 0, 0]))
+    def splat_fp(builder, s_val):
+        u = ir.Constant(vWfp, ir.Undefined)
+        u = builder.insert_element(u, s_val, ir.Constant(i32, 0))
+        return builder.shuffle_vector(u, ir.Constant(vWfp, ir.Undefined),
+                                      ir.Constant(ir.VectorType(i32, W), [0] * W))
 
-    sc_vals_v = [splat_f64(b, sv) for sv in sc_vals_s]
+    sc_vals_v = [splat_fp(b, sv) for sv in sc_vals_s]
 
     def flag_fp_err(builder, cond, vec):
         if vec:
@@ -728,14 +810,14 @@ def _build_llvm_kernel(dag, np, binding, ir, tm):
     def check_arith_overflow(builder, res, a, c, vec):
         # Flag overflow to +/-inf OR newly created NaN (e.g., inf - inf, 0 * inf)
         # without false-tripping on pre-existing input NaNs.
-        ri = builder.bitcast(res, v4i64 if vec else i64)
+        ri = builder.bitcast(res, vWibits if vec else ibits)
         am = v_abs_mask if vec else c_abs_mask
         ib = v_inf_bits if vec else c_inf_bits
         is_inf = builder.icmp_unsigned("==", builder.and_(ri, am), ib)
         res_nan = builder.fcmp_unordered("uno", res, res)
         in_nan = builder.or_(builder.fcmp_unordered("uno", a, a),
                              builder.fcmp_unordered("uno", c, c))
-        new_nan = builder.and_(res_nan, builder.xor(in_nan, ir.Constant(v4i1, [1, 1, 1, 1]) if vec else ir.Constant(i1, 1)))
+        new_nan = builder.and_(res_nan, builder.xor(in_nan, v1_i1 if vec else c1_i1))
         flag_fp_err(builder, builder.or_(is_inf, new_nan), vec)
 
     def eval_node(builder, node, idx_val, vec, memo):
@@ -746,20 +828,20 @@ def _build_llvm_kernel(dag, np, binding, ir, tm):
         if node.op == "arr":
             p = builder.gep(arr_bases[node.val], [idx_val], inbounds=True)
             if vec:
-                vp = builder.bitcast(p, p_v4f64)
-                res = builder.load(vp, align=8)
+                vp = builder.bitcast(p, p_vWfp)
+                res = builder.load(vp, align=align_bytes)
             else:
-                res = builder.load(p, align=8)
+                res = builder.load(p, align=align_bytes)
 
         elif node.op == "scalar":
             res = sc_vals_v[node.val] if vec else sc_vals_s[node.val]
 
         elif node.op == "const_f64":
-            res = ir.Constant(v4f64, [node.val] * 4) if vec else ir.Constant(f64, node.val)
+            res = ir.Constant(vWfp, [node.val] * W) if vec else ir.Constant(fp, node.val)
 
         elif node.op == "const_bool":
             bv = 1 if node.val else 0
-            res = ir.Constant(v4i1, [bv] * 4) if vec else ir.Constant(i1, bv)
+            res = ir.Constant(vWi1, [bv] * W) if vec else ir.Constant(i1, bv)
 
         elif node.op == "unary":
             x = eval_node(builder, node.args[0], idx_val, vec, memo)
@@ -772,25 +854,25 @@ def _build_llvm_kernel(dag, np, binding, ir, tm):
             elif uop == "abs":
                 res = builder.call(fabs_v if vec else fabs_s, [x])
             elif uop == "sqrt":
-                flag_fp_err(builder, builder.fcmp_ordered("<", x, v0_f64 if vec else c0_f64), vec)
+                flag_fp_err(builder, builder.fcmp_ordered("<", x, v0_fp if vec else c0_fp), vec)
                 res = builder.call(sqrt_v if vec else sqrt_s, [x])
             elif uop == "not":
-                res = builder.xor(x, ir.Constant(v4i1, [1, 1, 1, 1]) if vec else ir.Constant(i1, 1))
+                res = builder.xor(x, v1_i1 if vec else c1_i1)
             elif uop in ucrt_fns:
                 if uop == "log":
-                    flag_fp_err(builder, builder.fcmp_ordered("<=", x, v0_f64 if vec else c0_f64), vec)
+                    flag_fp_err(builder, builder.fcmp_ordered("<=", x, v0_fp if vec else c0_fp), vec)
                 elif uop == "exp":
                     flag_fp_err(builder, builder.fcmp_ordered(">", x, v_exp_max if vec else c_exp_max), vec)
                 elif uop in ("sin", "cos"):
                     # sin/cos of +/-inf yields invalid NaN warning in NumPy
-                    xi = builder.bitcast(x, v4i64 if vec else i64)
+                    xi = builder.bitcast(x, vWibits if vec else ibits)
                     flag_fp_err(builder, builder.icmp_unsigned("==", builder.and_(xi, v_abs_mask if vec else c_abs_mask),
                                                                v_inf_bits if vec else c_inf_bits), vec)
                 cf = ucrt_fns[uop]
                 if vec:
-                    res = ir.Constant(v4f64, ir.Undefined)
-                    for lane in range(4):
-                        c_l = ir.Constant(ir.IntType(32), lane)
+                    res = ir.Constant(vWfp, ir.Undefined)
+                    for lane in range(W):
+                        c_l = ir.Constant(i32, lane)
                         lv = builder.extract_element(x, c_l)
                         rv = builder.call(cf, [lv])
                         res = builder.insert_element(res, rv, c_l)
@@ -814,7 +896,7 @@ def _build_llvm_kernel(dag, np, binding, ir, tm):
                 check_arith_overflow(builder, res, a, c, vec)
             elif bop == "div":
                 # Guard divide-by-zero (both x/0 and 0/0) plus overflow so np.errstate/warnings match
-                flag_fp_err(builder, builder.fcmp_ordered("==", c, v0_f64 if vec else c0_f64), vec)
+                flag_fp_err(builder, builder.fcmp_ordered("==", c, v0_fp if vec else c0_fp), vec)
                 res = builder.fdiv(a, c)
                 check_arith_overflow(builder, res, a, c, vec)
             elif bop == "and":
@@ -822,12 +904,12 @@ def _build_llvm_kernel(dag, np, binding, ir, tm):
             elif bop == "or":
                 res = builder.or_(a, c)
             elif bop == "maximum":
-                # Exact NaN-propagating & x86 vmaxpd signed-zero semantics matching NumPy 2.4 AVX2
+                # Exact NaN-propagating & x86 vmaxpd/vmaxps signed-zero semantics matching NumPy 2.4 AVX2
                 gt = builder.fcmp_ordered(">", a, c)
                 a_nan = builder.fcmp_unordered("uno", a, a)
                 res = builder.select(builder.or_(gt, a_nan), a, c)
             elif bop == "minimum":
-                # Exact NaN-propagating & x86 vminpd signed-zero semantics matching NumPy 2.4 AVX2
+                # Exact NaN-propagating & x86 vminpd/vminps signed-zero semantics matching NumPy 2.4 AVX2
                 lt = builder.fcmp_ordered("<", a, c)
                 a_nan = builder.fcmp_unordered("uno", a, a)
                 res = builder.select(builder.or_(lt, a_nan), a, c)
@@ -877,31 +959,31 @@ def _build_llvm_kernel(dag, np, binding, ir, tm):
     b_bail = ir.IRBuilder(bail_bb)
     b_bail.ret(c_neg1)
 
-    i4 = ir.IntType(4)
-    c0_i4 = ir.Constant(i4, 0)
-    c15_i4 = ir.Constant(i4, 15)
-    v_neginf = ir.Constant(v4f64, [float("-inf")] * 4)
-    v_posinf = ir.Constant(v4f64, [float("inf")] * 4)
+    iW = ir.IntType(W)
+    c0_iW = ir.Constant(iW, 0)
+    c_all_iW = ir.Constant(iW, (1 << W) - 1)
+    v_neginf = ir.Constant(vWfp, [float("-inf")] * W)
+    v_posinf = ir.Constant(vWfp, [float("inf")] * W)
 
     # Accumulator allocas for reductions (promoted to registers by mem2reg/O3!)
     if red_kind == "compact":
         out_k_ptr = b.alloca(i64, name="out_k")
         b.store(c0_i64, out_k_ptr)
     elif red_kind in ("sum", "mean"):
-        acc_v_ptr = b.alloca(v4f64, name="acc_v")
-        acc_s_ptr = b.alloca(f64, name="acc_s")
-        b.store(v0_f64, acc_v_ptr)
-        b.store(c0_f64, acc_s_ptr)
+        acc_v_ptr = b.alloca(vWfp, name="acc_v")
+        acc_s_ptr = b.alloca(fp, name="acc_s")
+        b.store(v0_fp, acc_v_ptr)
+        b.store(c0_fp, acc_s_ptr)
         cnt_ptr = b.alloca(i64, name="cnt")
         b.store(c0_i64, cnt_ptr)
     elif red_kind in ("max", "min"):
-        best_v_ptr = b.alloca(v4f64, name="best_v")
-        best_s_ptr = b.alloca(f64, name="best_s")
-        has_v_ptr = b.alloca(v4i1, name="has_v")
+        best_v_ptr = b.alloca(vWfp, name="best_v")
+        best_s_ptr = b.alloca(fp, name="best_s")
+        has_v_ptr = b.alloca(vWi1, name="has_v")
         has_s_ptr = b.alloca(i64, name="has_s")
         b.store(v_neginf if red_kind == "max" else v_posinf, best_v_ptr)
-        b.store(c0_f64, best_s_ptr)
-        b.store(ir.Constant(v4i1, [0, 0, 0, 0]), has_v_ptr)
+        b.store(c0_fp, best_s_ptr)
+        b.store(v0_i1, has_v_ptr)
         b.store(c0_i64, has_s_ptr)
     elif red_kind in ("any", "all"):
         # Only short-circuit early when neither value nor mask can trigger an FP trap later in the array!
@@ -911,7 +993,7 @@ def _build_llvm_kernel(dag, np, binding, ir, tm):
             hit_bb = kfn.append_basic_block("bool_hit")
             hit_ok_bb = kfn.append_basic_block("bool_hit_ok")
             b_hit = ir.IRBuilder(hit_bb)
-            hv_err = b_hit.icmp_unsigned("!=", b_hit.bitcast(b_hit.load(fp_err_v_ptr), i4), c0_i4)
+            hv_err = b_hit.icmp_unsigned("!=", b_hit.bitcast(b_hit.load(fp_err_v_ptr), iW), c0_iW)
             hs_err = b_hit.load(fp_err_s_ptr)
             b_hit.cbranch(b_hit.or_(hv_err, hs_err), bail_bb, hit_ok_bb)
             b_hit.position_at_end(hit_ok_bb)
@@ -947,15 +1029,15 @@ def _build_llvm_kernel(dag, np, binding, ir, tm):
     c_lt = b.icmp_signed("<", i0_plus, n_arg)
     chunk_end = b.select(c_lt, i0_plus, n_arg)
 
-    # Vector loop: i = i0; while i + 4 <= chunk_end: ... (ALL ops & reductions run 4-wide AVX2!)
-    vec_limit = b.sub(chunk_end, ir.Constant(i64, 3))
+    # Vector loop: i = i0; while i + W <= chunk_end: ... (4-wide f64 or 8-wide f32 AVX2!)
+    vec_limit = b.sub(chunk_end, cWm1_i64)
     idx_ptr = b.alloca(i64, name="idx")
     b.store(i0_val, idx_ptr)
 
     if red_kind in ("sum", "mean"):
-        chk_acc_ptr = b.alloca(v4f64, name="chk_acc")
-        b.store(v0_f64, chk_acc_ptr)
-        chk_cnt_ptr = b.alloca(v4i64, name="chk_cnt")
+        chk_acc_ptr = b.alloca(vWfp, name="chk_acc")
+        b.store(v0_fp, chk_acc_ptr)
+        chk_cnt_ptr = b.alloca(vWi64, name="chk_cnt")
         b.store(v0_i64, chk_cnt_ptr)
 
     v_cond = kfn.append_basic_block("v_cond")
@@ -971,40 +1053,40 @@ def _build_llvm_kernel(dag, np, binding, ir, tm):
     memo_v = {}
     val_v = eval_node(b, val_node, iv, True, memo_v)
     if ret_kind == NP_RET_ARRAY:
-        op_ptr = b.bitcast(b.gep(out_ptr_arg, [iv], inbounds=True), p_v4f64)
-        b.store(val_v, op_ptr, align=8)
+        op_ptr = b.bitcast(b.gep(out_ptr_arg, [iv], inbounds=True), p_vWfp)
+        b.store(val_v, op_ptr, align=align_bytes)
     elif red_kind == "compact":
         if mask_node is None:
-            op_ptr = b.bitcast(b.gep(out_ptr_arg, [iv], inbounds=True), p_v4f64)
-            b.store(val_v, op_ptr, align=8)
+            op_ptr = b.bitcast(b.gep(out_ptr_arg, [iv], inbounds=True), p_vWfp)
+            b.store(val_v, op_ptr, align=align_bytes)
         else:
-            # Fast-path skip/full-store + branchless 4-lane masked compaction into (n+4) buffer!
+            # Fast-path skip/full-store + branchless W-lane masked compaction into (n+8) buffer!
             m_v = eval_node(b, mask_node, iv, True, memo_v)
-            mbits = b.bitcast(m_v, i4)
-            cmp_skip = b.icmp_unsigned("==", mbits, c0_i4)
+            mbits = b.bitcast(m_v, iW)
+            cmp_skip = b.icmp_unsigned("==", mbits, c0_iW)
             c_nonzero = kfn.append_basic_block("cmp_nz")
             c_done = kfn.append_basic_block("cmp_done")
             b.cbranch(cmp_skip, c_done, c_nonzero)
 
             b.position_at_end(c_nonzero)
-            cmp_all = b.icmp_unsigned("==", mbits, c15_i4)
+            cmp_all = b.icmp_unsigned("==", mbits, c_all_iW)
             c_full = kfn.append_basic_block("cmp_full")
             c_part = kfn.append_basic_block("cmp_part")
             b.cbranch(cmp_all, c_full, c_part)
 
             b.position_at_end(c_full)
             k0 = b.load(out_k_ptr)
-            b.store(val_v, b.bitcast(b.gep(out_ptr_arg, [k0], inbounds=True), p_v4f64), align=8)
-            b.store(b.add(k0, c4_i64), out_k_ptr)
+            b.store(val_v, b.bitcast(b.gep(out_ptr_arg, [k0], inbounds=True), p_vWfp), align=align_bytes)
+            b.store(b.add(k0, cW_i64), out_k_ptr)
             b.branch(c_done)
 
             b.position_at_end(c_part)
             kp = b.load(out_k_ptr)
-            for lane in range(4):
-                c_l = ir.Constant(ir.IntType(32), lane)
+            for lane in range(W):
+                c_l = ir.Constant(i32, lane)
                 lv = b.extract_element(val_v, c_l)
                 lm = b.extract_element(m_v, c_l)
-                b.store(lv, b.gep(out_ptr_arg, [kp], inbounds=True), align=8)
+                b.store(lv, b.gep(out_ptr_arg, [kp], inbounds=True), align=align_bytes)
                 kp = b.add(kp, b.zext(lm, i64))
             b.store(kp, out_k_ptr)
             b.branch(c_done)
@@ -1013,7 +1095,7 @@ def _build_llvm_kernel(dag, np, binding, ir, tm):
     elif red_kind in ("sum", "mean"):
         if mask_node is not None:
             m_v = eval_node(b, mask_node, iv, True, memo_v)
-            add_v = b.select(m_v, val_v, v0_f64)
+            add_v = b.select(m_v, val_v, v0_fp)
             b.store(b.fadd(b.load(chk_acc_ptr), add_v), chk_acc_ptr)
             if red_kind == "mean":
                 inc_v = b.select(m_v, v1_i64, v0_i64)
@@ -1026,15 +1108,15 @@ def _build_llvm_kernel(dag, np, binding, ir, tm):
             m_v = eval_node(b, mask_node, iv, True, memo_v)
             nan_v = b.and_(nan_v, m_v)
         else:
-            m_v = ir.Constant(v4i1, [1, 1, 1, 1])
-        any_nan = b.icmp_unsigned("!=", b.bitcast(nan_v, i4), c0_i4)
+            m_v = v1_i1
+        any_nan = b.icmp_unsigned("!=", b.bitcast(nan_v, iW), c0_iW)
         mm_v_ok = kfn.append_basic_block("mm_v_ok")
         b.cbranch(any_nan, bail_bb, mm_v_ok)
         b.position_at_end(mm_v_ok)
         cur_bv = b.load(best_v_ptr)
         cur_hv = b.load(has_v_ptr)
         better_v = b.fcmp_ordered(">" if red_kind == "max" else "<", val_v, cur_bv)
-        first_v = b.xor(cur_hv, ir.Constant(v4i1, [1, 1, 1, 1]))
+        first_v = b.xor(cur_hv, v1_i1)
         take_v = b.and_(m_v, b.or_(first_v, better_v))
         b.store(b.select(take_v, val_v, cur_bv), best_v_ptr)
         b.store(b.or_(cur_hv, m_v), has_v_ptr)
@@ -1042,26 +1124,26 @@ def _build_llvm_kernel(dag, np, binding, ir, tm):
         if val_node.kind == "bool":
             tv = val_v
         else:
-            tv = b.fcmp_unordered("!=", val_v, v0_f64)
+            tv = b.fcmp_unordered("!=", val_v, v0_fp)
         if mask_node is not None:
             m_v = eval_node(b, mask_node, iv, True, memo_v)
             if red_kind == "any":
                 # any active lane is truthy
-                trig = b.icmp_unsigned("!=", b.bitcast(b.and_(m_v, tv), i4), c0_i4)
+                trig = b.icmp_unsigned("!=", b.bitcast(b.and_(m_v, tv), iW), c0_iW)
             else:
                 # any active lane is falsy
-                not_tv = b.xor(tv, ir.Constant(v4i1, [1, 1, 1, 1]))
-                trig = b.icmp_unsigned("!=", b.bitcast(b.and_(m_v, not_tv), i4), c0_i4)
+                not_tv = b.xor(tv, v1_i1)
+                trig = b.icmp_unsigned("!=", b.bitcast(b.and_(m_v, not_tv), iW), c0_iW)
         else:
-            bits = b.bitcast(tv, i4)
-            trig = b.icmp_unsigned("!=", bits, c0_i4) if red_kind == "any" else b.icmp_unsigned("!=", bits, c15_i4)
+            bits = b.bitcast(tv, iW)
+            trig = b.icmp_unsigned("!=", bits, c0_iW) if red_kind == "any" else b.icmp_unsigned("!=", bits, c_all_iW)
         if can_short_circuit:
             v_cont = kfn.append_basic_block("v_bool_cont")
             b.cbranch(trig, hit_bb, v_cont)
             b.position_at_end(v_cont)
         else:
             b.store(b.or_(b.load(bool_hit_ptr), trig), bool_hit_ptr)
-    b.store(b.add(iv, c4_i64), idx_ptr)
+    b.store(b.add(iv, cW_i64), idx_ptr)
     b.branch(v_cond)
 
     b.position_at_end(v_done)
@@ -1070,14 +1152,12 @@ def _build_llvm_kernel(dag, np, binding, ir, tm):
         b.store(b.fadd(b.load(acc_v_ptr), b.load(chk_acc_ptr)), acc_v_ptr)
         if red_kind == "mean" and mask_node is not None:
             cv = b.load(chk_cnt_ptr)
-            c0 = b.extract_element(cv, ir.Constant(ir.IntType(32), 0))
-            c1 = b.extract_element(cv, ir.Constant(ir.IntType(32), 1))
-            c2 = b.extract_element(cv, ir.Constant(ir.IntType(32), 2))
-            c3 = b.extract_element(cv, ir.Constant(ir.IntType(32), 3))
-            csum = b.add(b.add(c0, c1), b.add(c2, c3))
+            csum = b.extract_element(cv, ir.Constant(i32, 0))
+            for lane in range(1, W):
+                csum = b.add(csum, b.extract_element(cv, ir.Constant(i32, lane)))
             b.store(b.add(b.load(cnt_ptr), csum), cnt_ptr)
 
-    # Scalar tail for remaining 0..3 elements of chunk
+    # Scalar tail for remaining 0..(W-1) elements of chunk
     s_cond = kfn.append_basic_block("s_cond")
     s_body = kfn.append_basic_block("s_body")
     s_next = kfn.append_basic_block("s_next")
@@ -1092,23 +1172,23 @@ def _build_llvm_kernel(dag, np, binding, ir, tm):
     memo_s = {}
     if ret_kind == NP_RET_ARRAY:
         val_s = eval_node(b, val_node, is_v, False, memo_s)
-        b.store(val_s, b.gep(out_ptr_arg, [is_v], inbounds=True), align=8)
+        b.store(val_s, b.gep(out_ptr_arg, [is_v], inbounds=True), align=align_bytes)
         b.branch(s_next)
     elif red_kind == "compact":
         val_s = eval_node(b, val_node, is_v, False, memo_s)
         if mask_node is None:
-            b.store(val_s, b.gep(out_ptr_arg, [is_v], inbounds=True), align=8)
+            b.store(val_s, b.gep(out_ptr_arg, [is_v], inbounds=True), align=align_bytes)
         else:
             m_s = eval_node(b, mask_node, is_v, False, memo_s)
             kp = b.load(out_k_ptr)
-            b.store(val_s, b.gep(out_ptr_arg, [kp], inbounds=True), align=8)
+            b.store(val_s, b.gep(out_ptr_arg, [kp], inbounds=True), align=align_bytes)
             b.store(b.add(kp, b.zext(m_s, i64)), out_k_ptr)
         b.branch(s_next)
     elif red_kind in ("sum", "mean"):
         val_s = eval_node(b, val_node, is_v, False, memo_s)
         if mask_node is not None:
             m_s = eval_node(b, mask_node, is_v, False, memo_s)
-            add_s = b.select(m_s, val_s, c0_f64)
+            add_s = b.select(m_s, val_s, c0_fp)
             b.store(b.fadd(b.load(acc_s_ptr), add_s), acc_s_ptr)
             if red_kind == "mean":
                 b.store(b.add(b.load(cnt_ptr), b.select(m_s, c1_i64, c0_i64)), cnt_ptr)
@@ -1137,8 +1217,8 @@ def _build_llvm_kernel(dag, np, binding, ir, tm):
             b.store(c1_i64, has_s_ptr)
             b.branch(s_next)
         elif red_kind in ("any", "all"):
-            truthy = val_s if val_node.kind == "bool" else b.fcmp_unordered("!=", val_s, c0_f64)
-            trig_s = truthy if red_kind == "any" else b.xor(truthy, ir.Constant(i1, 1))
+            truthy = val_s if val_node.kind == "bool" else b.fcmp_unordered("!=", val_s, c0_fp)
+            trig_s = truthy if red_kind == "any" else b.xor(truthy, c1_i1)
             if can_short_circuit:
                 b.cbranch(trig_s, hit_bb, s_next)
             else:
@@ -1151,7 +1231,7 @@ def _build_llvm_kernel(dag, np, binding, ir, tm):
 
     b.position_at_end(s_done)
     # Check accumulated FP domain/overflow/div-by-zero traps once per 4096-element chunk.
-    chk_fp_v = b.icmp_unsigned("!=", b.bitcast(b.load(fp_err_v_ptr), i4), c0_i4)
+    chk_fp_v = b.icmp_unsigned("!=", b.bitcast(b.load(fp_err_v_ptr), iW), c0_iW)
     chk_fp_s = b.load(fp_err_s_ptr)
     chunk_ok = kfn.append_basic_block("chunk_ok")
     b.cbranch(b.or_(chk_fp_v, chk_fp_s), bail_bb, chunk_ok)
@@ -1170,45 +1250,44 @@ def _build_llvm_kernel(dag, np, binding, ir, tm):
         b.ret(c0_i64)
     elif red_kind in ("sum", "mean"):
         av = b.load(acc_v_ptr)
-        l0 = b.extract_element(av, ir.Constant(ir.IntType(32), 0))
-        l1 = b.extract_element(av, ir.Constant(ir.IntType(32), 1))
-        l2 = b.extract_element(av, ir.Constant(ir.IntType(32), 2))
-        l3 = b.extract_element(av, ir.Constant(ir.IntType(32), 3))
-        total = b.fadd(b.fadd(b.fadd(l0, l1), b.fadd(l2, l3)), b.load(acc_s_ptr))
+        lanes = [b.extract_element(av, ir.Constant(i32, lane)) for lane in range(W)]
+        while len(lanes) > 1:
+            lanes = [b.fadd(lanes[j], lanes[j + 1]) for j in range(0, len(lanes), 2)]
+        total = b.fadd(lanes[0], b.load(acc_s_ptr))
         if red_kind == "mean":
             cnt = b.load(cnt_ptr) if mask_node is not None else n_arg
             zero_cnt = b.icmp_signed("<=", cnt, c0_i64)
             mean_ok = kfn.append_basic_block("mean_ok")
             b.cbranch(zero_cnt, bail_bb, mean_ok)
             b.position_at_end(mean_ok)
-            total = b.fdiv(total, b.sitofp(cnt, f64))
+            total = b.fdiv(total, b.sitofp(cnt, fp))
         # Decline non-finite reduction totals (overflow/NaN) so NumPy errstate/warnings match exactly.
-        tot_exp = b.and_(b.bitcast(total, i64), c_inf_bits)
+        tot_exp = b.and_(b.bitcast(total, ibits), c_inf_bits)
         tot_bad = b.icmp_unsigned("==", tot_exp, c_inf_bits)
         tot_ok = kfn.append_basic_block("tot_ok")
         b.cbranch(tot_bad, bail_bb, tot_ok)
         b.position_at_end(tot_ok)
-        b.store(total, ret_val_arg)
+        b.store(b.fpext(total, f64) if is_f32 else total, ret_val_arg)
         b.ret(c0_i64)
     elif red_kind in ("max", "min"):
-        # Merge 4 vector lanes + scalar tail respecting per-lane has_item mask
+        # Merge W vector lanes + scalar tail respecting per-lane has_item mask
         bv = b.load(best_v_ptr)
         hv = b.load(has_v_ptr)
         cur_best = b.load(best_s_ptr)
         cur_has = b.icmp_unsigned("!=", b.load(has_s_ptr), c0_i64)
-        for lane in range(4):
-            c_l = ir.Constant(ir.IntType(32), lane)
+        for lane in range(W):
+            c_l = ir.Constant(i32, lane)
             lh = b.extract_element(hv, c_l)
             lv = b.extract_element(bv, c_l)
             better = b.fcmp_ordered(">" if red_kind == "max" else "<", lv, cur_best)
-            first = b.xor(cur_has, ir.Constant(i1, 1))
+            first = b.xor(cur_has, c1_i1)
             take = b.and_(lh, b.or_(first, better))
             cur_best = b.select(take, lv, cur_best)
             cur_has = b.or_(cur_has, lh)
         mm_ok = kfn.append_basic_block("mm_ok")
         b.cbranch(cur_has, mm_ok, bail_bb)
         b.position_at_end(mm_ok)
-        b.store(cur_best, ret_val_arg)
+        b.store(b.fpext(cur_best, f64) if is_f32 else cur_best, ret_val_arg)
         b.ret(c0_i64)
     elif red_kind in ("any", "all"):
         if can_short_circuit:
@@ -1246,11 +1325,13 @@ def _build_llvm_kernel(dag, np, binding, ir, tm):
         return None
 
     obs_buf = bytearray(8)
-    scalar_ctor = np.bool_ if ret_kind == NP_RET_BOOL else np.float64
+    par_ok = (ret_kind == NP_RET_ARRAY) or (is_exact_compact and mask_node is None)
+    full_ret_kind = ret_kind | (NP_FLAG_F32 if is_f32 else 0) | (NP_FLAG_PAR_OK if par_ok else 0)
+    scalar_ctor = np.bool_ if ret_kind == NP_RET_BOOL else (np.float32 if is_f32 else np.float64)
     spec = (
         dag["arr_slots"],
         dag["scalar_slots"],
-        ret_kind,
+        full_ret_kind,
         addr,
         ee,
         dag["gguards"],

@@ -11,19 +11,21 @@ _MISS = (EOFError, OSError, TypeError, ValueError)
 _ROOT = os.path.dirname(os.path.abspath(__file__))
 _WORKER = os.path.join(_ROOT, "recompyler", "_run_cache_worker.py")
 _STDLIB_DIR = os.path.normcase(os.path.dirname(os.path.abspath(os.__file__))) + os.sep
-_USER_SITE_DIR = None
-try:
-    import site as _site
-    _us = _site.getusersitepackages()
-    if type(_us) is str and _us:
-        _USER_SITE_DIR = os.path.normcase(os.path.abspath(_us)) + os.sep
-except Exception:
-    _USER_SITE_DIR = None
+_STDLIB_SITE_DIR = os.path.normcase(os.path.join(os.path.dirname(os.path.abspath(os.__file__)), "site-packages")) + os.sep
 _INTERNAL_MOD_PREFIXES = (
     "recompyler", "_recompyler", "importlib", "_frozen_importlib",
     "encodings", "pkgutil", "zipimport", "numpy", "llvmlite", "numba",
     "ctypes", "typing", "inspect", "warnings", "logging", "json", "re",
     "_distutils_hack", "setuptools", "pkg_resources", "packaging", "pip",
+    "wheel", "importlib_metadata", "zipp", "site", "sysconfig", "six",
+    "pytest", "_pytest", "pluggy",
+)
+_INTERNAL_SITE_SEGMENTS = tuple(
+    os.sep + p + os.sep for p in (
+        "recompyler", "numpy", "llvmlite", "numba", "setuptools",
+        "pkg_resources", "_distutils_hack", "packaging", "pip",
+        "wheel", "importlib_metadata", "zipp", "pytest", "_pytest", "pluggy",
+    )
 )
 _IMPORT_HOOK_NAMES = frozenset(("find_spec", "find_module", "exec_module", "create_module", "load_module"))
 
@@ -32,12 +34,31 @@ def _is_internal_file(filename):
     if not filename or filename[0] == "<":
         return True
     nc = os.path.normcase(filename)
-    if nc.startswith(_STDLIB_DIR):
-        return True
-    if _USER_SITE_DIR is not None and nc.startswith(_USER_SITE_DIR):
+    # Exclude Python stdlib (Lib/ outside site-packages), while ALLOWING installed
+    # third-party packages inside site-packages (except compiler/import/test toolkits).
+    if nc.startswith(_STDLIB_DIR) and not nc.startswith(_STDLIB_SITE_DIR):
         return True
     if "site-packages" in nc:
-        return True
+        for seg in _INTERNAL_SITE_SEGMENTS:
+            if seg in nc:
+                return True
+        base = os.path.basename(nc)
+        if base.startswith(("_recompyler", "__editable__", "_editable")):
+            return True
+    return False
+
+
+def _is_inside_import():
+    try:
+        f = sys._getframe(2)
+        depth = 0
+        while f is not None and depth < 32:
+            if f.f_code.co_filename.startswith("<frozen importlib"):
+                return True
+            f = f.f_back
+            depth += 1
+    except ValueError:
+        pass
     return False
 
 
@@ -456,7 +477,7 @@ def arm(adapter, script, cache_dir, paths, *, jit="auto", stats=False):
         nonlocal compiling
         if not has_fused_np or compiling or finished or "numpy" not in sys.modules:
             return False
-        if len(code.co_code) > 1024 or _skip_code(code):
+        if len(code.co_code) > 1024 or _skip_code(code) or _is_inside_import():
             return False
         key = id(code)
         if key in jit_attempted:
@@ -519,7 +540,7 @@ def arm(adapter, script, cache_dir, paths, *, jit="auto", stats=False):
         nonlocal compiling
         key = id(code)
         if (compiling or finished or key in jit_attempted or len(code.co_code) > _MAX_CODE
-                or _skip_code(code) or len(jit_handles) >= 4):
+                or _skip_code(code) or len(jit_handles) >= 4 or _is_inside_import()):
             return
         jit_attempted.add(key)
         compiling = True
