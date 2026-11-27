@@ -1364,7 +1364,63 @@ def test_automatic_numpy_chain_fusion(tmp_path):
     finally:
         h_hy.close()
 
-    # 4. End-to-end zero-flag CLI run with NumPy fusion
+    # 4. Exact signed-zero np.maximum / np.minimum + np.errstate(all='raise') FP-exception traps
+    exec(
+        "def f_smax(a, b): return np.maximum(a * 1.0, b * 1.0)\n"
+        "def f_smin(a, b): return np.minimum(a * 1.0, b * 1.0)\n"
+        "def f_div_err(a, b): return (a + b) / b\n"
+        "def f_sqrt_err(a, b): return np.sqrt(a - b)\n"
+        "def f_log_err(a, b): return np.log(a - b)\n"
+        "def f_exp_err(a, b): return np.exp(a + b)\n"
+        "def f_ovf_err(a, b): return (a + b) * 2.0\n",
+        ns,
+    )
+    a0 = np.array([-0.0, +0.0, float("nan"), 1.0, -0.0, +0.0, -2.0, 2.0])
+    b0 = np.array([+0.0, -0.0, 1.0, float("nan"), -0.0, +0.0, -2.0, 2.0])
+    for fname in ("f_smax", "f_smin"):
+        fn = ns[fname]
+        ref = fn(a0, b0)
+        spec_s, obs_s = compile_fused_np(fn)
+        h_s = adapter.install_fused_np(fn, *spec_s)
+        try:
+            got = fn(a0, b0)
+            assert obs_s[0] == 1
+            for i in range(len(a0)):
+                if math.isnan(ref[i]) and math.isnan(got[i]):
+                    continue
+                assert got.view(np.uint64)[i] == ref.view(np.uint64)[i], f"{fname}[{i}] sign-bit mismatch"
+        finally:
+            h_s.close()
+
+    trap_cases = [
+        (ns["f_div_err"], np.array([1.0, 2.0, 3.0, 4.0]), np.array([1.0, 0.0, 1.0, 1.0])),
+        (ns["f_div_err"], np.array([0.0, 2.0, 3.0, 4.0]), np.array([0.0, 1.0, 1.0, 1.0])),
+        (ns["f_sqrt_err"], np.array([1.0, 1.0, 3.0, 4.0]), np.array([0.0, 5.0, 1.0, 1.0])),
+        (ns["f_log_err"], np.array([2.0, 1.0, 3.0, 4.0]), np.array([1.0, 1.0, 1.0, 1.0])),
+        (ns["f_exp_err"], np.array([1.0, 500.0, 2.0, 3.0]), np.array([1.0, 500.0, 1.0, 1.0])),
+        (ns["f_ovf_err"], np.array([1.0, 1e308, 2.0, 3.0]), np.array([1.0, 1e308, 1.0, 1.0])),
+        (ns["f_ovf_err"], np.array([1.0, float("inf"), 2.0, 3.0]), np.array([1.0, float("-inf"), 1.0, 1.0])),
+    ]
+    for fn, ta, tb in trap_cases:
+        spec_t, obs_t = compile_fused_np(fn, frame=_Frame({"a": ta, "b": tb}))
+        h_t = adapter.install_fused_np(fn, *spec_t)
+        try:
+            with np.errstate(all="raise"):
+                with pytest.raises(FloatingPointError):
+                    fn(ta, tb)
+            assert obs_t[0] == 0, f"{fn.__name__} failed to decline on FP exception!"
+        finally:
+            h_t.close()
+
+    # 5. strict_reduce=True disables ONLY reassociating sum/mean/dot while keeping exact fusions
+    assert compile_fused_np(f_masked_sum, strict_reduce=True) is None
+    assert compile_fused_np(f_masked_mean, strict_reduce=True) is None
+    assert compile_fused_np(f_dot_expr, strict_reduce=True) is None
+    assert compile_fused_np(f_hypot, strict_reduce=True) is not None
+    assert compile_fused_np(f_masked_max, strict_reduce=True) is not None
+    assert compile_fused_np(f_any_cmp, strict_reduce=True) is not None
+
+    # 6. End-to-end zero-flag CLI run with NumPy fusion (and --strict-np-reduce)
     script = tmp_path / "np_fusion.py"
     script.write_text(
         "import numpy as np\n"
@@ -1380,8 +1436,10 @@ def test_automatic_numpy_chain_fusion(tmp_path):
     )
     ref_run = invoke(tmp_path, str(script), plain=True)
     got_run = invoke(tmp_path, str(script))
-    assert ref_run.returncode == 0 and got_run.returncode == 0
+    strict_run = invoke(tmp_path, "--strict-np-reduce", str(script))
+    assert ref_run.returncode == 0 and got_run.returncode == 0 and strict_run.returncode == 0
     assert got_run.stdout == ref_run.stdout
+    assert strict_run.stdout == ref_run.stdout
 
 
 

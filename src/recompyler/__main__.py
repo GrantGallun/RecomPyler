@@ -110,15 +110,24 @@ def library_exit_status(report):
 def main(argv=None):
     arguments = sys.argv[1:] if argv is None else list(argv)
     if len(arguments) >= 2 and arguments[0] == "run":
+        import os
         from os.path import isfile
 
-        if len(arguments) >= 3 and arguments[1] in ("--jit", "--no-jit"):
-            jit_mode = "eager" if arguments[1] == "--jit" else "off"
-            script_idx = 2
-        else:
-            jit_mode = "auto"
-            script_idx = 1
-        if not arguments[script_idx].startswith("-") and isfile(arguments[script_idx]):
+        jit_mode = "auto"
+        strict_np_reduce = False
+        script_idx = 1
+        while script_idx < len(arguments) and arguments[script_idx] in ("--jit", "--no-jit", "--strict-np-reduce"):
+            fl = arguments[script_idx]
+            if fl == "--jit":
+                jit_mode = "eager"
+            elif fl == "--no-jit":
+                jit_mode = "off"
+            elif fl == "--strict-np-reduce":
+                strict_np_reduce = True
+            script_idx += 1
+        if script_idx < len(arguments) and not arguments[script_idx].startswith("-") and isfile(arguments[script_idx]):
+            if strict_np_reduce:
+                os.environ["RECOMPYLER_STRICT_NP_REDUCE"] = "1"
             forwarded = arguments[script_idx + 1:]
             if argv is None:
                 status = fork_run(arguments[script_idx], forwarded, jit=jit_mode)
@@ -168,6 +177,8 @@ def main(argv=None):
                      help="compile hot loops eagerly mid-run on cold executions")
     run.add_argument("--no-jit", action="store_true",
                      help="disable automatic mid-run Tier-1 JIT on cold executions")
+    run.add_argument("--strict-np-reduce", action="store_true",
+                     help="disable SIMD reassociation for NumPy sum/mean/dot reductions")
     run.add_argument("script", type=Path)
     run.add_argument("script_args", nargs=argparse.REMAINDER)
     aot = commands.add_parser("compile", help="prepare native artifacts for loaded package definitions")
@@ -203,6 +214,9 @@ def main(argv=None):
         if args.plan is None:
             if args.force: parser.error('--force requires --plan')
             if argv is None and not (args.json or args.library_package or args.library_profile):
+                if args.strict_np_reduce:
+                    import os
+                    os.environ["RECOMPYLER_STRICT_NP_REDUCE"] = "1"
                 jit_mode = "eager" if args.jit else "off" if args.no_jit else "auto"
                 status = fork_run(str(args.script), args.script_args, args.cache_dir, jit=jit_mode)
                 if status is not None:
