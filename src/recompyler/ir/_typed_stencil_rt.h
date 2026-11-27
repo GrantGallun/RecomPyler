@@ -26,6 +26,11 @@ enum {
     ST_GUARD_ABS   = 4,
     ST_GUARD_LEN   = 8,
     ST_GUARD_LIST  = 16,
+    ST_GUARD_SUM   = 32,
+    ST_GUARD_MAX   = 64,
+    ST_GUARD_MIN   = 128,
+    ST_GUARD_ANY   = 256,
+    ST_GUARD_ALL   = 512,
 };
 
 enum {
@@ -72,9 +77,19 @@ typedef struct {
     PyObject *str_abs;
     PyObject *str_len;
     PyObject *str_list;
+    PyObject *str_sum;
+    PyObject *str_max;
+    PyObject *str_min;
+    PyObject *str_any;
+    PyObject *str_all;
     PyObject *orig_ord;
     PyObject *orig_abs;
     PyObject *orig_len;
+    PyObject *orig_sum;
+    PyObject *orig_max;
+    PyObject *orig_min;
+    PyObject *orig_any;
+    PyObject *orig_all;
     int n_gguards;
     PyObject *gguard_names[STENCIL_MAX_GGUARDS];
     PyObject *gguard_objs[STENCIL_MAX_GGUARDS];
@@ -102,9 +117,19 @@ static void stencil_owner_dealloc(StencilOwner *self) {
     Py_XDECREF(self->str_abs);
     Py_XDECREF(self->str_len);
     Py_XDECREF(self->str_list);
+    Py_XDECREF(self->str_sum);
+    Py_XDECREF(self->str_max);
+    Py_XDECREF(self->str_min);
+    Py_XDECREF(self->str_any);
+    Py_XDECREF(self->str_all);
     Py_XDECREF(self->orig_ord);
     Py_XDECREF(self->orig_abs);
     Py_XDECREF(self->orig_len);
+    Py_XDECREF(self->orig_sum);
+    Py_XDECREF(self->orig_max);
+    Py_XDECREF(self->orig_min);
+    Py_XDECREF(self->orig_any);
+    Py_XDECREF(self->orig_all);
     for (int i = 0; i < self->n_gguards; i++) {
         Py_XDECREF(self->gguard_names[i]);
         Py_XDECREF(self->gguard_objs[i]);
@@ -147,6 +172,26 @@ static int stencil_guards_ok(StencilOwner *self, _PyInterpreterFrame *frame) {
     if (self->guard_flags & ST_GUARD_LIST) {
         if (PyDict_GetItemWithError(g, self->str_list) != NULL || PyErr_Occurred()) return 0;
         if (PyDict_GetItemWithError(b, self->str_list) != (PyObject *)&PyList_Type) return 0;
+    }
+    if (self->guard_flags & ST_GUARD_SUM) {
+        if (PyDict_GetItemWithError(g, self->str_sum) != NULL || PyErr_Occurred()) return 0;
+        if (PyDict_GetItemWithError(b, self->str_sum) != self->orig_sum) return 0;
+    }
+    if (self->guard_flags & ST_GUARD_MAX) {
+        if (PyDict_GetItemWithError(g, self->str_max) != NULL || PyErr_Occurred()) return 0;
+        if (PyDict_GetItemWithError(b, self->str_max) != self->orig_max) return 0;
+    }
+    if (self->guard_flags & ST_GUARD_MIN) {
+        if (PyDict_GetItemWithError(g, self->str_min) != NULL || PyErr_Occurred()) return 0;
+        if (PyDict_GetItemWithError(b, self->str_min) != self->orig_min) return 0;
+    }
+    if (self->guard_flags & ST_GUARD_ANY) {
+        if (PyDict_GetItemWithError(g, self->str_any) != NULL || PyErr_Occurred()) return 0;
+        if (PyDict_GetItemWithError(b, self->str_any) != self->orig_any) return 0;
+    }
+    if (self->guard_flags & ST_GUARD_ALL) {
+        if (PyDict_GetItemWithError(g, self->str_all) != NULL || PyErr_Occurred()) return 0;
+        if (PyDict_GetItemWithError(b, self->str_all) != self->orig_all) return 0;
     }
     for (int i = 0; i < self->n_gguards; i++) {
         if (PyDict_GetItemWithError(g, self->gguard_names[i]) != self->gguard_objs[i])
@@ -201,9 +246,14 @@ static int stencil_dispatch(PyThreadState *thread, _PyInterpreterFrame *frame, i
     int status = Py_RP_DECLINE;
 
     for (int i = 0; i < self->n_args; i++) {
-        _PyStackRef ref = frame->localsplus[self->args[i].py_slot];
+        uint8_t py_slot = self->args[i].py_slot;
+        _PyStackRef ref = frame->localsplus[py_slot];
         if (PyStackRef_IsNull(ref)) goto cleanup;
         PyObject *obj = PyStackRef_AsPyObjectBorrow(ref);
+        if ((_PyLocals_GetKind(code->co_localspluskinds, py_slot) & CO_FAST_CELL) && PyCell_Check(obj)) {
+            obj = PyCell_GET(obj);
+            if (!obj) goto cleanup;
+        }
         uint8_t st = self->args[i].st_slot;
         uint8_t kind = self->args[i].kind;
         astate[i].obj = obj;
@@ -403,7 +453,7 @@ static int stencil_dispatch(PyThreadState *thread, _PyInterpreterFrame *frame, i
     Py_BEGIN_ALLOW_THREADS
     tag = ((StencilTrampolineFn)self->code_mem)(self->entry_pc, slots, &thread->eval_breaker);
     Py_END_ALLOW_THREADS
-    if (tag < 1 || tag > 4) goto cleanup;
+    if (tag < 1 || tag > 5) goto cleanup;
 
     /* Transactional commit of writable buffers / lists / object fields ONLY on normal return! */
     for (int i = 0; i < self->n_args; i++) {
@@ -477,6 +527,9 @@ static int stencil_dispatch(PyThreadState *thread, _PyInterpreterFrame *frame, i
             }
         }
     }
+    else if (tag == 5) {
+        ret_obj = PyBool_FromLong(slots[0] != 0);
+    }
     if (!ret_obj) {
         PyErr_Clear();
         goto cleanup;
@@ -507,7 +560,7 @@ cleanup:
 static int stencil_is_terminator(int st_id) {
     return st_id == ST_RET_I64 || st_id == ST_RET_F64 ||
            st_id == ST_RET_NONE || st_id == ST_RET_I64_PAIR ||
-           st_id == ST_DEOPT || st_id == ST_JMP;
+           st_id == ST_RET_BOOL || st_id == ST_DEOPT || st_id == ST_JMP;
 }
 
 static PyObject *install_stencil(PyObject *module, PyObject *args) {
@@ -611,10 +664,10 @@ static PyObject *install_stencil(PyObject *module, PyObject *args) {
             goto fail_parse;
         }
         const StencilDesc *desc = &STENCIL_DESCS[st_id];
-        if ((desc->off_a0 >= 0 && (off_a < 0 || off_a > max_off || (off_a & 7))) ||
-            (desc->off_a8_0 >= 0 && (off_a < 0 || off_a + 8 > max_off || (off_a & 7))) ||
-            (desc->off_b0 >= 0 && (off_b < 0 || off_b > max_off || (off_b & 7))) ||
-            (desc->off_d0 >= 0 && (off_d < 0 || off_d > max_off || (off_d & 7))) ||
+        if ((desc->off_a[0] >= 0 && (off_a < 0 || off_a > max_off || (off_a & 7))) ||
+            (desc->off_a8[0] >= 0 && (off_a < 0 || off_a + 8 > max_off || (off_a & 7))) ||
+            (desc->off_b[0] >= 0 && (off_b < 0 || off_b > max_off || (off_b & 7))) ||
+            (desc->off_d[0] >= 0 && (off_d < 0 || off_d > max_off || (off_d & 7))) ||
             (desc->rel_branch >= 0 && (target < 0 || target >= n_insts)) ||
             (st_id == ST_CALL_F64_1 && imm64 >= ST_MATH_COUNT)) {
             PyErr_SetString(PyExc_ValueError, "stencil operand out of bounds");
@@ -658,14 +711,14 @@ static PyObject *install_stencil(PyObject *module, PyObject *args) {
         const StencilDesc *desc = &STENCIL_DESCS[pi->st_id];
         unsigned char *dst = mem + offsets[i];
         memcpy(dst, STENCIL_CODE_BLOB + desc->code_off, desc->code_len);
-        if (desc->off_a0 >= 0) { int32_t v = (int32_t)pi->off_a; memcpy(dst + desc->off_a0, &v, 4); }
-        if (desc->off_a1 >= 0) { int32_t v = (int32_t)pi->off_a; memcpy(dst + desc->off_a1, &v, 4); }
-        if (desc->off_a8_0 >= 0) { int32_t v = (int32_t)(pi->off_a + 8); memcpy(dst + desc->off_a8_0, &v, 4); }
-        if (desc->off_a8_1 >= 0) { int32_t v = (int32_t)(pi->off_a + 8); memcpy(dst + desc->off_a8_1, &v, 4); }
-        if (desc->off_b0 >= 0) { int32_t v = (int32_t)pi->off_b; memcpy(dst + desc->off_b0, &v, 4); }
-        if (desc->off_b1 >= 0) { int32_t v = (int32_t)pi->off_b; memcpy(dst + desc->off_b1, &v, 4); }
-        if (desc->off_d0 >= 0) { int32_t v = (int32_t)pi->off_d; memcpy(dst + desc->off_d0, &v, 4); }
-        if (desc->off_d1 >= 0) { int32_t v = (int32_t)pi->off_d; memcpy(dst + desc->off_d1, &v, 4); }
+        for (int k = 0; k < 4; k++) {
+            if (desc->off_a[k] >= 0) { int32_t v = (int32_t)pi->off_a; memcpy(dst + desc->off_a[k], &v, 4); }
+            if (desc->off_a8[k] >= 0) { int32_t v = (int32_t)(pi->off_a + 8); memcpy(dst + desc->off_a8[k], &v, 4); }
+        }
+        for (int k = 0; k < 2; k++) {
+            if (desc->off_b[k] >= 0) { int32_t v = (int32_t)pi->off_b; memcpy(dst + desc->off_b[k], &v, 4); }
+            if (desc->off_d[k] >= 0) { int32_t v = (int32_t)pi->off_d; memcpy(dst + desc->off_d[k], &v, 4); }
+        }
         if (desc->off_imm >= 0) {
             uint64_t v = (uint64_t)pi->imm64;
             if (pi->st_id == ST_POLL_BREAKER) v = (uint64_t)(_PY_EVAL_EVENTS_MASK & ~(uintptr_t)_PY_GIL_DROP_REQUEST_BIT);
@@ -715,9 +768,19 @@ static PyObject *install_stencil(PyObject *module, PyObject *args) {
     self->str_abs   = (guard_flags & ST_GUARD_ABS)   ? PyUnicode_InternFromString("abs") : NULL;
     self->str_len   = (guard_flags & ST_GUARD_LEN)   ? PyUnicode_InternFromString("len") : NULL;
     self->str_list  = (guard_flags & ST_GUARD_LIST)  ? PyUnicode_InternFromString("list") : NULL;
+    self->str_sum   = (guard_flags & ST_GUARD_SUM)   ? PyUnicode_InternFromString("sum") : NULL;
+    self->str_max   = (guard_flags & ST_GUARD_MAX)   ? PyUnicode_InternFromString("max") : NULL;
+    self->str_min   = (guard_flags & ST_GUARD_MIN)   ? PyUnicode_InternFromString("min") : NULL;
+    self->str_any   = (guard_flags & ST_GUARD_ANY)   ? PyUnicode_InternFromString("any") : NULL;
+    self->str_all   = (guard_flags & ST_GUARD_ALL)   ? PyUnicode_InternFromString("all") : NULL;
     self->orig_ord  = (guard_flags & ST_GUARD_ORD) && builtins ? Py_XNewRef(PyDict_GetItemString(builtins, "ord")) : NULL;
     self->orig_abs  = (guard_flags & ST_GUARD_ABS) && builtins ? Py_XNewRef(PyDict_GetItemString(builtins, "abs")) : NULL;
     self->orig_len  = (guard_flags & ST_GUARD_LEN) && builtins ? Py_XNewRef(PyDict_GetItemString(builtins, "len")) : NULL;
+    self->orig_sum  = (guard_flags & ST_GUARD_SUM) && builtins ? Py_XNewRef(PyDict_GetItemString(builtins, "sum")) : NULL;
+    self->orig_max  = (guard_flags & ST_GUARD_MAX) && builtins ? Py_XNewRef(PyDict_GetItemString(builtins, "max")) : NULL;
+    self->orig_min  = (guard_flags & ST_GUARD_MIN) && builtins ? Py_XNewRef(PyDict_GetItemString(builtins, "min")) : NULL;
+    self->orig_any  = (guard_flags & ST_GUARD_ANY) && builtins ? Py_XNewRef(PyDict_GetItemString(builtins, "any")) : NULL;
+    self->orig_all  = (guard_flags & ST_GUARD_ALL) && builtins ? Py_XNewRef(PyDict_GetItemString(builtins, "all")) : NULL;
     self->n_gguards = 0;
     self->n_fields = 0;
     self->dirty_field_mask = dirty_mask;
@@ -801,7 +864,12 @@ static PyObject *install_stencil(PyObject *module, PyObject *args) {
         ((guard_flags & ST_GUARD_ORD) && (!self->str_ord || !self->orig_ord)) ||
         ((guard_flags & ST_GUARD_ABS) && (!self->str_abs || !self->orig_abs)) ||
         ((guard_flags & ST_GUARD_LEN) && (!self->str_len || !self->orig_len)) ||
-        ((guard_flags & ST_GUARD_LIST) && !self->str_list)) {
+        ((guard_flags & ST_GUARD_LIST) && !self->str_list) ||
+        ((guard_flags & ST_GUARD_SUM) && (!self->str_sum || !self->orig_sum)) ||
+        ((guard_flags & ST_GUARD_MAX) && (!self->str_max || !self->orig_max)) ||
+        ((guard_flags & ST_GUARD_MIN) && (!self->str_min || !self->orig_min)) ||
+        ((guard_flags & ST_GUARD_ANY) && (!self->str_any || !self->orig_any)) ||
+        ((guard_flags & ST_GUARD_ALL) && (!self->str_all || !self->orig_all))) {
         Py_DECREF(self);
         if (!PyErr_Occurred())
             PyErr_SetString(PyExc_RuntimeError, "stencil guard initialization failed");
@@ -824,3 +892,346 @@ fail_parse:
     Py_XDECREF(inst_seq);
     return NULL;
 }
+
+/* ============================================================================
+   Fused NumPy Expression-Chain Native Dispatcher (install_fused_np).
+   Runs a compiled single-pass AVX2/scalar kernel directly over C-contiguous
+   float64 numpy.ndarray data pointers with zero intermediate allocations.
+   ============================================================================ */
+
+enum {
+    NP_RET_ARRAY  = 0,
+    NP_RET_F64    = 1,
+    NP_RET_BOOL   = 2,
+    NP_RET_F64_1D = 3,
+};
+
+#define FUSED_NP_MAX_ARRS    8
+#define FUSED_NP_MAX_SCALARS 8
+
+typedef int64_t (*FusedNpKernelFn)(
+    const double *const *in_ptrs,
+    const double *scalars,
+    double *out_ptr,
+    int64_t n,
+    double *ret_val,
+    uintptr_t *breaker
+);
+
+typedef struct {
+    PyObject_HEAD
+    PyObject *code_ref;
+    FusedNpKernelFn kernel;
+    PyObject *keepalive;
+    PyObject *np_ndarray_type;
+    PyObject *np_empty_fn;
+    PyObject *np_float64_dtype;
+    int n_arrs;
+    uint8_t arr_slots[FUSED_NP_MAX_ARRS];
+    int n_scalars;
+    uint8_t scalar_slots[FUSED_NP_MAX_SCALARS];
+    int n_gguards;
+    PyObject *gguard_names[STENCIL_MAX_GGUARDS];
+    PyObject *gguard_objs[STENCIL_MAX_GGUARDS];
+    PyObject *obs_buf_obj;
+    unsigned char *obs_buf;
+    int ret_kind;
+    Py_ssize_t ret_pc;
+    unsigned long long hits;
+} FusedNpOwner;
+
+static void fused_np_dealloc(FusedNpOwner *self) {
+    Py_XDECREF(self->code_ref);
+    Py_XDECREF(self->keepalive);
+    Py_XDECREF(self->np_ndarray_type);
+    Py_XDECREF(self->np_empty_fn);
+    Py_XDECREF(self->np_float64_dtype);
+    Py_XDECREF(self->obs_buf_obj);
+    for (int i = 0; i < self->n_gguards; i++) {
+        Py_XDECREF(self->gguard_names[i]);
+        Py_XDECREF(self->gguard_objs[i]);
+    }
+    Py_TYPE(self)->tp_free((PyObject *)self);
+}
+
+static PyTypeObject FusedNpOwner_Type = {
+    PyVarObject_HEAD_INIT(NULL, 0)
+    .tp_name = "recompyler.ir.FusedNpOwner",
+    .tp_basicsize = sizeof(FusedNpOwner),
+    .tp_flags = Py_TPFLAGS_DEFAULT,
+    .tp_dealloc = (destructor)fused_np_dealloc,
+};
+
+static int fused_np_get_f64_nd(PyObject *obj, PyObject *ndarray_type, Py_buffer *view) {
+    if ((PyObject *)Py_TYPE(obj) != ndarray_type) return 0;
+    if (PyObject_GetBuffer(obj, view, PyBUF_STRIDES | PyBUF_FORMAT | PyBUF_C_CONTIGUOUS) < 0) {
+        PyErr_Clear();
+        return 0;
+    }
+    if (!view->buf || !view->format || view->itemsize != 8 || view->ndim < 1) {
+        PyBuffer_Release(view);
+        return 0;
+    }
+    const char *f = view->format;
+    if (f[0] == '=' || f[0] == '@' || f[0] == '<') f++;
+    if (f[0] != 'd' || f[1] != '\0') {
+        PyBuffer_Release(view);
+        return 0;
+    }
+    return 1;
+}
+
+static int fused_np_dispatch(PyThreadState *thread, _PyInterpreterFrame *frame, int event,
+                             PyObject *object, PyObject **result) {
+    if (event != Py_RP_START) return Py_RP_DECLINE;
+    FusedNpOwner *self = (FusedNpOwner *)object;
+    PyCodeObject *code = _PyFrame_GetCode(frame);
+    if (!self->code_ref || PyWeakref_GET_OBJECT(self->code_ref) != (PyObject *)code)
+        return Py_RP_DECLINE;
+    if (thread->current_frame != frame || !tier0_unobserved(thread, code))
+        return Py_RP_DECLINE;
+    if (self->n_gguards > 0) {
+        PyObject *g = frame->f_globals;
+        if (!g || !PyDict_CheckExact(g)) return Py_RP_DECLINE;
+        for (int i = 0; i < self->n_gguards; i++) {
+            if (PyDict_GetItemWithError(g, self->gguard_names[i]) != self->gguard_objs[i])
+                return Py_RP_DECLINE;
+        }
+    }
+
+    Py_buffer views[FUSED_NP_MAX_ARRS];
+    int n_acquired = 0;
+    const double *in_ptrs[FUSED_NP_MAX_ARRS];
+    double scalars[FUSED_NP_MAX_SCALARS];
+    PyObject *out_arr = NULL;
+    Py_buffer out_view;
+    int has_out_view = 0;
+    int status = Py_RP_DECLINE;
+
+    for (int i = 0; i < self->n_arrs; i++) {
+        uint8_t py_slot = self->arr_slots[i];
+        _PyStackRef ref = frame->localsplus[py_slot];
+        if (PyStackRef_IsNull(ref)) goto cleanup;
+        PyObject *obj = PyStackRef_AsPyObjectBorrow(ref);
+        if ((_PyLocals_GetKind(code->co_localspluskinds, py_slot) & CO_FAST_CELL) && PyCell_Check(obj)) {
+            obj = PyCell_GET(obj);
+            if (!obj) goto cleanup;
+        }
+        if (!fused_np_get_f64_nd(obj, self->np_ndarray_type, &views[i]))
+            goto cleanup;
+        n_acquired = i + 1;
+        if (i == 0 && self->ret_kind == NP_RET_F64_1D && views[0].ndim != 1)
+            goto cleanup;
+        if (i > 0) {
+            if (views[i].ndim != views[0].ndim) goto cleanup;
+            for (int d = 0; d < views[0].ndim; d++) {
+                if (views[i].shape[d] != views[0].shape[d]) goto cleanup;
+            }
+        }
+        in_ptrs[i] = (const double *)views[i].buf;
+    }
+
+    for (int i = 0; i < self->n_scalars; i++) {
+        uint8_t py_slot = self->scalar_slots[i];
+        _PyStackRef ref = frame->localsplus[py_slot];
+        if (PyStackRef_IsNull(ref)) goto cleanup;
+        PyObject *obj = PyStackRef_AsPyObjectBorrow(ref);
+        if ((_PyLocals_GetKind(code->co_localspluskinds, py_slot) & CO_FAST_CELL) && PyCell_Check(obj)) {
+            obj = PyCell_GET(obj);
+            if (!obj) goto cleanup;
+        }
+        if (!tier0_as_double(obj, &scalars[i])) {
+            if (PyFloat_Check(obj)) scalars[i] = PyFloat_AS_DOUBLE(obj);
+            else goto cleanup;
+        }
+    }
+
+    int64_t n = (int64_t)(views[0].len / 8);
+    double *out_ptr = NULL;
+
+    if (self->ret_kind == NP_RET_ARRAY) {
+        PyObject *shape_tuple = PyTuple_New(views[0].ndim);
+        if (!shape_tuple) { PyErr_Clear(); goto cleanup; }
+        for (int d = 0; d < views[0].ndim; d++) {
+            PyObject *dim = PyLong_FromSsize_t(views[0].shape[d]);
+            if (!dim) { Py_DECREF(shape_tuple); PyErr_Clear(); goto cleanup; }
+            PyTuple_SET_ITEM(shape_tuple, d, dim);
+        }
+        out_arr = PyObject_CallFunctionObjArgs(self->np_empty_fn, shape_tuple, self->np_float64_dtype, NULL);
+        Py_DECREF(shape_tuple);
+        if (!out_arr) { PyErr_Clear(); goto cleanup; }
+        if (PyObject_GetBuffer(out_arr, &out_view, PyBUF_WRITABLE | PyBUF_C_CONTIGUOUS) < 0) {
+            PyErr_Clear();
+            goto cleanup;
+        }
+        has_out_view = 1;
+        out_ptr = (double *)out_view.buf;
+    }
+
+    double ret_val = 0.0;
+    int64_t rc;
+    Py_BEGIN_ALLOW_THREADS
+    rc = self->kernel(in_ptrs, scalars, out_ptr, n, &ret_val, &thread->eval_breaker);
+    Py_END_ALLOW_THREADS
+
+    if (has_out_view) {
+        PyBuffer_Release(&out_view);
+        has_out_view = 0;
+    }
+    if (rc != 0) goto cleanup;
+
+    PyObject *ret_obj = NULL;
+    if (self->ret_kind == NP_RET_ARRAY) {
+        ret_obj = out_arr;
+        out_arr = NULL;
+    }
+    else if (self->ret_kind == NP_RET_F64 || self->ret_kind == NP_RET_F64_1D) {
+        PyObject *pyf = PyFloat_FromDouble(ret_val);
+        if (!pyf) { PyErr_Clear(); goto cleanup; }
+        ret_obj = PyObject_CallOneArg(self->np_float64_dtype, pyf);
+        Py_DECREF(pyf);
+        if (!ret_obj) { PyErr_Clear(); goto cleanup; }
+    }
+    else if (self->ret_kind == NP_RET_BOOL) {
+        ret_obj = PyObject_CallOneArg(self->np_float64_dtype, ret_val != 0.0 ? Py_True : Py_False);
+        if (!ret_obj) { PyErr_Clear(); goto cleanup; }
+    }
+    if (!ret_obj) { PyErr_Clear(); goto cleanup; }
+
+    *result = ret_obj;
+    self->hits++;
+    if (self->obs_buf) self->obs_buf[0] = 1;
+    frame->instr_ptr = _PyCode_CODE(code) + self->ret_pc / 2;
+    status = Py_RP_RETURN;
+
+cleanup:
+    if (has_out_view) PyBuffer_Release(&out_view);
+    Py_XDECREF(out_arr);
+    for (int i = 0; i < n_acquired; i++) PyBuffer_Release(&views[i]);
+    return status;
+}
+
+static PyObject *install_fused_np(PyObject *module, PyObject *args) {
+    PyObject *function, *arr_slots_obj, *scalar_slots_obj, *keepalive, *gguards_obj;
+    PyObject *ndarray_type, *empty_fn, *float64_dtype, *obs_buf_obj = Py_None;
+    int ret_kind;
+    unsigned long long kernel_addr;
+    Py_ssize_t ret_pc;
+    if (!PyArg_ParseTuple(args, "OOOiKOOnOOO|O:install_fused_np",
+                          &function, &arr_slots_obj, &scalar_slots_obj, &ret_kind,
+                          &kernel_addr, &keepalive, &gguards_obj, &ret_pc,
+                          &ndarray_type, &empty_fn, &float64_dtype, &obs_buf_obj))
+        return NULL;
+    if (!PyFunction_Check(function) || !kernel_addr) {
+        PyErr_SetString(PyExc_ValueError, "invalid function or kernel address");
+        return NULL;
+    }
+    PyCodeObject *code = (PyCodeObject *)PyFunction_GET_CODE(function);
+    if (!code || (code->co_flags & (CO_GENERATOR | CO_COROUTINE | CO_ASYNC_GENERATOR))) {
+        PyErr_SetString(PyExc_ValueError, "ordinary function required");
+        return NULL;
+    }
+    if (PyType_Ready(&FusedNpOwner_Type) < 0) return NULL;
+
+    PyObject *aseq = PySequence_Fast(arr_slots_obj, "arr_slots must be a sequence");
+    if (!aseq) return NULL;
+    Py_ssize_t n_arrs = PySequence_Fast_GET_SIZE(aseq);
+    if (n_arrs <= 0 || n_arrs > FUSED_NP_MAX_ARRS) {
+        Py_DECREF(aseq);
+        PyErr_SetString(PyExc_ValueError, "invalid array arg count");
+        return NULL;
+    }
+    uint8_t parsed_arrs[FUSED_NP_MAX_ARRS];
+    for (Py_ssize_t i = 0; i < n_arrs; i++) {
+        long s = PyLong_AsLong(PySequence_Fast_GET_ITEM(aseq, i));
+        if (s < 0 || s >= code->co_nlocals) {
+            Py_DECREF(aseq);
+            if (!PyErr_Occurred()) PyErr_SetString(PyExc_ValueError, "invalid arr slot");
+            return NULL;
+        }
+        parsed_arrs[i] = (uint8_t)s;
+    }
+    Py_DECREF(aseq);
+
+    PyObject *sseq = PySequence_Fast(scalar_slots_obj, "scalar_slots must be a sequence");
+    if (!sseq) return NULL;
+    Py_ssize_t n_scalars = PySequence_Fast_GET_SIZE(sseq);
+    if (n_scalars < 0 || n_scalars > FUSED_NP_MAX_SCALARS) {
+        Py_DECREF(sseq);
+        PyErr_SetString(PyExc_ValueError, "invalid scalar arg count");
+        return NULL;
+    }
+    uint8_t parsed_scalars[FUSED_NP_MAX_SCALARS];
+    for (Py_ssize_t i = 0; i < n_scalars; i++) {
+        long s = PyLong_AsLong(PySequence_Fast_GET_ITEM(sseq, i));
+        if (s < 0 || s >= code->co_nlocals) {
+            Py_DECREF(sseq);
+            if (!PyErr_Occurred()) PyErr_SetString(PyExc_ValueError, "invalid scalar slot");
+            return NULL;
+        }
+        parsed_scalars[i] = (uint8_t)s;
+    }
+    Py_DECREF(sseq);
+
+    FusedNpOwner *self = PyObject_New(FusedNpOwner, &FusedNpOwner_Type);
+    if (!self) return NULL;
+    self->code_ref = PyWeakref_NewRef((PyObject *)code, NULL);
+    self->kernel = (FusedNpKernelFn)(uintptr_t)kernel_addr;
+    self->keepalive = Py_NewRef(keepalive);
+    self->np_ndarray_type = Py_NewRef(ndarray_type);
+    self->np_empty_fn = Py_NewRef(empty_fn);
+    self->np_float64_dtype = Py_NewRef(float64_dtype);
+    self->n_arrs = (int)n_arrs;
+    for (int i = 0; i < (int)n_arrs; i++) self->arr_slots[i] = parsed_arrs[i];
+    self->n_scalars = (int)n_scalars;
+    for (int i = 0; i < (int)n_scalars; i++) self->scalar_slots[i] = parsed_scalars[i];
+    self->n_gguards = 0;
+    self->obs_buf_obj = NULL;
+    self->obs_buf = NULL;
+    if (obs_buf_obj && obs_buf_obj != Py_None && PyByteArray_CheckExact(obs_buf_obj) &&
+        PyByteArray_GET_SIZE(obs_buf_obj) >= 1) {
+        self->obs_buf_obj = Py_NewRef(obs_buf_obj);
+        self->obs_buf = (unsigned char *)PyByteArray_AS_STRING(obs_buf_obj);
+    }
+    self->ret_kind = ret_kind;
+    self->ret_pc = ret_pc;
+    self->hits = 0;
+
+    if (gguards_obj && gguards_obj != Py_None) {
+        PyObject *gseq = PySequence_Fast(gguards_obj, "gguards must be a sequence");
+        if (!gseq) { Py_DECREF(self); return NULL; }
+        Py_ssize_t ng = PySequence_Fast_GET_SIZE(gseq);
+        if (ng > STENCIL_MAX_GGUARDS) {
+            Py_DECREF(gseq); Py_DECREF(self);
+            PyErr_SetString(PyExc_ValueError, "too many global guards");
+            return NULL;
+        }
+        for (Py_ssize_t i = 0; i < ng; i++) {
+            PyObject *gn, *go;
+            if (!PyArg_ParseTuple(PySequence_Fast_GET_ITEM(gseq, i), "UO", &gn, &go)) {
+                Py_DECREF(gseq); Py_DECREF(self); return NULL;
+            }
+            self->gguard_names[self->n_gguards] = Py_NewRef(gn);
+            PyUnicode_InternInPlace(&self->gguard_names[self->n_gguards]);
+            self->gguard_objs[self->n_gguards] = Py_NewRef(go);
+            self->n_gguards++;
+        }
+        Py_DECREF(gseq);
+    }
+
+    if (!self->code_ref) {
+        Py_DECREF(self);
+        return NULL;
+    }
+
+    HMODULE library = loaded_python();
+    typedef PyObject *(*SetNative)(PyObject *, PyCodeObject *, Py_RPNativeEntry, PyObject *);
+    SetNative set_native = library
+        ? (SetNative)GetProcAddress(library, "PyUnstable_RPFunction_SetNative") : NULL;
+    PyObject *handle = set_native
+        ? set_native(function, code, fused_np_dispatch, (PyObject *)self)
+        : PyUnstable_RPCode_SetNative(code, fused_np_dispatch, (PyObject *)self, Py_RP_START);
+    Py_DECREF(self);
+    return handle;
+}
+

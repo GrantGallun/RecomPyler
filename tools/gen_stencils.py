@@ -56,6 +56,7 @@ STENCIL_NAMES = [
     "ST_POLL_BREAKER",
     "ST_RANGE_NEXT",
     "ST_STR_NEXT",
+    "ST_SEQ_NEXT",
     "ST_ARR_LOAD",
     "ST_ARR_STORE",
     "ST_INIT_RANGE",
@@ -64,10 +65,17 @@ STENCIL_NAMES = [
     "ST_FIELD_LOAD",
     "ST_FIELD_STORE",
     "ST_CALL_F64_1",
+    "ST_FSUM_ACC",
+    "ST_FSUM_FIN",
+    "ST_FMAX_ACC",
+    "ST_FMIN_ACC",
+    "ST_IMAX_ACC",
+    "ST_IMIN_ACC",
     "ST_RET_I64",
     "ST_RET_F64",
     "ST_RET_NONE",
     "ST_RET_I64_PAIR",
+    "ST_RET_BOOL",
     "ST_DEOPT",
 ]
 
@@ -477,6 +485,30 @@ exit:
   ret i64 %r2
 }}
 
+define ghccc i64 @ST_SEQ_NEXT(ptr %slots, ptr %brk) {{
+  ; slots[A] = i64*/f64* data, slots[A+8] = i64 len, slots[B] = i64 cursor, slots[D] = elem_out
+  %pptr = getelementptr i8, ptr %slots, i64 {A}
+  %plen = getelementptr i8, ptr %pptr, i64 8
+  %pcur = getelementptr i8, ptr %slots, i64 {B}
+  %pdst = getelementptr i8, ptr %slots, i64 {D}
+  %cur = load i64, ptr %pcur, align 8
+  %len = load i64, ptr %plen, align 8
+  %done = icmp sge i64 %cur, %len
+  br i1 %done, label %exit, label %step
+step:
+  %base = load ptr, ptr %pptr, align 8
+  %ep = getelementptr i64, ptr %base, i64 %cur
+  %val = load i64, ptr %ep, align 8
+  store i64 %val, ptr %pdst, align 8
+  %nxt = add i64 %cur, 1
+  store i64 %nxt, ptr %pcur, align 8
+  %r1 = musttail call ghccc i64 @__next(ptr %slots, ptr %brk)
+  ret i64 %r1
+exit:
+  %r2 = musttail call ghccc i64 @__branch(ptr %slots, ptr %brk)
+  ret i64 %r2
+}}
+
 define ghccc i64 @ST_ARR_LOAD(ptr %slots, ptr %brk) {{
   ; slots[A] = int64_t*/double* data, slots[A+8] = i64 len, slots[B] = i64 idx, slots[D] = out
   %pptr = getelementptr i8, ptr %slots, i64 {A}
@@ -654,6 +686,140 @@ bad:
   ret i64 -1
 }}
 
+define ghccc i64 @ST_FSUM_ACC(ptr %slots, ptr %brk) {{
+  ; Exact CPython 3.14 Neumaier cs_add: slots[A] = hi, slots[A+8] = lo, slots[B] = x
+  %phi = getelementptr i8, ptr %slots, i64 {A}
+  %plo = getelementptr i8, ptr %phi, i64 8
+  %px  = getelementptr i8, ptr %slots, i64 {B}
+  %hi = load double, ptr %phi, align 8
+  %lo = load double, ptr %plo, align 8
+  %x  = load double, ptr %px, align 8
+  %t  = fadd double %hi, %x
+  %hi_i = bitcast double %hi to i64
+  %x_i  = bitcast double %x to i64
+  %ahi_i = shl i64 %hi_i, 1
+  %ax_i  = shl i64 %x_i, 1
+  %ge  = icmp uge i64 %ahi_i, %ax_i
+  %d1  = fsub double %hi, %t
+  %c1  = fadd double %d1, %x
+  %d2  = fsub double %x, %t
+  %c2  = fadd double %d2, %hi
+  %corr = select i1 %ge, double %c1, double %c2
+  %nlo = fadd double %lo, %corr
+  store double %t, ptr %phi, align 8
+  store double %nlo, ptr %plo, align 8
+  %r = musttail call ghccc i64 @__next(ptr %slots, ptr %brk)
+  ret i64 %r
+}}
+
+define ghccc i64 @ST_FSUM_FIN(ptr %slots, ptr %brk) {{
+  ; Exact CPython 3.14 cs_to_double: slots[A] = hi, slots[A+8] = lo, slots[D] = dst
+  %phi = getelementptr i8, ptr %slots, i64 {A}
+  %plo = getelementptr i8, ptr %phi, i64 8
+  %pd  = getelementptr i8, ptr %slots, i64 {D}
+  %hi = load double, ptr %phi, align 8
+  %lo = load double, ptr %plo, align 8
+  %lo_i = bitcast double %lo to i64
+  %lo_abs = and i64 %lo_i, 9223372036854775807
+  %nz = icmp ne i64 %lo_abs, 0
+  %exp = and i64 %lo_i, 9218868437227405312
+  %fin = icmp ne i64 %exp, 9218868437227405312
+  %use = and i1 %nz, %fin
+  %sum = fadd double %hi, %lo
+  %res = select i1 %use, double %sum, double %hi
+  store double %res, ptr %pd, align 8
+  %r = musttail call ghccc i64 @__next(ptr %slots, ptr %brk)
+  ret i64 %r
+}}
+
+define ghccc i64 @ST_FMAX_ACC(ptr %slots, ptr %brk) {{
+  ; slots[A] = best (f64), slots[A+8] = has_item (i64), slots[B] = val (f64)
+  %pbest = getelementptr i8, ptr %slots, i64 {A}
+  %phas  = getelementptr i8, ptr %pbest, i64 8
+  %pval  = getelementptr i8, ptr %slots, i64 {B}
+  %v = load double, ptr %pval, align 8
+  %isnan = fcmp uno double %v, %v
+  br i1 %isnan, label %bad, label %chk
+chk:
+  %has = load i64, ptr %phas, align 8
+  %first = icmp eq i64 %has, 0
+  br i1 %first, label %take, label %cmp
+cmp:
+  %best = load double, ptr %pbest, align 8
+  %gt = fcmp ogt double %v, %best
+  br i1 %gt, label %take, label %done
+take:
+  store double %v, ptr %pbest, align 8
+  store i64 1, ptr %phas, align 8
+  br label %done
+done:
+  %r = musttail call ghccc i64 @__next(ptr %slots, ptr %brk)
+  ret i64 %r
+bad:
+  ret i64 -1
+}}
+
+define ghccc i64 @ST_FMIN_ACC(ptr %slots, ptr %brk) {{
+  ; slots[A] = best (f64), slots[A+8] = has_item (i64), slots[B] = val (f64)
+  %pbest = getelementptr i8, ptr %slots, i64 {A}
+  %phas  = getelementptr i8, ptr %pbest, i64 8
+  %pval  = getelementptr i8, ptr %slots, i64 {B}
+  %v = load double, ptr %pval, align 8
+  %isnan = fcmp uno double %v, %v
+  br i1 %isnan, label %bad, label %chk
+chk:
+  %has = load i64, ptr %phas, align 8
+  %first = icmp eq i64 %has, 0
+  br i1 %first, label %take, label %cmp
+cmp:
+  %best = load double, ptr %pbest, align 8
+  %lt = fcmp olt double %v, %best
+  br i1 %lt, label %take, label %done
+take:
+  store double %v, ptr %pbest, align 8
+  store i64 1, ptr %phas, align 8
+  br label %done
+done:
+  %r = musttail call ghccc i64 @__next(ptr %slots, ptr %brk)
+  ret i64 %r
+bad:
+  ret i64 -1
+}}
+
+define ghccc i64 @ST_IMAX_ACC(ptr %slots, ptr %brk) {{
+  %pbest = getelementptr i8, ptr %slots, i64 {A}
+  %phas  = getelementptr i8, ptr %pbest, i64 8
+  %pval  = getelementptr i8, ptr %slots, i64 {B}
+  %v = load i64, ptr %pval, align 8
+  %has = load i64, ptr %phas, align 8
+  %best = load i64, ptr %pbest, align 8
+  %first = icmp eq i64 %has, 0
+  %gt = icmp sgt i64 %v, %best
+  %take = or i1 %first, %gt
+  %nbest = select i1 %take, i64 %v, i64 %best
+  store i64 %nbest, ptr %pbest, align 8
+  store i64 1, ptr %phas, align 8
+  %r = musttail call ghccc i64 @__next(ptr %slots, ptr %brk)
+  ret i64 %r
+}}
+
+define ghccc i64 @ST_IMIN_ACC(ptr %slots, ptr %brk) {{
+  %pbest = getelementptr i8, ptr %slots, i64 {A}
+  %phas  = getelementptr i8, ptr %pbest, i64 8
+  %pval  = getelementptr i8, ptr %slots, i64 {B}
+  %v = load i64, ptr %pval, align 8
+  %has = load i64, ptr %phas, align 8
+  %best = load i64, ptr %pbest, align 8
+  %first = icmp eq i64 %has, 0
+  %lt = icmp slt i64 %v, %best
+  %take = or i1 %first, %lt
+  %nbest = select i1 %take, i64 %v, i64 %best
+  store i64 %nbest, ptr %pbest, align 8
+  store i64 1, ptr %phas, align 8
+  %r = musttail call ghccc i64 @__next(ptr %slots, ptr %brk)
+  ret i64 %r
+}}
+
 define ghccc i64 @ST_RET_I64(ptr %slots, ptr %brk) {{
   %pa = getelementptr i8, ptr %slots, i64 {A}
   %v = load i64, ptr %pa, align 8
@@ -681,6 +847,15 @@ define ghccc i64 @ST_RET_I64_PAIR(ptr %slots, ptr %brk) {{
   %p1 = getelementptr i8, ptr %slots, i64 8
   store i64 %vb, ptr %p1, align 8
   ret i64 4
+}}
+
+define ghccc i64 @ST_RET_BOOL(ptr %slots, ptr %brk) {{
+  %pa = getelementptr i8, ptr %slots, i64 {A}
+  %v = load i64, ptr %pa, align 8
+  %nz = icmp ne i64 %v, 0
+  %b = zext i1 %nz to i64
+  store i64 %b, ptr %slots, align 8
+  ret i64 5
 }}
 
 define ghccc i64 @ST_DEOPT(ptr %slots, ptr %brk) {{
@@ -884,21 +1059,18 @@ def generate(output_path: Path):
         ob = _find_all(code, p_b)
         od = _find_all(code, p_d)
         oimm = _find_all(code, p_imm)
-        assert len(oa) <= 2 and len(oa8) <= 2 and len(ob) <= 2 and len(od) <= 2 and len(oimm) <= 1, (
+        assert len(oa) <= 4 and len(oa8) <= 4 and len(ob) <= 2 and len(od) <= 2 and len(oimm) <= 1, (
             f"unexpected holes in {nm}: a={oa} a8={oa8} b={ob} d={od} imm={oimm}"
         )
         start = len(blob)
         blob.extend(code)
+        oa_pad = (oa + [-1, -1, -1, -1])[:4]
+        oa8_pad = (oa8 + [-1, -1, -1, -1])[:4]
+        ob_pad = (ob + [-1, -1])[:2]
+        od_pad = (od + [-1, -1])[:2]
         descs.append((
             nm, start, len(code),
-            oa[0] if len(oa) > 0 else -1,
-            oa[1] if len(oa) > 1 else -1,
-            oa8[0] if len(oa8) > 0 else -1,
-            oa8[1] if len(oa8) > 1 else -1,
-            ob[0] if len(ob) > 0 else -1,
-            ob[1] if len(ob) > 1 else -1,
-            od[0] if len(od) > 0 else -1,
-            od[1] if len(od) > 1 else -1,
+            oa_pad, oa8_pad, ob_pad, od_pad,
             oimm[0] if len(oimm) > 0 else -1,
             next_rels[0] if len(next_rels) > 0 else -1,
             next_rels[1] if len(next_rels) > 1 else -1,
@@ -907,7 +1079,7 @@ def generate(output_path: Path):
 
     lines.append("typedef struct {")
     lines.append("    uint16_t code_off, code_len;")
-    lines.append("    int16_t off_a0, off_a1, off_a8_0, off_a8_1, off_b0, off_b1, off_d0, off_d1, off_imm;")
+    lines.append("    int16_t off_a[4], off_a8[4], off_b[2], off_d[2], off_imm;")
     lines.append("    int16_t rel_next0, rel_next1, rel_branch;")
     lines.append("    uint8_t tail_next;")
     lines.append("} StencilDesc;")
@@ -920,8 +1092,12 @@ def generate(output_path: Path):
     lines.append("")
     lines.append(f"static const StencilDesc STENCIL_DESCS[STENCIL_COUNT] = {{")
     for d in descs:
-        nm, st, ln, a0, a1, a80, a81, b0, b1, d0, d1, im, rn0, rn1, rb, tn = d
-        lines.append(f"    /* {nm:16s} */ {{ {st}, {ln}, {a0}, {a1}, {a80}, {a81}, {b0}, {b1}, {d0}, {d1}, {im}, {rn0}, {rn1}, {rb}, {tn} }},")
+        nm, st, ln, oa_p, oa8_p, ob_p, od_p, im, rn0, rn1, rb, tn = d
+        sa = "{" + ", ".join(map(str, oa_p)) + "}"
+        sa8 = "{" + ", ".join(map(str, oa8_p)) + "}"
+        sb = "{" + ", ".join(map(str, ob_p)) + "}"
+        sd = "{" + ", ".join(map(str, od_p)) + "}"
+        lines.append(f"    /* {nm:19s} */ {{ {st}, {ln}, {sa}, {sa8}, {sb}, {sd}, {im}, {rn0}, {rn1}, {rb}, {tn} }},")
     lines.append("};")
     lines.append("")
     output_path.write_text("\n".join(lines), encoding="ascii")

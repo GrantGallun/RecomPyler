@@ -1064,6 +1064,327 @@ def f_ops(a, b, mode):
         run_ref_and_stencil(fns[f"fuzz_{idx}"], fuzz_cases, [ST_ARG_I64, ST_ARG_I64, ST_ARG_I64])
 
 
+def test_tier0_automatic_generator_fusion(tmp_path):
+    import array
+    import math
+    from _recompyler_adapter import adapter
+    from recompyler._stencil_compile import compile_stencil
+
+    if not hasattr(adapter, "install_stencil"):
+        pytest.skip("requires fork adapter with Tier-0 stencil engine")
+
+    def f_sum_filter(a, t):
+        return sum(x * x for x in a if x > t)
+
+    def f_sum_start(a):
+        return sum((x * 2.0 for x in a), 1.5)
+
+    def f_sum_direct(a):
+        return sum(a)
+
+    def f_sum_int(n):
+        return sum(i * i for i in range(n) if i % 3 == 0)
+
+    def f_max_gen(a):
+        return max(x * x - x for x in a)
+
+    def f_min_gen(a):
+        return min(x * x - x for x in a)
+
+    def f_any_gen(a, t):
+        return any(x > t for x in a)
+
+    def f_all_gen(a, t):
+        return all(x > t for x in a)
+
+    def f_chain(a, t):
+        g1 = (x * x for x in a if x > 0.0)
+        g2 = (y + 1.0 for y in g1 if y < t)
+        return sum(g2)
+
+    def f_for_gen(a, t):
+        s = 0.0
+        for y in (x * 2.0 for x in a if x > t):
+            if y > 50.0:
+                break
+            s += y
+        return s
+
+    def f_nested_gen(a, b):
+        return sum(x * y for x in a for y in b)
+
+    class Body:
+        def __init__(self, x, m):
+            self.x = x
+            self.m = m
+
+    def f_obj_gen(bodies):
+        return sum(b.x * b.m for b in bodies)
+
+    xs = [float(i) * 0.25 - 10.0 for i in range(200)]
+    ys = [float(i) * 0.1 for i in range(50)]
+    arr = array.array("d", xs)
+    bodies = [Body(float(i), 1.5) for i in range(100)]
+
+    def verify(fn, args, *, expect_hit=True):
+        expected = fn(*args)
+        spec = compile_stencil(fn, require_loop=True)
+        assert spec is not None, fn.__name__
+        obs_buf = spec[5][4]
+        h = adapter.install_stencil(fn, *spec)
+        try:
+            got = fn(*args)
+            assert type(got) is type(expected)
+            if isinstance(expected, float):
+                if math.isnan(expected):
+                    assert math.isnan(got)
+                else:
+                    assert got == expected
+                    assert math.copysign(1.0, got) == math.copysign(1.0, expected)
+            else:
+                assert got == expected
+            assert bool(obs_buf[0]) is expect_hit, fn.__name__
+        finally:
+            h.close()
+
+    verify(f_sum_filter, (xs, 2.0))
+    verify(f_sum_filter, (arr, 2.0))
+    verify(f_sum_start, (xs,))
+    verify(f_sum_direct, (xs,))
+    # Exact CPython 3.14 Neumaier compensated float summation
+    verify(f_sum_direct, ([1e16, 1.0, -1e16, 1.0],))
+    verify(f_sum_int, (1000,))
+    verify(f_max_gen, (xs,))
+    verify(f_min_gen, (xs,))
+    verify(f_any_gen, (xs, 35.0))
+    verify(f_any_gen, (xs, 999.0))
+    verify(f_all_gen, (xs, -20.0))
+    verify(f_all_gen, (xs, 0.0))
+    verify(f_chain, (xs, 50.0))
+    verify(f_for_gen, (xs, 0.0))
+    verify(f_nested_gen, (xs[:40], ys))
+    verify(f_obj_gen, (bodies,))
+
+    # Soundness edge cases: empty filter returns int 0, empty max raises ValueError, NaN falls back
+    verify(f_sum_filter, (xs, 1e9), expect_hit=False)
+    verify(f_max_gen, ([1.0, float("nan"), 2.0],), expect_hit=False)
+    spec_max = compile_stencil(f_max_gen, require_loop=True)
+    h_max = adapter.install_stencil(f_max_gen, *spec_max)
+    try:
+        with pytest.raises(ValueError):
+            f_max_gen([])
+    finally:
+        h_max.close()
+
+    # Guard invalidation: shadowing sum/any in module globals must decline cleanly
+    ns = {}
+    exec(
+        "def s_fn(a):\n"
+        "    return sum(x * 2.0 for x in a)\n"
+        "def a_fn(a, t):\n"
+        "    return any(x > t for x in a)\n",
+        ns,
+    )
+    s_fn, a_fn = ns["s_fn"], ns["a_fn"]
+    hs = adapter.install_stencil(s_fn, *compile_stencil(s_fn, require_loop=True))
+    ha = adapter.install_stencil(a_fn, *compile_stencil(a_fn, require_loop=True))
+    try:
+        assert s_fn([1.0, 2.0]) == 6.0
+        assert a_fn([1.0, 2.0], 1.5) is True
+        ns["sum"] = lambda it: -999.0
+        ns["any"] = lambda it: "shadowed"
+        assert s_fn([1.0, 2.0]) == -999.0
+        assert a_fn([1.0, 2.0], 1.5) == "shadowed"
+    finally:
+        hs.close()
+        ha.close()
+
+    # End-to-end zero-flag CLI run
+    script = tmp_path / "gen_fusion.py"
+    script.write_text(
+        "import array, math\n"
+        "def f_chain(a, t):\n"
+        "    g1 = (x * x for x in a if x > 0.0)\n"
+        "    g2 = (y + 1.0 for y in g1 if y < t)\n"
+        "    return sum(g2)\n"
+        "def f_any(a, t):\n"
+        "    return any(x > t for x in a)\n"
+        "a = array.array('d', [math.sin(i * 0.01) * 5.0 for i in range(1000)])\n"
+        "print(f_chain(a, 10.0), f_any(a, 4.9), f_any(a, 99.0))\n",
+        encoding="utf-8",
+    )
+    ref_run = invoke(tmp_path, str(script), plain=True)
+    got_run = invoke(tmp_path, str(script))
+    assert ref_run.returncode == 0 and got_run.returncode == 0
+    assert got_run.stdout == ref_run.stdout
+
+
+def test_automatic_numpy_chain_fusion(tmp_path):
+    np = pytest.importorskip("numpy")
+    import math
+    from _recompyler_adapter import adapter
+    from recompyler._numpy_fusion import compile_fused_np
+
+    if not hasattr(adapter, "install_fused_np"):
+        pytest.skip("requires fork adapter with fused NumPy dispatcher")
+
+    ns = {"np": np}
+    exec(
+        "def f_hypot(a, b):\n"
+        "    return np.sqrt(a * a + b * b)\n"
+        "def f_masked_sum(a, b, t):\n"
+        "    y = np.sqrt(a * a + b * b)\n"
+        "    return y[y > t].sum()\n"
+        "def f_masked_mean(a, b, t):\n"
+        "    y = np.sqrt(a * a + b * b)\n"
+        "    return y[y > t].mean()\n"
+        "def f_masked_max(a, b, t):\n"
+        "    y = np.sqrt(a * a + b * b)\n"
+        "    return y[y > t].max()\n"
+        "def f_unmasked_max(a, b):\n"
+        "    return np.sqrt(a * a + b * b).max()\n"
+        "def f_where_exp(a, b):\n"
+        "    return np.where(a > b, np.exp(-a), np.exp(-b))\n"
+        "def f_dot_expr(a, b):\n"
+        "    return np.dot(a + b, a - b)\n"
+        "def f_poly_div(a, b, c, d):\n"
+        "    return (a * b + c * d) / (a + b + 1.0)\n"
+        "def f_any_cmp(a, t):\n"
+        "    return (a > t).any()\n"
+        "def f_all_cmp(a, t):\n"
+        "    return (a > t).all()\n"
+        "def f_maxmin(a, b):\n"
+        "    return np.maximum(a * 2.0, b + 1.0) - np.minimum(a, b)\n",
+        ns,
+    )
+    f_hypot = ns["f_hypot"]
+    f_masked_sum = ns["f_masked_sum"]
+    f_masked_mean = ns["f_masked_mean"]
+    f_masked_max = ns["f_masked_max"]
+    f_unmasked_max = ns["f_unmasked_max"]
+    f_where_exp = ns["f_where_exp"]
+    f_dot_expr = ns["f_dot_expr"]
+    f_poly_div = ns["f_poly_div"]
+    f_any_cmp = ns["f_any_cmp"]
+    f_all_cmp = ns["f_all_cmp"]
+    f_maxmin = ns["f_maxmin"]
+
+    rng = np.random.default_rng(123)
+    N = 10_003  # non-multiple of 4 to exercise both AVX2 body and scalar tail!
+    a = rng.uniform(0.1, 5.0, N)
+    b = rng.uniform(0.1, 5.0, N)
+    c = rng.uniform(0.1, 5.0, N)
+    d = rng.uniform(0.1, 5.0, N)
+
+    class _Frame:
+        def __init__(self, locs):
+            self.f_locals = locs
+
+    cases = [
+        (f_hypot, (a, b), None),
+        (f_masked_sum, (a, b, 3.0), None),
+        (f_masked_mean, (a, b, 3.0), None),
+        (f_masked_max, (a, b, 3.0), None),
+        (f_unmasked_max, (a, b), None),
+        (f_where_exp, (a, b), None),
+        (f_dot_expr, (a, b), None),
+        (f_poly_div, (a, b, c, d), _Frame({"a": a, "b": b, "c": c, "d": d})),
+        (f_any_cmp, (a, 4.99), None),
+        (f_any_cmp, (a, 99.0), None),
+        (f_all_cmp, (a, 0.0), None),
+        (f_all_cmp, (a, 3.0), None),
+        (f_maxmin, (a, b), None),
+    ]
+
+    for fn, args, fr in cases:
+        ref = fn(*args)
+        res = compile_fused_np(fn, frame=fr)
+        assert res is not None, fn.__name__
+        spec, obs = res
+        h = adapter.install_fused_np(fn, *spec)
+        try:
+            got = fn(*args)
+            assert obs[0] == 1, f"{fn.__name__} did not hit fused kernel"
+            assert type(got) is type(ref)
+            if isinstance(ref, np.ndarray):
+                assert np.array_equal(got, ref), fn.__name__
+            elif isinstance(ref, (np.bool_, bool)):
+                assert got == ref
+            else:
+                rel = abs(float(got) - float(ref)) / max(1.0, abs(float(ref)))
+                assert rel < 1e-13, f"{fn.__name__}: {got} vs {ref}"
+        finally:
+            h.close()
+
+    # Soundness edge cases:
+    # 1. 2D np.dot must decline cleanly to NumPy matmul
+    m1 = np.ones((4, 4), dtype=np.float64)
+    m2 = np.ones((4, 4), dtype=np.float64) * 2.0
+    spec_dot, obs_dot = compile_fused_np(f_dot_expr)
+    h_dot = adapter.install_fused_np(f_dot_expr, *spec_dot)
+    try:
+        r2d = f_dot_expr(m1, m2)
+        assert obs_dot[0] == 0 and r2d.shape == (4, 4)
+        assert np.array_equal(r2d, np.dot(m1 + m2, m1 - m2))
+    finally:
+        h_dot.close()
+
+    # 2. Active NaN in unmasked max declines cleanly to NumPy; empty masked max raises ValueError
+    a_nan = a[:16].copy()
+    a_nan[5] = float("nan")
+    spec_um, obs_um = compile_fused_np(f_unmasked_max)
+    h_um = adapter.install_fused_np(f_unmasked_max, *spec_um)
+    try:
+        r_nan = f_unmasked_max(a_nan, b[:16])
+        assert obs_um[0] == 0 and math.isnan(r_nan)
+    finally:
+        h_um.close()
+
+    spec_mm, obs_mm = compile_fused_np(f_masked_max)
+    h_mm = adapter.install_fused_np(f_masked_max, *spec_mm)
+    try:
+        # Filtered-out NaN (NaN > 0.0 is False) stays fused and exact!
+        assert f_masked_max(a_nan, b[:16], 0.0) == np.sqrt(a_nan * a_nan + b[:16] * b[:16])[np.sqrt(a_nan * a_nan + b[:16] * b[:16]) > 0.0].max()
+        assert obs_mm[0] == 1
+        with pytest.raises(ValueError):
+            f_masked_max(a[:16], b[:16], 1e9)
+    finally:
+        h_mm.close()
+
+    # 3. Non-contiguous slice, float32 dtype, shape mismatch decline cleanly
+    spec_hy, obs_hy = compile_fused_np(f_hypot)
+    h_hy = adapter.install_fused_np(f_hypot, *spec_hy)
+    try:
+        got_nc = f_hypot(a[:20:2], b[:20:2])
+        assert obs_hy[0] == 0 and np.array_equal(got_nc, np.sqrt(a[:20:2] ** 2 + b[:20:2] ** 2))
+        a32 = a[:16].astype(np.float32)
+        b32 = b[:16].astype(np.float32)
+        got_32 = f_hypot(a32, b32)
+        assert obs_hy[0] == 0 and got_32.dtype == np.float32
+    finally:
+        h_hy.close()
+
+    # 4. End-to-end zero-flag CLI run with NumPy fusion
+    script = tmp_path / "np_fusion.py"
+    script.write_text(
+        "import numpy as np\n"
+        "def f_masked_sum(a, b, t):\n"
+        "    y = np.sqrt(a * a + b * b)\n"
+        "    return y[y > t].sum()\n"
+        "rng = np.random.default_rng(7)\n"
+        "a = rng.uniform(0.1, 5.0, 70000)\n"
+        "b = rng.uniform(0.1, 5.0, 70000)\n"
+        "vals = [float(f_masked_sum(a, b, 3.0)) for _ in range(4)]\n"
+        "print(f'{vals[0]:.6f}', f'{vals[-1]:.6f}')\n",
+        encoding="utf-8",
+    )
+    ref_run = invoke(tmp_path, str(script), plain=True)
+    got_run = invoke(tmp_path, str(script))
+    assert ref_run.returncode == 0 and got_run.returncode == 0
+    assert got_run.stdout == ref_run.stdout
+
+
+
 
 
 

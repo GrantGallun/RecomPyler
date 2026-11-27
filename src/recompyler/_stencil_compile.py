@@ -15,7 +15,7 @@ Strict CPython 3.14 exactness:
 import dis
 import math
 import struct
-from types import FunctionType
+from types import CodeType, FunctionType
 
 # Must stay in sync with enum in src/recompyler/ir/_typed_stencils_gen.h
 ST_CONST_I64 = 0
@@ -58,19 +58,27 @@ ST_JMP = 36
 ST_POLL_BREAKER = 37
 ST_RANGE_NEXT = 38
 ST_STR_NEXT = 39
-ST_ARR_LOAD = 40
-ST_ARR_STORE = 41
-ST_INIT_RANGE = 42
-ST_INIT_FILL = 43
-ST_OBJ_ELEM = 44
-ST_FIELD_LOAD = 45
-ST_FIELD_STORE = 46
-ST_CALL_F64_1 = 47
-ST_RET_I64 = 48
-ST_RET_F64 = 49
-ST_RET_NONE = 50
-ST_RET_I64_PAIR = 51
-ST_DEOPT = 52
+ST_SEQ_NEXT = 40
+ST_ARR_LOAD = 41
+ST_ARR_STORE = 42
+ST_INIT_RANGE = 43
+ST_INIT_FILL = 44
+ST_OBJ_ELEM = 45
+ST_FIELD_LOAD = 46
+ST_FIELD_STORE = 47
+ST_CALL_F64_1 = 48
+ST_FSUM_ACC = 49
+ST_FSUM_FIN = 50
+ST_FMAX_ACC = 51
+ST_FMIN_ACC = 52
+ST_IMAX_ACC = 53
+ST_IMIN_ACC = 54
+ST_RET_I64 = 55
+ST_RET_F64 = 56
+ST_RET_NONE = 57
+ST_RET_I64_PAIR = 58
+ST_RET_BOOL = 59
+ST_DEOPT = 60
 
 # Argument kinds (sync with _typed_stencil_rt.h)
 ST_ARG_I64 = 0
@@ -88,6 +96,11 @@ ST_GUARD_ORD = 2
 ST_GUARD_ABS = 4
 ST_GUARD_LEN = 8
 ST_GUARD_LIST = 16
+ST_GUARD_SUM = 32
+ST_GUARD_MAX = 64
+ST_GUARD_MIN = 128
+ST_GUARD_ANY = 256
+ST_GUARD_ALL = 512
 
 # C math table IDs (sync with _typed_stencil_rt.h)
 _MATH_1_IDS = {
@@ -107,10 +120,15 @@ STENCIL_MAX_GGUARDS = 8
 # Internal static types
 T_I64 = "i64"
 T_F64 = "f64"
+T_BOOL = "bool"
+T_CONST_BOOL = "const_bool"
+T_COMMON_CONST = "common_const"
 T_STR = "str"
 T_CHAR = "char"
 T_RANGE = "range"
 T_STR_ITER = "str_iter"
+T_SEQ_ITER = "seq_iter"
+T_OBJ_ITER = "obj_iter"
 T_F64_ARR_RO = "f64_arr_ro"
 T_F64_ARR_RW = "f64_arr_rw"
 T_F64_ARR_LOCAL = "f64_arr_local"
@@ -124,6 +142,10 @@ T_I64_PAIR = "i64_pair"
 T_CMP = "cmp"
 T_GLOBAL = "global"
 T_USER_FN = "user_fn"
+T_CODE = "code"
+T_CLOSURE = "closure"
+T_GEN_FN = "gen_fn"
+T_GENEXPR = "genexpr"
 T_NONE = "none"
 
 _F64_ARRS = (T_F64_ARR_RO, T_F64_ARR_RW, T_F64_ARR_LOCAL)
@@ -175,19 +197,31 @@ def _i64_bits(val: int) -> int:
     return val & 0xFFFFFFFFFFFFFFFF
 
 
-def _expand_bytecode(code):
+def _expand_bytecode(code, *, is_genexpr=False):
     """Return (ops, offset_to_idx, ret_pc) with paired loads/stores expanded."""
     ops = []
     offset_to_idx = {}
     ret_pc = None
+    skip_next_pop = False
     for ins in dis.get_instructions(code):
         op = ins.opname
         off = ins.offset
         if op == "CACHE":
             continue
+        if is_genexpr and op in ("PUSH_EXC_INFO", "CHECK_EXC_MATCH", "YIELD_FROM", "SEND"):
+            return [], {}, None
         offset_to_idx[off] = len(ops)
         if op == "EXTENDED_ARG":
             continue
+        if is_genexpr and op == "RETURN_GENERATOR":
+            ops.append((off, "NOP", 0, None))
+            skip_next_pop = True
+            continue
+        if skip_next_pop and op == "POP_TOP":
+            ops.append((off, "NOP", 0, None))
+            skip_next_pop = False
+            continue
+        skip_next_pop = False
         if op in ("LOAD_FAST_LOAD_FAST", "LOAD_FAST_BORROW_LOAD_FAST_BORROW"):
             n1, n2 = ins.argval
             ops.append((off, "LOAD_FAST", 0, n1))
@@ -204,17 +238,29 @@ def _expand_bytecode(code):
             ops.append((off, "LOAD_FAST", 0, ins.argval))
         elif op == "LOAD_SMALL_INT":
             ops.append((off, "LOAD_CONST", 0, ins.argval))
-        elif op in ("RESUME", "NOP", "NOT_TAKEN", "END_FOR", "TO_BOOL"):
+        elif op in ("RESUME", "NOP", "NOT_TAKEN", "END_FOR", "TO_BOOL", "MAKE_CELL", "COPY_FREE_VARS"):
             ops.append((off, "NOP", 0, None))
         else:
             if op == "RETURN_VALUE" and ret_pc is None:
                 ret_pc = off
             ops.append((off, op, ins.arg or 0, ins.argval))
+            if is_genexpr and op == "RETURN_VALUE":
+                # Stop before PEP 479 trailing CALL_INTRINSIC_1 / RERAISE block.
+                break
     return ops, offset_to_idx, ret_pc
 
 
+def _collect_genexpr_codes(code, out, depth=0):
+    if depth > 4:
+        return
+    for c in code.co_consts:
+        if type(c) is CodeType and (c.co_flags & 0x20) and c.co_name == "<genexpr>":
+            out.append(c)
+            _collect_genexpr_codes(c, out, depth + 1)
+
+
 def _analyze_usage(code, ops):
-    """Statically analyze parameter usage: subscripted, mutated, object-attr fields, scalar hints."""
+    """Statically analyze parameter usage: subscripted, mutated, iterated, object fields, scalar hints."""
     nargs = code.co_argcount
     arg_names = set(code.co_varnames[:nargs])
     subscr_read = set()
@@ -225,20 +271,46 @@ def _analyze_usage(code, ops):
     obj_vars = {}   # local_name -> source_arg_name
     obj_fields = {} # source_arg_name -> set of field names
 
-    has_float_context = any(type(c) is float for c in code.co_consts)
-    for _, op, arg, argval in ops:
-        if op == "BINARY_OP" and arg in _TRUEDIV_OPS:
-            has_float_context = True
-        elif op == "LOAD_GLOBAL" and argval in ("sqrt", "exp", "sin", "cos", "log"):
-            has_float_context = True
+    child_codes = []
+    _collect_genexpr_codes(code, child_codes)
+    all_codes = [code] + child_codes
+    all_op_lists = [ops]
+    for cc in child_codes:
+        cops, _, _ = _expand_bytecode(cc, is_genexpr=True)
+        all_op_lists.append(cops)
 
+    has_float_context = any(type(c) is float for ac in all_codes for c in ac.co_consts)
+    uses_ord = False
+    has_int_elem_ops = False
+    for olist in all_op_lists:
+        for _, op, arg, argval in olist:
+            if op == "BINARY_OP" and arg in _TRUEDIV_OPS:
+                has_float_context = True
+            elif op == "BINARY_OP" and arg in _INT_ONLY_OPS:
+                has_int_elem_ops = True
+            elif op == "LOAD_GLOBAL" and argval in ("sqrt", "exp", "sin", "cos", "log"):
+                has_float_context = True
+            elif op == "LOAD_GLOBAL" and argval == "ord":
+                uses_ord = True
+
+    # Map <genexpr> code objects to their outer iterated argument when visible.
+    gen_iter_arg = {}
     n = len(ops)
     for i, (_, op, arg, argval) in enumerate(ops):
         if op == "GET_ITER" and i > 0 and ops[i - 1][1] == "LOAD_FAST" and ops[i - 1][3] in arg_names:
-            iterated.add(ops[i - 1][3])
+            src_arg = ops[i - 1][3]
+            iterated.add(src_arg)
+            # Direct `for v in seq:`
+            if i + 2 < n and ops[i + 1][1] == "FOR_ITER" and ops[i + 2][1] == "STORE_FAST":
+                obj_vars[ops[i + 2][3]] = src_arg
+            # Generator expression: LOAD_CONST <gen>; MAKE_FUNCTION; [SET_FUNC_ATTR]; LOAD_FAST a; GET_ITER; CALL 0
+            for back in (2, 3):
+                if i - back >= 1 and ops[i - back][1] == "MAKE_FUNCTION" and ops[i - back - 1][1] == "LOAD_CONST":
+                    gc = ops[i - back - 1][3]
+                    if type(gc) is CodeType:
+                        gen_iter_arg[gc] = src_arg
 
         elif op == "CALL" and argval in (1, 2):
-            # Track range(...) -> int args, sqrt/exp/sin/cos/log -> float args
             if i >= argval + 1 and ops[i - argval - 1][1] == "LOAD_GLOBAL":
                 gname = ops[i - argval - 1][3]
                 if gname == "range":
@@ -248,10 +320,11 @@ def _analyze_usage(code, ops):
                 elif gname in ("sqrt", "exp", "sin", "cos", "log") and argval == 1:
                     if ops[i - 1][1] == "LOAD_FAST" and ops[i - 1][3] in arg_names:
                         float_hint_args.add(ops[i - 1][3])
+                elif gname in ("sum", "max", "min", "any", "all"):
+                    if ops[i - argval][1] == "LOAD_FAST" and ops[i - argval][3] in arg_names:
+                        iterated.add(ops[i - argval][3])
 
         elif op == "BINARY_OP" and arg == 26:  # []
-            # Find container loaded before index (common pattern: LOAD_FAST seq, <index expr>, [])
-            # Look back 1..4 ops for LOAD_FAST of an arg_name.
             seq_nm = None
             if i >= 2 and ops[i - 2][1] == "LOAD_FAST" and ops[i - 2][3] in arg_names:
                 seq_nm = ops[i - 2][3]
@@ -277,23 +350,51 @@ def _analyze_usage(code, ops):
                 if i >= k and ops[i - k][1] == "LOAD_FAST" and ops[i - k][3] in arg_names:
                     int_args.add(ops[i - k][3])
 
-    # Identify scalar args used with sequences/attrs in float context (e.g. dt in advance, k0/k1/k2 in conv1d).
-    seq_args = subscr_read | subscr_write
-    has_int_elem_ops = any(op == "BINARY_OP" and arg in _INT_ONLY_OPS for _, op, arg, _ in ops)
+    # Inspect child <genexpr> code objects for captured arg usage (nested loops, int ops, obj attrs).
+    for gc, cops in zip(child_codes, all_op_lists[1:]):
+        g_obj_vars = {}
+        gn = len(cops)
+        src_dot0 = gen_iter_arg.get(gc)
+        for i, (_, op, arg, argval) in enumerate(cops):
+            if op == "GET_ITER" and i > 0 and cops[i - 1][1] == "LOAD_DEREF" and cops[i - 1][3] in arg_names:
+                src_arg = cops[i - 1][3]
+                iterated.add(src_arg)
+                if i + 2 < gn and cops[i + 1][1] == "FOR_ITER" and cops[i + 2][1] == "STORE_FAST":
+                    g_obj_vars[cops[i + 2][3]] = src_arg
+            elif op == "FOR_ITER" and i > 0 and cops[i - 1][1] == "LOAD_FAST" and cops[i - 1][3] == ".0":
+                if src_dot0 is not None and i + 1 < gn and cops[i + 1][1] == "STORE_FAST":
+                    g_obj_vars[cops[i + 1][3]] = src_dot0
+            elif op in ("LOAD_ATTR", "STORE_ATTR") and i > 0 and cops[i - 1][1] == "LOAD_FAST":
+                src_arg = g_obj_vars.get(cops[i - 1][3])
+                if src_arg is not None:
+                    obj_fields.setdefault(src_arg, set()).add(argval)
+            elif op == "BINARY_OP" and arg in _INT_ONLY_OPS:
+                for k in (1, 2):
+                    if i >= k and cops[i - k][1] == "LOAD_DEREF" and cops[i - k][3] in arg_names:
+                        int_args.add(cops[i - k][3])
+            elif op == "CALL" and argval in (1, 2) and i >= argval + 1 and cops[i - argval - 1][1] == "LOAD_GLOBAL":
+                gname = cops[i - argval - 1][3]
+                if gname == "range":
+                    for k in range(1, argval + 1):
+                        if cops[i - k][1] == "LOAD_DEREF" and cops[i - k][3] in arg_names:
+                            int_args.add(cops[i - k][3])
+
+    # Identify scalar args used with sequences/attrs in float context.
+    seq_args = subscr_read | subscr_write | (set() if uses_ord else iterated)
     seq_is_float = has_float_context or (bool(seq_args) and not has_int_elem_ops)
     if (seq_args or obj_fields) and seq_is_float:
         for nm in arg_names:
             if nm not in seq_args and nm not in iterated and nm not in int_args:
                 float_hint_args.add(nm)
 
-    return subscr_read, subscr_write, iterated, int_args, float_hint_args, obj_fields, seq_is_float
+    return subscr_read, subscr_write, iterated, int_args, float_hint_args, obj_fields, seq_is_float, uses_ord
 
 
 def _infer_arg_types_static(code, ops):
     """Statically infer (arg_kinds, obj_field_names) when no live frame is supplied."""
     nargs = code.co_argcount
     names = code.co_varnames[:nargs]
-    subscr_read, subscr_write, iterated, int_args, float_hint_args, obj_fields, has_float_ctx = _analyze_usage(code, ops)
+    subscr_read, subscr_write, iterated, int_args, float_hint_args, obj_fields, has_float_ctx, uses_ord = _analyze_usage(code, ops)
 
     if len(obj_fields) > 1:
         return None, ()
@@ -314,7 +415,10 @@ def _infer_arg_types_static(code, ops):
         elif nm in subscr_read:
             kinds.append(ST_ARG_F64_SEQ_RO if has_float_ctx else ST_ARG_I64_SEQ_RO)
         elif nm in iterated:
-            kinds.append(ST_ARG_ASCII_STR)
+            if uses_ord:
+                kinds.append(ST_ARG_ASCII_STR)
+            else:
+                kinds.append(ST_ARG_F64_SEQ_RO if has_float_ctx else ST_ARG_I64_SEQ_RO)
         elif nm in int_args:
             kinds.append(ST_ARG_I64)
         elif nm in float_hint_args:
@@ -328,7 +432,7 @@ def _extract_live_arg_types(code, ops, frame):
     """Extract exact (arg_kinds, obj_field_names) from a live executing frame."""
     nargs = code.co_argcount
     f_locals = frame.f_locals
-    subscr_read, subscr_write, _, _, _, obj_fields, _ = _analyze_usage(code, ops)
+    subscr_read, subscr_write, _, _, _, obj_fields, _, _ = _analyze_usage(code, ops)
     if len(obj_fields) > 1:
         return None, ()
     field_names = ()
@@ -356,37 +460,35 @@ def _extract_live_arg_types(code, ops, frame):
             kinds.append(ST_ARG_ASCII_STR)
         elif nm == obj_arg and tv is list and len(v) > 0:
             kinds.append(ST_ARG_OBJ_F64_LIST)
-        elif nm in subscr_read or nm in subscr_write:
+        elif tv is list:
+            if len(v) == 0:
+                return None, ()
             rw = nm in subscr_write
-            if tv is list:
-                if len(v) == 0:
-                    return None, ()
-                t0 = type(v[0])
-                if t0 is float:
-                    kinds.append(ST_ARG_F64_SEQ_RW if rw else ST_ARG_F64_SEQ_RO)
-                elif t0 is int:
-                    kinds.append(ST_ARG_I64_SEQ_RW if rw else ST_ARG_I64_SEQ_RO)
-                else:
-                    return None, ()
+            t0 = type(v[0])
+            if t0 is float:
+                kinds.append(ST_ARG_F64_SEQ_RW if rw else ST_ARG_F64_SEQ_RO)
+            elif t0 is int:
+                kinds.append(ST_ARG_I64_SEQ_RW if rw else ST_ARG_I64_SEQ_RO)
             else:
-                try:
-                    mv = memoryview(v)
-                    fmt = mv.format.lstrip("=@<")
-                    ndim = mv.ndim
-                    c_contig = mv.c_contiguous
-                    mv.release()
-                except TypeError:
-                    return None, ()
-                if ndim != 1 or not c_contig:
-                    return None, ()
-                if fmt == "d":
-                    kinds.append(ST_ARG_F64_SEQ_RW if rw else ST_ARG_F64_SEQ_RO)
-                elif fmt == "q":
-                    kinds.append(ST_ARG_I64_SEQ_RW if rw else ST_ARG_I64_SEQ_RO)
-                else:
-                    return None, ()
+                return None, ()
         else:
-            return None, ()
+            rw = nm in subscr_write
+            try:
+                mv = memoryview(v)
+                fmt = mv.format.lstrip("=@<")
+                ndim = mv.ndim
+                c_contig = mv.c_contiguous
+                mv.release()
+            except TypeError:
+                return None, ()
+            if ndim != 1 or not c_contig:
+                return None, ()
+            if fmt == "d":
+                kinds.append(ST_ARG_F64_SEQ_RW if rw else ST_ARG_F64_SEQ_RO)
+            elif fmt == "q":
+                kinds.append(ST_ARG_I64_SEQ_RW if rw else ST_ARG_I64_SEQ_RO)
+            else:
+                return None, ()
     return kinds, field_names
 
 
@@ -398,7 +500,7 @@ def _compile_stencil_impl(fn, frame=None, arg_kinds=None, *, require_loop=False)
     # Reject *args (0x04), **kwargs (0x08), generator (0x20), coroutine (0x80), async gen (0x200).
     if code.co_flags & 0x2AC:
         return None
-    if code.co_kwonlyargcount or code.co_cellvars or code.co_freevars or code.co_exceptiontable:
+    if code.co_kwonlyargcount or code.co_freevars or code.co_exceptiontable:
         return None
     nargs = code.co_argcount
     if nargs > 16:
@@ -408,8 +510,9 @@ def _compile_stencil_impl(fn, frame=None, arg_kinds=None, *, require_loop=False)
     if not ops or ret_pc is None:
         return None
     if require_loop and not any(
-        op in ("FOR_ITER", "JUMP_BACKWARD", "JUMP_BACKWARD_NO_INTERRUPT")
-        for _, op, _, _ in ops
+        op in ("FOR_ITER", "JUMP_BACKWARD", "JUMP_BACKWARD_NO_INTERRUPT", "MAKE_FUNCTION")
+        or (op == "LOAD_GLOBAL" and argval in ("sum", "max", "min", "any", "all"))
+        for _, op, _, argval in ops
     ):
         return None
 
@@ -420,7 +523,7 @@ def _compile_stencil_impl(fn, frame=None, arg_kinds=None, *, require_loop=False)
         if arg_kinds is None:
             arg_kinds, field_names = _infer_arg_types_static(code, ops)
     else:
-        _, _, _, _, _, obj_fields, _ = _analyze_usage(code, ops)
+        _, _, _, _, _, obj_fields, _, _ = _analyze_usage(code, ops)
         if len(obj_fields) == 1:
             field_names = tuple(sorted(next(iter(obj_fields.values()))))
     if arg_kinds is None or len(arg_kinds) != nargs:
@@ -555,13 +658,22 @@ def _compile_stencil_impl(fn, frame=None, arg_kinds=None, *, require_loop=False)
     body_ir = []
 
     def compile_body(c_ops, c_off_to_idx, c_local_slot, c_local_type, *,
-                     depth=0, fb_dict=None, record_be=True, inline_ret_slot=None):
+                     depth=0, fb_dict=None, record_be=True, inline_ret_slot=None,
+                     yield_cb=None, freevars=None,
+                     idx_start=0, idx_end=None, init_stack=(),
+                     continue_op=None, outer_jump_cb=None,
+                     is_genexpr=False):
         nonlocal guard_flags, dirty_field_mask
+        if idx_end is None:
+            idx_end = len(c_ops)
         range_alloc = {}
+        iter_alloc = {}
         for_item_slot = {}
+        for_idx_slot = {}
         op_to_ir_start = {}
-        entry_stacks = {0: ()}
+        entry_stacks = {idx_start: tuple(init_stack)}
         pending_jumps = []
+        continue_jumps = []
         inline_ret_jumps = []
         inline_ret_type = None
         stack = None
@@ -580,8 +692,134 @@ def _compile_stencil_impl(fn, frame=None, arg_kinds=None, *, require_loop=False)
                 return True
             return prev == stack_tuple
 
-        n_ops = len(c_ops)
-        for idx in range(n_ops):
+        def emit_jump(st_id, target_idx, stack_tuple, sa=0, sb=0, sd=0, imm=0):
+            if continue_op is not None and target_idx == continue_op:
+                ir_idx = emit(st_id, sa=sa, sb=sb, sd=sd, imm=imm)
+                continue_jumps.append(ir_idx)
+                return True
+            if idx_start <= target_idx < idx_end:
+                if not record_target_stack(target_idx, stack_tuple):
+                    return False
+                emit(st_id, sa=sa, sb=sb, sd=sd, imm=imm, target_op=target_idx)
+                return True
+            if outer_jump_cb is not None and target_idx >= idx_end:
+                ir_idx = emit(st_id, sa=sa, sb=sb, sd=sd, imm=imm)
+                return outer_jump_cb(ir_idx, target_idx, stack_tuple)
+            return False
+
+        def emit_truthy_jump(top_t, top_v, is_true, target_idx, stack_tuple):
+            if top_t == T_CMP:
+                cmp_str, ls, rs, etyp = top_v
+                if etyp == T_I64:
+                    st = _I_CMP[cmp_str] if is_true else _I_CMP_NEG[cmp_str]
+                    return emit_jump(st, target_idx, stack_tuple, sa=ls, sb=rs)
+                st = _F_CMP[cmp_str]
+                if is_true:
+                    return emit_jump(st, target_idx, stack_tuple, sa=ls, sb=rs)
+                br_idx = len(body_ir)
+                body_ir.append([st, ls * 8, rs * 8, 0, 0, br_idx + 2])
+                return emit_jump(ST_JMP, target_idx, stack_tuple)
+            if top_t in (T_I64, T_BOOL):
+                zero_s = get_const_slot(T_I64, 0)
+                if zero_s is None:
+                    return False
+                st = ST_BR_INE if is_true else ST_BR_IEQ
+                return emit_jump(st, target_idx, stack_tuple, sa=top_v, sb=zero_s)
+            if top_t == T_F64:
+                fzero_s = get_const_slot(T_F64, 0)
+                if fzero_s is None:
+                    return False
+                st = ST_BR_FNE if is_true else ST_BR_FEQ
+                return emit_jump(st, target_idx, stack_tuple, sa=top_v, sb=fzero_s)
+            return False
+
+        def emit_truthy_raw(top_t, top_v, is_true, out_jumps):
+            if top_t == T_CMP:
+                cmp_str, ls, rs, etyp = top_v
+                if etyp == T_I64:
+                    st = _I_CMP[cmp_str] if is_true else _I_CMP_NEG[cmp_str]
+                    out_jumps.append(emit(st, sa=ls, sb=rs))
+                    return True
+                st = _F_CMP[cmp_str]
+                if is_true:
+                    out_jumps.append(emit(st, sa=ls, sb=rs))
+                    return True
+                br_idx = len(body_ir)
+                body_ir.append([st, ls * 8, rs * 8, 0, 0, br_idx + 2])
+                out_jumps.append(emit(ST_JMP))
+                return True
+            if top_t in (T_I64, T_BOOL):
+                zero_s = get_const_slot(T_I64, 0)
+                if zero_s is None:
+                    return False
+                st = ST_BR_INE if is_true else ST_BR_IEQ
+                out_jumps.append(emit(st, sa=top_v, sb=zero_s))
+                return True
+            if top_t == T_F64:
+                fzero_s = get_const_slot(T_F64, 0)
+                if fzero_s is None:
+                    return False
+                st = ST_BR_FNE if is_true else ST_BR_FEQ
+                out_jumps.append(emit(st, sa=top_v, sb=fzero_s))
+                return True
+            return False
+
+        def run_genexpr(gen_info, on_yield):
+            if depth >= 6 or gen_info[3]:
+                return False
+            gen_info[3] = True
+            gen_code, iter_item, fv_map, _ = gen_info
+            g_ops, g_o2i, g_ret = _expand_bytecode(gen_code, is_genexpr=True)
+            if not g_ops or g_ret is None:
+                return False
+            g_lslot = {".0": iter_item[1]}
+            g_ltype = {".0": iter_item[0]}
+            ok_g, _ = compile_body(
+                g_ops, g_o2i, g_lslot, g_ltype,
+                depth=depth + 1, fb_dict=None, record_be=False,
+                inline_ret_slot=inline_ret_slot,
+                yield_cb=on_yield, freevars=fv_map, is_genexpr=True,
+            )
+            return ok_g
+
+        def emit_iterable_reduce(iter_item, on_elem):
+            it_t, it_v = iter_item
+            if it_t == T_GENEXPR:
+                return run_genexpr(it_v, on_elem)
+            if it_t in _ALL_ARRS:
+                cur_s = alloc_slot(1)
+                elem_s = alloc_slot(1)
+                zero_s = get_const_slot(T_I64, 0)
+                if cur_s is None or elem_s is None or zero_s is None:
+                    return False
+                emit(ST_MOV, sa=zero_s, sd=cur_s)
+                hdr = len(body_ir)
+                br_exit = emit(ST_SEQ_NEXT, sa=it_v, sb=cur_s, sd=elem_s)
+                elem_t = T_F64 if it_t in _F64_ARRS else T_I64
+                if not on_elem(elem_t, elem_s):
+                    return False
+                emit(ST_POLL_BREAKER)
+                j_back = emit(ST_JMP)
+                body_ir[j_back][5] = hdr
+                body_ir[br_exit][5] = len(body_ir)
+                return True
+            if it_t == T_RANGE:
+                s_cur, s_stop, _ = it_v
+                elem_s = alloc_slot(1)
+                if elem_s is None:
+                    return False
+                hdr = len(body_ir)
+                br_exit = emit(ST_RANGE_NEXT, sa=s_cur, sb=s_stop, sd=elem_s)
+                if not on_elem(T_I64, elem_s):
+                    return False
+                emit(ST_POLL_BREAKER)
+                j_back = emit(ST_JMP)
+                body_ir[j_back][5] = hdr
+                body_ir[br_exit][5] = len(body_ir)
+                return True
+            return False
+
+        for idx in range(idx_start, idx_end):
             off, op, arg, argval = c_ops[idx]
             op_to_ir_start[idx] = len(body_ir)
 
@@ -614,8 +852,19 @@ def _compile_stencil_impl(fn, frame=None, arg_kinds=None, *, require_loop=False)
                     if cs is None:
                         return False, None
                     stack.append((T_F64, cs))
+                elif tv is bool:
+                    cs = get_const_slot(T_I64, 1 if argval else 0)
+                    if cs is None:
+                        return False, None
+                    stack.append((T_BOOL, cs))
                 elif argval is None:
                     stack.append((T_NONE, -1))
+                elif (tv is CodeType and (argval.co_flags & 0x20)
+                      and argval.co_name == "<genexpr>"
+                      and not (argval.co_flags & 0x28C)
+                      and not argval.co_kwonlyargcount
+                      and len(argval.co_code) <= STENCIL_MAX_CODE):
+                    stack.append((T_CODE, argval))
                 else:
                     return False, None
 
@@ -625,17 +874,26 @@ def _compile_stencil_impl(fn, frame=None, arg_kinds=None, *, require_loop=False)
                     return False, None
                 stack.append((c_local_type[nm], c_local_slot[nm]))
 
+            elif op == "LOAD_DEREF":
+                nm = argval
+                if freevars is not None and nm in freevars:
+                    stack.append(freevars[nm])
+                elif nm in c_local_slot:
+                    stack.append((c_local_type[nm], c_local_slot[nm]))
+                else:
+                    return False, None
+
             elif op == "STORE_FAST":
                 if not stack:
                     return False, None
                 typ, val = stack.pop()
                 nm = argval
-                if typ in _LOCAL_ARRS:
+                if typ in _LOCAL_ARRS or typ == T_GENEXPR:
                     if nm in c_local_slot:
                         return False, None
                     c_local_slot[nm] = val
                     c_local_type[nm] = typ
-                elif typ in (T_I64, T_F64, T_CHAR, T_OBJ_PTR):
+                elif typ in (T_I64, T_F64, T_BOOL, T_CHAR, T_OBJ_PTR):
                     if nm in c_local_slot:
                         if c_local_type[nm] != typ:
                             return False, None
@@ -653,7 +911,7 @@ def _compile_stencil_impl(fn, frame=None, arg_kinds=None, *, require_loop=False)
 
             elif op == "LOAD_GLOBAL":
                 name = argval
-                if name in ("range", "ord", "abs", "len", "list"):
+                if name in ("range", "ord", "abs", "len", "list", "sum", "max", "min", "any", "all"):
                     stack.append((T_GLOBAL, name))
                 elif name == "sqrt" and fn_globals.get("sqrt") is math_sqrt:
                     if not add_gguard("sqrt", math_sqrt):
@@ -676,6 +934,30 @@ def _compile_stencil_impl(fn, frame=None, arg_kinds=None, *, require_loop=False)
                         stack.append((T_USER_FN, (name, cand)))
                     else:
                         return False, None
+
+            elif op == "LOAD_COMMON_CONSTANT":
+                cc_table = getattr(dis, "_common_constants", ())
+                cc_obj = cc_table[arg] if 0 <= arg < len(cc_table) else argval
+                if cc_obj is any:
+                    stack.append((T_COMMON_CONST, "any"))
+                elif cc_obj is all:
+                    stack.append((T_COMMON_CONST, "all"))
+                else:
+                    return False, None
+
+            elif op == "IS_OP":
+                if len(stack) < 2:
+                    return False, None
+                rt, rv = stack.pop()
+                lt, lv = stack.pop()
+                if argval == 0 and lt == T_GLOBAL and rt == T_COMMON_CONST and lv == rv:
+                    if lv == "any":
+                        guard_flags |= ST_GUARD_ANY
+                    elif lv == "all":
+                        guard_flags |= ST_GUARD_ALL
+                    stack.append((T_CONST_BOOL, True))
+                else:
+                    return False, None
 
             elif op == "POP_TOP":
                 if not stack:
@@ -703,13 +985,43 @@ def _compile_stencil_impl(fn, frame=None, arg_kinds=None, *, require_loop=False)
                 stack.append((T_SINGLE_LIST, (et, es)))
 
             elif op == "BUILD_TUPLE":
-                if argval != 2 or len(stack) < 2:
+                cnt = argval
+                if cnt < 1 or len(stack) < cnt:
                     return False, None
-                t1, s1 = stack.pop()
-                t0, s0 = stack.pop()
-                if t0 != T_I64 or t1 != T_I64:
+                items = [stack.pop() for _ in range(cnt)]
+                items.reverse()
+                if cnt == 2 and items[0][0] == T_I64 and items[1][0] == T_I64:
+                    stack.append((T_I64_PAIR, (items[0][1], items[1][1])))
+                elif all(t in (T_I64, T_F64, T_BOOL, T_STR, T_OBJ_LIST) + _ALL_ARRS for t, _ in items):
+                    stack.append((T_CLOSURE, tuple(items)))
+                else:
                     return False, None
-                stack.append((T_I64_PAIR, (s0, s1)))
+
+            elif op == "MAKE_FUNCTION":
+                if not stack:
+                    return False, None
+                ct, cv = stack.pop()
+                if ct != T_CODE:
+                    return False, None
+                stack.append((T_GEN_FN, (cv, ())))
+
+            elif op == "SET_FUNCTION_ATTRIBUTE":
+                if arg != 8 or len(stack) < 2:
+                    return False, None
+                ft, fv = stack.pop()
+                ct, cv = stack.pop()
+                if ft != T_GEN_FN:
+                    return False, None
+                if ct == T_CLOSURE:
+                    citems = cv
+                elif ct == T_I64_PAIR:
+                    citems = ((T_I64, cv[0]), (T_I64, cv[1]))
+                else:
+                    return False, None
+                gen_code, _ = fv
+                if len(citems) != len(gen_code.co_freevars):
+                    return False, None
+                stack.append((T_GEN_FN, (gen_code, citems)))
 
             elif op == "LOAD_ATTR":
                 if not stack:
@@ -937,50 +1249,55 @@ def _compile_stencil_impl(fn, frame=None, arg_kinds=None, *, require_loop=False)
                     return False, None
                 top_t, top_v = stack.pop()
                 target_idx = c_off_to_idx.get(argval)
-                if target_idx is None or not record_target_stack(target_idx, tuple(stack)):
+                if target_idx is None:
                     return False, None
                 is_true = (op == "POP_JUMP_IF_TRUE")
-                if top_t == T_CMP:
-                    cmp_str, ls, rs, etyp = top_v
-                    if etyp == T_I64:
-                        st = _I_CMP[cmp_str] if is_true else _I_CMP_NEG[cmp_str]
-                        emit(st, sa=ls, sb=rs, target_op=target_idx)
-                    else:
-                        st = _F_CMP[cmp_str]
-                        if is_true:
-                            emit(st, sa=ls, sb=rs, target_op=target_idx)
-                        else:
-                            br_idx = len(body_ir)
-                            body_ir.append([st, ls * 8, rs * 8, 0, 0, br_idx + 2])
-                            emit(ST_JMP, target_op=target_idx)
-                elif top_t == T_I64:
-                    zero_s = get_const_slot(T_I64, 0)
-                    if zero_s is None:
-                        return False, None
-                    st = ST_BR_INE if is_true else ST_BR_IEQ
-                    emit(st, sa=top_v, sb=zero_s, target_op=target_idx)
-                else:
+                if top_t == T_CONST_BOOL:
+                    if (is_true and top_v) or (not is_true and not top_v):
+                        if not emit_jump(ST_JMP, target_idx, tuple(stack)):
+                            return False, None
+                        stack = None
+                    continue
+                if not emit_truthy_jump(top_t, top_v, is_true, target_idx, tuple(stack)):
                     return False, None
 
             elif op == "JUMP_FORWARD":
                 target_idx = c_off_to_idx.get(argval)
-                if target_idx is None or not record_target_stack(target_idx, tuple(stack)):
+                if target_idx is None:
                     return False, None
-                emit(ST_JMP, target_op=target_idx)
+                if not emit_jump(ST_JMP, target_idx, tuple(stack)):
+                    return False, None
                 stack = None
 
             elif op in ("JUMP_BACKWARD", "JUMP_BACKWARD_NO_INTERRUPT"):
                 target_idx = c_off_to_idx.get(argval)
-                if target_idx is None or not record_target_stack(target_idx, tuple(stack)):
+                if target_idx is None:
                     return False, None
-                if record_be:
+                if record_be and continue_op is None:
                     backedges.append(off)
-                emit(ST_POLL_BREAKER)
-                emit(ST_JMP, target_op=target_idx)
+                if continue_op is not None and target_idx == continue_op:
+                    # Handled by enclosing producer's backedge poll.
+                    if not emit_jump(ST_JMP, target_idx, tuple(stack)):
+                        return False, None
+                else:
+                    emit(ST_POLL_BREAKER)
+                    if not emit_jump(ST_JMP, target_idx, tuple(stack)):
+                        return False, None
                 stack = None
 
             elif op == "CALL":
                 argc = argval
+                # CPython 3.14 generator expression invocation: [T_GEN_FN, iter] with CALL 0
+                if argc == 0 and len(stack) >= 2 and stack[-2][0] == T_GEN_FN:
+                    iter_arg = stack.pop()
+                    _, (gen_code, citems) = stack.pop()
+                    if (len(citems) != len(gen_code.co_freevars)
+                            or iter_arg[0] not in (T_RANGE, T_STR_ITER, T_SEQ_ITER, T_OBJ_ITER, T_GENEXPR)):
+                        return False, None
+                    fv_map = {nm: citems[k] for k, nm in enumerate(gen_code.co_freevars)}
+                    stack.append((T_GENEXPR, [gen_code, iter_arg, fv_map, False]))
+                    continue
+
                 if len(stack) < argc + 1:
                     return False, None
                 call_args = [stack.pop() for _ in range(argc)]
@@ -1048,6 +1365,126 @@ def _compile_stencil_impl(fn, frame=None, arg_kinds=None, *, require_loop=False)
                         emit(ST_MOV, sa=call_args[0][1], sd=s_cur)
                         emit(ST_MOV, sa=call_args[1][1], sd=s_stop)
                         stack.append((T_RANGE, (s_cur, s_stop, False)))
+                elif callee_nm == "sum" and argc in (1, 2):
+                    iter_arg = call_args[0]
+                    start_arg = call_args[1] if argc == 2 else None
+                    if start_arg is not None and start_arg[0] not in (T_I64, T_F64):
+                        return False, None
+                    guard_flags |= ST_GUARD_SUM
+                    acc_s = alloc_slot(2)
+                    has_s = alloc_slot(1)
+                    zero_s = get_const_slot(T_I64, 0)
+                    one_s = get_const_slot(T_I64, 1)
+                    if acc_s is None or has_s is None or zero_s is None or one_s is None:
+                        return False, None
+                    sum_mode = None
+                    init_idx = None
+                    if start_arg is None:
+                        emit(ST_MOV, sa=zero_s, sd=acc_s)
+                        emit(ST_MOV, sa=zero_s, sd=acc_s + 1)
+                        emit(ST_MOV, sa=zero_s, sd=has_s)
+                    elif start_arg[0] == T_F64:
+                        sum_mode = T_F64
+                        emit(ST_MOV, sa=start_arg[1], sd=acc_s)
+                        emit(ST_MOV, sa=zero_s, sd=acc_s + 1)
+                    else:
+                        init_idx = emit(ST_MOV, sa=start_arg[1], sd=acc_s)
+                        emit(ST_MOV, sa=zero_s, sd=acc_s + 1)
+                        emit(ST_MOV, sa=zero_s, sd=has_s)
+
+                    def _on_sum_elem(yt, yv):
+                        nonlocal sum_mode
+                        if yt not in (T_I64, T_F64):
+                            return False
+                        if sum_mode is None:
+                            sum_mode = yt
+                            if yt == T_F64 and init_idx is not None:
+                                body_ir[init_idx][0] = ST_I64_TO_F64_EXACT
+                        if sum_mode == T_F64:
+                            if yt == T_I64:
+                                conv = get_temp_slot(("sumc", depth, len(stack)), stack)
+                                if conv is None:
+                                    return False
+                                emit(ST_I64_TO_F64_EXACT, sa=yv, sd=conv)
+                                yv = conv
+                            emit(ST_FSUM_ACC, sa=acc_s, sb=yv)
+                            if start_arg is None or start_arg[0] == T_I64:
+                                emit(ST_MOV, sa=one_s, sd=has_s)
+                        else:
+                            if yt != T_I64:
+                                return False
+                            emit(ST_IADD, sa=acc_s, sb=yv, sd=acc_s)
+                        return True
+
+                    if not emit_iterable_reduce(iter_arg, _on_sum_elem) or sum_mode is None:
+                        return False, None
+                    if sum_mode == T_F64:
+                        if start_arg is None or start_arg[0] == T_I64:
+                            br_ok = emit(ST_BR_INE, sa=has_s, sb=zero_s)
+                            emit(ST_DEOPT)
+                            body_ir[br_ok][5] = len(body_ir)
+                        dst = get_temp_slot(("sumr", depth, len(stack)), stack)
+                        if dst is None:
+                            return False, None
+                        emit(ST_FSUM_FIN, sa=acc_s, sd=dst)
+                        stack.append((T_F64, dst))
+                    else:
+                        stack.append((T_I64, acc_s))
+                elif callee_nm in ("max", "min") and argc == 1:
+                    iter_arg = call_args[0]
+                    is_max = (callee_nm == "max")
+                    guard_flags |= (ST_GUARD_MAX if is_max else ST_GUARD_MIN)
+                    acc_s = alloc_slot(2)
+                    zero_s = get_const_slot(T_I64, 0)
+                    if acc_s is None or zero_s is None:
+                        return False, None
+                    emit(ST_MOV, sa=zero_s, sd=acc_s + 1)
+                    mm_type = None
+
+                    def _on_mm_elem(yt, yv):
+                        nonlocal mm_type
+                        if yt not in (T_I64, T_F64):
+                            return False
+                        if mm_type is None:
+                            mm_type = yt
+                        elif mm_type != yt:
+                            return False
+                        if yt == T_F64:
+                            emit(ST_FMAX_ACC if is_max else ST_FMIN_ACC, sa=acc_s, sb=yv)
+                        else:
+                            emit(ST_IMAX_ACC if is_max else ST_IMIN_ACC, sa=acc_s, sb=yv)
+                        return True
+
+                    if not emit_iterable_reduce(iter_arg, _on_mm_elem) or mm_type is None:
+                        return False, None
+                    br_ok = emit(ST_BR_INE, sa=acc_s + 1, sb=zero_s)
+                    emit(ST_DEOPT)
+                    body_ir[br_ok][5] = len(body_ir)
+                    stack.append((mm_type, acc_s))
+                elif callee_nm in ("any", "all") and argc == 1:
+                    iter_arg = call_args[0]
+                    is_any = (callee_nm == "any")
+                    guard_flags |= (ST_GUARD_ANY if is_any else ST_GUARD_ALL)
+                    res_s = alloc_slot(1)
+                    zero_s = get_const_slot(T_I64, 0)
+                    one_s = get_const_slot(T_I64, 1)
+                    if res_s is None or zero_s is None or one_s is None:
+                        return False, None
+                    emit(ST_MOV, sa=(zero_s if is_any else one_s), sd=res_s)
+                    hit_jumps = []
+
+                    def _on_bool_elem(yt, yv):
+                        return emit_truthy_raw(yt, yv, is_any, hit_jumps)
+
+                    if not emit_iterable_reduce(iter_arg, _on_bool_elem):
+                        return False, None
+                    j_done = emit(ST_JMP)
+                    hit_pos = len(body_ir)
+                    for hj in hit_jumps:
+                        body_ir[hj][5] = hit_pos
+                    emit(ST_MOV, sa=(one_s if is_any else zero_s), sd=res_s)
+                    body_ir[j_done][5] = len(body_ir)
+                    stack.append((T_BOOL, res_s))
                 elif callee_nm == "list" and argc == 1:
                     at, av = call_args[0]
                     if at != T_RANGE or not av[2]:  # only 1-arg list(range(n))
@@ -1132,14 +1569,38 @@ def _compile_stencil_impl(fn, frame=None, arg_kinds=None, *, require_loop=False)
                 if not stack:
                     return False, None
                 it_t, it_v = stack.pop()
-                if it_t == T_RANGE:
-                    stack.append((T_RANGE, it_v))
+                if it_t in (T_RANGE, T_GENEXPR):
+                    stack.append((it_t, it_v))
                 elif it_t == T_STR:
                     zero_s = get_const_slot(T_I64, 0)
                     if zero_s is None:
                         return False, None
                     emit(ST_MOV, sa=zero_s, sd=it_v + 1)
                     stack.append((T_STR_ITER, it_v))
+                elif it_t in _ALL_ARRS:
+                    cur_s = iter_alloc.get(idx)
+                    if cur_s is None:
+                        cur_s = alloc_slot(1)
+                        if cur_s is None:
+                            return False, None
+                        iter_alloc[idx] = cur_s
+                    zero_s = get_const_slot(T_I64, 0)
+                    if zero_s is None:
+                        return False, None
+                    emit(ST_MOV, sa=zero_s, sd=cur_s)
+                    stack.append((T_SEQ_ITER, (it_t, it_v, cur_s)))
+                elif it_t == T_OBJ_LIST:
+                    cur_s = iter_alloc.get(idx)
+                    if cur_s is None:
+                        cur_s = alloc_slot(1)
+                        if cur_s is None:
+                            return False, None
+                        iter_alloc[idx] = cur_s
+                    zero_s = get_const_slot(T_I64, 0)
+                    if zero_s is None:
+                        return False, None
+                    emit(ST_MOV, sa=zero_s, sd=cur_s)
+                    stack.append((T_OBJ_ITER, (it_v, cur_s)))
                 else:
                     return False, None
 
@@ -1147,9 +1608,52 @@ def _compile_stencil_impl(fn, frame=None, arg_kinds=None, *, require_loop=False)
                 if not stack:
                     return False, None
                 target_idx = c_off_to_idx.get(argval)
-                if target_idx is None or not record_target_stack(target_idx, tuple(stack)):
+                if target_idx is None or target_idx <= idx or target_idx > idx_end:
                     return False, None
                 it_t, it_v = stack[-1]
+                if it_t == T_GENEXPR:
+                    # Automatic recursive generator deforestation:
+                    # Inline the consumer loop body directly at producer's YIELD_VALUE!
+                    if not record_target_stack(target_idx, tuple(stack)):
+                        return False, None
+                    saved_stack = tuple(stack)
+                    pre_locals = set(c_local_slot.keys())
+
+                    def _outer_brk(ir_idx, dst_op, dst_stk):
+                        if idx_start <= dst_op < idx_end:
+                            if not record_target_stack(dst_op, dst_stk):
+                                return False
+                            pending_jumps.append((ir_idx, dst_op))
+                            return True
+                        if outer_jump_cb is not None and dst_op >= idx_end:
+                            return outer_jump_cb(ir_idx, dst_op, dst_stk)
+                        return False
+
+                    def _on_for_yield(yt, yv):
+                        ok_sub, _ = compile_body(
+                            c_ops, c_off_to_idx, c_local_slot, c_local_type,
+                            depth=depth + 1, fb_dict=None, record_be=False,
+                            inline_ret_slot=inline_ret_slot,
+                            yield_cb=yield_cb, freevars=freevars,
+                            idx_start=idx + 1, idx_end=target_idx,
+                            init_stack=saved_stack + ((yt, yv),),
+                            continue_op=idx, outer_jump_cb=_outer_brk,
+                            is_genexpr=is_genexpr,
+                        )
+                        return ok_sub
+
+                    if not run_genexpr(it_v, _on_for_yield):
+                        return False, None
+                    # Drop newly-introduced loop-body locals so post-loop reads can't see uninit slots on 0-iter.
+                    for new_nm in list(c_local_slot.keys()):
+                        if new_nm not in pre_locals:
+                            del c_local_slot[new_nm]
+                            del c_local_type[new_nm]
+                    stack = None
+                    continue
+
+                if not record_target_stack(target_idx, tuple(stack)):
+                    return False, None
                 item_s = for_item_slot.get(idx)
                 if item_s is None:
                     item_s = alloc_slot(1)
@@ -1165,19 +1669,50 @@ def _compile_stencil_impl(fn, frame=None, arg_kinds=None, *, require_loop=False)
                 elif it_t == T_STR_ITER:
                     emit(ST_STR_NEXT, sa=it_v, sb=it_v + 2, sd=item_s, target_op=target_idx)
                     stack.append((T_CHAR, item_s))
+                elif it_t == T_SEQ_ITER:
+                    arr_t, arr_s, cur_s = it_v
+                    emit(ST_SEQ_NEXT, sa=arr_s, sb=cur_s, sd=item_s, target_op=target_idx)
+                    stack.append((T_F64 if arr_t in _F64_ARRS else T_I64, item_s))
+                elif it_t == T_OBJ_ITER:
+                    list_s, cur_s = it_v
+                    idx_s = for_idx_slot.get(idx)
+                    if idx_s is None:
+                        idx_s = alloc_slot(1)
+                        if idx_s is None:
+                            return False, None
+                        for_idx_slot[idx] = idx_s
+                    emit(ST_RANGE_NEXT, sa=cur_s, sb=list_s + 1, sd=idx_s, target_op=target_idx)
+                    emit(ST_OBJ_ELEM, sa=list_s, sb=idx_s, sd=item_s, imm=len(field_names) * 8)
+                    stack.append((T_OBJ_PTR, item_s))
                 else:
                     return False, None
 
             elif op == "POP_ITER":
-                if not stack or stack[-1][0] not in (T_RANGE, T_STR_ITER):
+                if not stack or stack[-1][0] not in (T_RANGE, T_STR_ITER, T_SEQ_ITER, T_OBJ_ITER, T_GENEXPR):
                     return False, None
                 stack.pop()
+
+            elif op == "YIELD_VALUE":
+                if yield_cb is None or not stack:
+                    return False, None
+                yt, yv = stack.pop()
+                if not yield_cb(yt, yv):
+                    return False, None
+                # CPython 3.14 always follows YIELD_VALUE with RESUME 5; POP_TOP.
+                stack.append((T_NONE, -1))
 
             elif op == "RETURN_VALUE":
                 if not stack:
                     return False, None
                 rt, rv = stack.pop()
-                if inline_ret_slot is not None:
+                if is_genexpr:
+                    if rt != T_NONE:
+                        return False, None
+                    if idx < idx_end - 1:
+                        j_idx = len(body_ir)
+                        body_ir.append([ST_JMP, 0, 0, 0, 0, -1])
+                        inline_ret_jumps.append(j_idx)
+                elif inline_ret_slot is not None:
                     if rt not in (T_I64, T_F64):
                         return False, None
                     if inline_ret_type is None:
@@ -1186,7 +1721,7 @@ def _compile_stencil_impl(fn, frame=None, arg_kinds=None, *, require_loop=False)
                         return False, None
                     if rv != inline_ret_slot:
                         emit(ST_MOV, sa=rv, sd=inline_ret_slot)
-                    if idx < n_ops - 1:
+                    if idx < idx_end - 1:
                         j_idx = len(body_ir)
                         body_ir.append([ST_JMP, 0, 0, 0, 0, -1])
                         inline_ret_jumps.append(j_idx)
@@ -1195,6 +1730,8 @@ def _compile_stencil_impl(fn, frame=None, arg_kinds=None, *, require_loop=False)
                         emit(ST_RET_I64, sa=rv)
                     elif rt == T_F64:
                         emit(ST_RET_F64, sa=rv)
+                    elif rt == T_BOOL:
+                        emit(ST_RET_BOOL, sa=rv)
                     elif rt == T_NONE:
                         emit(ST_RET_NONE)
                     elif rt == T_I64_PAIR:
@@ -1207,14 +1744,17 @@ def _compile_stencil_impl(fn, frame=None, arg_kinds=None, *, require_loop=False)
                 return False, None
 
         # Resolve local jumps for this body
+        end_pos = len(body_ir)
         for ir_idx, target_op in pending_jumps:
             ir_target = op_to_ir_start.get(target_op)
-            if ir_target is None or ir_target >= len(body_ir):
+            if ir_target is None or ir_target > end_pos:
                 return False, None
             body_ir[ir_idx][5] = ir_target
 
-        # Resolve inline return jumps to the instruction immediately after this inline body
-        end_pos = len(body_ir)
+        for j_idx in continue_jumps:
+            body_ir[j_idx][5] = end_pos
+
+        # Resolve inline return / generator exhaustion jumps to the instruction immediately after this body
         for j_idx in inline_ret_jumps:
             body_ir[j_idx][5] = end_pos
 
@@ -1236,7 +1776,7 @@ def _compile_stencil_impl(fn, frame=None, arg_kinds=None, *, require_loop=False)
         if item[5] >= 0:
             item[5] += shift
 
-    if body_ir[-1][0] not in (ST_RET_I64, ST_RET_F64, ST_RET_NONE, ST_RET_I64_PAIR, ST_DEOPT, ST_JMP):
+    if body_ir[-1][0] not in (ST_RET_I64, ST_RET_F64, ST_RET_NONE, ST_RET_I64_PAIR, ST_RET_BOOL, ST_DEOPT, ST_JMP):
         body_ir.append([ST_DEOPT, 0, 0, 0, 0, 0])
 
     final_instrs = tuple(prologue) + tuple(

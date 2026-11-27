@@ -526,6 +526,7 @@ static PyMethodDef methods[]={
     {"spawn_run_compiler",typed_run_spawn,METH_VARARGS,NULL},
     {"install_tier0",install_tier0,METH_VARARGS,NULL},
     {"install_stencil",install_stencil,METH_VARARGS,NULL},
+    {"install_fused_np",install_fused_np,METH_VARARGS,NULL},
     {"python_image",python_image,METH_NOARGS,NULL},
     {"cache_signature",warm_cache_signature,METH_VARARGS,NULL},
     {"cache_payload_digest",warm_payload_digest,METH_O,NULL},

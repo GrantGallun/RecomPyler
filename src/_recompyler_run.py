@@ -235,8 +235,9 @@ def arm(adapter, script, cache_dir, paths, *, jit="auto"):
             if "__main__" in names:
                 session.watch_main()
             return
-        # Empty Tier-2 pack: still allow zero-LLVM Tier-0 stencils without re-training at exit.
-        if not (hasattr(adapter, "install_tier0") or hasattr(adapter, "install_stencil")):
+        # Empty Tier-2 pack: still allow zero-LLVM Tier-0 stencils / NumPy fusion without re-training at exit.
+        if not (hasattr(adapter, "install_tier0") or hasattr(adapter, "install_stencil")
+                or hasattr(adapter, "install_fused_np")):
             return
         tier0_only = True
         jit_mode = "off"
@@ -261,9 +262,11 @@ def arm(adapter, script, cache_dir, paths, *, jit="auto"):
     root = None
     has_tier0 = hasattr(adapter, "install_tier0")
     has_stencil = hasattr(adapter, "install_stencil")
-    has_fast_tier0 = has_tier0 or has_stencil
+    has_fused_np = hasattr(adapter, "install_fused_np")
+    has_fast_tier0 = has_tier0 or has_stencil or has_fused_np
     tier0_checked = set()
     tier0_live_retried = set()
+    np_checked = set()
     tier0_handles = []
     tier0_feedback = {}
     tier0_obs = []  # (code_id, obs_buf, seq_subscrs)
@@ -385,6 +388,47 @@ def arm(adapter, script, cache_dir, paths, *, jit="auto"):
             return False
         return _try_tier0_fn(fn, frame=frame, allow_retry=allow_retry)
 
+    def _try_fused_np(code, frame, *, min_size):
+        nonlocal compiling
+        if not has_fused_np or compiling or finished or "numpy" not in sys.modules:
+            return False
+        if len(code.co_code) > 1024:
+            return False
+        key = id(code)
+        if key in jit_attempted:
+            return False
+        if min_size > 256 and key in np_checked:
+            return False
+        fn = _find_function(code, fn_cache)
+        if fn is None:
+            np_checked.add(key)
+            return False
+        mod = getattr(fn, "__module__", None)
+        if type(mod) is str and mod.startswith(("recompyler", "_recompyler", "numpy")):
+            np_checked.add(key)
+            return False
+        compiling = True
+        try:
+            from recompyler._numpy_fusion import compile_fused_np
+            nres = compile_fused_np(fn, frame=frame, min_size=min_size)
+            if nres is not None:
+                nspec, _ = nres
+                handle = adapter.install_fused_np(fn, *nspec)
+                if handle is not None:
+                    tier0_handles.append(handle)
+                    jit_attempted.add(key)
+                    np_checked.add(key)
+                    monitor.set_events(tool, 0)
+                    _watch_caller_for_rearm(code, 3)
+                    return True
+            if min_size <= 256:
+                np_checked.add(key)
+        except Exception:
+            np_checked.add(key)
+        finally:
+            compiling = False
+        return False
+
     def _precompile_callees(caller_code):
         if not has_fast_tier0 or compiling or finished:
             return
@@ -495,6 +539,13 @@ def arm(adapter, script, cache_dir, paths, *, jit="auto"):
                     live_frame = None
                 if _try_tier0(code, frame=live_frame, allow_retry=(key in tier0_checked)):
                     return disable
+            if has_fused_np and event == 1 and key not in jit_attempted and "numpy" in sys.modules:
+                try:
+                    live_frame = sys._getframe(2)
+                except ValueError:
+                    live_frame = None
+                if live_frame is not None and _try_fused_np(code, live_frame, min_size=256):
+                    return disable
         if auto_armed and key not in jit_attempted:
             threshold = (jit_backedges if jit_mode == "eager" else 256) if event == 4 else (
                 jit_starts if jit_mode == "eager" else 32)
@@ -517,6 +568,13 @@ def arm(adapter, script, cache_dir, paths, *, jit="auto"):
             return disable
         if has_fast_tier0 and id(code) not in caller_scanned and code.co_names:
             _precompile_callees(code)
+        if has_fused_np and "numpy" in sys.modules and id(code) not in jit_attempted and id(code) not in np_checked:
+            try:
+                live_frame = sys._getframe(1)
+            except ValueError:
+                live_frame = None
+            if live_frame is not None and _try_fused_np(code, live_frame, min_size=65536):
+                return disable
         return record(code, 1, offset if code.co_flags & 0x20 else None)
 
     def end(code, *_):
