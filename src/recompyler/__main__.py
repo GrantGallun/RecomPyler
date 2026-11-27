@@ -88,7 +88,7 @@ def run_library(script, arguments, *, reexec, **options):
     return run_script(script, arguments, restore=False, **options)
 
 
-def fork_run(script, arguments, cache_dir=None, *, jit=False):
+def fork_run(script, arguments, cache_dir=None, *, jit="auto"):
     if sys.platform == "win32" and hasattr(sys, "_jit"):
         try:
             from _recompyler_adapter import adapter
@@ -112,12 +112,16 @@ def main(argv=None):
     if len(arguments) >= 2 and arguments[0] == "run":
         from os.path import isfile
 
-        jit_flag = len(arguments) >= 3 and arguments[1] == "--jit"
-        script_idx = 2 if jit_flag else 1
+        if len(arguments) >= 3 and arguments[1] in ("--jit", "--no-jit"):
+            jit_mode = "eager" if arguments[1] == "--jit" else "off"
+            script_idx = 2
+        else:
+            jit_mode = "auto"
+            script_idx = 1
         if not arguments[script_idx].startswith("-") and isfile(arguments[script_idx]):
             forwarded = arguments[script_idx + 1:]
             if argv is None:
-                status = fork_run(arguments[script_idx], forwarded, jit=jit_flag)
+                status = fork_run(arguments[script_idx], forwarded, jit=jit_mode)
                 if status is not None:
                     return status
             if forwarded[:1] == ["--"]:
@@ -161,7 +165,9 @@ def main(argv=None):
     run.add_argument("--force", action="store_true",
                      help="use the recommended functions even if loading the compiler costs more than they save")
     run.add_argument("--jit", action="store_true",
-                     help="compile hot loops mid-run on cold executions for first-run speedup")
+                     help="compile hot loops eagerly mid-run on cold executions")
+    run.add_argument("--no-jit", action="store_true",
+                     help="disable automatic mid-run Tier-1 JIT on cold executions")
     run.add_argument("script", type=Path)
     run.add_argument("script_args", nargs=argparse.REMAINDER)
     aot = commands.add_parser("compile", help="prepare native artifacts for loaded package definitions")
@@ -197,7 +203,8 @@ def main(argv=None):
         if args.plan is None:
             if args.force: parser.error('--force requires --plan')
             if argv is None and not (args.json or args.library_package or args.library_profile):
-                status = fork_run(str(args.script), args.script_args, args.cache_dir, jit=args.jit)
+                jit_mode = "eager" if args.jit else "off" if args.no_jit else "auto"
+                status = fork_run(str(args.script), args.script_args, args.cache_dir, jit=jit_mode)
                 if status is not None:
                     return status
             report = run_library(script, forwarded, reexec=argv is None, cache_dir=args.cache_dir,

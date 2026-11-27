@@ -459,4 +459,77 @@ for finder in sys.meta_path:
     assert loaded >= 1 and rejected == 0
 
 
+def test_tier0_zero_llvm_kernels_exactness_and_fallbacks():
+    import array
+    from _recompyler_adapter import adapter
+    from recompyler._tier0_match import match_tier0
+
+    if not hasattr(adapter, "install_tier0"):
+        pytest.skip("requires fork adapter with Tier-0 kernels")
+
+    def sum_i(a):
+        s = 0
+        for i in range(len(a)):
+            s += a[i]
+        return s
+
+    def sum_f(a):
+        s = 0.0
+        for i in range(len(a)):
+            s += a[i]
+        return s
+
+    def dot_f(a, b):
+        s = 0.0
+        for i in range(len(a)):
+            s += a[i] * b[i]
+        return s
+
+    def saxpy_d(alpha, x, y):
+        for i in range(len(x)):
+            y[i] = alpha * x[i] + y[i]
+
+    def add_d(x, y, z):
+        for i in range(len(x)):
+            z[i] = x[i] + y[i]
+
+    ad = array.array("d", [float(i) * 0.125 for i in range(600)])
+    bd = array.array("d", [float(i) * 0.25 + 1.0 for i in range(600)])
+    aq = array.array("q", list(range(-200, 400)))
+    want_si = sum_i(aq)
+    want_sf = sum_f(ad)
+    want_dot = dot_f(ad, bd)
+    y_ref = array.array("d", bd)
+    saxpy_d(0.35, ad, y_ref)
+    z_ref = array.array("d", [0.0] * len(ad))
+    add_d(ad, bd, z_ref)
+
+    handles = []
+    for fn in (sum_i, sum_f, dot_f, saxpy_d, add_d):
+        spec = match_tier0(fn)
+        assert spec is not None
+        handles.append(adapter.install_tier0(fn, *spec))
+    try:
+        assert sum_i(aq) == want_si
+        assert sum_i(list(aq)) == want_si
+        assert sum_i(memoryview(aq)) == want_si
+        assert sum_f(ad) == want_sf
+        assert dot_f(ad, bd) == want_dot
+        assert dot_f(memoryview(ad), memoryview(bd)) == want_dot
+        y_t0 = array.array("d", bd)
+        saxpy_d(0.35, ad, y_t0)
+        assert y_t0.tobytes() == y_ref.tobytes()
+        z_t0 = array.array("d", [0.0] * len(ad))
+        add_d(ad, bd, z_t0)
+        assert z_t0.tobytes() == z_ref.tobytes()
+        # Overflow to Python bigint and short-buffer IndexError must fall back cleanly.
+        assert sum_i(array.array("q", [1 << 62] * 300)) == (1 << 62) * 300
+        with pytest.raises(IndexError):
+            dot_f(ad, array.array("d", [1.0] * 4))
+    finally:
+        for handle in handles:
+            handle.close()
+
+
+
 

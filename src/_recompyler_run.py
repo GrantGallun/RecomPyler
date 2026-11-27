@@ -55,7 +55,8 @@ def _snapshot(counts, limit, script):
     filenames = {code.co_filename for code, _ in hot.values()}
     result = {}
     for name, module in tuple(sys.modules.items()):
-        if type(module) is not ModuleType or type(name) is not str or name.startswith("recompyler"):
+        if (type(module) is not ModuleType or type(name) is not str
+                or name.startswith(("recompyler", "_recompyler"))):
             continue
         namespace = vars(module)
         source = script if name == "__main__" else namespace.get("__file__")
@@ -178,7 +179,8 @@ def _find_function(code, cache):
             return fn
     from _weakref import ref
     for name, module in tuple(sys.modules.items()):
-        if type(module) is not ModuleType or type(name) is not str or name.startswith("recompyler"):
+        if (type(module) is not ModuleType or type(name) is not str
+                or name.startswith(("recompyler", "_recompyler"))):
             continue
         namespace = vars(module)
         for value in _functions(namespace):
@@ -193,12 +195,19 @@ def _find_function(code, cache):
     return None
 
 
-def arm(adapter, script, cache_dir, paths, *, jit=False):
-    """Set up delivery or collect a snapshot at interpreter shutdown."""
+def arm(adapter, script, cache_dir, paths, *, jit="auto"):
+    """Set up warm delivery, Tier-0 C kernels, auto Tier-1 JIT, and exit training."""
     if sys._jit.is_enabled():
         return
-    if not jit and os.environ.get("RECOMPYLER_JIT") == "1":
-        jit = True
+    env_jit = os.environ.get("RECOMPYLER_JIT")
+    if jit is True or env_jit == "1":
+        jit_mode = "eager"
+    elif jit is False or jit == "off" or env_jit == "0":
+        jit_mode = "off"
+    elif jit == "eager":
+        jit_mode = "eager"
+    else:
+        jit_mode = "auto"
     try:
         build = adapter.run_cache_build()
         if build is None:  # Keep the implicit cache invisible to audit hooks.
@@ -226,6 +235,7 @@ def arm(adapter, script, cache_dir, paths, *, jit=False):
         return
 
     from atexit import register
+    from _thread import allocate_lock, start_new_thread
     from _weakref import ref
 
     paths = tuple(os.path.abspath(path) for path in paths if type(path) is str)
@@ -242,29 +252,83 @@ def arm(adapter, script, cache_dir, paths, *, jit=False):
     disable = monitor.DISABLE
     events = monitor.events
     root = None
+    has_tier0 = hasattr(adapter, "install_tier0")
+    tier0_checked = set()
+    tier0_handles = []
     jit_attempted = set()
     jit_handles = []
     fn_cache = {}
     jit_active_callers = set()
     global_events = events.PY_START | events.PY_RESUME | events.JUMP | events.PY_UNWIND
     compiling = False
+    auto_armed = (jit_mode == "eager")
+    finished = False
+    done_lock = allocate_lock()
+    done_lock.acquire()
+
+    def _watch_caller_for_rearm(code, skip_frames):
+        try:
+            caller = sys._getframe(skip_frames)
+            while caller is not None:
+                ccode = caller.f_code
+                if (ccode is not code and ccode.co_filename != __file__
+                        and id(ccode) not in jit_attempted):
+                    if id(ccode) not in jit_active_callers:
+                        jit_active_callers.add(id(ccode))
+                        local_ev = events.CALL
+                        if ccode is root:
+                            local_ev |= events.PY_RETURN
+                        monitor.set_local_events(tool, ccode, local_ev)
+                    break
+                caller = caller.f_back
+        except ValueError:
+            pass
+
+    def _try_tier0(code):
+        nonlocal compiling
+        key = id(code)
+        if not has_tier0 or compiling or key in tier0_checked or key in jit_attempted or len(code.co_code) > 256:
+            return False
+        tier0_checked.add(key)
+        fn = _find_function(code, fn_cache)
+        if fn is None or (fn.__module__ or "").startswith("recompyler"):
+            return False
+        compiling = True
+        try:
+            from recompyler._tier0_match import match_tier0
+            spec = match_tier0(fn)
+            if spec is None:
+                return False
+            handle = adapter.install_tier0(fn, *spec)
+            if handle is not None:
+                tier0_handles.append(handle)
+                jit_attempted.add(key)
+                monitor.set_events(tool, 0)
+                _watch_caller_for_rearm(code, 3)
+                return True
+        except Exception:
+            pass
+        finally:
+            compiling = False
+        return False
 
     def _try_jit_compile(code, trigger_entry):
         nonlocal compiling
         key = id(code)
-        if compiling or key in jit_attempted or len(code.co_code) > _MAX_CODE:
+        if compiling or finished or key in jit_attempted or len(code.co_code) > _MAX_CODE:
             return
         jit_attempted.add(key)
         compiling = True
+        installed = False
         try:
-            # Pause global monitoring so newly compiled native code can run unobserved.
+            # Pause global monitoring while compiling on the main thread so native code runs unobserved.
             monitor.set_events(tool, 0)
             fn = _find_function(code, fn_cache)
-            if fn is not None and not (fn.__module__ or "").startswith("recompyler"):
+            if fn is not None and not (fn.__module__ or "").startswith(("recompyler", "_recompyler")):
                 from recompyler.ir import typed
                 item = counts.get(key)
                 # Compile ONLY the single outermost observed loop (or function start) at
-                # Tier-1 opt_level=0 for sub-100ms cold-run latency; Tier-2 -O3 publishes at exit.
+                # Tier-1 opt_level=0 for low cold-run latency; Tier-2 -O3 publishes at exit.
                 chosen = trigger_entry
                 if trigger_entry[0] == 4 and item is not None:
                     bks = [off for (ev, off), c in item[1].items() if ev == 4 and c >= 1]
@@ -274,30 +338,32 @@ def arm(adapter, script, cache_dir, paths, *, jit=False):
                 handle = typed._HANDLES.get(fn)
                 if handle is not None:
                     jit_handles.append(fn)
-            # Watch local CALL on the calling frame (e.g. run() or <module>) so subsequent
-            # phases/functions in the script re-arm monitoring without observing compiled code.
-            try:
-                caller = sys._getframe(2)
-                while caller is not None:
-                    ccode = caller.f_code
-                    if ccode is not code and id(ccode) not in jit_attempted:
-                        if id(ccode) not in jit_active_callers:
-                            jit_active_callers.add(id(ccode))
-                            local_ev = events.CALL
-                            if ccode is root:
-                                local_ev |= events.PY_RETURN
-                            monitor.set_local_events(tool, ccode, local_ev)
-                        break
-                    caller = caller.f_back
-            except ValueError:
-                pass
+                    installed = True
+            _watch_caller_for_rearm(code, 3)
         except Exception:
             pass
         finally:
             compiling = False
+            if not finished and not installed:
+                monitor.set_events(tool, global_events)
+
+    def _auto_watcher():
+        nonlocal auto_armed
+        # Dormant for 250 ms: short scripts finish before wakeup and never import llvmlite.
+        # On long scripts, flip auto_armed and restart disabled events once so the MAIN thread
+        # compiles synchronously with zero GIL contention.
+        if not done_lock.acquire(True, 0.25):
+            if not finished:
+                auto_armed = True
+                try:
+                    monitor.restart_events()
+                except Exception:
+                    pass
+        else:
+            done_lock.release()
 
     def on_call(code, offset, callable_obj, arg0):
-        if compiling:
+        if compiling or finished:
             return None
         target = getattr(callable_obj, "__code__", None)
         if target is None:
@@ -306,7 +372,7 @@ def arm(adapter, script, cache_dir, paths, *, jit=False):
         if tid in jit_attempted or len(target.co_code) > _MAX_CODE:
             return None
         mod = getattr(callable_obj, "__module__", None)
-        if type(mod) is str and mod.startswith("recompyler"):
+        if type(mod) is str and mod.startswith(("recompyler", "_recompyler")):
             return None
         monitor.set_events(tool, global_events)
         return None
@@ -319,8 +385,12 @@ def arm(adapter, script, cache_dir, paths, *, jit=False):
         locations = item[1]
         entry = event, offset
         locations[entry] = count = locations.get(entry, 0) + 1
-        if jit and key not in jit_attempted:
-            threshold = jit_backedges if event == 4 else jit_starts
+        if count == limit and has_tier0 and key not in tier0_checked and len(code.co_code) <= 256:
+            if _try_tier0(code):
+                return disable
+        if auto_armed and key not in jit_attempted:
+            threshold = (jit_backedges if jit_mode == "eager" else 256) if event == 4 else (
+                jit_starts if jit_mode == "eager" else 32)
             if count >= threshold:
                 _try_jit_compile(code, entry)
                 return disable
@@ -332,9 +402,10 @@ def arm(adapter, script, cache_dir, paths, *, jit=False):
         if root is None:
             if code.co_name == "<module>" and code.co_filename == script:
                 root = code
-                local_ev = events.PY_RETURN | (events.CALL if jit else 0)
+                use_call = jit_mode != "off" or has_tier0
+                local_ev = events.PY_RETURN | (events.CALL if use_call else 0)
                 monitor.set_local_events(tool, code, local_ev)
-                if jit:
+                if use_call:
                     jit_active_callers.add(id(code))
             return disable
         return record(code, 1, offset if code.co_flags & 0x20 else None)
@@ -355,10 +426,21 @@ def arm(adapter, script, cache_dir, paths, *, jit=False):
     pending = task + ".tmp"
 
     def finish():
+        nonlocal finished
+        finished = True
+        try:
+            done_lock.release()
+        except RuntimeError:
+            pass
         if monitor.get_tool(tool) != "recompyler run":
             return
         monitor.clear_tool_id(tool)
         monitor.free_tool_id(tool)
+        while tier0_handles:
+            try:
+                tier0_handles.pop().close()
+            except Exception:
+                pass
         if jit_handles:
             try:
                 from recompyler.ir import typed
@@ -388,17 +470,22 @@ def arm(adapter, script, cache_dir, paths, *, jit=False):
     monitor.register_callback(tool, events.PY_UNWIND, end)
     monitor.register_callback(tool, events.PY_RESUME, resume)
     monitor.register_callback(tool, events.JUMP, jump)
-    if jit:
+    if jit_mode != "off" or has_tier0:
         monitor.register_callback(tool, events.CALL, on_call)
     register(finish)
     monitor.set_events(tool, global_events)
+    if jit_mode == "auto":
+        try:
+            start_new_thread(_auto_watcher, ())
+        except RuntimeError:
+            pass
 
 
 def arm_console(adapter, script):
     arm(adapter, os.path.abspath(script), None, sys.path)
 
 
-def run(adapter, script, arguments, cache_dir=None, *, jit=False):
+def run(adapter, script, arguments, cache_dir=None, *, jit="auto"):
     original = sys.orig_argv
     module = next((index for index in range(1, len(original) - 1)
                    if original[index:index + 2] == ["-m", "recompyler"]), None)
