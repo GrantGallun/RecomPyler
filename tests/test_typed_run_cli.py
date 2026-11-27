@@ -1838,6 +1838,130 @@ def test_numpy_float32_and_multicore_fusion(tmp_path):
     assert "numpy_fused=1(hypot32)" in err and "tier1_jit=" not in err, err
 
 
+def test_nested_ordinary_function_compilation(tmp_path):
+    script = tmp_path / "merge_sort_nested.py"
+    script.write_text(
+        "import random\n"
+        "def merge_sort(arr):\n"
+        "    if len(arr) <= 1:\n"
+        "        return arr\n"
+        "    mid = len(arr) // 2\n"
+        "    left = merge_sort(arr[:mid])\n"
+        "    right = merge_sort(arr[mid:])\n"
+        "    def merge(l, r):\n"
+        "        out = []\n"
+        "        i = j = 0\n"
+        "        while i < len(l) and j < len(r):\n"
+        "            if l[i] <= r[j]:\n"
+        "                out.append(l[i])\n"
+        "                i += 1\n"
+        "            else:\n"
+        "                out.append(r[j])\n"
+        "                j += 1\n"
+        "        out.extend(l[i:])\n"
+        "        out.extend(r[j:])\n"
+        "        return out\n"
+        "    return merge(left, right)\n"
+        "rng = random.Random(7)\n"
+        "data = [rng.randint(0, 100000) for _ in range(4000)]\n"
+        "res = merge_sort(data)\n"
+        "print(len(res), res[0], res[-1])\n",
+        encoding="utf-8",
+    )
+    ref = invoke(tmp_path, str(script), plain=True)
+    cold = invoke(tmp_path, "--stats", str(script))
+    assert ref.returncode == 0 and cold.returncode == 0 and cold.stdout == ref.stdout
+    wait_for_publication(tmp_path)
+    warm = invoke(tmp_path, "--stats", str(script))
+    assert warm.returncode == 0 and warm.stdout == ref.stdout
+    werr = warm.stderr.decode("utf-8", errors="replace")
+    assert "mode=warm-cache" in werr and "__main__" in werr, werr
+    assert "hits=" in werr and "hits=0" not in werr, werr
+    assert "retired=" not in werr, werr
+
+
+def test_itertools_count_and_self_retiring_entries(tmp_path):
+    import itertools
+    from recompyler.ir import _fork_entry_native as fork, typed
+
+    def count_loop(n):
+        s = 0
+        for k in itertools.count(1):
+            if k > n:
+                break
+            s += k * k
+        return s
+
+    for _ in range(5):
+        assert count_loop(20) == 2870
+    plan = typed.Plan(count_loop)
+    assert "bytes" not in plan.iter_source.values(), plan.iter_source
+
+    def sum_bytes_guarded(data):
+        total = 0
+        for b in data:
+            total += b
+        return total
+
+    assert sum_bytes_guarded(b"\x01\x02\x03" * 20) == 120
+    typed.compile_typed(sum_bytes_guarded)
+    try:
+        before = fork.runtime_stats()
+        for _ in range(200):
+            assert sum_bytes_guarded(range(5)) == 10
+        after = fork.runtime_stats()
+        deopts = after["deopts"] - before["deopts"]
+        retired = after["retired"] - before["retired"]
+        assert retired >= 1 and 16 <= deopts <= 32, (deopts, retired)
+    finally:
+        handle = typed._HANDLES.pop(sum_bytes_guarded, None)
+        if handle is not None:
+            handle.close()
+
+
+def test_call_monitor_bounded_and_build_lock(tmp_path):
+    import _recompyler_run as run_mod
+
+    # 1. Verify build lock prevents duplicate concurrent worker launches.
+    lock_dir = tmp_path / "lock_test"
+    assert not run_mod._build_in_progress(str(lock_dir))
+    assert run_mod._acquire_build_lock(str(lock_dir))
+    assert run_mod._build_in_progress(str(lock_dir))
+    assert not run_mod._acquire_build_lock(str(lock_dir))
+    (lock_dir / "building.lock").unlink()
+    assert not run_mod._build_in_progress(str(lock_dir))
+
+    # 2. Verify loop-free .test() methods and caught KeyErrors do not trigger foreground Tier-1 JIT.
+    script = tmp_path / "oop_regex.py"
+    script.write_text(
+        "import re\n"
+        "class P:\n"
+        "    RE = re.compile(r'^#\\s+(.*)$')\n"
+        "    def test(self, s): return bool(self.RE.match(s))\n"
+        "def run(items):\n"
+        "    p = P()\n"
+        "    c = {}\n"
+        "    hits = 0\n"
+        "    for x in items:\n"
+        "        try:\n"
+        "            hits += c[x]\n"
+        "            continue\n"
+        "        except KeyError:\n"
+        "            pass\n"
+        "        if p.test(x):\n"
+        "            hits += 1\n"
+        "    return hits\n"
+        "print(run([f'# h{i}' if i % 2 == 0 else f'p{i}' for i in range(5000)]))\n",
+        encoding="utf-8",
+    )
+    ref = invoke(tmp_path, str(script), plain=True)
+    cold = invoke(tmp_path, "--stats", str(script))
+    assert ref.returncode == 0 and cold.returncode == 0 and cold.stdout == ref.stdout
+    err = cold.stderr.decode("utf-8", errors="replace")
+    assert "tier1_jit=" not in err, err
+
+
+
 
 
 

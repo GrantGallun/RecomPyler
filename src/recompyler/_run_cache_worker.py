@@ -87,7 +87,7 @@ def compile_module(task, name):
 def publish(task):
     from _sha2 import sha256
     from subprocess import DEVNULL, TimeoutExpired, run
-    from time import time_ns
+    from time import monotonic, time_ns
 
     source_stamp, job = _read(task)
     from _recompyler_run import file_stamp
@@ -95,14 +95,28 @@ def publish(task):
     directory = os.path.dirname(task)
     parent, generation = os.path.split(directory)
     names, inputs, retry_at = [], {}, 0
-    for name, (source, stamp, _, _) in job.items():
+    # Prioritize __main__ and modules with the most hot observations; bound total
+    # background build wall time so large libraries publish promptly instead of
+    # building dozens of cold submodules for minutes.
+    def _mod_weight(item):
+        mod_name, (_, _, funcs, _) = item
+        total_obs = sum(len(obs) for _, obs in funcs.values())
+        return (1 if mod_name == "__main__" else 0, total_obs)
+
+    ordered = sorted(job.items(), key=_mod_weight, reverse=True)[:8]
+    deadline = monotonic() + 20.0
+    for name, (source, stamp, _, _) in ordered:
         if file_stamp(source) != stamp:
             return
         inputs[source] = stamp
+        remaining = deadline - monotonic()
+        if remaining <= 1.0:
+            break
         # A pathological compiler input must not prevent other observed modules
         # from publishing. The timeout and any cleanup happen off the app's path.
         try:
-            result = run([sys.executable, "-I", "-S", __file__, task, name], timeout=20,
+            result = run([sys.executable, "-I", "-S", __file__, task, name],
+                         timeout=min(12.0, remaining),
                          stdin=DEVNULL, stdout=DEVNULL, stderr=DEVNULL)
         except TimeoutExpired:
             retry_at = time_ns() + 86_400_000_000_000
@@ -179,7 +193,16 @@ if __name__ == "__main__":
     if len(sys.argv) == 3:
         sys.exit(0 if compile_module(task, sys.argv[2]) else 2)
     if _wait_for_feedback(task):
+        parent = os.path.dirname(os.path.dirname(task))
+        lock_path = os.path.join(parent, "building.lock")
         try:
             publish(task)
         finally:
-            os.unlink(task)
+            try:
+                os.unlink(task)
+            except OSError:
+                pass
+            try:
+                os.unlink(lock_path)
+            except OSError:
+                pass

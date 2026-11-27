@@ -1177,6 +1177,32 @@ class Plan:
 
     def _wants_bytes_iter(self, for_op):
         """True if an unspecialized FOR_ITER yields elements consumed purely as I64 (e.g. bytes/bytearray)."""
+        # Reject iterators created by calls (e.g. itertools.count(), zip(), map(), generators)
+        # unless the call is explicitly bytes() or bytearray().
+        it_val = for_op.arguments[0]
+        it_ids = {self.alias.get(it_val.id, it_val.id)}
+        for blk in self.graph.blocks.values():
+            for idx, param in enumerate(blk.parameters):
+                if param.id in it_ids:
+                    for b2 in self.graph.blocks.values():
+                        for edge in b2.edges:
+                            if edge.target in self.graph.blocks and self.graph.blocks[edge.target] is blk:
+                                it_ids.add(self.alias.get(edge.arguments[idx].id, edge.arguments[idx].id))
+        iter_arg_ids = set()
+        for blk in self.graph.blocks.values():
+            for o in blk.operations:
+                if o.name == 'get_iter' and o.results[0].id in it_ids:
+                    iter_arg_ids.add(self.alias.get(o.arguments[0].id, o.arguments[0].id))
+        if iter_arg_ids:
+            for blk in self.graph.blocks.values():
+                for o in blk.operations:
+                    if any(res.id in iter_arg_ids for res in o.results):
+                        if o.name == 'call':
+                            callee = self.global_res.get(o.arguments[0].id) if o.arguments else None
+                            if callee not in (bytes, bytearray):
+                                return False
+                        elif o.name not in LOAD_OPS and o.name not in ('constant', 'frame.store_load'):
+                            return False
         rid = for_op.results[0].id
         tracked = {rid}
         for blk in self.graph.blocks.values():
@@ -1574,8 +1600,9 @@ def compile_typed(function, *, install=True, seed=None, generators=False, cache=
     if cache_only and cache is None:
         raise ValueError('cache_only requires a cache directory')
     code = function.__code__
-    nested = (_compile_nested_generators(function, install, cache, cache_only, _observed, _feedback)
-              if fork and generators else [])
+    nested = (_compile_nested_codes(function, install, cache, cache_only, _observed, _feedback,
+                                    include_generators=generators, opt_level=opt_level)
+              if fork else [])
     selected = None if _observed is None else _observed.get(id(code), ())
     if selected is not None and not selected:
         if nested:
@@ -1615,6 +1642,21 @@ def compile_typed(function, *, install=True, seed=None, generators=False, cache=
                 raise UnsupportedBytecode('typed tier: code changed before cache installation')
             _install_generator(function, plan.code, entries)
         return entries
+    entries = _compile_ordinary_entries(plan, native_cache, selected, fork, opt_level=opt_level)
+    if not entries:
+        if nested:
+            return nested
+        raise UnsupportedBytecode('typed tier: no native region')
+    if native_cache is not None:
+        native_cache.write(entries)
+    if install:
+        if native_cache is not None and function.__code__ is not code:
+            raise UnsupportedBytecode('typed tier: code changed before cache installation')
+        _install(function, plan.code, entries)
+    return entries
+
+
+def _compile_ordinary_entries(plan, native_cache, selected, fork, *, opt_level=3):
     graph = plan.graph
     entries = []
     start_region = plan.region(graph.entry)
@@ -1624,7 +1666,6 @@ def compile_typed(function, *, install=True, seed=None, generators=False, cache=
             if op.name == 'jump' and op.instruction.opname == 'JUMP_BACKWARD':
                 loops.append((op.offset, op.attributes['argval'], offset))
     start_has_loop = any(target in start_region and src in start_region for _, target, src in loops)
-    start_whole = not any(op.offset in plan.unsupported for o in start_region for op in graph.blocks[o].operations)
     start_ops = sum(1 for o in start_region for op in graph.blocks[o].operations
                     if op.offset not in plan.unsupported and op.name not in ('resume', 'nop'))
     if start_region and not start_has_loop and start_ops < START_MIN_OPS:
@@ -1651,43 +1692,43 @@ def compile_typed(function, *, install=True, seed=None, generators=False, cache=
             # Lowering can discover a forced exit and cut the path to the latch.
             if lowered is not None and reaches_backedge(target, src):
                 entries.append((4, jump_pc, lowered))
-    if not entries:
-        if nested:
-            return nested
-        raise UnsupportedBytecode('typed tier: no native region')
-    if native_cache is not None:
-        native_cache.write(entries)
-    if install:
-        if native_cache is not None and function.__code__ is not code:
-            raise UnsupportedBytecode('typed tier: code changed before cache installation')
-        _install(function, plan.code, entries)
     return entries
 
 
-def _nested_generator_codes(code):
+def _nested_codes(code):
     for constant in code.co_consts:
         if isinstance(constant, types.CodeType):
-            if constant.co_flags & inspect.CO_GENERATOR:
+            if not (constant.co_flags & (inspect.CO_COROUTINE | inspect.CO_ASYNC_GENERATOR)):
                 yield constant
-            yield from _nested_generator_codes(constant)
+            yield from _nested_codes(constant)
 
 
-def _compile_nested_generators(function, install, directory, cache_only, observed=None, feedback=None):
+def _compile_nested_codes(function, install, directory, cache_only, observed=None, feedback=None,
+                          *, include_generators=False, opt_level=3):
     entries = []
-    for code in _nested_generator_codes(function.__code__):
+    for code in _nested_codes(function.__code__):
+        is_gen = bool(code.co_flags & inspect.CO_GENERATOR)
+        if is_gen and not include_generators:
+            continue
         selected = None if observed is None else observed.get(id(code), ())
         if selected is not None and not selected:
             continue
         cached = _GENERATOR_HANDLES.get(function, {}).get(id(code))
         if install and cached is not None and cached[0]() is code and cached[1].active:
             continue
-        native_cache = _cache_for(directory, function, code, True)
+        native_cache = _cache_for(directory, function, code, is_gen)
         lowered = native_cache.read() if native_cache is not None and observed is None else None
         if lowered is None:
             if cache_only:
                 continue
             try:
-                lowered = _compile_generator_entries(Plan(function, build_code(code), feedback=feedback), native_cache, selected)
+                plan = Plan(function, build_code(code), feedback=feedback)
+                if is_gen:
+                    lowered = _compile_generator_entries(plan, native_cache, selected)
+                else:
+                    lowered = _compile_ordinary_entries(plan, native_cache, selected, True, opt_level=opt_level)
+                    if not lowered:
+                        continue
             except UnsupportedBytecode as error:
                 DECLINES[str(error)] += 1
                 continue
@@ -1708,11 +1749,20 @@ def _install_generator(function, code, entries):
     from . import _fork_entry_native
     from .. import _source_frames_native as frames
 
-    table = tuple((pc, lowered.execution_owner.body_address, lowered.execution_owner, event)
+    table = tuple(((lowered.execution_owner.entry_offset if event == 1 and pc is None else pc),
+                   lowered.execution_owner.body_address, lowered.execution_owner, event)
                   for event, pc, lowered in entries)
     nested = code is not function.__code__
     handle = _fork_entry_native.install(function, code, table, frames.addresses()['observers_active'],
                                         frames, False, True, nested)
+    backedges = [pc for event, pc, _ in entries if event == 4]
+    restrict = getattr(handle, 'restrict_backedge', None)
+    if len(backedges) == 1 and restrict is not None:
+        try:
+            restrict(backedges[0])
+        except Exception:
+            handle.close()
+            raise
     if nested:
         _GENERATOR_HANDLES.setdefault(function, {})[id(code)] = (weakref.ref(code), handle)
     else:

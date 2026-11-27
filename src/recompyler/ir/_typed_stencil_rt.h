@@ -573,6 +573,8 @@ static int stencil_dispatch(PyThreadState *thread, _PyInterpreterFrame *frame, i
 
     *result = ret_obj;
     self->hits++;
+    g_rc_native_entries++;
+    g_rc_native_completions++;
     if (self->obs_buf && PyByteArray_CheckExact(self->obs_buf) && PyByteArray_GET_SIZE(self->obs_buf) >= 8) {
         unsigned char *obs = (unsigned char *)PyByteArray_AS_STRING(self->obs_buf);
         obs[0] = 1;
@@ -1352,6 +1354,8 @@ static int fused_np_dispatch(PyThreadState *thread, _PyInterpreterFrame *frame, 
 
     *result = ret_obj;
     self->hits++;
+    g_rc_native_entries++;
+    g_rc_native_completions++;
     if (self->obs_buf) self->obs_buf[0] = 1;
     frame->instr_ptr = _PyCode_CODE(code) + self->ret_pc / 2;
     status = Py_RP_RETURN;

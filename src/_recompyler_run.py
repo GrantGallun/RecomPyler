@@ -85,10 +85,40 @@ _MAX_CODE = 2304
 def _sources(code):
     yield code
     for value in code.co_consts:
-        if type(value) is CodeType:
-            for child in _sources(value):
-                if child.co_flags & _GENERATOR:
-                    yield child
+        if type(value) is CodeType and not (value.co_flags & 0x180):
+            yield from _sources(value)
+
+
+def _build_in_progress(directory):
+    lock_path = os.path.join(directory, "building.lock")
+    try:
+        st = os.stat(lock_path)
+    except OSError:
+        return False
+    # Treat a lock older than 60s as stale (e.g. crashed worker).
+    if (time_ns() - st.st_mtime_ns) > 60_000_000_000:
+        try:
+            os.unlink(lock_path)
+        except OSError:
+            pass
+        return False
+    return True
+
+
+def _acquire_build_lock(directory):
+    lock_path = os.path.join(directory, "building.lock")
+    if _build_in_progress(directory):
+        return False
+    try:
+        os.makedirs(directory, exist_ok=True)
+        fd = os.open(lock_path, os.O_CREAT | os.O_EXCL | os.O_WRONLY)
+        try:
+            os.write(fd, f"{os.getpid()}\n".encode("ascii"))
+        finally:
+            os.close(fd)
+        return True
+    except OSError:
+        return False
 
 
 def _functions(namespace):
@@ -298,7 +328,19 @@ def arm(adapter, script, cache_dir, paths, *, jit="auto", stats=False):
                 def _print_warm_stats():
                     ms = (time_ns() - t_start_ns) / 1e6
                     mods = ", ".join(names)
-                    print(f"[recompyler] mode=warm-cache modules=[{mods}] wall={ms:.1f}ms", file=sys.stderr)
+                    extra = ""
+                    get_rt = getattr(adapter, "runtime_stats", None)
+                    if get_rt is not None:
+                        try:
+                            rs = get_rt()
+                            extra = f" hits={rs['completions']}"
+                            if rs["deopts"]:
+                                extra += f" deopts={rs['deopts']}"
+                            if rs["retired"]:
+                                extra += f" retired={rs['retired']}"
+                        except Exception:
+                            pass
+                    print(f"[recompyler] mode=warm-cache modules=[{mods}]{extra} wall={ms:.1f}ms", file=sys.stderr)
                 _reg(_print_warm_stats)
             return
         # Empty Tier-2 pack: still allow zero-LLVM Tier-0 stencils / NumPy fusion without re-training at exit.
@@ -345,7 +387,14 @@ def arm(adapter, script, cache_dir, paths, *, jit="auto", stats=False):
     jit_handles = []
     fn_cache = {}
     jit_active_callers = set()
-    global_events = events.PY_START | events.PY_RESUME | events.JUMP | events.PY_UNWIND
+    caller_call_counts = {}
+    hot_loop_codes = []
+    hot_loop_seen = set()
+    compile_ns = 0
+    jit_compile_ns = 0
+    # Keep PY_UNWIND local to root only — putting it in global_events fires on every
+    # caught StopIteration/KeyError/AttributeError across stdlib and libraries!
+    global_events = events.PY_START | events.PY_RESUME | events.JUMP
     compiling = False
     auto_armed = (jit_mode == "eager")
     finished = False
@@ -364,8 +413,9 @@ def arm(adapter, script, cache_dir, paths, *, jit="auto", stats=False):
         return res
 
     def _watch_code_for_rearm(ccode):
-        if id(ccode) not in jit_active_callers:
-            jit_active_callers.add(id(ccode))
+        cid = id(ccode)
+        if cid not in jit_active_callers and caller_call_counts.get(cid, 0) < 64:
+            jit_active_callers.add(cid)
             local_ev = events.CALL
             if ccode is root:
                 local_ev |= events.PY_RETURN
@@ -386,7 +436,7 @@ def arm(adapter, script, cache_dir, paths, *, jit="auto", stats=False):
             pass
 
     def _try_tier0_fn(fn, *, frame=None, caller_code=None, allow_retry=False):
-        nonlocal compiling
+        nonlocal compiling, compile_ns
         if not has_fast_tier0 or compiling or finished:
             return False
         code = getattr(fn, "__code__", None)
@@ -407,6 +457,7 @@ def arm(adapter, script, cache_dir, paths, *, jit="auto", stats=False):
         if allow_retry:
             tier0_live_retried.add(key)
         compiling = True
+        t0_c = time_ns()
         try:
             handle = None
             sfb = ()
@@ -456,6 +507,7 @@ def arm(adapter, script, cache_dir, paths, *, jit="auto", stats=False):
         except Exception:
             pass
         finally:
+            compile_ns += time_ns() - t0_c
             compiling = False
         return False
 
@@ -474,7 +526,7 @@ def arm(adapter, script, cache_dir, paths, *, jit="auto", stats=False):
         return _try_tier0_fn(fn, frame=frame, allow_retry=allow_retry)
 
     def _try_fused_np(code, frame, *, min_size):
-        nonlocal compiling
+        nonlocal compiling, compile_ns
         if not has_fused_np or compiling or finished or "numpy" not in sys.modules:
             return False
         if len(code.co_code) > 1024 or _skip_code(code) or _is_inside_import():
@@ -493,6 +545,7 @@ def arm(adapter, script, cache_dir, paths, *, jit="auto", stats=False):
             np_checked.add(key)
             return False
         compiling = True
+        t0_c = time_ns()
         try:
             from recompyler._numpy_fusion import compile_fused_np
             nres = compile_fused_np(fn, frame=frame, min_size=min_size)
@@ -512,6 +565,7 @@ def arm(adapter, script, cache_dir, paths, *, jit="auto", stats=False):
         except Exception:
             np_checked.add(key)
         finally:
+            compile_ns += time_ns() - t0_c
             compiling = False
         return False
 
@@ -537,14 +591,18 @@ def arm(adapter, script, cache_dir, paths, *, jit="auto", stats=False):
                 _try_tier0_fn(callee, caller_code=caller_code)
 
     def _try_jit_compile(code, trigger_entry):
-        nonlocal compiling
+        nonlocal compiling, compile_ns, jit_compile_ns
         key = id(code)
+        # Bound foreground Tier-1 JIT budget (<= 250ms total compile time, <= 4 functions)
+        # so cold runs never spend >1s compiling low-ROI functions.
         if (compiling or finished or key in jit_attempted or len(code.co_code) > _MAX_CODE
-                or _skip_code(code) or len(jit_handles) >= 4 or _is_inside_import()):
+                or _skip_code(code) or len(jit_handles) >= 4 or jit_compile_ns >= 250_000_000
+                or _is_inside_import()):
             return
         jit_attempted.add(key)
         compiling = True
         installed = False
+        t0_c = time_ns()
         try:
             # Pause global monitoring while compiling on the main thread so native code runs unobserved.
             monitor.set_events(tool, 0)
@@ -569,6 +627,9 @@ def arm(adapter, script, cache_dir, paths, *, jit="auto", stats=False):
         except Exception:
             pass
         finally:
+            dt_c = time_ns() - t0_c
+            compile_ns += dt_c
+            jit_compile_ns += dt_c
             compiling = False
             if not finished and not installed:
                 monitor.set_events(tool, global_events)
@@ -576,14 +637,19 @@ def arm(adapter, script, cache_dir, paths, *, jit="auto", stats=False):
     def _auto_watcher():
         nonlocal auto_armed
         # Dormant for 250 ms: short scripts finish before wakeup and never import llvmlite.
-        # On long scripts, flip auto_armed and restart disabled events once (only when global
-        # monitoring is active, so an active Tier-0 native stencil is never aborted via eval_breaker).
+        # On long scripts, arm auto-JIT and ONLY re-enable local JUMP monitoring on the
+        # bounded set of already-observed hot loop codes — never call restart_events()
+        # globally across thousands of cold library/regex functions!
         if not done_lock.acquire(True, 0.25):
             if not finished:
                 auto_armed = True
                 try:
-                    if monitor.get_events(tool) != 0:
-                        monitor.restart_events()
+                    if monitor.get_events(tool) != 0 and hot_loop_codes:
+                        for c_ref in tuple(hot_loop_codes):
+                            lc = c_ref()
+                            if lc is not None and id(lc) not in jit_attempted:
+                                cur_ev = monitor.get_local_events(tool, lc)
+                                monitor.set_local_events(tool, lc, cur_ev | events.JUMP)
                 except Exception:
                     pass
         else:
@@ -591,25 +657,39 @@ def arm(adapter, script, cache_dir, paths, *, jit="auto", stats=False):
 
     def on_call(code, offset, callable_obj, arg0):
         if compiling or finished:
-            return None
+            return disable
+        cid = id(code)
+        c_cnt = caller_call_counts.get(cid, 0) + 1
+        caller_call_counts[cid] = c_cnt
+        if c_cnt > 64:
+            # Cap per-caller CALL callbacks so hot/polymorphic callers never cause a callback storm.
+            try:
+                cur = monitor.get_local_events(tool, code)
+                if cur & events.CALL:
+                    monitor.set_local_events(tool, code, cur & ~events.CALL)
+            except Exception:
+                pass
+            jit_active_callers.discard(cid)
+            return disable
         target = getattr(callable_obj, "__code__", None)
-        if target is None or _skip_code(target):
-            return None
+        if target is None or _skip_code(target) or len(target.co_code) > _MAX_CODE:
+            return disable
         tid = id(target)
         if tid in jit_attempted:
             monitor.set_events(tool, 0)
             return None
-        if len(target.co_code) > _MAX_CODE:
-            return None
         mod = getattr(callable_obj, "__module__", None)
         if _is_internal_module(mod):
-            return None
+            return disable
         if (has_fast_tier0 and type(callable_obj) is FunctionType
                 and tid not in tier0_checked and len(target.co_code) <= 2048):
             if _try_tier0_fn(callable_obj, caller_code=code):
                 return None
+        if tid in tier0_checked and tid in counts:
+            # Already checked and observed — disable this call site permanently!
+            return disable
         monitor.set_events(tool, global_events)
-        return None
+        return disable
 
     def record(code, event, offset):
         if _skip_code(code):
@@ -636,13 +716,22 @@ def arm(adapter, script, cache_dir, paths, *, jit="auto", stats=False):
                     live_frame = None
                 if live_frame is not None and _try_fused_np(code, live_frame, min_size=256):
                     return disable
+        if event == 4 and count == limit and key not in hot_loop_seen and len(hot_loop_codes) < 16:
+            hot_loop_seen.add(key)
+            hot_loop_codes.append(ref(code))
         if auto_armed and key not in jit_attempted:
-            threshold = (jit_backedges if jit_mode == "eager" else 256) if event == 4 else (
-                jit_starts if jit_mode == "eager" else 32)
-            if count >= threshold:
+            # In automatic mode, only spend synchronous LLVM compile time on hot LOOPS
+            # (event == 4, backedge >= 1024), never on loop-free methods called 32 times!
+            if event == 4:
+                threshold = jit_backedges if jit_mode == "eager" else 1024
+                if count >= threshold:
+                    _try_jit_compile(code, entry)
+                    return disable
+                return None
+            if jit_mode == "eager" and count >= jit_starts:
                 _try_jit_compile(code, entry)
                 return disable
-            return None
+            return disable if count >= limit else None
         return disable if count >= limit else None
 
     def start(code, offset):
@@ -672,6 +761,8 @@ def arm(adapter, script, cache_dir, paths, *, jit="auto", stats=False):
     def end(code, *_):
         if code is root:
             monitor.set_events(tool, 0)
+            return None
+        return disable
 
     def resume(code, offset):
         return disable if _skip_code(code) else record(code, 2, offset)
@@ -727,9 +818,25 @@ def arm(adapter, script, cache_dir, paths, *, jit="auto", stats=False):
                 parts.append(f"tier1_jit={len(jit_names)}({','.join(jit_names)})")
             if not (tier0_names or stencil_names or np_fused_names or jit_names):
                 parts.append("accelerated=0")
+            if compile_ns:
+                parts.append(f"compile={compile_ns / 1e6:.1f}ms")
+            get_rt = getattr(adapter, "runtime_stats", None)
+            if get_rt is not None:
+                try:
+                    rs = get_rt()
+                    if rs["completions"] or rs["deopts"] or rs["retired"]:
+                        parts.append(f"hits={rs['completions']}")
+                    if rs["deopts"]:
+                        parts.append(f"deopts={rs['deopts']}")
+                    if rs["retired"]:
+                        parts.append(f"retired={rs['retired']}")
+                except Exception:
+                    pass
             parts.append(f"wall={ms:.1f}ms")
             print("[recompyler] " + " ".join(parts), file=sys.stderr)
         if tier0_only or not counts:
+            return
+        if _build_in_progress(directory):
             return
         for cid, obs_buf, seq_subscrs in tier0_obs:
             if obs_buf[0]:
@@ -748,12 +855,18 @@ def arm(adapter, script, cache_dir, paths, *, jit="auto", stats=False):
             job = _snapshot(counts, limit, script, tier0_feedback)
             if not job:
                 return
+            if not _acquire_build_lock(directory):
+                return
             os.makedirs(staging)
             with open(pending, "wb") as stream:
                 marshal.dump((source_stamp, paths, job), stream)
             os.replace(pending, task)
             if not adapter.spawn_run_compiler(_WORKER, task):
                 os.unlink(task)
+                try:
+                    os.unlink(os.path.join(directory, "building.lock"))
+                except OSError:
+                    pass
         except _MISS:
             pass  # Private cache failures never change the application's exit.
 

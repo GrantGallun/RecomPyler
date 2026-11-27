@@ -87,7 +87,7 @@ def _nested_codes(code, path=()):
     for index, inner in enumerate(code.co_consts):
         if type(inner) is CodeType:
             child = (*path, index)
-            if inner.co_flags & 0x20:  # CO_GENERATOR
+            if not (inner.co_flags & 0x180):  # ordinary nested helpers & generators (skip coroutines/async_gen)
                 yield child, inner
             yield from _nested_codes(inner, child)
 

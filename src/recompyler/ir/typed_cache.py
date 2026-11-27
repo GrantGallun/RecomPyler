@@ -508,8 +508,8 @@ def publish_module(module, directory, *, generators=False, entries=None,
     for function in loader._functions(module):
         root = function.__code__
         codes = [((), root)]
-        if generators:
-            codes.extend(loader._nested_codes(root))
+        codes.extend((p, c) for p, c in loader._nested_codes(root)
+                     if generators or not (c.co_flags & CO_GENERATOR))
         groups = []
         for code_path, code in codes:
             selected = None if entries is None else entries.get(id(code))
@@ -544,7 +544,7 @@ def publish_module(module, directory, *, generators=False, entries=None,
                 except (LookupError, OverflowError, StructError, ValueError):
                     UNCACHEABLE['unsupported lazy image'] += 1
                     continue
-                direct = (len(records) == 1 and event == 1 and pc is None
+                direct = (not code_path and len(records) == 1 and event == 1 and pc is None
                           and 'typed_leaf_entry' in functions)
                 address = functions['typed_leaf_entry' if direct else 'body']
                 # Validate only bindings actually referenced by the normalized object.

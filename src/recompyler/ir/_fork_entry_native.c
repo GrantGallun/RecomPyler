@@ -29,16 +29,27 @@ typedef struct {
     Py_ssize_t offset;
     void *address;
     int event, attempted;
+    uint32_t consec_zero;
+    uint8_t retired;
 } ForkEntry;
 typedef struct {
     PyObject_HEAD
     PyObject *function_ref, *code_ref, *owners, *bytecode, *provider, *loaded;
     ForkEntry *entries;
     Py_ssize_t size;
+    Py_ssize_t max_loop_offset;
     Observers observed;
     int count, borrow_guards, generator_scope;
+    uint8_t all_retired;
+    uint32_t leaf_consec_zero;
     unsigned long long calls, start, resume, backedge, yields, returns, declines;
 } ForkOwner;
+
+static unsigned long long g_rc_native_entries = 0;
+static unsigned long long g_rc_native_completions = 0;
+static unsigned long long g_rc_native_deopts = 0;
+static unsigned long long g_rc_native_retired = 0;
+#define RC_RETIRE_CONSEC_DEOPTS 16
 static PyTypeObject ForkOwner_Type;
 
 #ifdef MS_WINDOWS
@@ -158,6 +169,7 @@ static int ready_after_load(ForkOwner *self, PyThreadState *thread, _PyInterpret
 static int dispatch_leaf(PyThreadState *thread, _PyInterpreterFrame *frame, int event,
                          PyObject *object, PyObject **result) {
     ForkOwner *self = (ForkOwner *)object;
+    if (self->all_retired) return Py_RP_DECLINE;
     ForkEntry *entry = self->entries;
     if (!entry->address) {
         int loaded = load_entry(self, 0, thread);
@@ -168,12 +180,25 @@ static int dispatch_leaf(PyThreadState *thread, _PyInterpreterFrame *frame, int 
             return Py_RP_DECLINE;
     }
     Py_RPNativeEntry leaf = (Py_RPNativeEntry)entry->address;
-    return leaf(thread, frame, event, object, result);
+    g_rc_native_entries++;
+    int rc = leaf(thread, frame, event, object, result);
+    if (rc == Py_RP_RETURN) {
+        g_rc_native_completions++;
+        self->leaf_consec_zero = 0;
+    } else if (rc == Py_RP_DECLINE) {
+        g_rc_native_deopts++;
+        if (++self->leaf_consec_zero >= RC_RETIRE_CONSEC_DEOPTS) {
+            self->all_retired = 1;
+            g_rc_native_retired++;
+        }
+    }
+    return rc;
 }
 
 static int dispatch(PyThreadState *thread, _PyInterpreterFrame *frame, int event,
                     PyObject *object, PyObject **result) {
     ForkOwner *self=(ForkOwner *)object;
+    if (self->all_retired) return decline(self);
     PyObject *function=NULL, *code_object=NULL;
     if (!self->function_ref || !self->code_ref) return decline(self);
     if (self->borrow_guards) {
@@ -204,8 +229,10 @@ static int dispatch(PyThreadState *thread, _PyInterpreterFrame *frame, int event
     if (!valid) return decline(self);
     Py_ssize_t pc=(frame->instr_ptr-_PyCode_CODE(code))*2;
     FrameBody body=NULL;
+    ForkEntry *matched=NULL;
     for (Py_ssize_t i=0;i<self->size;i++) {
         if (self->entries[i].offset==pc && self->entries[i].event==event) {
+            if (self->entries[i].retired) return decline(self);
             if (!self->entries[i].address && self->loaded) {
                 int loaded=load_entry(self,i,thread);
                 if (loaded<0) return Py_RP_ERROR;
@@ -214,7 +241,8 @@ static int dispatch(PyThreadState *thread, _PyInterpreterFrame *frame, int event
                      PyFunction_GET_CODE(PyStackRef_AsPyObjectBorrow(frame->f_funcobj))!=(PyObject *)code))
                     return decline(self);
             }
-            body=(FrameBody)self->entries[i].address; break;
+            matched=&self->entries[i];
+            body=(FrameBody)matched->address; break;
         }
     }
     if (!body) return decline(self);
@@ -224,6 +252,8 @@ static int dispatch(PyThreadState *thread, _PyInterpreterFrame *frame, int event
         else if (event==Py_RP_RESUME) self->resume++;
         else if (event==Py_RP_BACKEDGE) self->backedge++;
     }
+    _Py_CODEUNIT *entry_ptr=frame->instr_ptr;
+    g_rc_native_entries++;
     _Py_CODEUNIT *next=body(frame,frame->stackpointer,thread);
     if (!next) {
         if (!PyErr_Occurred()) PyErr_SetString(PyExc_SystemError,"fork LLVM body returned NULL without error");
@@ -236,24 +266,53 @@ static int dispatch(PyThreadState *thread, _PyInterpreterFrame *frame, int event
         return Py_RP_ERROR;
     }
     frame->instr_ptr=next;
-    /* An unknown call can install observers while LLVM is active. Leave its
-       saved stack intact and execute the original next opcode in that case. */
-    if (self->observed(frame)) return Py_RP_CONTINUE;
     unsigned char *bytes=(unsigned char *)PyBytes_AS_STRING(self->bytecode);
     Py_ssize_t offset=(Py_ssize_t)(address-base);
     int opcode=bytes[offset], arg=bytes[offset+1];
     _PyStackRef *stack_base=_PyFrame_Stackbase(frame);
-    if (opcode==RETURN_VALUE && frame->stackpointer==stack_base+1) {
-        *result=PyStackRef_AsPyObjectSteal(*--frame->stackpointer);
-        if (self->count) self->returns++;
-        return Py_RP_RETURN;
+    if (!self->observed(frame)) {
+        if (opcode==RETURN_VALUE && frame->stackpointer==stack_base+1) {
+            *result=PyStackRef_AsPyObjectSteal(*--frame->stackpointer);
+            matched->consec_zero = 0;
+            g_rc_native_completions++;
+            if (self->count) self->returns++;
+            return Py_RP_RETURN;
+        }
+        if (opcode==YIELD_VALUE && frame->owner==FRAME_OWNED_BY_GENERATOR &&
+            frame->stackpointer>stack_base && (arg==0 || arg==1)) {
+            *result=PyStackRef_AsPyObjectSteal(*--frame->stackpointer);
+            frame->instr_ptr=next+1;
+            matched->consec_zero = 0;
+            g_rc_native_completions++;
+            if (self->count) self->yields++;
+            return arg ? Py_RP_YIELD_FROM : Py_RP_YIELD;
+        }
     }
-    if (opcode==YIELD_VALUE && frame->owner==FRAME_OWNED_BY_GENERATOR &&
-        frame->stackpointer>stack_base && (arg==0 || arg==1)) {
-        *result=PyStackRef_AsPyObjectSteal(*--frame->stackpointer);
-        frame->instr_ptr=next+1;
-        if (self->count) self->yields++;
-        return arg ? Py_RP_YIELD_FROM : Py_RP_YIELD;
+    /* Detect unproductive guard bailouts (zero progress, mid-loop deopt before
+       the loop's backward jump, or start-entry deopt before any loop finishes).
+       Clean post-loop exits (offset > loop_limit) count as real completions. */
+    int mid_deopt = (next == entry_ptr);
+    if (!mid_deopt) {
+        if (event == Py_RP_BACKEDGE) {
+            mid_deopt = (offset <= matched->offset);
+        } else if (event == Py_RP_START && self->max_loop_offset >= 0) {
+            mid_deopt = (offset <= self->max_loop_offset);
+        }
+    }
+    if (mid_deopt) {
+        g_rc_native_deopts++;
+        if (++matched->consec_zero >= RC_RETIRE_CONSEC_DEOPTS) {
+            matched->retired = 1;
+            g_rc_native_retired++;
+            int any_live = 0;
+            for (Py_ssize_t k = 0; k < self->size; k++) {
+                if (!self->entries[k].retired) { any_live = 1; break; }
+            }
+            if (!any_live) self->all_retired = 1;
+        }
+    } else {
+        matched->consec_zero = 0;
+        g_rc_native_completions++;
     }
     return Py_RP_CONTINUE;
 }
@@ -280,21 +339,34 @@ static PyObject *install(PyObject *module, PyObject *args) {
     if (!PyFunction_Check(function) || !PyCode_Check(code_object) || !PyTuple_CheckExact(entries) ||
         PyTuple_GET_SIZE(entries)==0 ||
         (direct && (!lazy || generator_scope || PyTuple_GET_SIZE(entries)!=1)) ||
-        (generator_scope ? !(((PyCodeObject *)code_object)->co_flags & CO_GENERATOR)
-                         : PyFunction_GET_CODE(function)!=code_object)) {
+        (generator_scope
+            ? (!(((PyCodeObject *)code_object)->co_flags & CO_GENERATOR) &&
+               (PyFunction_GET_CODE(function)==code_object ||
+                (((PyCodeObject *)code_object)->co_flags & (CO_COROUTINE | CO_ASYNC_GENERATOR))))
+            : PyFunction_GET_CODE(function)!=code_object)) {
         PyErr_SetString(PyExc_ValueError,"unchanged function/code and native entries required"); return NULL;
     }
     if (PyType_Ready(&ForkOwner_Type)<0) return NULL;
     ForkOwner *self=PyObject_GC_New(ForkOwner,&ForkOwner_Type);
     if (!self) return NULL;
     self->function_ref=self->code_ref=self->owners=self->bytecode=self->provider=self->loaded=NULL;
-    self->entries=NULL; self->size=PyTuple_GET_SIZE(entries); self->observed=NULL;
+    self->entries=NULL; self->size=PyTuple_GET_SIZE(entries); self->max_loop_offset=-1; self->observed=NULL;
     self->count=count; self->borrow_guards=borrow_guards; self->generator_scope=generator_scope;
+    self->all_retired=0; self->leaf_consec_zero=0;
     self->calls=self->start=self->resume=self->backedge=0;
     self->yields=self->returns=self->declines=0;
     self->function_ref=PyWeakref_NewRef(function,NULL);
     self->code_ref=PyWeakref_NewRef(code_object,NULL);
     self->bytecode=PyCode_GetCode((PyCodeObject *)code_object);
+    if (self->bytecode) {
+        const unsigned char *bc = (const unsigned char *)PyBytes_AS_STRING(self->bytecode);
+        Py_ssize_t blen = PyBytes_GET_SIZE(self->bytecode);
+        for (Py_ssize_t off = 0; off + 1 < blen; off += 2) {
+            if (bc[off] == JUMP_BACKWARD || bc[off] == JUMP_BACKWARD_NO_INTERRUPT) {
+                self->max_loop_offset = off;
+            }
+        }
+    }
     self->owners=Py_NewRef(entries); self->provider=Py_NewRef(provider);
     self->entries=PyMem_Calloc((size_t)self->size,sizeof(ForkEntry));
     self->observed=(Observers)PyLong_AsVoidPtr(observer_address);
@@ -517,8 +589,17 @@ fail:
 #include "_typed_stencil_rt.h"
 #endif
 
+static PyObject *runtime_stats(PyObject *module, PyObject *Py_UNUSED(ignored)) {
+    return Py_BuildValue("{s:K,s:K,s:K,s:K}",
+        "entries", g_rc_native_entries,
+        "completions", g_rc_native_completions,
+        "deopts", g_rc_native_deopts,
+        "retired", g_rc_native_retired);
+}
+
 static PyMethodDef methods[]={
     {"install",install,METH_VARARGS,NULL},{"stats",stats,METH_O,NULL},
+    {"runtime_stats",runtime_stats,METH_NOARGS,NULL},
 #ifdef MS_WINDOWS
     {"open_warm_cache",warm_open,METH_VARARGS,NULL},
     {"run_file",typed_run_file,METH_VARARGS,NULL},
