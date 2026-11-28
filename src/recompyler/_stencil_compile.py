@@ -91,6 +91,75 @@ ST_PYOBJ_LEN16 = 69
 ST_PYOBJ_SUBSCR_I64 = 70
 ST_SET_OSR_ID = 71
 ST_RET_PYOBJ = 72
+ST_IMUL_ADD_MASK = 73
+ST_IMUL_SUB_MASK = 74
+ST_IADD_MASK = 75
+ST_ISUB_MASK = 76
+ST_IMUL_MASK = 77
+ST_ILSHIFT_MASK = 78
+
+# (producer, consumer, truncation) -> (native template, commutative consumer).
+_MASKED_RULES = {
+    (ST_IMUL, ST_IADD, ST_IAND): (ST_IMUL_ADD_MASK, True),
+    (ST_IMUL, ST_ISUB, ST_IAND): (ST_IMUL_SUB_MASK, False),
+}
+_MASKED_BINARY = {ST_IADD: ST_IADD_MASK, ST_ISUB: ST_ISUB_MASK, ST_IMUL: ST_IMUL_MASK,
+                  ST_ILSHIFT: ST_ILSHIFT_MASK}
+
+
+def _other_operand(inst, result, commutative):
+    if inst[1] == result and inst[2] != result:
+        return inst[2]
+    if commutative and inst[2] == result and inst[1] != result:
+        return inst[1]
+    return None
+
+
+def _fuse_masked_arithmetic(body, nonnegative_constants):
+    if not nonnegative_constants or not any(inst[0] == ST_IAND for inst in body):
+        return body
+    targets = {inst[5] for inst in body if inst[5] >= 0}
+    rewritten = []
+    old_to_new = [0] * (len(body) + 1)
+    i = 0
+    while i < len(body):
+        first = body[i]
+        old_to_new[i] = len(rewritten)
+        if i + 2 < len(body) and i + 1 not in targets and i + 2 not in targets:
+            second, last = body[i + 1], body[i + 2]
+            rule = _MASKED_RULES.get((first[0], second[0], last[0]))
+            dest = first[3]
+            if rule is not None and dest == second[3] == last[3]:
+                opcode, commutative = rule
+                addend = _other_operand(second, dest, commutative)
+                mask = _other_operand(last, dest, True)
+                if addend is not None and mask in nonnegative_constants:
+                    # Only the masked value survives. Low 64 bits of add, subtract
+                    # and multiply agree with Python even on intermediate overflow.
+                    rewritten.append([opcode, first[1], first[2], dest, (mask << 32) | addend, -1])
+                    i += 3
+                    continue
+        if i + 1 < len(body) and i + 1 not in targets:
+            last = body[i + 1]
+            opcode = _MASKED_BINARY.get(first[0])
+            if first[0] == ST_ILSHIFT and nonnegative_constants.get(first[2], 64) >= 64:
+                opcode = None
+            if opcode is not None and last[0] == ST_IAND and last[3] == first[3]:
+                mask = _other_operand(last, first[3], True)
+                if mask in nonnegative_constants:
+                    rewritten.append([opcode, first[1], first[2], first[3], mask << 32, -1])
+                    i += 2
+                    continue
+        rewritten.append(first)
+        i += 1
+    if len(rewritten) == len(body):
+        return body
+    old_to_new[len(body)] = len(rewritten)
+    for inst in rewritten:
+        if inst[5] >= 0:
+            inst[5] = old_to_new[inst[5]]
+    return rewritten
+
 
 # Helper table IDs (sync with _typed_stencil_rt.h)
 ST_HELPER_LIST_NEW = 0
@@ -2903,6 +2972,12 @@ def _compile_stencil_impl(fn, frame=None, arg_kinds=None, *, require_loop=False,
         (st_id, 0, 0, slot * 8, bits, 0)
         for st_id, slot, bits in const_inits
     ]
+    # Only fuse within whole-function restart programs until partial resume
+    # metadata also certifies the lifetime of intermediate slots.
+    if not deopts:
+        nonnegative_constants = {slot * 8: bits for kind, slot, bits in const_inits
+                                 if kind == ST_CONST_I64 and 0 <= bits < (1 << 63)}
+        body_ir = _fuse_masked_arithmetic(body_ir, nonnegative_constants)
     shift = len(prologue)
     if shift + len(body_ir) > STENCIL_MAX_INSTS:
         return None

@@ -12,6 +12,8 @@ from llvmlite import binding
 OFF_A_MAGIC   = 0x11220000
 OFF_A8_MAGIC  = 0x11220008
 OFF_B_MAGIC   = 0x22330000
+OFF_C_MAGIC   = 0x44550000
+OFF_MASK_MAGIC = 0x55660000
 OFF_DST_MAGIC = 0x33440000
 IMM64_MAGIC   = 0x1122334455667788
 
@@ -89,6 +91,12 @@ STENCIL_NAMES = [
     "ST_PYOBJ_SUBSCR_I64",
     "ST_SET_OSR_ID",
     "ST_RET_PYOBJ",
+    "ST_IMUL_ADD_MASK",
+    "ST_IMUL_SUB_MASK",
+    "ST_IADD_MASK",
+    "ST_ISUB_MASK",
+    "ST_IMUL_MASK",
+    "ST_ILSHIFT_MASK",
 ]
 
 
@@ -179,6 +187,35 @@ ok:
   ret i64 %r
 bad:
   ret i64 -1
+}}
+''')
+
+    # A nonnegative signed-i64 mask discards every bit lost to intermediate wrap.
+    for name, op, has_product in (
+        ("ST_IMUL_ADD_MASK", "add", True), ("ST_IMUL_SUB_MASK", "sub", True),
+        ("ST_IADD_MASK", "add", False), ("ST_ISUB_MASK", "sub", False), ("ST_IMUL_MASK", "mul", False),
+        ("ST_ILSHIFT_MASK", "shl", False),
+    ):
+        arithmetic = f"%combined = {op} i64 %a, %b"
+        if has_product:
+            arithmetic = f'''%pc = getelementptr i8, ptr %slots, i64 {OFF_C_MAGIC}
+  %c = load i64, ptr %pc, align 8
+  %product = mul i64 %a, %b
+  %combined = {op} i64 %product, %c'''
+        parts.append(f'''
+define ghccc i64 @{name}(ptr %slots, ptr %brk) {{
+  %pa = getelementptr i8, ptr %slots, i64 {A}
+  %pb = getelementptr i8, ptr %slots, i64 {B}
+  %pm = getelementptr i8, ptr %slots, i64 {OFF_MASK_MAGIC}
+  %pd = getelementptr i8, ptr %slots, i64 {D}
+  %a = load i64, ptr %pa, align 8
+  %b = load i64, ptr %pb, align 8
+  %mask = load i64, ptr %pm, align 8
+  {arithmetic}
+  %val = and i64 %combined, %mask
+  store i64 %val, ptr %pd, align 8
+  %r = musttail call ghccc i64 @__next(ptr %slots, ptr %brk)
+  ret i64 %r
 }}
 ''')
 
@@ -1332,6 +1369,7 @@ def generate(output_path: Path):
     p_a = struct.pack("<I", OFF_A_MAGIC)
     p_a8 = struct.pack("<I", OFF_A8_MAGIC)
     p_b = struct.pack("<I", OFF_B_MAGIC)
+    p_c = struct.pack("<I", OFF_C_MAGIC)
     p_d = struct.pack("<I", OFF_DST_MAGIC)
     p_imm = struct.pack("<Q", IMM64_MAGIC)
 
@@ -1359,6 +1397,10 @@ def generate(output_path: Path):
         oa = _find_all(code, p_a)
         oa8 = _find_all(code, p_a8)
         ob = _find_all(code, p_b)
+        oc = _find_all(code, p_c)
+        om = _find_all(code, struct.pack("<I", OFF_MASK_MAGIC))
+        assert len(om) == int(nm.endswith("_MASK")), (nm, om)
+        assert len(oc) == int(nm in ("ST_IMUL_ADD_MASK", "ST_IMUL_SUB_MASK")), (nm, oc)
         od = _find_all(code, p_d)
         oimm = _find_all(code, p_imm)
         assert len(oa) <= 4 and len(oa8) <= 4 and len(ob) <= 2 and len(od) <= 2 and len(oimm) <= 1, (
@@ -1376,7 +1418,7 @@ def generate(output_path: Path):
             oimm[0] if len(oimm) > 0 else -1,
             next_rels[0] if len(next_rels) > 0 else -1,
             next_rels[1] if len(next_rels) > 1 else -1,
-            branch_rel, tail_next,
+            branch_rel, tail_next, oc[0] if oc else -1, om[0] if om else -1,
         ))
 
     lines.append("typedef struct {")
@@ -1384,6 +1426,7 @@ def generate(output_path: Path):
     lines.append("    int16_t off_a[4], off_a8[4], off_b[2], off_d[2], off_imm;")
     lines.append("    int16_t rel_next0, rel_next1, rel_branch;")
     lines.append("    uint8_t tail_next;")
+    lines.append("    int16_t off_c, off_mask;")
     lines.append("} StencilDesc;")
     lines.append("")
     lines.append(f"static const unsigned char STENCIL_CODE_BLOB[{len(blob)}] = {{")
@@ -1394,12 +1437,12 @@ def generate(output_path: Path):
     lines.append("")
     lines.append(f"static const StencilDesc STENCIL_DESCS[STENCIL_COUNT] = {{")
     for d in descs:
-        nm, st, ln, oa_p, oa8_p, ob_p, od_p, im, rn0, rn1, rb, tn = d
+        nm, st, ln, oa_p, oa8_p, ob_p, od_p, im, rn0, rn1, rb, tn, oc, om = d
         sa = "{" + ", ".join(map(str, oa_p)) + "}"
         sa8 = "{" + ", ".join(map(str, oa8_p)) + "}"
         sb = "{" + ", ".join(map(str, ob_p)) + "}"
         sd = "{" + ", ".join(map(str, od_p)) + "}"
-        lines.append(f"    /* {nm:19s} */ {{ {st}, {ln}, {sa}, {sa8}, {sb}, {sd}, {im}, {rn0}, {rn1}, {rb}, {tn} }},")
+        lines.append(f"    /* {nm:19s} */ {{ {st}, {ln}, {sa}, {sa8}, {sb}, {sd}, {im}, {rn0}, {rn1}, {rb}, {tn}, {oc}, {om} }},")
     lines.append("};")
     lines.append("")
     output_path.write_text("\n".join(lines), encoding="ascii")

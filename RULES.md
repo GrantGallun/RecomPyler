@@ -41,6 +41,13 @@ yet), `rejected` (measured no gain, with the evidence), `opt-in`.
 | F8 distinct elements / loop independence | Iterations do not interfere | Census: 2 hold, 233 fail | Needed only for batching and vector rules |
 | F9 failure-free | The operation or region cannot raise or take a fallback exit | Shared guarded per-copy physical kind/extent proof, safe after earlier unrelated status failure (wave15 R4) | Whole-region failure freedom and unknown callee effects |
 
+## Tier-0 masked integer arithmetic
+
+| Rule | Required facts | Emitted form | Evidence on Windows x64 |
+|---|---|---|---|
+| Arithmetic followed by a bitmask | Integer add, subtract, multiply, left shift, or multiply followed by add or subtract. The result feeds an AND with a nonnegative signed 64-bit constant. Shift counts are constants from 0 through 63. The intermediate is overwritten, no branch enters the sequence, and the function has no partial-resume metadata. | Look up a two- or three-operation sequence in the typed instruction stream. Emit one native template that computes the low bits and applies the mask. | Four shift sites in Monte Carlo matched across 12 benchmark programs. All 12 produced the same output as stock CPython. In 32 alternating pairs of installed native calls, Monte Carlo took 4.03 ms with the primitive instructions and 3.84 ms with fusion. The portable runner executed 16 subsequent calls at 4.23 versus 3.95 ms per call (19 alternating pairs). The single-call warm portable launcher took about 38.5 ms in both builds across 19 pairs. |
+| Checked multiply followed by add | Both intermediate and final overflow remain observable. | Kept the primitive instructions after testing a combined template with both checks. | On a 2.5-million-iteration accumulation loop the combined template took about 2.4 ms versus 2.2 ms for the primitive instructions. |
+
 ## Warm-cache entry selection in 0.2.0
 
 | Rule | Condition | Compiler decision | Evidence |

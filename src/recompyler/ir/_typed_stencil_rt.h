@@ -1362,6 +1362,8 @@ static PyObject *install_stencil(PyObject *module, PyObject *args) {
         if ((desc->off_a[0] >= 0 && (off_a < 0 || off_a > max_off || (off_a & 7))) ||
             (desc->off_a8[0] >= 0 && (off_a < 0 || off_a + 8 > max_off || (off_a & 7))) ||
             (desc->off_b[0] >= 0 && (off_b < 0 || off_b > max_off || (off_b & 7))) ||
+            (desc->off_c >= 0 && ((uint32_t)imm64 > (uint32_t)max_off || (imm64 & 7))) ||
+            (desc->off_mask >= 0 && ((imm64 >> 32) > (uint32_t)max_off || ((imm64 >> 32) & 7))) ||
             (desc->off_d[0] >= 0 && (off_d < 0 || off_d > max_off || (off_d & 7))) ||
             (desc->rel_branch >= 0 && (target < 0 || target >= n_insts)) ||
             (st_id == ST_CALL_F64_1 && imm64 >= ST_MATH_COUNT) ||
@@ -1415,6 +1417,15 @@ static PyObject *install_stencil(PyObject *module, PyObject *args) {
         }
         unsigned char *dst = mem + offsets[i];
         memcpy(dst, STENCIL_CODE_BLOB + desc->code_off, desc->code_len);
+        /* Masked arithmetic packs the addend and mask slot offsets into the immediate field. */
+        if (desc->off_c >= 0) {
+            int32_t offset = (int32_t)(uint32_t)pi->imm64;
+            memcpy(dst + desc->off_c, &offset, sizeof(offset));
+        }
+        if (desc->off_mask >= 0) {
+            int32_t mask = (int32_t)(pi->imm64 >> 32);
+            memcpy(dst + desc->off_mask, &mask, sizeof(mask));
+        }
         for (int k = 0; k < 4; k++) {
             if (desc->off_a[k] >= 0) { int32_t v = (int32_t)pi->off_a; memcpy(dst + desc->off_a[k], &v, 4); }
             if (desc->off_a8[k] >= 0) { int32_t v = (int32_t)(pi->off_a + 8); memcpy(dst + desc->off_a8[k], &v, 4); }
