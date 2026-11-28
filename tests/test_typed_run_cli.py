@@ -2199,6 +2199,178 @@ def test_deopt_ratio_self_retirement_and_generic_roi_gate():
         typed.compile_typed(tiny_generic, install=False, _observed={id(tiny_generic.__code__): {(1, None)}})
 
 
+def test_call_site_specialization_higher_order_warm_cache(tmp_path):
+    import dis
+    from recompyler.ir import _fork_entry_native as fork
+    from recompyler.ir import typed
+
+    # 1. Anonymous lambda repeated calls hit natively via code/globals identity guard.
+    def mk_lam():
+        return lambda x: x * x + 1.0
+
+    def map_sum(fn, n):
+        s = 0.0
+        for i in range(n):
+            s += fn(i * 0.001)
+        return s
+
+    lam0 = mk_lam()
+    ref = map_sum(lam0, 1000)
+    fb = {("call", id(map_sum.__code__), ins.offset): lam0
+          for ins in dis.get_instructions(map_sum) if ins.opname == "CALL" and ins.offset > 16}
+    typed.compile_typed(map_sum, _feedback=fb)
+    try:
+        st0 = fork.runtime_stats()
+        assert map_sum(mk_lam(), 1000) == ref
+        assert map_sum(mk_lam(), 1000) == ref
+        st1 = fork.runtime_stats()
+        assert st1["deopts"] == st0["deopts"]
+        assert st1["completions"] - st0["completions"] >= 2
+        # Passing a different lambda must bail cleanly and produce the exact result.
+        alt_ref = 0.0
+        for i in range(100):
+            alt_ref += i * 0.001 + 2.0
+        assert map_sum(lambda x: x + 2.0, 100) == alt_ref
+    finally:
+        h = typed._HANDLES.pop(map_sum, None)
+        if h is not None:
+            h.close()
+
+    # 2. End-to-end zero-flag CLI + warm-cache publication on higher-order Simpson integration.
+    script = tmp_path / "simpson_ho.py"
+    script.write_text(
+        "import math\n"
+        "def integrand(x):\n"
+        "    return math.sin(x) * math.exp(-0.1 * x)\n"
+        "def simpson(f, a, b, n):\n"
+        "    h = (b - a) / n\n"
+        "    s = f(a) + f(b)\n"
+        "    for i in range(1, n):\n"
+        "        x = a + i * h\n"
+        "        if i & 1:\n"
+        "            s += 4.0 * f(x)\n"
+        "        else:\n"
+        "            s += 2.0 * f(x)\n"
+        "    return s * h / 3.0\n"
+        "print(simpson(integrand, 0.0, math.pi, 10000).hex())\n",
+        encoding="utf-8",
+    )
+    ref_run = invoke(tmp_path, str(script), plain=True)
+    cold = invoke(tmp_path, "--stats", str(script))
+    assert ref_run.returncode == 0 and cold.returncode == 0 and cold.stdout == ref_run.stdout
+    wait_for_publication(tmp_path)
+    warm = invoke(tmp_path, "--stats", str(script))
+    assert warm.returncode == 0 and warm.stdout == ref_run.stdout
+    werr = warm.stderr.decode("utf-8", errors="replace")
+    assert "mode=warm-cache" in werr and "__main__" in werr, werr
+    assert "hits=" in werr and "hits=0" not in werr, werr
+    assert "deopts=" not in werr and "retired=" not in werr, werr
+
+
+def test_inline_set_contains_len_tombstones_dict_get_and_isinstance():
+    from recompyler.ir import typed
+
+    # 1. len(set) with tombstones must read PySetObject.used (offset 24), never fill (offset 16).
+    def get_len(c):
+        return len(c)
+
+    s = set(range(100))
+    for k in range(0, 80, 2):
+        s.remove(k)
+    assert get_len(s) == 60
+    typed.compile_typed(get_len)
+    try:
+        assert get_len(s) == 60
+        assert get_len(frozenset(s)) == 60
+        assert get_len({"a": 1, "b": 2}) == 2
+        assert get_len([1, 2, 3]) == 3
+    finally:
+        h = typed._HANDLES.pop(get_len, None)
+        if h is not None:
+            h.close()
+
+    # 2. Inline set/frozenset membership with ints, strings, tombstones, and CustomEq soundness.
+    def count_in_set(st, n):
+        c = 0
+        for i in range(n):
+            if i in st:
+                c += 1
+        return c
+
+    def count_str_in_set(st, words):
+        c = 0
+        for w in words:
+            if w in st:
+                c += 1
+        return c
+
+    class CustomEq:
+        def __hash__(self): return 42
+        def __eq__(self, other): return other == 42
+
+    assert count_in_set(s, 100) == 60
+    kws = {"if", "else", "def", "return"}
+    words = ["if", "x", "def", "y", "return"] * 50
+    assert count_str_in_set(kws, words) == 150
+    typed.compile_typed(count_in_set)
+    typed.compile_typed(count_str_in_set)
+    try:
+        assert count_in_set(s, 100) == 60
+        assert count_in_set(frozenset(s), 100) == 60
+        assert count_in_set({CustomEq(), 1.0, True}, 100) == 2
+        assert count_str_in_set(kws, words) == 150
+    finally:
+        for fn in (count_in_set, count_str_in_set):
+            h = typed._HANDLES.pop(fn, None)
+            if h is not None:
+                h.close()
+
+    # 3. Sync-free dict.get(k, default) and isinstance(x, cls) (including subclass & custom metaclass).
+    class Node:
+        pass
+
+    class SubNode(Node):
+        pass
+
+    class CustomMeta(type):
+        def __instancecheck__(cls, inst):
+            return inst == 777
+
+    class Magic(metaclass=CustomMeta):
+        pass
+
+    def sum_dict_get(d, keys):
+        tot = 0
+        for k in keys:
+            tot += d.get(k, 5)
+        return tot
+
+    def check_inst(items, cls):
+        c = 0
+        for x in items:
+            if isinstance(x, cls):
+                c += 1
+        return c
+
+    d = {"a": 10, "b": 20}
+    ks = ["a", "b", "c"] * 50
+    objs = [Node(), SubNode(), 777, "hi"] * 40
+    assert sum_dict_get(d, ks) == 1750
+    assert check_inst(objs, Node) == 80
+    typed.compile_typed(sum_dict_get)
+    typed.compile_typed(check_inst)
+    try:
+        assert sum_dict_get(d, ks) == 1750
+        assert check_inst(objs, Node) == 80
+        assert check_inst(objs, Magic) == 40  # Custom metaclass __instancecheck__ must bail cleanly!
+    finally:
+        for fn in (sum_dict_get, check_inst):
+            h = typed._HANDLES.pop(fn, None)
+            if h is not None:
+                h.close()
+
+
+
 
 
 

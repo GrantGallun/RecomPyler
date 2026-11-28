@@ -27,21 +27,26 @@ def compile_module(task, name):
     training = TrainingRun()
     module = ModuleType(name)
     namespace = vars(module)
-    entries, feedback, method_hints = {}, {}, []
+    entries, feedback, method_hints, call_hints = {}, {}, [], []
     for key, (code, observations) in functions.items():
         cells = tuple(CellType() for _ in code.co_freevars)
         function = entries[key] = FunctionType(code, namespace, closure=cells or None)
         namespace[f"__recompyler_{key}"] = function
         for item in observations:
-            if len(item) == 5:
+            if len(item) == 6:
+                child, locations, adaptive, hints, synth, chints = item
+            elif len(item) == 5:
                 child, locations, adaptive, hints, synth = item
+                chints = ()
             elif len(item) == 4:
                 child, locations, adaptive, hints = item
                 synth = ()
+                chints = ()
             else:
                 child, locations, adaptive = item
                 hints = ()
                 synth = ()
+                chints = ()
             if locations:
                 training._counts[id(child)] = lambda value=child: value, dict.fromkeys(locations, training._HOT)
             fb_map = {op.offset: _all_opname[adaptive[op.offset]]
@@ -53,10 +58,20 @@ def compile_module(task, name):
             feedback[id(child)] = fb_map
             for off, fid in hints:
                 method_hints.append((id(child), off, fid))
+            for off, ckind, cval in chints:
+                call_hints.append((id(child), off, ckind, cval))
     for child_id, off, fid in method_hints:
         target = entries.get(fid)
         if target is not None:
             feedback[("method", child_id, off)] = target
+    for child_id, off, ckind, cval in call_hints:
+        if ckind == 1:
+            target = entries.get(cval)
+            if target is not None:
+                feedback[("call", child_id, off)] = target
+        elif ckind == 2:
+            mod_name, attr_name = cval
+            feedback[("call", child_id, off)] = getattr(__import__(mod_name), attr_name)
     for key, (reference, value) in bindings.items():
         if key in namespace:
             continue

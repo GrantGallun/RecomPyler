@@ -80,6 +80,24 @@ _GENERATOR = 0x20
 # Larger control-flow graphs can dominate background compilation on code that
 # ran briefly during import. Leave these to CPython's adaptive interpreter.
 _MAX_CODE = 2304
+_LOOP_OPCODES = frozenset((70, 75, 76))  # FOR_ITER, JUMP_BACKWARD, JUMP_BACKWARD_NO_INTERRUPT
+_STREAM_NAMES = frozenset(("sum", "max", "min", "any", "all", "map", "filter", "zip", "enumerate"))
+_UNSET = object()
+_POLY = object()
+
+
+def _may_have_stencil_loop(code):
+    raw = code.co_code
+    for op in raw[::2]:
+        if op in _LOOP_OPCODES:
+            return True
+    for c in code.co_consts:
+        if type(c) is CodeType:
+            return True
+    for nm in code.co_names:
+        if nm in _STREAM_NAMES:
+            return True
+    return False
 
 
 def _sources(code):
@@ -129,7 +147,7 @@ def _functions(namespace):
             yield value
 
 
-def _snapshot(counts, limit, script, synth_feedback=None):
+def _snapshot(counts, limit, script, synth_feedback=None, call_targets=None):
     hot = {}
     for weak, entries in counts.values():
         code = weak()
@@ -213,7 +231,25 @@ def _snapshot(counts, limit, script, synth_feedback=None):
                                 pending.append(mfn)
                 if locs or child is code:
                     sfb = synth_feedback.get(id(child), ()) if synth_feedback else ()
-                    observed.append((child, locs, adaptive, tuple(hints), sfb))
+                    chints = []
+                    if call_targets:
+                        cmap = call_targets.get(id(child))
+                        if cmap:
+                            for coff, cobj in cmap.items():
+                                if type(cobj) is FunctionType and cobj.__globals__ is namespace:
+                                    qn = getattr(cobj, "__qualname__", "")
+                                    if ("<locals>" not in qn and "<lambda>" not in qn
+                                            and len(cobj.__code__.co_code) <= _MAX_CODE):
+                                        chints.append((coff, 1, id(cobj)))
+                                        pending.append(cobj)
+                                        if namespace.get(cobj.__name__) is cobj and cobj.__name__ not in bindings:
+                                            bindings[cobj.__name__] = True, id(cobj)
+                                elif (type(cobj).__name__ == "builtin_function_or_method"
+                                      and getattr(cobj, "__module__", None) in ("math", "builtins")
+                                      and (getattr(cobj, "__self__", None) is None
+                                           or type(getattr(cobj, "__self__", None)) is ModuleType)):
+                                    chints.append((coff, 2, (cobj.__module__, cobj.__name__)))
+                    observed.append((child, locs, adaptive, tuple(hints), sfb, tuple(chints)))
             functions[key] = code, tuple(observed)
             for child in _sources(code):
                 for global_name in child.co_names:
@@ -400,6 +436,8 @@ def arm(adapter, script, cache_dir, paths, *, jit="auto", stats=False):
     fn_cache = {}
     jit_active_callers = set()
     caller_call_counts = {}
+    call_targets = {}
+    call_probed = set()
     hot_loop_codes = []
     hot_loop_seen = set()
     compile_ns = 0
@@ -483,7 +521,7 @@ def arm(adapter, script, cache_dir, paths, *, jit="auto", stats=False):
                     handle = adapter.install_tier0(fn, *spec)
                     if handle is not None:
                         tier0_names.append(code.co_name)
-            if handle is None and has_stencil:
+            if handle is None and has_stencil and _may_have_stencil_loop(code):
                 from recompyler._stencil_compile import compile_stencil_with_feedback
                 sres = compile_stencil_with_feedback(fn, frame=frame, require_loop=True)
                 if sres is not None:
@@ -629,7 +667,14 @@ def arm(adapter, script, cache_dir, paths, *, jit="auto", stats=False):
                     bks = [off for (ev, off), c in item[1].items() if ev == 4 and c >= 1]
                     if bks:
                         chosen = (4, max(bks))
-                typed.compile_typed(fn, _observed={key: {chosen}}, opt_level=0)
+                fb_hints = {}
+                cmap = call_targets.get(key)
+                if cmap:
+                    for coff, cobj in cmap.items():
+                        if cobj is not _POLY:
+                            fb_hints[("call", key, coff)] = cobj
+                typed.compile_typed(fn, _observed={key: {chosen}}, opt_level=0,
+                                    _feedback=(fb_hints or None))
                 handle = typed._HANDLES.get(fn)
                 if handle is not None:
                     jit_handles.append(fn)
@@ -671,6 +716,25 @@ def arm(adapter, script, cache_dir, paths, *, jit="auto", stats=False):
         if compiling or finished:
             return disable
         cid = id(code)
+        if cid in call_probed:
+            cmap = call_targets.setdefault(cid, {})
+            prev = cmap.get(offset, _UNSET)
+            if prev is _UNSET:
+                if (type(callable_obj) is FunctionType and not callable_obj.__code__.co_freevars
+                        and len(callable_obj.__code__.co_code) <= 512
+                        and not _is_internal_file(callable_obj.__code__.co_filename)):
+                    cmap[offset] = callable_obj
+                elif (type(callable_obj).__name__ == "builtin_function_or_method"
+                      and getattr(callable_obj, "__module__", None) in ("math", "builtins")
+                      and (getattr(callable_obj, "__self__", None) is None
+                           or type(getattr(callable_obj, "__self__", None)) is ModuleType)):
+                    cmap[offset] = callable_obj
+                else:
+                    cmap[offset] = _POLY
+            elif prev is not callable_obj:
+                cmap[offset] = _POLY
+            if cid not in jit_active_callers:
+                return disable
         c_cnt = caller_call_counts.get(cid, 0) + 1
         caller_call_counts[cid] = c_cnt
         if c_cnt > 64:
@@ -731,6 +795,13 @@ def arm(adapter, script, cache_dir, paths, *, jit="auto", stats=False):
         if event == 4 and count == limit and key not in hot_loop_seen and len(hot_loop_codes) < 16:
             hot_loop_seen.add(key)
             hot_loop_codes.append(ref(code))
+            if key not in call_probed and len(call_probed) < 16:
+                call_probed.add(key)
+                try:
+                    cur_ev = monitor.get_local_events(tool, code)
+                    monitor.set_local_events(tool, code, cur_ev | events.CALL)
+                except Exception:
+                    pass
         if auto_armed and key not in jit_attempted:
             # In automatic mode, only spend synchronous LLVM compile time on hot LOOPS
             # (event == 4, backedge >= 1024), never on loop-free methods called 32 times!
@@ -759,7 +830,7 @@ def arm(adapter, script, cache_dir, paths, *, jit="auto", stats=False):
             return disable
         if _skip_code(code):
             return disable
-        if has_fast_tier0 and id(code) not in caller_scanned and code.co_names:
+        if has_fast_tier0 and code.co_filename == script and id(code) not in caller_scanned and code.co_names:
             _precompile_callees(code)
         if has_fused_np and "numpy" in sys.modules and id(code) not in jit_attempted and id(code) not in np_checked:
             try:
@@ -864,7 +935,7 @@ def arm(adapter, script, cache_dir, paths, *, jit="auto", stats=False):
         try:
             if adapter.run_cache_build() is None or file_stamp(script) != source_stamp:
                 return
-            job = _snapshot(counts, limit, script, tier0_feedback)
+            job = _snapshot(counts, limit, script, tier0_feedback, call_targets)
             if not job:
                 return
             if not _acquire_build_lock(directory):
@@ -893,8 +964,7 @@ def arm(adapter, script, cache_dir, paths, *, jit="auto", stats=False):
     monitor.register_callback(tool, events.PY_UNWIND, end)
     monitor.register_callback(tool, events.PY_RESUME, resume)
     monitor.register_callback(tool, events.JUMP, jump)
-    if jit_mode != "off" or has_fast_tier0:
-        monitor.register_callback(tool, events.CALL, on_call)
+    monitor.register_callback(tool, events.CALL, on_call)
     register(finish)
     monitor.set_events(tool, global_events)
     if jit_mode == "auto":

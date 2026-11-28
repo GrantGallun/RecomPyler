@@ -46,7 +46,10 @@ EXACT53 = 1 << 53
 SMALL_INT_STRIDE = id(1) - id(0)
 assert all(id(i) == id(0) + i * SMALL_INT_STRIDE for i in range(-5, 257)), 'small ints not contiguous'
 FLOAT_VALUE = provider.layout().get('float_value_offset', 16)
+FUNC_GLOBALS = 16
 FUNC_CODE = 48
+FUNC_DEFAULTS = 56
+FUNC_CLOSURE = 72
 PURE_OPS = {'resume', 'nop', 'constant', 'small_int', 'copy', 'swap', 'binary', 'compare', 'branch',
             'to_bool', 'jump', 'return', 'unary', 'call', 'global.load', 'null', 'load_attr', 'store_attr',
             'frame.borrow', 'frame.load', 'frame.load_check',
@@ -136,8 +139,11 @@ _SAFE_METHODS = {
     str: ('join', 'split', 'rsplit', 'strip', 'lstrip', 'rstrip', 'startswith', 'endswith', 'find', 'rfind',
           'replace', 'lower', 'upper', 'isdigit', 'isalpha', 'isspace', 'isalnum', 'partition', 'rpartition',
           'expandtabs', 'splitlines', 'count', 'center', 'ljust', 'rjust', 'zfill', 'translate'),
-    list: ('append', 'copy', 'reverse', 'extend'),
+    list: ('append', 'copy', 'reverse', 'extend', 'insert', 'index', 'count'),
+    tuple: ('index', 'count'),
     dict: ('get', 'keys', 'values', 'items', 'copy', 'setdefault', '__contains__'),
+    set: ('add', 'copy', 'issubset', 'issuperset', 'isdisjoint'),
+    frozenset: ('copy', 'issubset', 'issuperset', 'isdisjoint'),
     float: ('as_integer_ratio', 'is_integer', 'hex'),
     int: ('as_integer_ratio', 'bit_length', 'bit_count'),
     bytes: ('startswith', 'endswith', 'find', 'rfind', 'count', 'strip', 'split', 'join'),
@@ -160,6 +166,7 @@ _LIST_DESCRIPTOR_DEFS = {
     name: _ct.c_void_p.from_address(id(getattr(list, name)) + 40).value
     for name in ('append', 'pop', 'extend')
 }
+_DICT_GET_DEF = _ct.c_void_p.from_address(id(dict.get) + 40).value
 _GENERIC_GETATTR = _ct.cast(_ct.pythonapi.PyObject_GenericGetAttr, _ct.c_void_p).value
 LOOP_ENTRIES = True
 RELOCATABLE_ADDRESSES = False  # True: object addresses become linker symbols (cacheable code, ~3-7% slower)
@@ -257,9 +264,9 @@ class Plan:
             if self.generator:
                 self.resume_offsets = {i.offset: i.arg for i in instructions if i.opname == 'RESUME'}
         self._feedback = feedback
-        self.feedback = feedback.get(id(self.code), {}) if feedback is not None else {
+        self.feedback = (feedback[id(self.code)] if (feedback is not None and id(self.code) in feedback) else {
             i.offset: i.opname for i in dis.get_instructions(self.code, adaptive=True)
-        }
+        })
         self.list_method_loads = {
             op.results[0].id: op.attributes['argval']
             for block in self.graph.blocks.values()
@@ -268,6 +275,14 @@ class Plan:
             and op.attributes['argval'] in _LIST_DESCRIPTOR_DEFS
             and self.feedback.get(op.offset) == 'LOAD_ATTR_METHOD_NO_DICT'
         }
+        self.dict_get_loads = ({
+            op.results[0].id
+            for block in self.graph.blocks.values()
+            for op in block.operations
+            if op.name == 'load_attr' and len(op.results) == 2
+            and op.attributes['argval'] == 'get'
+            and self.feedback.get(op.offset) == 'LOAD_ATTR_METHOD_NO_DICT'
+        } if _SYNC_TRACE is None else set())
         self.values, self.alias, self.locals = {}, {}, {}
         self.calls = {}           # call offset -> ('range'|'enumerate'|'inline', detail)
         self.globals = {}         # global.load result id -> resolved object
@@ -346,14 +361,18 @@ class Plan:
                     for arg in op.arguments:
                         if arg.id in loads:
                             demand.setdefault(loads[arg.id], set()).add(want)
-                elif op.name == 'call' and op.arguments and global_res.get(op.arguments[0].id) in _float_math:
-                    for arg in op.arguments[2:]:
-                        if arg.id in loads:
-                            demand.setdefault(loads[arg.id], set()).add(F64)
-                elif op.name == 'call' and op.arguments and global_res.get(op.arguments[0].id) is _math.isqrt:
-                    for arg in op.arguments[2:]:
-                        if arg.id in loads:
-                            demand.setdefault(loads[arg.id], set()).add(I64)
+                elif op.name == 'call' and op.arguments:
+                    gfn = global_res.get(op.arguments[0].id)
+                    if gfn is None and self._feedback is not None:
+                        gfn = self._feedback.get(('call', id(self.code), op.offset))
+                    if gfn in _float_math:
+                        for arg in op.arguments[2:]:
+                            if arg.id in loads:
+                                demand.setdefault(loads[arg.id], set()).add(F64)
+                    elif gfn is _math.isqrt:
+                        for arg in op.arguments[2:]:
+                            if arg.id in loads:
+                                demand.setdefault(loads[arg.id], set()).add(I64)
                 elif op.name == 'binary':
                     sym = ARITH.get(op.attributes.get('oparg'))
                     if sym in BITWISE_SYMBOLS and any(a.id in const_int_ids for a in op.arguments):
@@ -400,6 +419,10 @@ class Plan:
         self._detect_bigint_recurrence(loads)
         for slot in self.bigint_slots:
             self.demand.pop(slot, None)
+        if self.depth:
+            for slot in range(self.argcount):
+                want = self.demand.get(slot)
+                self.locals[slot] = F64 if want == {F64} else I64 if want == {I64} else OBJ
         for _ in range(12):
             before = (dict(self.values), dict(self.locals), set(self.return_kinds), set(self.unsupported))
             self._pass()
@@ -718,9 +741,9 @@ class Plan:
             if any(self.kind(a) in (I64, F64, NUM, BOOL) for a in op.arguments):
                 raise UnsupportedBytecode('typed tier: identity of numbers')
             v[r[0].id] = BOOL
-        elif name == 'contains' and not self.depth and self.feedback.get(op.offset) == 'CONTAINS_OP_DICT':
+        elif name == 'contains' and not self.depth and self.feedback.get(op.offset) in ('CONTAINS_OP_DICT', 'CONTAINS_OP_SET'):
             if self.kind(op.arguments[1]) not in (OBJ, OWN) or self.kind(op.arguments[0]) in (None, VSLICE, VSUB, VCOPY, VTUP):
-                raise UnsupportedBytecode('typed tier: untyped dict contains')
+                raise UnsupportedBytecode('typed tier: untyped container contains')
             v[r[0].id] = BOOL
         elif name == 'to_bool':
             kind = self.kind(op.arguments[0])
@@ -1422,6 +1445,8 @@ class Plan:
         arg, r = op.attributes.get('oparg'), op.results
         callee_id = op.arguments[0].id
         callee = self.globals.get(self.alias.get(callee_id, callee_id))
+        if callee is None and self._feedback is not None and self.kind(op.arguments[1]) == NULLK:
+            callee = self._feedback.get(('call', id(self.code), op.offset))
         args = op.arguments[2:]
         if op.attributes.get('argument_count', arg) != len(args):
             raise UnsupportedBytecode('typed tier: call shape')
@@ -1813,7 +1838,8 @@ def _on_fork():
 def _runtime_objects():
     objects = {'shadow-float-list': _ShadowFloatList, 'shadow-int-list': _ShadowIntList,
                'array.array': _ARRAY_TYPE, 'itertools.count': _COUNT_TYPE, 'empty-range': _EMPTY_RANGE,
-               'module-type': types.ModuleType,
+               'module-type': types.ModuleType, 'function-type': types.FunctionType,
+               'builtins.isinstance': isinstance,
                'bytes-iter': _BYTES_ITER_TYPE, 'bytearray-iter': _BYTEARRAY_ITER_TYPE,
                'str-ascii-iter': _STR_ASCII_ITER_TYPE}
     objects.update((f'{obj.__module__}.{obj.__qualname__}', obj) for obj in _SAFE_BUILTINS)
@@ -2769,7 +2795,10 @@ class _Body:
             same = b.icmp_unsigned('==', left, right)
             out = [(BOOL, b.not_(same) if arg else same)]
         elif name == 'contains':
-            found = self.dict_contains(args[1], args[0], pc, before)
+            if plan.feedback.get(pc) == 'CONTAINS_OP_SET':
+                found = self.set_contains(args[1], args[0], pc, before)
+            else:
+                found = self.dict_contains(args[1], args[0], pc, before)
             out = [(BOOL, b.not_(found) if arg else found)]
         elif name == 'to_bool':
             kind, v = self.get(args[0])
@@ -3444,7 +3473,15 @@ class _Body:
             rkind, receiver = self.get(args[0])
             attribute = plan.list_method_loads[res[0]]
             self.guard(root.type_is(receiver, list), pc, before)
-            self.vals[res[0]] = (OWN, self.list_descriptor(attribute, pc, before))
+            self.vals[res[0]] = (OWN, self.type_descriptor(list, attribute, pc, before))
+            if rkind == OBJ:
+                root.incref(receiver)
+            self.vals[res[1]] = (MAYBE, receiver)
+            return True
+        if name == 'load_attr' and res[0] in plan.dict_get_loads and self.get(args[0])[0] in (OBJ, OWN):
+            rkind, receiver = self.get(args[0])
+            self.guard(root.type_is(receiver, dict), pc, before)
+            self.vals[res[0]] = (OWN, self.type_descriptor(dict, 'get', pc, before))
             if rkind == OBJ:
                 root.incref(receiver)
             self.vals[res[1]] = (MAYBE, receiver)
@@ -3459,13 +3496,17 @@ class _Body:
             actual = self.get(args[0])[1]
             self.guard(b.icmp_unsigned('==', actual, root.addr(len)), pc, before)
             scalar = b.or_(root.type_is(value, str), root.type_is(value, bytes))
-            sequence = b.or_(root.type_is(value, list), root.type_is(value, tuple))
+            is_set = b.or_(root.type_is(value, set), root.type_is(value, frozenset))
+            sequence = b.or_(b.or_(root.type_is(value, list), root.type_is(value, tuple)),
+                             b.or_(root.type_is(value, dict), is_set))
             if kind == OWN:
                 # Releasing the last reference to a container can destroy its items.
                 shared = b.icmp_signed('!=', root.load(value, 0, root.i32), ir.Constant(root.i32, 1))
                 sequence = b.and_(shared, sequence)
             self.guard(b.or_(scalar, sequence), pc, before)
-            result = root.box_int(root.load(value, 16))
+            size_off = b.select(is_set, root.const(24), root.const(16))
+            size_val = b.load(b.bitcast(b.gep(value, [size_off]), root.word.as_pointer()))
+            result = root.box_int(size_val)
             if kind == OWN:
                 root.decref(value)
             with b.if_then(b.icmp_unsigned('==', result, ir.Constant(root.p, None)), likely=False):
@@ -3473,6 +3514,111 @@ class _Body:
                 self.error_exit(pc, prefix)
             self.vals[res[0]] = (OWN, result)
             return True
+        if (len(args) == 4 and self.get(args[1])[0] == NULLK
+                and plan.globals.get(args[0]) is isinstance
+                and self.get(args[3])[0] in (OBJ, OWN)):
+            ck, callee_obj = self.get(args[0])
+            xk, xval = self.get(args[2])
+            tk, cls_obj = self.get(args[3])
+            if xk in (I64, F64, BOOL, VCHAR, OBJ, OWN):
+                self.guard(b.icmp_unsigned('==', callee_obj, root.addr(isinstance)), pc, before)
+                self.guard(root.type_is(cls_obj, type), pc, before)
+                if tk == OWN:
+                    self.guard(root.safe_release(cls_obj), pc, before)
+                if xk == OWN:
+                    self.guard(root.safe_release(xval), pc, before)
+                if xk == I64:
+                    x_tp = root.addr(int)
+                elif xk == F64:
+                    x_tp = root.addr(float)
+                elif xk == BOOL:
+                    x_tp = root.addr(bool)
+                elif xk == VCHAR:
+                    x_tp = root.addr(str)
+                else:
+                    x_tp = root.load(xval, 8, root.p)
+                exact_hit = b.icmp_unsigned('==', x_tp, cls_obj)
+                hit_bb = b.append_basic_block('isinst_hit_%d' % pc)
+                sub_bb = b.append_basic_block('isinst_sub_%d' % pc)
+                done_bb = b.append_basic_block('isinst_done_%d' % pc)
+                b.cbranch(exact_hit, hit_bb, sub_bb).set_weights([10, 1])
+                b.position_at_end(hit_bb)
+                b.branch(done_bb)
+                b.position_at_end(sub_bb)
+                is_sub = b.icmp_signed('!=', root.call('PyType_IsSubtype', root.i32, [x_tp, cls_obj]),
+                                       ir.Constant(root.i32, 0))
+                sub_end = b.block
+                b.branch(done_bb)
+                b.position_at_end(done_bb)
+                matched = b.phi(ir.IntType(1))
+                matched.add_incoming(ir.Constant(ir.IntType(1), 1), hit_bb)
+                matched.add_incoming(is_sub, sub_end)
+                if xk == OWN:
+                    root.decref(xval)
+                if tk == OWN:
+                    root.decref(cls_obj)
+                if ck == OWN:
+                    root.decref(callee_obj)
+                bobj = b.select(matched, root.addr(True), root.addr(False))
+                root.incref(bobj)
+                self.vals[res[0]] = (OWN, bobj)
+                return True
+        if (args[0] in plan.dict_get_loads and len(args) in (3, 4)
+                and feedback in ('CALL_METHOD_DESCRIPTOR_FAST', 'CALL_METHOD_DESCRIPTOR_O')
+                and self.get(args[1])[0] == MAYBE and self.get(args[0])[0] == OWN):
+            kk, kval = self.get(args[2])
+            if kk in (I64, F64, BOOL, OBJ, OWN):
+                dk, dval = self.get(args[3]) if len(args) == 4 else (None, None)
+                if dk in (None, I64, F64, BOOL, OBJ, OWN):
+                    callee, receiver = (self.get(a)[1] for a in args[:2])
+                    null = ir.Constant(root.p, None)
+                    self.guard(b.icmp_unsigned('!=', receiver, null), pc, before)
+                    self.guard(root.type_is(receiver, dict), pc, before)
+                    self.guard(root.type_is(callee, type(dict.get)), pc, before)
+                    self.guard(b.icmp_unsigned('==', root.load(callee, 40), root.static_word(_DICT_GET_DEF)), pc, before)
+                    self.guard(b.icmp_signed('!=', root.load(receiver, 0, root.i32), ir.Constant(root.i32, 1)), pc, before)
+                    if kk == OWN:
+                        self.guard(root.safe_release(kval), pc, before)
+                    if dk == OWN:
+                        self.guard(root.safe_release(dval), pc, before)
+                    found = self._dict_lookup_ptr(receiver, args[2], pc, before)
+                    hit_bb = b.append_basic_block('dget_hit_%d' % pc)
+                    miss_bb = b.append_basic_block('dget_miss_%d' % pc)
+                    done_bb = b.append_basic_block('dget_done_%d' % pc)
+                    b.cbranch(b.icmp_unsigned('!=', found, null), hit_bb, miss_bb)
+                    b.position_at_end(hit_bb)
+                    root.incref(found)
+                    if dk == OWN:
+                        root.decref(dval)
+                    hit_end = b.block
+                    b.branch(done_bb)
+                    b.position_at_end(miss_bb)
+                    if dk is None:
+                        miss_val = root.addr(None)
+                        root.incref(miss_val)
+                    elif dk == OWN:
+                        miss_val = dval
+                    elif dk == OBJ:
+                        root.incref(dval)
+                        miss_val = dval
+                    elif dk == BOOL:
+                        miss_val = b.select(dval, root.addr(True), root.addr(False))
+                        root.incref(miss_val)
+                    else:
+                        miss_val = root.box(dk, dval)
+                        root.check_alloc(miss_val)
+                    miss_end = b.block
+                    b.branch(done_bb)
+                    b.position_at_end(done_bb)
+                    out_obj = b.phi(root.p)
+                    out_obj.add_incoming(found, hit_end)
+                    out_obj.add_incoming(miss_val, miss_end)
+                    if kk == OWN:
+                        root.decref(kval)
+                    root.decref(receiver)
+                    root.decref(callee)
+                    self.vals[res[0]] = (OWN, out_obj)
+                    return True
         # A borrowed stack value may refer to an item in the list being mutated.
         if OBJ in prefix_kinds:
             return False
@@ -3566,22 +3712,23 @@ class _Body:
                 root.leave(root.next_pc[pc], words)
         return True
 
-    def list_descriptor(self, attribute, pc, before):
-        """Return an owned exact-list descriptor, caching its immutable lookup per entry."""
+    def type_descriptor(self, cls, attribute, pc, before):
+        """Return an owned exact-builtin method descriptor, caching its immutable lookup per entry."""
         root, b = self.root, self.b
-        cache = self.list_descriptors.get(attribute)
+        key = (cls, attribute)
+        cache = self.list_descriptors.get(key)
         null = ir.Constant(root.p, None)
         if cache is None:
             cache = root.entry_alloca(root.p)
             root.null_at_entry.append(cache)
-            self.list_descriptors[attribute] = cache
+            self.list_descriptors[key] = cache
         descriptor = b.load(cache)
         cached = b.block
-        miss = b.append_basic_block('list_method_lookup')
-        done = b.append_basic_block('list_method_known')
+        miss = b.append_basic_block('type_method_lookup')
+        done = b.append_basic_block('type_method_known')
         b.cbranch(b.icmp_unsigned('==', descriptor, null), miss, done).set_weights([1, 100])
         b.position_at_end(miss)
-        found = root.call('_PyType_Lookup', root.p, [root.addr(list), root.addr(attribute)])
+        found = root.call('_PyType_Lookup', root.p, [root.addr(cls), root.addr(attribute)])
         self.guard(b.icmp_unsigned('!=', found, null), pc, before)
         b.store(found, cache)
         resolved = b.block
@@ -3592,6 +3739,9 @@ class _Body:
         method.add_incoming(found, resolved)
         root.incref(method)
         return method
+
+    def list_descriptor(self, attribute, pc, before):
+        return self.type_descriptor(list, attribute, pc, before)
 
     def sync_free(self, op, operands, arg_ids):
         """i1: this op calls no Python code and releases nothing with a finalizer, so it
@@ -3623,11 +3773,35 @@ class _Body:
             if self.get(value_id)[0] != OWN or (name == 'call' and index == 0):
                 continue
             owned_ok = b.and_(owned_ok, root.safe_release(value))   # finalizer-free release only
+        def scalar_or_pair(obj):
+            is_sc = exact(obj, (int, str, float, bool))
+            chk_tup = b.append_basic_block('sf_pair_chk')
+            done_sp = b.append_basic_block('sf_pair_done')
+            origin = b.block
+            b.cbranch(is_sc, done_sp, chk_tup)
+            b.position_at_end(chk_tup)
+            is_pair = b.and_(root.type_is(obj, tuple),
+                             b.icmp_unsigned('==', root.load(obj, 16), root.const(2)))
+            chk_items = b.append_basic_block('sf_pair_items')
+            b.cbranch(is_pair, chk_items, done_sp)
+            b.position_at_end(chk_items)
+            i0 = root.load(obj, 32, root.p)
+            i1 = root.load(obj, 40, root.p)
+            items_ok = b.and_(exact(i0, (int, str, float, bool)), exact(i1, (int, str, float, bool)))
+            items_end = b.block
+            b.branch(done_sp)
+            b.position_at_end(done_sp)
+            sp = b.phi(ir.IntType(1))
+            sp.add_incoming(true, origin)
+            sp.add_incoming(ir.Constant(ir.IntType(1), 0), chk_tup)
+            sp.add_incoming(items_ok, items_end)
+            return sp
+
         if name in ('build_tuple', 'build_list'):
             return true
         if name in ('binary', 'compare'):
             if name == 'binary' and arg == SUBSCR:
-                key_ok = exact(objs[1], (int, str, float, bool))
+                key_ok = scalar_or_pair(objs[1])
                 container = b.or_(exact(objs[0], (dict,)), b.and_(exact(objs[0], (str, tuple, bytes, list)), exact(objs[1], (int,))))
                 # a defaultdict runs its factory only for a missing key
                 dd = b.and_(root.type_is(objs[0], _collections.defaultdict), key_ok)
@@ -3646,9 +3820,9 @@ class _Body:
                 return b.and_(owned_ok, b.or_(b.and_(container, key_ok), dd_ok))
             return b.and_(owned_ok, all_exact(objs[:2], (int, float, str, bool, bytes)))
         if name == 'to_bool':
-            return b.and_(owned_ok, exact(objs[0], _SCALARS + (list, tuple, dict)))
+            return b.and_(owned_ok, exact(objs[0], _SCALARS + (list, tuple, dict, set, frozenset)))
         if name == 'contains':
-            item_ok = exact(objs[0], (int, str, float, bool))
+            item_ok = scalar_or_pair(objs[0])
             container = b.or_(exact(objs[1], (dict, set, frozenset)), b.and_(exact(objs[1], (str,)), exact(objs[0], (str,))))
             return b.and_(owned_ok, b.and_(item_ok, container))
         if name in ('format_simple', 'convert'):
@@ -4296,7 +4470,9 @@ class _Body:
             if self.use_int_shadows:
                 ok = b.or_(ok, root.type_is(obj, _ShadowIntList))
             self.guard(ok, pc, before)
-            size = root.load(obj, 16)
+            is_set = b.or_(root.type_is(obj, set), root.type_is(obj, frozenset))
+            size_off = b.select(is_set, root.const(24), root.const(16))
+            size = b.load(b.bitcast(b.gep(obj, [size_off]), root.word.as_pointer()))
             if akind == OWN:
                 root.decref(obj)
             return (I64, size)
@@ -4577,11 +4753,24 @@ class _Body:
             self.guard(ok, pc, before)
             return (ret_kind, b.load(tmp_out))
         _, _, sub, function = detail
-        # Inline a pure callee: same function object and code as at compile time.
-        same = b.icmp_unsigned('==', callee, root.addr(function))
-        self.guard(same, pc, before)
-        code_ok = b.icmp_unsigned('==', root.load(callee, FUNC_CODE, root.p), root.addr(sub.code))
-        self.guard(code_ok, pc, before)
+        callee_kind = self.get(args[0])[0]
+        is_anon = ('<locals>' in function.__qualname__ or '<lambda>' in function.__qualname__)
+        if is_anon and not root.relocatable and not function.__closure__ and not function.__defaults__:
+            # Anonymous lambda/local pure helper: match by code/globals identity so repeated
+            # freshly-instantiated closures of the same lambda all hit natively.
+            self.guard(root.type_is(callee, types.FunctionType), pc, before)
+            self.guard(b.icmp_unsigned('==', root.load(callee, FUNC_CODE, root.p), root.addr(sub.code)), pc, before)
+            self.guard(b.icmp_unsigned('==', root.load(callee, FUNC_GLOBALS, root.p), root.addr(function.__globals__)), pc, before)
+            self.guard(b.icmp_unsigned('==', root.load(callee, FUNC_CLOSURE, root.p), ir.Constant(root.p, None)), pc, before)
+            self.guard(b.icmp_unsigned('==', root.load(callee, FUNC_DEFAULTS, root.p), ir.Constant(root.p, None)), pc, before)
+            if callee_kind == OWN:
+                self.guard(root.safe_release(callee), pc, before)
+        else:
+            # Inline a pure callee: same function object and code as at compile time.
+            same = b.icmp_unsigned('==', callee, root.addr(function))
+            self.guard(same, pc, before)
+            code_ok = b.icmp_unsigned('==', root.load(callee, FUNC_CODE, root.p), root.addr(sub.code))
+            self.guard(code_ok, pc, before)
         _KEEP.append(function)
         callee_args = {}
         for slot, value_id in enumerate(args[2:]):
@@ -4599,10 +4788,6 @@ class _Body:
         body = _Body(root, sub, args=callee_args,
                      rewind=self.rewind if self.rewind is not None else (pc, list(before), self),
                      self_rec=self.self_rec)
-        try:
-            pass
-        finally:
-            pass
         result_kind = next(iter(sub.return_kinds))
         cont = b.append_basic_block('return_%d' % pc)
         incoming = []
@@ -4622,6 +4807,8 @@ class _Body:
         phi = b.phi(root.ltype(result_kind))
         for value, block in incoming:
             phi.add_incoming(value, block)
+        if callee_kind == OWN:
+            root.decref(callee)
         return (result_kind, phi)
 
     def binary(self, op, before, args):
@@ -6175,6 +6362,108 @@ class _Body:
         container = self.as_obj(container_id)
         val = self._dict_lookup_ptr(container, key_id, pc, before)
         return b.icmp_unsigned('!=', val, ir.Constant(root.p, None))
+
+    def set_contains(self, container_id, key_id, pc, before):
+        """x in s on an exact set/frozenset: inline open-addressing probe matching CPython set_lookkey."""
+        root, b = self.root, self.root.b
+        null = ir.Constant(root.p, None)
+        container = self.as_obj(container_id)
+        self.guard(b.or_(root.type_is(container, set), root.type_is(container, frozenset)), pc, before)
+        mask = root.load(container, 32)
+        table = root.load(container, 40, root.p)
+        kkind, kval = self.get(key_id)
+        if kkind == I64:
+            self.guard(b.icmp_unsigned('<', kval, root.const(1 << 60)), pc, before)
+            h = kval
+            is_str_flag = ir.Constant(ir.IntType(1), 0)
+            iv_val = kval
+            kobj = null
+        elif kkind in (OBJ, OWN):
+            is_str = root.type_is(kval, str)
+            str_h_bb = b.append_basic_block('scon_sh_%d' % pc)
+            int_h_bb = b.append_basic_block('scon_ih_%d' % pc)
+            h_done_bb = b.append_basic_block('scon_hd_%d' % pc)
+            b.cbranch(is_str, str_h_bb, int_h_bb)
+            b.position_at_end(str_h_bb)
+            sh = root.load(kval, 24)
+            self.guard(b.icmp_signed('!=', sh, root.const(-1)), pc, before)
+            str_h_end = b.block
+            b.branch(h_done_bb)
+            b.position_at_end(int_h_bb)
+            self.guard(root.type_is(kval, int), pc, before)
+            ih, iok = root.unbox_int(kval)
+            self.guard(b.and_(iok, b.icmp_unsigned('<', ih, root.const(1 << 60))), pc, before)
+            int_h_end = b.block
+            b.branch(h_done_bb)
+            b.position_at_end(h_done_bb)
+            h = b.phi(root.word)
+            h.add_incoming(sh, str_h_end)
+            h.add_incoming(ih, int_h_end)
+            iv_val = h
+            is_str_flag = is_str
+            kobj = kval
+        else:
+            raise UnsupportedBytecode('typed tier: set_contains key kind %s' % kkind)
+        idx = b.and_(h, mask)
+        i_alloca = root.entry_alloca(root.word)
+        rem_alloca = root.entry_alloca(root.word)
+        b.store(idx, i_alloca)
+        can_lin = b.icmp_unsigned('<=', b.add(idx, root.const(9)), mask)
+        b.store(b.select(can_lin, root.const(10), root.const(1)), rem_alloca)
+        loop_bb = b.append_basic_block('set_probe_%d' % pc)
+        check_h_bb = b.append_basic_block('set_chk_h_%d' % pc)
+        cmp_bb = b.append_basic_block('set_cmp_%d' % pc)
+        next_bb = b.append_basic_block('set_next_%d' % pc)
+        hit_bb = b.append_basic_block('set_hit_%d' % pc)
+        miss_bb = b.append_basic_block('set_miss_%d' % pc)
+        done_bb = b.append_basic_block('set_done_%d' % pc)
+        b.branch(loop_bb)
+        b.position_at_end(loop_bb)
+        cur_i = b.load(i_alloca)
+        entry_p = b.gep(table, [b.shl(cur_i, root.const(4))])
+        ekey = root.load(entry_p, 0, root.p)
+        b.cbranch(b.icmp_unsigned('==', ekey, null), miss_bb, check_h_bb)
+        b.position_at_end(check_h_bb)
+        ehash = root.load(entry_p, 8)
+        b.cbranch(b.icmp_unsigned('==', ehash, h), cmp_bb, next_bb)
+        b.position_at_end(cmp_bb)
+        if kkind == I64:
+            self.guard(root.type_is(ekey, int), pc, before)
+            ev, eok = root.unbox_int(ekey)
+            self.guard(eok, pc, before)
+            b.cbranch(b.icmp_signed('==', ev, iv_val), hit_bb, next_bb)
+        else:
+            same_ptr = b.icmp_unsigned('==', ekey, kobj)
+            notsame_bb = b.append_basic_block('set_nsame_%d' % pc)
+            b.cbranch(same_ptr, hit_bb, notsame_bb)
+            b.position_at_end(notsame_bb)
+            scmp_bb = b.append_basic_block('set_scmp_%d' % pc)
+            icmp_bb = b.append_basic_block('set_icmp_%d' % pc)
+            b.cbranch(is_str_flag, scmp_bb, icmp_bb)
+            b.position_at_end(scmp_bb)
+            self.guard(root.type_is(ekey, str), pc, before)
+            eq_s = b.icmp_signed('==', root.call('PyUnicode_Compare', root.i32, [ekey, kobj]), ir.Constant(root.i32, 0))
+            b.cbranch(eq_s, hit_bb, next_bb)
+            b.position_at_end(icmp_bb)
+            self.guard(root.type_is(ekey, int), pc, before)
+            ev, eok = root.unbox_int(ekey)
+            self.guard(eok, pc, before)
+            b.cbranch(b.icmp_signed('==', ev, iv_val), hit_bb, next_bb)
+        b.position_at_end(next_bb)
+        rem = b.sub(b.load(rem_alloca), root.const(1))
+        self.guard(b.icmp_signed('>', rem, root.const(0)), pc, before)
+        b.store(rem, rem_alloca)
+        b.store(b.add(cur_i, root.const(1)), i_alloca)
+        b.branch(loop_bb)
+        b.position_at_end(hit_bb)
+        b.branch(done_bb)
+        b.position_at_end(miss_bb)
+        b.branch(done_bb)
+        b.position_at_end(done_bb)
+        res = b.phi(ir.IntType(1))
+        res.add_incoming(ir.Constant(ir.IntType(1), 1), hit_bb)
+        res.add_incoming(ir.Constant(ir.IntType(1), 0), miss_bb)
+        return res
 
     def read_dict_item(self, container_id, key_id, kind, pc, before):
         """d[k] on an exact safe dict: inline unicode probe + unboxed numeric return."""
