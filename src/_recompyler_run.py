@@ -95,7 +95,7 @@ def _may_have_stencil_loop(code):
         if type(c) is CodeType:
             return True
     for nm in code.co_names:
-        if nm in _STREAM_NAMES:
+        if nm in _STREAM_NAMES or (nm and nm == code.co_name):
             return True
     return False
 
@@ -108,35 +108,32 @@ def _sources(code):
 
 
 def _build_in_progress(directory):
-    lock_path = os.path.join(directory, "building.lock")
-    try:
-        st = os.stat(lock_path)
-    except OSError:
-        return False
-    # Treat a lock older than 60s as stale (e.g. crashed worker).
-    if (time_ns() - st.st_mtime_ns) > 60_000_000_000:
-        try:
-            os.unlink(lock_path)
-        except OSError:
-            pass
-        return False
-    return True
+    return _build_lease(directory, create=False) is False
 
 
-def _acquire_build_lock(directory):
-    lock_path = os.path.join(directory, "building.lock")
-    if _build_in_progress(directory):
-        return False
+def _build_lease(directory, *, create):
+    """Return a held lease, None for a missing lease, or False on contention."""
     try:
-        os.makedirs(directory, exist_ok=True)
-        fd = os.open(lock_path, os.O_CREAT | os.O_EXCL | os.O_WRONLY)
-        try:
-            os.write(fd, f"{os.getpid()}\n".encode("ascii"))
-        finally:
-            os.close(fd)
-        return True
+        lease = open(os.path.join(directory, "building.lease"), "a+b" if create else "r+b")
+    except FileNotFoundError:
+        return None
     except OSError:
         return False
+
+    from msvcrt import LK_NBLCK, locking
+
+    # The kernel releases the byte-range lock when this descriptor closes or
+    # its process dies. Never unlink the lease file: contenders must share it.
+    try:
+        lease.seek(0)
+        locking(lease.fileno(), LK_NBLCK, 1)
+    except OSError:
+        lease.close()
+        return False
+    if create:
+        return lease
+    lease.close()
+    return None
 
 
 def _functions(namespace):
@@ -447,6 +444,7 @@ def arm(adapter, script, cache_dir, paths, *, jit="auto", stats=False):
     global_events = events.PY_START | events.PY_RESUME | events.JUMP
     compiling = False
     auto_armed = (jit_mode == "eager")
+    has_training_candidates = False
     finished = False
     done_lock = allocate_lock()
     done_lock.acquire()
@@ -486,7 +484,7 @@ def arm(adapter, script, cache_dir, paths, *, jit="auto", stats=False):
             pass
 
     def _try_tier0_fn(fn, *, frame=None, caller_code=None, allow_retry=False, arg0=None):
-        nonlocal compiling, compile_ns
+        nonlocal compiling, compile_ns, has_training_candidates
         if not has_fast_tier0 or compiling or finished:
             return False
         code = getattr(fn, "__code__", None)
@@ -513,7 +511,9 @@ def arm(adapter, script, cache_dir, paths, *, jit="auto", stats=False):
             sfb = ()
             backedges = ()
             extra_fbs = {}
-            if has_tier0 and len(code.co_code) <= 256:
+            # Fixed Tier-0 patterns take 1–3 arguments and use range(len(...)).
+            if (has_tier0 and len(code.co_code) <= 256 and 1 <= code.co_argcount <= 3
+                    and "range" in code.co_names and "len" in code.co_names):
                 from recompyler._tier0_match import match_tier0_with_feedback
                 res = match_tier0_with_feedback(fn)
                 if res is not None:
@@ -529,6 +529,10 @@ def arm(adapter, script, cache_dir, paths, *, jit="auto", stats=False):
                     handle = adapter.install_stencil(fn, *sspec)
                     if handle is not None:
                         stencil_names.append(code.co_name)
+                        # Object-bound stencils (dict/list/set helpers) already run at the speed of the
+                        # C API; Tier-2 cannot beat them, so keep them out of the warm pack.
+                        if any(ins[0] == 68 and ins[4] not in (15, 16) for ins in sspec[2]):
+                            object_bound.add(key)
                         if seq_subscrs:
                             tier0_obs.append((key, obs_buf, seq_subscrs))
                         if synth_calls:
@@ -547,6 +551,7 @@ def arm(adapter, script, cache_dir, paths, *, jit="auto", stats=False):
                     counts[key] = titem = ref(code), {}
                 if titem[1].get((1, None), 0) < limit:
                     titem[1][(1, None)] = limit
+                has_training_candidates = True
                 if backedges:
                     outer_boff = max(backedges)
                     if titem[1].get((4, outer_boff), 0) < limit:
@@ -775,6 +780,7 @@ def arm(adapter, script, cache_dir, paths, *, jit="auto", stats=False):
         return disable
 
     def record(code, event, offset):
+        nonlocal has_training_candidates
         if _skip_code(code):
             return disable
         key = id(code)
@@ -784,6 +790,8 @@ def arm(adapter, script, cache_dir, paths, *, jit="auto", stats=False):
         locations = item[1]
         entry = event, offset
         locations[entry] = count = locations.get(entry, 0) + 1
+        if count == limit and len(code.co_code) <= _MAX_CODE:
+            has_training_candidates = True
         if count == limit and has_fast_tier0 and key not in jit_attempted and len(code.co_code) <= 2048:
             if key not in tier0_checked or key not in tier0_live_retried:
                 try:
@@ -924,7 +932,7 @@ def arm(adapter, script, cache_dir, paths, *, jit="auto", stats=False):
                     pass
             parts.append(f"wall={ms:.1f}ms")
             print("[recompyler] " + " ".join(parts), file=sys.stderr)
-        if tier0_only or not counts:
+        if tier0_only or not has_training_candidates:
             return
         if _build_in_progress(directory):
             return
@@ -945,23 +953,19 @@ def arm(adapter, script, cache_dir, paths, *, jit="auto", stats=False):
             job = _snapshot(counts, limit, script, tier0_feedback, call_targets)
             if not job:
                 return
-            if not _acquire_build_lock(directory):
+            if _build_in_progress(directory) or _ready(directory, source_stamp) is not None:
                 return
+            os.makedirs(staging)
             if tier0_names or stencil_names or np_fused_names:
                 try:
                     open(os.path.join(directory, "use-tier0"), "wb").close()
                 except OSError:
                     pass
-            os.makedirs(staging)
             with open(pending, "wb") as stream:
                 marshal.dump((source_stamp, paths, job), stream)
             os.replace(pending, task)
             if not adapter.spawn_run_compiler(_WORKER, task):
                 os.unlink(task)
-                try:
-                    os.unlink(os.path.join(directory, "building.lock"))
-                except OSError:
-                    pass
         except _MISS:
             pass  # Private cache failures never change the application's exit.
 

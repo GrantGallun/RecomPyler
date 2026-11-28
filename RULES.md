@@ -41,6 +41,12 @@ yet), `rejected` (measured no gain, with the evidence), `opt-in`.
 | F8 distinct elements / loop independence | Iterations do not interfere | Census: 2 hold, 233 fail | Needed only for batching and vector rules |
 | F9 failure-free | The operation or region cannot raise or take a fallback exit | Shared guarded per-copy physical kind/extent proof, safe after earlier unrelated status failure (wave15 R4) | Whole-region failure freedom and unknown callee effects |
 
+## Warm-cache entry selection in 0.2.0
+
+| Rule | Condition | Compiler decision | Evidence |
+|---|---|---|---|
+| Trained function start with a generic call on every loop path | The start contains generic operations, falls below the existing 48-operation threshold, and every path that completes a native loop iteration must cross a generic call. | Apply the short-start filter. Evaluate backedges independently. | On Project Euler 44, removing both helper functions from the original pack saved a median 117 ms of script execution in five paired runs. All outputs were 5482660. The revised compiler removes the two starts and retains five backedges. Removing the affected Pygments starts produced no measurable timing change in seven pairs. |
+
 ## 2. Rules from RecomPyler's own measurements
 
 Bounds are from wave13-depth ladders (ms saved on the kernel; conditional on

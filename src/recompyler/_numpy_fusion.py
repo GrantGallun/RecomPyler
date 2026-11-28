@@ -814,9 +814,8 @@ def _build_llvm_kernel(dag, np, binding, ir, tm):
             builder.store(builder.or_(builder.load(fp_err_s_ptr), cond), fp_err_s_ptr)
 
     def check_arith_overflow(builder, res, a, c, vec, *, underflow_mode=None):
-        # Flag overflow to +/-inf, newly created NaN (e.g., inf - inf, 0 * inf),
-        # OR IEEE-754 underflow to subnormal/zero (when underflow_mode is 'mul' or 'div')
-        # so np.errstate(over/invalid/under="raise"|"warn") matches eager NumPy 100%!
+        # Replay possible overflow, invalid operations, and underflow in NumPy
+        # so it applies the current floating-point error policy.
         ri = builder.bitcast(res, vWibits if vec else ibits)
         am = v_abs_mask if vec else c_abs_mask
         ib = v_inf_bits if vec else c_inf_bits
@@ -830,15 +829,17 @@ def _build_llvm_kernel(dag, np, binding, ir, tm):
         if underflow_mode is not None:
             z = v0_fp if vec else c0_fp
             mn = v_min_norm if vec else c_min_norm
-            sub_or_z = builder.icmp_unsigned("<", res_abs, mn)
+            # An inexact tiny result can round to the smallest normal and
+            # still raise underflow in NumPy's ufunc loop.
+            possibly_tiny = builder.icmp_unsigned("<=", res_abs, mn)
             a_nz = builder.fcmp_ordered("!=", a, z)
             if underflow_mode == "mul":
                 c_ok = builder.fcmp_ordered("!=", c, z)
             else:
-                # div underflows when a != 0 and c is finite & nonzero and |a/c| < min_normal
+                # A finite dividend divided by infinity yields zero exactly.
                 c_abs = builder.and_(builder.bitcast(c, vWibits if vec else ibits), am)
                 c_ok = builder.icmp_unsigned("<", c_abs, ib)
-            err = builder.or_(err, builder.and_(sub_or_z, builder.and_(a_nz, c_ok)))
+            err = builder.or_(err, builder.and_(possibly_tiny, builder.and_(a_nz, c_ok)))
         flag_fp_err(builder, err, vec)
 
     def eval_node(builder, node, idx_val, vec, memo):

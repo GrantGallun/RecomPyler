@@ -101,7 +101,8 @@ class Relocations:
         self.addresses = {}
         self.uncacheable = set()
         self.static_anchors = {}
-        self.roles = {id(obj): role for role, obj in runtime_objects.items()}
+        self.roles = {id(obj): role for role, obj in runtime_objects.items()
+                      if role != 'collections.defaultdict'}
         self._anchors = {}
         self._seen_plans = set()
         self._add_plan(plan, ('code',))
@@ -148,6 +149,13 @@ class Relocations:
         descriptors = self._anchors.get(id(obj))
         if descriptors:
             self.static_anchors[offset] = descriptors
+
+    def runtime_symbol(self, role, obj):
+        descriptor = ('runtime', role)
+        name = _symbol(descriptor)
+        self.objects[name] = (descriptor,)
+        self.addresses[name] = id(obj)
+        return name
 
     def symbol(self, obj):
         address = id(obj)

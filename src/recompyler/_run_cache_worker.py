@@ -101,12 +101,11 @@ def compile_module(task, name):
     return bool(result["published"])
 
 
-def publish(task):
+def publish(task, source_stamp, job):
     from _sha2 import sha256
     from subprocess import DEVNULL, TimeoutExpired, run
     from time import monotonic, time_ns
 
-    source_stamp, job = _read(task)
     from _recompyler_run import file_stamp
 
     directory = os.path.dirname(task)
@@ -163,6 +162,20 @@ def publish(task):
     _prune(parent, generation)
 
 
+def _publish_once(task):
+    source_stamp, job = _read(task)
+    from _recompyler_run import _build_lease, _ready
+
+    parent = os.path.dirname(os.path.dirname(task))
+    lease = _build_lease(parent, create=True)
+    if not lease:
+        return
+    with lease:
+        # Another worker might have completed between staging and startup.
+        if _ready(parent, source_stamp) is None:
+            publish(task, source_stamp, job)
+
+
 def _prune(parent, generation):
     from shutil import rmtree
     from stat import FILE_ATTRIBUTE_REPARSE_POINT
@@ -210,16 +223,10 @@ if __name__ == "__main__":
     if len(sys.argv) == 3:
         sys.exit(0 if compile_module(task, sys.argv[2]) else 2)
     if _wait_for_feedback(task):
-        parent = os.path.dirname(os.path.dirname(task))
-        lock_path = os.path.join(parent, "building.lock")
         try:
-            publish(task)
+            _publish_once(task)
         finally:
             try:
                 os.unlink(task)
-            except OSError:
-                pass
-            try:
-                os.unlink(lock_path)
             except OSError:
                 pass

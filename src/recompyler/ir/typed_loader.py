@@ -138,6 +138,19 @@ class _RuntimeObjects:
                     or result.__qualname__ != 'count'):
                 raise ValueError('typed cache runtime binding changed')
             return result
+        if role == 'collections.defaultdict':
+            source = sys.modules.get('_collections')
+            if source is None:
+                return object()
+            if type(source) is not ModuleType:
+                raise ValueError('typed cache runtime module changed')
+            result = vars(source).get('defaultdict')
+            immutable_type = 1 << 8  # Py_TPFLAGS_IMMUTABLETYPE
+            if (type(result) is not type or result.__base__ is not dict
+                    or result.__module__ != 'collections' or result.__qualname__ != 'defaultdict'
+                    or not (result.__flags__ & immutable_type)):
+                raise ValueError('typed cache runtime binding changed')
+            return result
         module, name = role.split('.', 1)
         if module not in ('builtins', 'math'):
             raise ValueError('unsupported typed cache runtime binding')

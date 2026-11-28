@@ -173,6 +173,33 @@ static PyObject *warm_runtime_object(WarmBindings *bindings, PyObject *role) {
         Py_XDECREF(cls);
         return warm_miss();
     }
+    if (warm_is(role, "collections.defaultdict")) {
+        PyObject *mod_key = PyUnicode_FromString("_collections");
+        if (!mod_key) return NULL;
+        PyObject *mod = warm_module(mod_key);
+        Py_DECREF(mod_key);
+        if (!mod) {
+            /* This optional type is used only in exact-type guards. */
+            return PyObject_New(PyObject, &PyBaseObject_Type);
+        }
+        PyObject *attr_key = PyUnicode_FromString("defaultdict");
+        PyObject *cls = attr_key ? warm_lookup(PyModule_GetDict(mod), attr_key) : NULL;
+        Py_XDECREF(attr_key);
+        if (cls && Py_IS_TYPE(cls, &PyType_Type)) {
+            PyTypeObject *tp = (PyTypeObject *)cls;
+            uintptr_t ctor = (uintptr_t)tp->tp_new;
+            if ((tp->tp_flags & Py_TPFLAGS_IMMUTABLETYPE) && tp->tp_base == &PyDict_Type &&
+                tp->tp_name && strcmp(tp->tp_name, "collections.defaultdict") == 0 &&
+                ctor >= bindings->runtime->image_low && ctor < bindings->runtime->image_high &&
+                PyType_GetModule(tp) == mod) {
+                Py_DECREF(mod);
+                return cls;
+            }
+        }
+        Py_DECREF(mod);
+        Py_XDECREF(cls);
+        return warm_miss();
+    }
 
     Py_ssize_t next;
     PyObject *module_name = warm_split(role, 0, &next);

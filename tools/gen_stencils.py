@@ -84,6 +84,11 @@ STENCIL_NAMES = [
     "ST_RANGE_STEP_NEXT",
     "ST_SET_HAS_I64",
     "ST_ISINSTANCE_EXACT",
+    "ST_CALL_HELPER",
+    "ST_PYOBJ_LEN16",
+    "ST_PYOBJ_SUBSCR_I64",
+    "ST_SET_OSR_ID",
+    "ST_RET_PYOBJ",
 ]
 
 
@@ -1086,6 +1091,77 @@ done:
   store i64 %ans, ptr %pdst, align 8
   %r = musttail call ghccc i64 @__next(ptr %slots, ptr %brk)
   ret i64 %r
+}}
+
+define ghccc i64 @ST_CALL_HELPER(ptr %slots, ptr %brk) {{
+entry:
+  %fn = inttoptr i64 {IMM} to ptr
+  %rc = call i64 %fn(ptr %slots, i64 {A}, i64 {B}, i64 {D})
+  %bad = icmp slt i64 %rc, 0
+  br i1 %bad, label %fail, label %ok
+ok:
+  %r = musttail call ghccc i64 @__next(ptr %slots, ptr %brk)
+  ret i64 %r
+fail:
+  ret i64 %rc
+}}
+
+define ghccc i64 @ST_PYOBJ_LEN16(ptr %slots, ptr %brk) {{
+entry:
+  ; Load Py_ssize_t at offset +16 (PyVarObject.ob_size for list, PyDictObject.ma_used for dict).
+  %pa = getelementptr i8, ptr %slots, i64 {A}
+  %pd = getelementptr i8, ptr %slots, i64 {D}
+  %obj = load ptr, ptr %pa, align 8
+  %lp = getelementptr i8, ptr %obj, i64 16
+  %ln = load i64, ptr %lp, align 8
+  store i64 %ln, ptr %pd, align 8
+  %r = musttail call ghccc i64 @__next(ptr %slots, ptr %brk)
+  ret i64 %r
+}}
+
+define ghccc i64 @ST_PYOBJ_SUBSCR_I64(ptr %slots, ptr %brk) {{
+entry:
+  ; slots[A] = ob_item (PyObject**), slots[A+8] = len, slots[B] = index -> slots[D] = PyObject* (borrowed)
+  %pa = getelementptr i8, ptr %slots, i64 {A}
+  %plen = getelementptr i8, ptr %slots, i64 {OFF_A8_MAGIC}
+  %pb = getelementptr i8, ptr %slots, i64 {B}
+  %pd = getelementptr i8, ptr %slots, i64 {D}
+  %base = load ptr, ptr %pa, align 8
+  %len = load i64, ptr %plen, align 8
+  %idx0 = load i64, ptr %pb, align 8
+  %isneg = icmp slt i64 %idx0, 0
+  %adj = add i64 %idx0, %len
+  %idx = select i1 %isneg, i64 %adj, i64 %idx0
+  %oob = icmp uge i64 %idx, %len
+  br i1 %oob, label %bad, label %ok
+ok:
+  %ep = getelementptr ptr, ptr %base, i64 %idx
+  %elem = load ptr, ptr %ep, align 8
+  store ptr %elem, ptr %pd, align 8
+  %r = musttail call ghccc i64 @__next(ptr %slots, ptr %brk)
+  ret i64 %r
+bad:
+  ret i64 -1
+}}
+
+define ghccc i64 @ST_SET_OSR_ID(ptr %slots, ptr %brk) {{
+entry:
+  ; Store active OSR deopt checkpoint ID into slots[130] (offset 1040).
+  %posr = getelementptr i8, ptr %slots, i64 1040
+  store i64 {IMM}, ptr %posr, align 8
+  %r = musttail call ghccc i64 @__next(ptr %slots, ptr %brk)
+  ret i64 %r
+}}
+
+define ghccc i64 @ST_RET_PYOBJ(ptr %slots, ptr %brk) {{
+entry:
+  ; Move PyObject* slots[A] -> slots[0], record source offset A in slots[130] for ownership transfer, return tag 6.
+  %pa = getelementptr i8, ptr %slots, i64 {A}
+  %val = load i64, ptr %pa, align 8
+  store i64 %val, ptr %slots, align 8
+  %psrc = getelementptr i8, ptr %slots, i64 1040
+  store i64 {A}, ptr %psrc, align 8
+  ret i64 6
 }}
 
 !0 = distinct !{{!0, !1, !2}}

@@ -18,6 +18,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import time
 import zipfile
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -154,7 +155,15 @@ def _compile_launcher(out_exe: Path):
     with tempfile.TemporaryDirectory() as tmp:
         src = Path(tmp) / "recompyler_launcher.c"
         src.write_text(LAUNCHER_C, encoding="utf-8")
-        cmd = f'call "{vcvars}" >nul && cl.exe /nologo /O2 /MT "{src}" /Fe:"{out_exe}" /link /SUBSYSTEM:CONSOLE'
+        manifest = Path(tmp) / "launcher.manifest"
+        manifest.write_text(
+            '<assembly xmlns="urn:schemas-microsoft-com:asm.v1" manifestVersion="1.0">'
+            '<application xmlns="urn:schemas-microsoft-com:asm.v3"><windowsSettings>'
+            '<longPathAware xmlns="http://schemas.microsoft.com/SMI/2016/WindowsSettings">true</longPathAware>'
+            '</windowsSettings></application></assembly>', encoding="utf-8",
+        )
+        cmd = (f'call "{vcvars}" >nul && cl.exe /nologo /O2 /MT "{src}" /Fe:"{out_exe}" '
+               f'/link /SUBSYSTEM:CONSOLE /MANIFEST:EMBED /MANIFESTINPUT:"{manifest}"')
         res = subprocess.run(f'cmd.exe /d /s /c "{cmd}"', shell=True, cwd=tmp, capture_output=True, text=True)
         if res.returncode != 0:
             print(f"  [warn] cl.exe failed ({res.returncode}): {res.stdout}\n{res.stderr}")
@@ -308,6 +317,7 @@ def build_release(fork_dir: Path, out_dir: Path, *, minimal=False, make_zip=True
         k: v for k, v in os.environ.items()
         if k.upper() not in ("PYTHONPATH", "PYTHONHOME", "RECOMPYLER_LIBRARY_CACHE", "RECOMPYLER_CACHE")
     }
+    clean_env["PYTHONNOUSERSITE"] = "1"
     with tempfile.TemporaryDirectory() as tmp:
         clean_env["RECOMPYLER_LIBRARY_CACHE"] = str(Path(tmp) / "cache")
         doc = subprocess.run([str(launcher), "doctor"], env=clean_env, capture_output=True, text=True, check=True)
@@ -332,6 +342,30 @@ def build_release(fork_dir: Path, out_dir: Path, *, minimal=False, make_zip=True
         # Shorthand `recompyler smoke.py`
         r2 = subprocess.run([str(launcher), str(smoke)], env=clean_env, capture_output=True, text=True, check=True)
         assert r2.stdout == r1.stdout, "shorthand output mismatch"
+        # A background python.exe can publish a pack beyond MAX_PATH. The
+        # foreground launcher must see it on hosts that support long paths.
+        if has_exe:
+            probe = Path(tmp) / "read_cache.py"
+            probe.write_text("import os, sys\nprint(os.path.getsize(sys.argv[1]))\n", encoding="utf-8")
+            long_file = Path(tmp) / ("cache" * 24) / ("entry" * 24) / "pack"
+            try:
+                long_file.parent.mkdir(parents=True)
+                long_file.write_bytes(b"ok")
+            except OSError as error:
+                if error.winerror not in (3, 206):
+                    raise
+            else:
+                read = subprocess.run([str(launcher), str(probe), str(long_file)], env=clean_env,
+                                      capture_output=True, text=True, check=True)
+                assert read.stdout.strip() == "2", "launcher could not read the long cache path"
+        # Workers remove their feedback files after releasing the cache lease.
+        # Let both smoke invocations finish before Windows removes their cache.
+        cache = Path(clean_env["RECOMPYLER_LIBRARY_CACHE"])
+        deadline = time.monotonic() + 45
+        while any(cache.rglob("feedback")):
+            if time.monotonic() >= deadline:
+                raise TimeoutError("smoke-test cache worker did not finish")
+            time.sleep(0.05)
 
     # 6. Optional zip archive
     zip_path = None

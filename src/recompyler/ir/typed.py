@@ -90,6 +90,7 @@ import math as _math
 import opcode as _opcode
 _ARRAY_TYPE = _array.array
 _COUNT_TYPE = _itertools.count
+_DEFAULTDICT_TYPE = _collections.defaultdict
 _OP_LOAD_ATTR_INSTANCE_VALUE = _opcode._specialized_opmap.get('LOAD_ATTR_INSTANCE_VALUE', 0)
 _OP_STORE_ATTR_INSTANCE_VALUE = _opcode._specialized_opmap.get('STORE_ATTR_INSTANCE_VALUE', 0)
 _OP_LOAD_ATTR_METHOD_WITH_VALUES = _opcode._specialized_opmap.get('LOAD_ATTR_METHOD_WITH_VALUES', 0)
@@ -600,7 +601,7 @@ class Plan:
                         or any(self.locals.get(slot) is None for slot in slots)):
                     self.unsupported.add(op.offset)
 
-    def region(self, start):
+    def region(self, start, *, stop_at_generic_call=False):
         """Blocks natively reachable from start: stop at blocks holding an unsupported op
         (the region exits there) and never enter bad blocks."""
         if start in self.bad_blocks:
@@ -612,12 +613,16 @@ class Plan:
                 continue
             seen.add(offset)
             block = self.graph.blocks[offset]
-            if any(op.offset in self.unsupported for op in block.operations):
+            if any(op.offset in self.unsupported or (
+                    stop_at_generic_call and self._generic_call(op)) for op in block.operations):
                 continue
             for edge in block.edges:
                 if edge.kind not in ('exception', 'resume') and edge.target in self.graph.blocks:
                     pending.append(edge.target)
         return seen
+
+    def _generic_call(self, op):
+        return op.offset in self.generic and op.name in ('call', 'call_kw', 'call_ex')
 
     def _op(self, op, stores):
         name, arg, r = op.name, op.attributes.get('oparg'), op.results
@@ -1838,6 +1843,7 @@ def _on_fork():
 def _runtime_objects():
     objects = {'shadow-float-list': _ShadowFloatList, 'shadow-int-list': _ShadowIntList,
                'array.array': _ARRAY_TYPE, 'itertools.count': _COUNT_TYPE, 'empty-range': _EMPTY_RANGE,
+               'collections.defaultdict': _DEFAULTDICT_TYPE,
                'module-type': types.ModuleType, 'function-type': types.FunctionType,
                'builtins.isinstance': isinstance,
                'bytes-iter': _BYTES_ITER_TYPE, 'bytearray-iter': _BYTEARRAY_ITER_TYPE,
@@ -1963,9 +1969,18 @@ def _compile_ordinary_entries(plan, native_cache, selected, fork, *, opt_level=3
     )
     start_ops = sum(1 for o in start_region for op in graph.blocks[o].operations
                     if op.offset not in plan.unsupported and op.name not in ('resume', 'nop'))
-    if start_region and not start_has_loop and (
-            start_ops < START_MIN_OPS
-            or (selected is not None and start_has_generic and start_ops < 48)):
+    small_generic_start = selected is not None and start_has_generic and start_ops < 48
+    if small_generic_start and start_has_loop:
+        # A loop can repay entry overhead by continuing natively. A generic
+        # call on every trip pays the frame boundary inside the loop too and
+        # should not exempt a short start from the generic entry size check.
+        small_generic_start = not any(
+            target in start_region and src in plan.region(target, stop_at_generic_call=True)
+            and not any(plan._generic_call(op) or op.offset in plan.unsupported
+                        for op in graph.blocks[src].operations)
+            for _, target, src in loops
+        )
+    if start_region and (small_generic_start or (not start_has_loop and start_ops < START_MIN_OPS)):
         DECLINES['start entry too small or generic to repay its toll'] += 1
         start_region = None
     if start_region and (selected is None or (1, None) in selected):
@@ -3804,7 +3819,7 @@ class _Body:
                 key_ok = scalar_or_pair(objs[1])
                 container = b.or_(exact(objs[0], (dict,)), b.and_(exact(objs[0], (str, tuple, bytes, list)), exact(objs[1], (int,))))
                 # a defaultdict runs its factory only for a missing key
-                dd = b.and_(root.type_is(objs[0], _collections.defaultdict), key_ok)
+                dd = b.and_(root.is_defaultdict(objs[0]), key_ok)
                 check = b.append_basic_block('dd_key_check')
                 done = b.append_basic_block('dd_key_done')
                 origin = b.block
@@ -3856,7 +3871,8 @@ class _Body:
             return b.and_(owned_ok, b.and_(ok, in_dict))
         if name == 'store_subscr':
             value, container, key = objs
-            ok = b.and_(exact(container, (dict, _collections.defaultdict)), exact(key, (int, str, float, bool)))
+            dict_type = b.or_(root.type_is(container, dict), root.is_defaultdict(container))
+            ok = b.and_(dict_type, exact(key, (int, str, float, bool)))
             check = b.append_basic_block('dict_key_check')
             lookup = b.append_basic_block('dict_old_check')
             done = b.append_basic_block('dict_old_done')
@@ -7112,6 +7128,13 @@ class _Root:
 
     def type_is(self, obj, typ):
         return self.b.icmp_unsigned('==', self.load(obj, 8, self.p), self.addr(typ))
+
+    def is_defaultdict(self, obj):
+        if self.relocations is None:
+            return self.type_is(obj, _DEFAULTDICT_TYPE)
+        # A missing runtime type may be replaced by a sentinel only in this guard.
+        name = self.relocations.runtime_symbol('collections.defaultdict', _DEFAULTDICT_TYPE)
+        return self.b.icmp_unsigned('==', self.load(obj, 8, self.p), self._extern_address(name))
 
     def raw(self, word_value):
         return self.b.inttoptr(self.b.and_(word_value, self.const((1 << 64) - 2)), self.p)

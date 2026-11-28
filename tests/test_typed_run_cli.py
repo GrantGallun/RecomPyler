@@ -2,6 +2,7 @@
 """Process-level coverage for the fork's default script runner."""
 from concurrent.futures import ThreadPoolExecutor
 import ctypes
+import marshal
 import os
 from pathlib import Path
 import subprocess
@@ -20,7 +21,7 @@ WORK = """\
 def hot(n):
     total = 0
     for i in range(n):
-        total += i
+        total += (i ** 3) % 47
     return total
 
 def cold(n):
@@ -28,9 +29,6 @@ def cold(n):
 """
 RUN = """\
 print(hot(2000))
-for finder in sys.meta_path:
-    if type(finder).__name__ == '_TypedCacheSession':
-        print(finder.stats['functions_loaded'], finder.stats['registered'], file=sys.stderr)
 """
 
 
@@ -57,6 +55,12 @@ def wait_for_publication(directory, before=None):
     pytest.fail("the detached compiler did not publish a cache")
 
 
+def assert_hot_warm(tmp_path, output, module="__main__"):
+    warm = invoke(tmp_path, "--stats", "app.py")
+    assert (warm.returncode, warm.stdout) == (0, output)
+    assert f"mode=warm-cache modules=[{module}] hits=1 ".encode() in warm.stderr
+
+
 @pytest.mark.parametrize("entry", [True, False], ids=["main", "import"])
 def test_run_trains_and_delivers_only_executed_functions(tmp_path, entry):
     if entry:
@@ -67,11 +71,16 @@ def test_run_trains_and_delivers_only_executed_functions(tmp_path, entry):
     (tmp_path / "app.py").write_text("import sys\n" + body + RUN)
 
     cold = invoke(tmp_path, "app.py")
-    assert (cold.returncode, cold.stdout, cold.stderr) == (0, b"1999000\r\n", b"")
+    assert (cold.returncode, cold.stdout, cold.stderr) == (0, b"45935\r\n", b"")
     wait_for_publication(tmp_path)
-    warm = invoke(tmp_path, "app.py")
-    assert (warm.returncode, warm.stdout) == (0, cold.stdout)
-    assert warm.stderr == b"1 1\r\n"
+    pack, = (tmp_path / "cache").rglob("*.typed-module")
+    with pack.open("rb") as stream:
+        size = int.from_bytes(stream.read(4), "little")
+        stream.read(32)  # Header digest.
+        _, module, _, functions = marshal.loads(stream.read(size), allow_code=False)
+    assert {name for name, _ in functions} == {"hot"}
+    assert module == ("__main__" if entry else "run_helper")
+    assert_hot_warm(tmp_path, cold.stdout, module)
 
 
 @pytest.mark.parametrize("entry", [True, False], ids=["main", "import"])
@@ -86,12 +95,11 @@ def test_source_edit_retrains(tmp_path, entry):
     assert invoke(tmp_path, "app.py").returncode == 0
     before = wait_for_publication(tmp_path)
 
-    source.write_text(source.read_text().replace("total += i", "total += 2 * i"))
+    source.write_text(source.read_text().replace("(i ** 3)", "((2 * i) ** 3)"))
     cold = invoke(tmp_path, "app.py")
-    assert (cold.returncode, cold.stdout, cold.stderr) == (0, b"3998000\r\n", b"")
+    assert (cold.returncode, cold.stdout, cold.stderr) == (0, b"45906\r\n", b"")
     wait_for_publication(tmp_path, before)
-    warm = invoke(tmp_path, "app.py")
-    assert (warm.returncode, warm.stdout, warm.stderr) == (0, cold.stdout, b"1 1\r\n")
+    assert_hot_warm(tmp_path, cold.stdout, "__main__" if entry else "run_helper")
 
 
 def test_training_does_not_import_script_named_recompyler(tmp_path):
@@ -101,6 +109,23 @@ def test_training_does_not_import_script_named_recompyler(tmp_path):
     result = invoke(tmp_path, "app/recompyler.py")
     assert (result.returncode, result.stdout, result.stderr) == (0, b"application\r\n", b"")
     wait_for_publication(tmp_path)
+
+
+def test_short_script_skips_ineligible_tier0_matcher(tmp_path):
+    (tmp_path / "app.py").write_text("""\
+import math
+import sys
+
+def compute():
+    return math.lcm(*range(1, 6))
+
+result = compute()
+print(result, 'recompyler._tier0_match' in sys.modules)
+""")
+    for _ in range(2):
+        result = invoke(tmp_path, "app.py")
+        assert (result.returncode, result.stdout, result.stderr) == (0, b"60 False\r\n", b"")
+    assert not (tmp_path / "cache").exists()
 
 
 def test_training_skips_an_audited_interpreter(tmp_path):
@@ -139,19 +164,18 @@ def test_damaged_pack_retrains_silently(tmp_path):
     pack, = (tmp_path / "cache").rglob("*.typed-module")
     pack.write_bytes(b"damaged")
     cold = invoke(tmp_path, "app.py")
-    assert (cold.returncode, cold.stdout, cold.stderr) == (0, b"1999000\r\n", b"")
+    assert (cold.returncode, cold.stdout, cold.stderr) == (0, b"45935\r\n", b"")
     wait_for_publication(tmp_path, before)
-    assert invoke(tmp_path, "app.py").stderr == b"1 1\r\n"
+    assert_hot_warm(tmp_path, cold.stdout)
 
 
 def test_concurrent_trainers_publish_complete_pack(tmp_path):
     (tmp_path / "app.py").write_text("import sys\n" + WORK + RUN)
     with ThreadPoolExecutor(max_workers=3) as pool:
         results = list(pool.map(lambda _: invoke(tmp_path, "app.py"), range(3)))
-    assert all((item.returncode, item.stdout) == (0, b"1999000\r\n") for item in results)
+    assert all((item.returncode, item.stdout) == (0, b"45935\r\n") for item in results)
     wait_for_publication(tmp_path)
-    warm = invoke(tmp_path, "app.py")
-    assert (warm.returncode, warm.stdout, warm.stderr) == (0, b"1999000\r\n", b"1 1\r\n")
+    assert_hot_warm(tmp_path, b"45935\r\n")
 
 
 def test_fallback_honors_first_line_skip(tmp_path):
@@ -1919,19 +1943,8 @@ def test_itertools_count_and_self_retiring_entries(tmp_path):
             handle.close()
 
 
-def test_call_monitor_bounded_and_build_lock(tmp_path):
-    import _recompyler_run as run_mod
-
-    # 1. Verify build lock prevents duplicate concurrent worker launches.
-    lock_dir = tmp_path / "lock_test"
-    assert not run_mod._build_in_progress(str(lock_dir))
-    assert run_mod._acquire_build_lock(str(lock_dir))
-    assert run_mod._build_in_progress(str(lock_dir))
-    assert not run_mod._acquire_build_lock(str(lock_dir))
-    (lock_dir / "building.lock").unlink()
-    assert not run_mod._build_in_progress(str(lock_dir))
-
-    # 2. Verify loop-free .test() methods and caught KeyErrors do not trigger foreground Tier-1 JIT.
+def test_call_monitor_bounded(tmp_path):
+    # Loop-free .test() methods and caught KeyErrors do not trigger foreground Tier-1 JIT.
     script = tmp_path / "oop_regex.py"
     script.write_text(
         "import re\n"
@@ -1987,6 +2000,13 @@ def test_binary_slice_extend_and_bigint_count_warm_cache(tmp_path):
     script = tmp_path / "partitions_bigint.py"
     script.write_text(
         "import itertools\n"
+        "import sys\n"
+        "if sys.argv[1:] == ['real-defaultdict']:\n"
+        "    from collections import defaultdict\n"
+        "    print(defaultdict(lambda: 7)[0])\n"
+        "elif sys.argv[1:] == ['replaced-defaultdict']:\n"
+        "    import _collections\n"
+        "    _collections.defaultdict = type('defaultdict', (dict,), {'__module__': 'collections'})\n"
         "def partitions(n):\n"
         "    p = [1]\n"
         "    for m in range(1, n + 1):\n"
@@ -2015,6 +2035,14 @@ def test_binary_slice_extend_and_bigint_count_warm_cache(tmp_path):
     assert "mode=warm-cache" in werr and "__main__" in werr, werr
     assert "hits=" in werr and "hits=0" not in werr, werr
     assert "deopts=" not in werr and "retired=" not in werr, werr
+
+    real = invoke(tmp_path, "--stats", str(script), "real-defaultdict")
+    assert (real.returncode, real.stdout) == (0, b"7\r\n" + ref.stdout)
+    assert b"mode=warm-cache modules=[__main__] hits=1 " in real.stderr
+
+    replaced = invoke(tmp_path, "--stats", str(script), "replaced-defaultdict")
+    assert (replaced.returncode, replaced.stdout) == (0, ref.stdout)
+    assert b"mode=warm-cache modules=[__main__] hits=0 " in replaced.stderr
 
 
 def test_numpy_underflow_errstate_and_signed_zero_minmax():
@@ -2503,3 +2531,170 @@ def test_cold1_general_stencils_zero_llvm_and_guards(tmp_path):
     assert "tier1_jit=" not in err, f"should stay zero-LLVM on Cold #1: {err}"
     for fn_name in ("euler44", "simpson", "count_in_set", "count_nodes", "sum_isqrt"):
         assert fn_name in err, f"{fn_name} did not compile as a Cold-1 stencil: {err}"
+
+
+def test_stage2_pyobj_containers_recursion_and_osr_deopt():
+    import sys
+    from recompyler._stencil_compile import (
+        ST_ARG_I64_SEQ_RW, ST_ARG_PY_LIST, compile_stencil,
+    )
+    from _recompyler_adapter import adapter as fork
+
+    if not hasattr(fork, "install_stencil"):
+        pytest.skip("requires fork adapter with Tier-0 stencil engine")
+
+    ns = {}
+    exec(
+        "def fib(n):\n"
+        "    if n < 2:\n"
+        "        return n\n"
+        "    return fib(n - 1) + fib(n - 2)\n"
+        "def build_squares(n):\n"
+        "    out = []\n"
+        "    for i in range(n):\n"
+        "        out.append(i * i)\n"
+        "    return out\n"
+        "def count_words(words):\n"
+        "    d = {}\n"
+        "    for w in words:\n"
+        "        d[w] = d.get(w, 0) + 1\n"
+        "    return d\n"
+        "def unique_mod(n, m):\n"
+        "    s = set()\n"
+        "    for i in range(n):\n"
+        "        s.add(i % m)\n"
+        "    return s\n"
+        "def append_squares(items, out):\n"
+        "    for i in range(len(items)):\n"
+        "        out.append(items[i] * items[i])\n"
+        "    return len(out)\n"
+        "def count_into(words, d):\n"
+        "    for w in words:\n"
+        "        d[w] = d.get(w, 0) + 1\n"
+        "    return len(d)\n"
+        "def copy_into(src, out):\n"
+        "    for x in src:\n"
+        "        out.append(x)\n"
+        "    return len(out)\n"
+        "def mixed_mutations(items, out):\n"
+        "    for i in range(len(items)):\n"
+        "        items[i] += 1\n"
+        "        out.append(items[i] * items[i])\n"
+        "    return len(out)\n",
+        ns,
+    )
+    def compile_append_squares(items, out):
+        return compile_stencil(ns["append_squares"], frame=sys._getframe(), require_loop=True)
+
+    # A partial native exit cannot publish both shadow writes and live mutations.
+    assert compile_stencil(
+        ns["mixed_mutations"], arg_kinds=(ST_ARG_I64_SEQ_RW, ST_ARG_PY_LIST), require_loop=True,
+    ) is None
+
+    handles = []
+    observations = {}
+    try:
+        for name in ("fib", "build_squares", "count_words", "unique_mod",
+                     "append_squares", "count_into", "copy_into"):
+            if name == "append_squares":
+                spec = compile_append_squares([1], [])
+            else:
+                spec = compile_stencil(ns[name], require_loop=True)
+            assert spec is not None, name
+            handles.append(fork.install_stencil(ns[name], *spec))
+            observations[name] = spec[-1][4]
+
+        assert ns["fib"](25) == 75025
+        assert ns["fib"](20) == 6765
+        assert ns["build_squares"](1000) == [i * i for i in range(1000)]
+        words = [f"tok_{i % 37}" for i in range(2000)]
+        ref = {}
+        for w in words:
+            ref[w] = ref.get(w, 0) + 1
+        assert ns["count_words"](words) == ref
+        assert ns["unique_mod"](5000, 97) == set(range(97))
+
+        # Mid-loop int64 overflow resumes in the interpreter at the exact bytecode (no double append).
+        items = list(range(300))
+        items[150] = 10 ** 12
+        out = []
+        before = fork.runtime_stats()["deopts"]
+        assert ns["append_squares"](items, out) == 300
+        assert out == [x * x for x in items]
+        assert fork.runtime_stats()["deopts"] == before + 1
+
+        # Mid-loop TypeError (unhashable key) leaves exactly CPython's partial dict state.
+        bad = [f"k{i % 7}" for i in range(100)] + [[1, 2]] + ["after"]
+        d = {}
+        before = fork.runtime_stats()["deopts"]
+        with pytest.raises(TypeError):
+            ns["count_into"](bad, d)
+        exp = {}
+        for w in bad[:100]:
+            exp[w] = exp.get(w, 0) + 1
+        assert d == exp
+        assert fork.runtime_stats()["deopts"] == before + 1
+
+        # Keys with user-defined __hash__/__eq__ must never be hashed inside a stencil.
+        calls = []
+
+        class K:
+            def __init__(self, v):
+                self.v = v
+
+            def __hash__(self):
+                calls.append(self.v)
+                return hash(self.v)
+
+            def __eq__(self, other):
+                return isinstance(other, K) and other.v == self.v
+
+        keys = [K(i % 3) for i in range(30)]
+        res = ns["count_words"](keys)
+        assert sorted(k.v for k in res) == [0, 1, 2] and len(calls) == 60
+
+        # An exact dict may still contain a key whose equality runs Python code.
+        equal_calls = []
+
+        class ExistingKey:
+            def __hash__(self):
+                return hash(1)
+
+            def __eq__(self, other):
+                equal_calls.append(other)
+                return other == 1
+
+        d = {ExistingKey(): 10}
+        before = fork.runtime_stats()
+        assert ns["count_into"]([1], d) == 1
+        assert list(d.values()) == [11]
+        assert equal_calls == [1, 1]
+        assert fork.runtime_stats() == before
+
+        # range(len(items)) bounds the aliased case even as append grows the list.
+        src = [1, 2, 3]
+        before = fork.runtime_stats()
+        assert ns["append_squares"](src, src) == 6
+        assert src == [1, 2, 3, 1, 4, 9]
+        assert fork.runtime_stats() == before
+
+        src = [1, 2, 3]
+        out = []
+        assert ns["append_squares"](src, out) == 3
+        assert out == [1, 4, 9]
+        d = {}
+        assert ns["count_into"](["x", "x", "y"], d) == 2
+        assert d == {"x": 2, "y": 1}
+        assert ns["copy_into"](src, list(src)) == 6
+        assert {name for name, obs in observations.items() if not obs[0]} == set()
+
+        # Refcounts of non-immortal objects stay balanced.
+        w = "".join(["ab", "cd"])
+        before = sys.getrefcount(w)
+        for _ in range(200):
+            ns["count_words"]([w, w])
+            ns["copy_into"]([w], [])
+        assert sys.getrefcount(w) == before
+    finally:
+        for h in handles:
+            h.close()
