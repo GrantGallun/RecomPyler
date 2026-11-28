@@ -85,7 +85,7 @@ ENTRY_PY = """\
 import os
 import sys
 
-_SUBCOMMANDS = frozenset(("run", "profile", "compile", "map", "benchmark", "doctor", "cache"))
+_SUBCOMMANDS = frozenset(("run", "tune", "profile", "compile", "map", "benchmark", "doctor", "cache"))
 _FAST_FLAGS = frozenset(("--jit", "--no-jit", "--fast", "--strict-np-reduce", "--stats"))
 
 

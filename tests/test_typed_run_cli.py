@@ -61,6 +61,48 @@ def assert_hot_warm(tmp_path, output, module="__main__"):
     assert f"mode=warm-cache modules=[{module}] hits=1 ".encode() in warm.stderr
 
 
+def test_tuned_route_is_scoped_and_can_be_reversed(tmp_path, monkeypatch):
+    from recompyler import _run_tuning
+
+    script = tmp_path / "app.py"
+    script.write_text(WORK + "\nprint(hot(2000))\n")
+    initial = invoke(tmp_path, "app.py", "small")
+    assert initial.returncode == 0
+    wait_for_publication(tmp_path)
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setenv("PYTHONPATH", str(ROOT))
+    monkeypatch.setenv("RECOMPYLER_LIBRARY_CACHE", str(tmp_path / "cache"))
+    native_times = [12] * 5
+    output = b"deterministic"
+
+    def sample(command, env, expected_mode=None):
+        if expected_mode:
+            return 0, output
+        if env["_RECOMPYLER_TUNE_TRIAL"].startswith("native:"):
+            return native_times.pop(0), output
+        return 10, output
+
+    monkeypatch.setattr(_run_tuning, "_sample", sample)
+    def mode(arg):
+        run = invoke(tmp_path, "--stats", "app.py", arg)
+        assert (run.returncode, run.stdout) == (0, initial.stdout)
+        return run.stderr
+
+    assert _run_tuning.tune_script(script, ["small"]) == 0
+    assert b"mode=tuned-passthrough" in mode("small")
+    assert b"mode=warm-cache" in mode("large")
+    native_times[:] = [8, 12, 8, 12, 8]
+    _run_tuning.tune_script(script, ["small"])
+    assert b"mode=tuned-passthrough" in mode("small")
+    native_times[:] = [8] * 5
+    _run_tuning.tune_script(script, ["small"])
+    assert b"mode=warm-cache" in mode("small")
+    native_times[:] = [12] * 5
+    _run_tuning.tune_script(script, ["small"])
+    script.write_text(script.read_text() + "# edited\n")
+    assert b"mode=tuned-passthrough" not in mode("small")
+
+
 @pytest.mark.parametrize("entry", [True, False], ids=["main", "import"])
 def test_run_trains_and_delivers_only_executed_functions(tmp_path, entry):
     if entry:

@@ -318,6 +318,29 @@ def _find_function(code, cache):
     return None
 
 
+def _run_directory(adapter, script, cache_dir):
+    build = adapter.run_cache_build()
+    if build is None:  # Keep the implicit cache invisible to audit hooks.
+        return None
+    image = adapter.python_image()
+    if image is None:
+        return None
+    cache = cache_dir or os.environ.get("RECOMPYLER_LIBRARY_CACHE") or os.path.join(
+        os.environ.get("RECOMPYLER_CACHE") or os.environ["LOCALAPPDATA"], "recompyler", "typed-run",
+    )
+    identity = marshal.dumps((os.path.normcase(script), image[0], adapter.COMPILER_DIGEST, build))
+    return os.path.abspath(os.path.join(cache, "run", sha256(identity).hexdigest()))
+
+
+def _tune_marker(pack, arguments):
+    fields = (os.path.normcase(os.getcwd()), tuple(arguments), os.environ.get("PYTHONPATH"),
+              os.environ.get("RECOMPYLER_FAST"), os.environ.get("RECOMPYLER_STRICT_NP_REDUCE"),
+              os.environ.get("RECOMPYLER_THREADS"))
+    # Hash values independently of marshal's object-sharing references.
+    key = sha256(repr(fields).encode("utf-8", "surrogatepass")).hexdigest()
+    return os.path.join(pack, "bypass-" + key)
+
+
 def arm(adapter, script, cache_dir, paths, *, jit="auto", stats=False):
     """Set up warm delivery, Tier-0 C kernels, auto Tier-1 JIT, and exit training."""
     if sys._jit.is_enabled():
@@ -334,18 +357,9 @@ def arm(adapter, script, cache_dir, paths, *, jit="auto", stats=False):
     else:
         jit_mode = "auto"
     try:
-        build = adapter.run_cache_build()
-        if build is None:  # Keep the implicit cache invisible to audit hooks.
+        directory = _run_directory(adapter, script, cache_dir)
+        if directory is None:
             return
-        image = adapter.python_image()
-        if image is None:
-            return
-        cache = cache_dir or os.environ.get("RECOMPYLER_LIBRARY_CACHE") or os.path.join(
-            os.environ.get("RECOMPYLER_CACHE") or os.environ["LOCALAPPDATA"],
-            "recompyler", "typed-run",
-        )
-        identity = marshal.dumps((os.path.normcase(script), image[0], adapter.COMPILER_DIGEST, build))
-        directory = os.path.abspath(os.path.join(cache, "run", sha256(identity).hexdigest()))
         source_stamp = file_stamp(script)
     except (KeyError, OSError, ValueError):
         return
@@ -355,6 +369,18 @@ def arm(adapter, script, cache_dir, paths, *, jit="auto", stats=False):
     if ready is not None:
         names, pack = ready
         if names:
+            if jit_mode == "auto":
+                marker = _tune_marker(pack, sys.argv[1:])
+                trial = os.environ.pop("_RECOMPYLER_TUNE_TRIAL", None)
+                if trial == "bypass:" + marker or (trial != "native:" + marker and os.path.isfile(marker)):
+                    if show_stats:
+                        from atexit import register
+                        def _print_tuned_stats():
+                            ms = (time_ns() - t_start_ns) / 1e6
+                            print(f"[recompyler] mode=tuned-passthrough accelerated=0 wall={ms:.1f}ms",
+                                  file=sys.stderr)
+                        register(_print_tuned_stats)
+                    return
             session = adapter.open_warm_cache(names, pack)
             if "__main__" in names:
                 session.watch_main()

@@ -21,6 +21,22 @@ recompyler cache info                # inspect cached native artifacts
 recompyler cache clean               # clear compiled cache
 ```
 
+### Tuning a repeatable workload after saving
+
+Run `recompyler tune benchmark.py [args...]` as an explicit build or editor task
+for a representative **replay-safe** batch workload. The command can execute the
+script up to 13 times, with closed stdin and captured stdout. File writes and
+other external effects happen on every execution. Use a disposable output
+directory when the benchmark writes files.
+
+The command trains a missing cache once, verifies both warm routes and checks
+that stdout matches throughout five alternating timing pairs. If one route wins
+every pair, ordinary launches with the same arguments and working directory use
+that route. Mixed timings keep the prior choice. A rebuilt cache generation
+starts fresh. If the contents of an input file change while its name stays the
+same, rerun tuning for the new workload. Tuning compares whole-process warm
+times against the bundled runner's passthrough mode.
+
 ### Installing from Source / Wheel
 ```sh
 python -m pip install .

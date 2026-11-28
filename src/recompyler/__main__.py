@@ -210,7 +210,7 @@ def main(argv=None):
         return 0
     # Drop-in shorthand: `recompyler script.py [args...]` -> `recompyler run script.py [args...]`
     if arguments and not arguments[0].startswith("-") and arguments[0] not in (
-        "run", "profile", "compile", "map", "benchmark", "doctor", "cache"
+        "run", "tune", "profile", "compile", "map", "benchmark", "doctor", "cache"
     ):
         from os.path import isfile
         if isfile(arguments[0]):
@@ -267,6 +267,12 @@ def main(argv=None):
     )
     parser.add_argument("-V", "--version", action="store_true", help="print version and exit")
     commands = parser.add_subparsers(dest="command", required=True)
+    tune = commands.add_parser("tune", help="compare warm execution routes for a repeatable workload",
+                               description="Run a replay-safe batch script up to 13 times. "
+                               "File writes and other side effects repeat. A consistent result sets "
+                               "the warm route for this script, working directory and arguments.")
+    tune.add_argument("script", type=Path)
+    tune.add_argument("script_args", nargs=argparse.REMAINDER)
     profile = commands.add_parser("profile", help="run a Python script and report its hotspots")
     profile.add_argument("--json", type=Path, help="also save the report as JSON")
     profile.add_argument("--format", choices=("text", "compact"), default="text",
@@ -340,6 +346,12 @@ def main(argv=None):
     if getattr(args, "json", None) or compact:
         import json
 
+    if args.command == "tune":
+        from ._run_tuning import tune_script
+        try:
+            return tune_script(args.script, args.script_args)
+        except (OSError, RuntimeError, ValueError) as exc:
+            parser.exit(1, f"recompyler tune: {exc}\n")
     if args.command == "run":
         script = args.script.resolve()
         if not script.is_file():

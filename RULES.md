@@ -49,6 +49,14 @@ yet), `rejected` (measured no gain, with the evidence), `opt-in`.
 
 ## 2. Rules from RecomPyler's own measurements
 
+Offline `tune` calibration compares the complete pack with warm passthrough.
+It scopes a bypass decision to the cache generation, arguments, working directory
+and runtime settings. In five paired whole-process runs, Euler 44 selected
+passthrough (3178 vs 3436 ms native) and Euler 78 retained native (98 vs
+1027 ms passthrough). Pygments selected passthrough in the initial experiment
+and retained native after a fresh calibration produced mixed pairs (453 vs
+466 ms median). All three subsequent launches matched the reference output.
+
 Bounds are from wave13-depth ladders (ms saved on the kernel; conditional on
 ladder order) unless noted.
 
