@@ -125,7 +125,11 @@ _SAFE_BUILTINS = {
     _math.trunc: (1, 1, (int, float)), _math.fabs: (1, 1, (int, float)),
     _math.exp: (1, 1, (int, float)), _math.log: (1, 2, (int, float)), _math.sin: (1, 1, (int, float)),
     _math.cos: (1, 1, (int, float)), _math.atan2: (2, 2, (int, float)), _math.hypot: (2, 3, (int, float)),
+    _math.isqrt: (1, 1, (int,)),
 }
+_MATH_ATTRS = frozenset((
+    'sqrt', 'floor', 'ceil', 'trunc', 'fabs', 'exp', 'log', 'sin', 'cos', 'atan2', 'hypot', 'isqrt',
+))
 # Bound methods of exact builtin receivers that run no Python code and release nothing,
 # given exact scalar/list/tuple arguments.
 _SAFE_METHODS = {
@@ -154,7 +158,7 @@ def _method_defs():
 _SAFE_METHOD_DEFS = _method_defs()
 _LIST_DESCRIPTOR_DEFS = {
     name: _ct.c_void_p.from_address(id(getattr(list, name)) + 40).value
-    for name in ('append', 'pop')
+    for name in ('append', 'pop', 'extend')
 }
 _GENERIC_GETATTR = _ct.cast(_ct.pythonapi.PyObject_GenericGetAttr, _ct.c_void_p).value
 LOOP_ENTRIES = True
@@ -276,6 +280,8 @@ class Plan:
         self.local_method = {}    # slot -> list method name
         self.inst_attr_loads = set()   # load_attr offsets specialized to LOAD_ATTR_INSTANCE_VALUE
         self.py_method_loads = {}      # result id -> (load_pc, fb, FunctionType) for inlineable methods
+        self.math_attr_loads = {}      # load_attr offset -> (attr_name, math_fn) for `math.<fn>`
+        self.float_is_int_loads = set()  # load_attr result ids for `float.is_integer`
         self.bigint_lists = set()      # local list slots fed by unbounded additive/multiplicative recurrence
         self.bigint_slots = set()      # local scalar slots participating in unbounded bigint recurrence
         self.bigint_vals = set()       # SSA value ids carrying potential bigints
@@ -320,6 +326,10 @@ class Plan:
                         const_ascii_chars[op.results[0].id] = ord(val)
                 elif op.name == 'global.load':
                     global_res[op.results[0].id] = _resolve_global(self.function, op.attributes['argval'])
+                elif op.name == 'load_attr' and global_res.get(op.arguments[0].id) is _math:
+                    aname = op.attributes['argval']
+                    if aname in _MATH_ATTRS:
+                        global_res[op.results[0].id] = getattr(_math, aname)
         self.loads = loads
         self.const_ascii_chars = const_ascii_chars
         self.global_res = global_res
@@ -340,6 +350,10 @@ class Plan:
                     for arg in op.arguments[2:]:
                         if arg.id in loads:
                             demand.setdefault(loads[arg.id], set()).add(F64)
+                elif op.name == 'call' and op.arguments and global_res.get(op.arguments[0].id) is _math.isqrt:
+                    for arg in op.arguments[2:]:
+                        if arg.id in loads:
+                            demand.setdefault(loads[arg.id], set()).add(I64)
                 elif op.name == 'binary':
                     sym = ARITH.get(op.attributes.get('oparg'))
                     if sym in BITWISE_SYMBOLS and any(a.id in const_int_ids for a in op.arguments):
@@ -351,6 +365,8 @@ class Plan:
                 elif op.name == 'store_subscr' and op.arguments[1].id in loads:
                     obj_only.add(loads[op.arguments[1].id])
                 elif op.name in ('is', 'load_attr', 'get_iter', 'unpack'):
+                    if op.name == 'load_attr' and op.attributes.get('argval') == 'is_integer':
+                        continue
                     for arg in op.arguments:
                         if arg.id in loads:
                             obj_only.add(loads[arg.id])
@@ -688,6 +704,8 @@ class Plan:
         elif name == 'binary':
             self._binary(op)
         elif name == 'compare':
+            if any(a.id in self.bigint_vals or self.loads.get(a.id) in self.bigint_slots for a in op.arguments):
+                raise UnsupportedBytecode('typed tier: bigint comparison')
             ak = [self.kind(a) for a in op.arguments]
             vchar_cmp = (VCHAR in ak and all(
                 k == VCHAR or self.alias.get(a.id, a.id) in self.const_ascii_chars
@@ -727,6 +745,21 @@ class Plan:
         elif name == 'load_attr':
             attribute = op.attributes['argval']
             fb = self.feedback.get(op.offset)
+            if (self.globals.get(self.alias.get(op.arguments[0].id, op.arguments[0].id)) is _math
+                    and attribute in _MATH_ATTRS):
+                target = getattr(_math, attribute)
+                self.globals[r[0].id] = target
+                self.math_attr_loads[op.offset] = (attribute, target)
+                v[r[0].id] = OBJ
+                if len(r) == 2:
+                    v[r[1].id] = NULLK
+                return
+            if ((arg & 1) and len(r) == 2 and attribute == 'is_integer'
+                    and self.kind(op.arguments[0]) == F64):
+                self.float_is_int_loads.add(r[0].id)
+                v[r[0].id] = OBJ
+                v[r[1].id] = F64
+                return
             if (not (arg & 1) and len(r) == 1
                     and _OP_LOAD_ATTR_INSTANCE_VALUE
                     and fb == 'LOAD_ATTR_INSTANCE_VALUE'):
@@ -1014,14 +1047,21 @@ class Plan:
                 for op in block.operations:
                     if op.name == 'load_attr' and op.offset in self.inst_attr_loads and self.values.get(op.results[0].id) == OWN:
                         u = uses.get(op.results[0].id, [])
-                        if len(u) == 1 and u[0][0] is not None and u[0][0].name == 'return':
+                        if len(u) == 1 and u[0][0] is not None:
+                            consumer, cidx = u[0]
                             aname = op.attributes['argval']
-                            if aname in f_attrs and aname not in i_attrs:
-                                self.float_sites.add(op.offset)
-                                self.values[op.results[0].id] = F64
-                            elif aname in i_attrs and aname not in f_attrs:
-                                self.int_sites.add(op.offset)
-                                self.values[op.results[0].id] = I64
+                            if consumer.name == 'return':
+                                if aname in f_attrs and aname not in i_attrs:
+                                    self.float_sites.add(op.offset)
+                                    self.values[op.results[0].id] = F64
+                                elif aname in i_attrs and aname not in f_attrs:
+                                    self.int_sites.add(op.offset)
+                                    self.values[op.results[0].id] = I64
+                            elif consumer.name == 'store_attr' and cidx == 0:
+                                dst_attr = consumer.attributes['argval']
+                                if aname in f_attrs and dst_attr in f_attrs and aname not in i_attrs:
+                                    self.float_sites.add(op.offset)
+                                    self.values[op.results[0].id] = F64
             self.return_kinds = {self.kind(op.arguments[0]) for blk in self.graph.blocks.values()
                                  for op in blk.operations if op.name == 'return' and self.kind(op.arguments[0]) is not None}
 
@@ -1332,10 +1372,11 @@ class Plan:
             return False
         if len(sub.return_kinds) != 1:
             return False
-        # Allow 0 store_attrs (pure read-only method) or 1 store_attr followed only by safe return/re-read.
+        # Allow 0 store_attrs (pure read-only method) or 1..8 store_attrs in a single exit block
+        # followed only by safe return/re-read/store_attr ops on self (pre-validated atomically).
         sattrs = [(blk, idx, o) for blk in sub.graph.blocks.values()
                   for idx, o in enumerate(blk.operations) if o.name == 'store_attr']
-        if len(sattrs) > 1:
+        if len(sattrs) > 8:
             return False
         if len(sattrs) == 1:
             sblk, sidx, sop = sattrs[0]
@@ -1346,6 +1387,33 @@ class Plan:
                 if tail_op.name in ('nop', 'constant', 'small_int', 'return') or tail_op.name in LOAD_OPS:
                     continue
                 if tail_op.name == 'load_attr' and tail_op.attributes['argval'] == attr_name:
+                    continue
+                return False
+        elif len(sattrs) > 1:
+            sblk, sidx, _ = sattrs[0]
+            if any(blk is not sblk for blk, _, _ in sattrs):
+                return False
+            if any(e.kind != 'exception' for e in sblk.edges):
+                return False
+            written_kinds = {}
+            for tail_op in sblk.operations[sidx:]:
+                if tail_op.name in ('nop', 'constant', 'small_int', 'return') or tail_op.name in LOAD_OPS:
+                    continue
+                if tail_op.name == 'store_attr':
+                    owner_slot = sub.loads.get(sub.alias.get(tail_op.arguments[1].id, tail_op.arguments[1].id))
+                    vkind = sub.kind(tail_op.arguments[0])
+                    if owner_slot != 0 or vkind not in (F64, I64, OWN):
+                        return False
+                    written_kinds[tail_op.attributes['argval']] = vkind
+                    continue
+                if tail_op.name == 'load_attr' and tail_op.offset in sub.inst_attr_loads:
+                    owner_slot = sub.loads.get(sub.alias.get(tail_op.arguments[0].id, tail_op.arguments[0].id))
+                    aname = tail_op.attributes['argval']
+                    lk = sub.values.get(tail_op.results[0].id)
+                    if owner_slot != 0 or lk not in (F64, I64, OWN):
+                        return False
+                    if aname in written_kinds and not (written_kinds[aname] == F64 and lk == F64):
+                        return False
                     continue
                 return False
         return True
@@ -1367,6 +1435,12 @@ class Plan:
                 raise UnsupportedBytecode('typed tier: method return kind')
             self.calls[op.offset] = ('inline_method', r[0].id, sub, func_obj, load_pc, load_fb)
             self.values[r[0].id] = next(iter(sub.return_kinds))
+            return
+        if self.alias.get(callee_id, callee_id) in self.float_is_int_loads:
+            if len(args) != 0:
+                raise UnsupportedBytecode('typed tier: float.is_integer arity')
+            self.calls[op.offset] = ('float_is_integer', r[0].id)
+            self.values[r[0].id] = BOOL
             return
         method = self.method_of.get(self.alias.get(callee_id, callee_id))
         if method is not None:
@@ -1392,6 +1466,9 @@ class Plan:
         elif callee is _math.sqrt and len(args) == 1 and self.kind(args[0]) in (F64, I64, OBJ):
             self.calls[op.offset] = ('sqrt', r[0].id)
             self.values[r[0].id] = F64
+        elif callee is _math.isqrt and len(args) == 1 and self.kind(args[0]) in (I64, OBJ):
+            self.calls[op.offset] = ('isqrt', r[0].id)
+            self.values[r[0].id] = I64
         elif callee is _math.fabs and len(args) == 1 and self.kind(args[0]) in (F64, I64, OBJ):
             self.calls[op.offset] = ('math1', r[0].id, _math.fabs, 'fabs')
             self.values[r[0].id] = F64
@@ -1513,62 +1590,143 @@ class Plan:
                     p = val_prod.get(op.arguments[0].id)
                     if p is not None and p.name == 'build_list':
                         list_slots.add(op.attributes.get('oparg'))
-        if not list_slots:
-            return
-        # Find local slots appended back into a list_slot (via `p.append(s)`), not bounded by % or &.
-        appended_to = {}  # scalar_slot -> set of list_slots
-        for blk in self.graph.blocks.values():
-            for op in blk.operations:
-                if op.name == 'call' and len(op.arguments) == 3:
-                    a0, a1, a2 = op.arguments
-                    if a0.id in self.list_method_loads and self.list_method_loads[a0.id] == 'append':
-                        recv_op = val_prod.get(a1.id)
-                        recv_slot = loads.get(a1.id)
-                        if recv_slot is None and recv_op is not None and recv_op.name == 'load_attr':
-                            recv_slot = loads.get(recv_op.arguments[0].id)
-                        arg_slot = loads.get(a2.id)
-                        if recv_slot in list_slots and arg_slot is not None and arg_slot != recv_slot:
-                            appended_to.setdefault(arg_slot, set()).add(recv_slot)
-        if not appended_to:
-            return
-        # Check whether an appended scalar slot accumulates via + / - / * from elements of that same list
-        # without being reduced by modulo (%) or bitwise (&).
-        for s_slot, target_lists in appended_to.items():
-            reads_from_list = False
-            bounded_by_mod = False
-            # Track values derived from list_slot[...] or s_slot in arithmetic.
-            tainted = set()
+        if list_slots:
+            # Find local slots appended back into a list_slot (via `p.append(s)`), not bounded by % or &.
+            appended_to = {}  # scalar_slot -> set of list_slots
             for blk in self.graph.blocks.values():
                 for op in blk.operations:
-                    if op.name == 'binary' and op.attributes.get('oparg') == SUBSCR:
-                        if loads.get(op.arguments[0].id) in target_lists:
-                            tainted.add(op.results[0].id)
-            changed = True
-            while changed:
-                changed = False
+                    if op.name == 'call' and len(op.arguments) == 3:
+                        a0, a1, a2 = op.arguments
+                        if a0.id in self.list_method_loads and self.list_method_loads[a0.id] == 'append':
+                            recv_op = val_prod.get(a1.id)
+                            recv_slot = loads.get(a1.id)
+                            if recv_slot is None and recv_op is not None and recv_op.name == 'load_attr':
+                                recv_slot = loads.get(recv_op.arguments[0].id)
+                            arg_slot = loads.get(a2.id)
+                            if recv_slot in list_slots and arg_slot is not None and arg_slot != recv_slot:
+                                appended_to.setdefault(arg_slot, set()).add(recv_slot)
+            # Check whether an appended scalar slot accumulates via + / - / * from elements of that same list
+            # without being reduced by modulo (%) or bitwise (&).
+            for s_slot, target_lists in appended_to.items():
+                reads_from_list = False
+                bounded_by_mod = False
+                tainted = set()
                 for blk in self.graph.blocks.values():
                     for op in blk.operations:
-                        if op.name == 'binary':
-                            sym = ARITH.get(op.attributes.get('oparg'))
-                            a0, a1 = op.arguments[0].id, op.arguments[1].id
-                            if sym in ('+', '-', '*') and (
-                                    a0 in tainted or a1 in tainted
-                                    or loads.get(a0) == s_slot or loads.get(a1) == s_slot):
-                                if op.results[0].id not in tainted:
-                                    tainted.add(op.results[0].id)
-                                    changed = True
-                        elif op.name == 'frame.store' and op.attributes.get('oparg') == s_slot:
-                            src_id = op.arguments[0].id
-                            src_op = val_prod.get(src_id)
-                            if src_op is not None and src_op.name == 'binary':
-                                sym = ARITH.get(src_op.attributes.get('oparg'))
-                                if sym in ('%', '&'):
-                                    bounded_by_mod = True
-                            if src_id in tainted:
-                                reads_from_list = True
-            if reads_from_list and not bounded_by_mod:
-                self.bigint_slots.add(s_slot)
-                self.bigint_lists |= target_lists
+                        if op.name == 'binary' and op.attributes.get('oparg') == SUBSCR:
+                            if loads.get(op.arguments[0].id) in target_lists:
+                                tainted.add(op.results[0].id)
+                changed = True
+                while changed:
+                    changed = False
+                    for blk in self.graph.blocks.values():
+                        for op in blk.operations:
+                            if op.name == 'binary':
+                                sym = ARITH.get(op.attributes.get('oparg'))
+                                a0, a1 = op.arguments[0].id, op.arguments[1].id
+                                if sym in ('+', '-', '*') and (
+                                        a0 in tainted or a1 in tainted
+                                        or loads.get(a0) == s_slot or loads.get(a1) == s_slot):
+                                    if op.results[0].id not in tainted:
+                                        tainted.add(op.results[0].id)
+                                        changed = True
+                            elif op.name == 'frame.store' and op.attributes.get('oparg') == s_slot:
+                                src_id = op.arguments[0].id
+                                src_op = val_prod.get(src_id)
+                                if src_op is not None and src_op.name == 'binary':
+                                    sym = ARITH.get(src_op.attributes.get('oparg'))
+                                    if sym in ('%', '&'):
+                                        bounded_by_mod = True
+                                if src_id in tainted:
+                                    reads_from_list = True
+                if reads_from_list and not bounded_by_mod:
+                    self.bigint_slots.add(s_slot)
+                    self.bigint_lists |= target_lists
+
+        # Scalar exponential bigint recurrences (e.g. Fibonacci `a, b = b, a + b`,
+        # Tribonacci, repeated doubling/squaring `x = x + x`, `x = x * x`) where values
+        # grow exponentially beyond int64 without modulo/shift reduction or float ops.
+        float_slots = {s for s, wants in self.demand.items() if F64 in wants}
+        mod_slots = set()
+        copy_graph = {}   # src_slot -> set(dst_slot)
+        comb_stores = []  # (dst_slot, set(src_slots)) for +/* combining >=2 slot occurrences
+        def _expr_add_mul_slots(vid, seen=None):
+            if seen is None:
+                seen = set()
+            if vid in seen:
+                return []
+            seen.add(vid)
+            if vid in loads:
+                return [loads[vid]]
+            p = val_prod.get(vid)
+            if p is None:
+                return []
+            if p.name == 'binary':
+                sym = ARITH.get(p.attributes.get('oparg'))
+                fb = self.feedback.get(p.offset, '')
+                if fb.endswith('_FLOAT') or sym in ('/', '**'):
+                    return None
+                if sym in ('+', '*'):
+                    l = _expr_add_mul_slots(p.arguments[0].id, seen)
+                    r = _expr_add_mul_slots(p.arguments[1].id, seen)
+                    if l is None or r is None:
+                        return None
+                    return l + r
+            return []
+        def _record_store(dst, src_id):
+            p = val_prod.get(src_id)
+            if p is not None and p.name == 'constant' and type(p.attributes['argval']) is float:
+                float_slots.add(dst)
+                return
+            if p is not None and p.name == 'binary':
+                sym = ARITH.get(p.attributes.get('oparg'))
+                fb = self.feedback.get(p.offset, '')
+                if fb.endswith('_FLOAT') or sym == '/':
+                    float_slots.add(dst)
+                    return
+                if sym in ('%', '&', '//', '>>'):
+                    mod_slots.add(dst)
+                    return
+            if src_id in loads:
+                copy_graph.setdefault(loads[src_id], set()).add(dst)
+            else:
+                used = _expr_add_mul_slots(src_id)
+                if used is None:
+                    float_slots.add(dst)
+                elif len(used) >= 2:
+                    comb_stores.append((dst, used))
+                    for s in used:
+                        copy_graph.setdefault(s, set()).add(dst)
+        for blk in self.graph.blocks.values():
+            for op in blk.operations:
+                if op.name == 'frame.store':
+                    _record_store(op.attributes.get('oparg'), op.arguments[0].id)
+                elif op.name == 'frame.store_load':
+                    _record_store(op.attributes['slots'][0], op.arguments[0].id)
+                elif op.name == 'frame.store_store':
+                    s1, s2 = op.attributes['slots']
+                    _record_store(s1, op.arguments[1].id)
+                    _record_store(s2, op.arguments[0].id)
+        if comb_stores:
+            def _reachable(start):
+                vis, stk = {start}, [start]
+                while stk:
+                    cur = stk.pop()
+                    for nxt in copy_graph.get(cur, ()):
+                        if nxt not in vis:
+                            vis.add(nxt)
+                            stk.append(nxt)
+                return vis
+            for dst, used in comb_stores:
+                if dst in float_slots or dst in mod_slots or dst in self.obj_only:
+                    continue
+                if any(s in float_slots or s in mod_slots or s in self.obj_only for s in used):
+                    continue
+                reach = _reachable(dst)
+                if all(s in reach for s in used):
+                    self.bigint_slots.add(dst)
+                    for s in used:
+                        self.bigint_slots.add(s)
 
     def _binary(self, op):
         arg, r = op.attributes.get('oparg'), op.results
@@ -1625,7 +1783,15 @@ class Plan:
                 raise UnsupportedBytecode('typed tier: float modulo on mixed number')
             else:
                 v[r[0].id] = I64
-        elif F64 in (left, right) or fb.endswith('_FLOAT') or symbol in ('/', '**'):
+        elif symbol == '**':
+            if F64 in (left, right) or fb.endswith('_FLOAT'):
+                v[r[0].id] = F64
+            elif left is None or right is None:
+                pass
+            else:
+                self.bigint_vals.add(r[0].id)
+                raise UnsupportedBytecode('typed tier: int power')
+        elif F64 in (left, right) or fb.endswith('_FLOAT') or symbol == '/':
             v[r[0].id] = F64
         elif NUM in (left, right):
             raise UnsupportedBytecode('typed tier: int-or-float arithmetic with an int')
@@ -1647,6 +1813,7 @@ def _on_fork():
 def _runtime_objects():
     objects = {'shadow-float-list': _ShadowFloatList, 'shadow-int-list': _ShadowIntList,
                'array.array': _ARRAY_TYPE, 'itertools.count': _COUNT_TYPE, 'empty-range': _EMPTY_RANGE,
+               'module-type': types.ModuleType,
                'bytes-iter': _BYTES_ITER_TYPE, 'bytearray-iter': _BYTEARRAY_ITER_TYPE,
                'str-ascii-iter': _STR_ASCII_ITER_TYPE}
     objects.update((f'{obj.__module__}.{obj.__qualname__}', obj) for obj in _SAFE_BUILTINS)
@@ -1765,10 +1932,15 @@ def _compile_ordinary_entries(plan, native_cache, selected, fork, *, opt_level=3
             if op.name == 'jump' and op.instruction.opname == 'JUMP_BACKWARD':
                 loops.append((op.offset, op.attributes['argval'], offset))
     start_has_loop = any(target in start_region and src in start_region for _, target, src in loops)
+    start_has_generic = bool(start_region) and any(
+        op.offset in plan.generic for o in start_region for op in graph.blocks[o].operations
+    )
     start_ops = sum(1 for o in start_region for op in graph.blocks[o].operations
                     if op.offset not in plan.unsupported and op.name not in ('resume', 'nop'))
-    if start_region and not start_has_loop and start_ops < START_MIN_OPS:
-        DECLINES['start entry too small to repay its toll'] += 1
+    if start_region and not start_has_loop and (
+            start_ops < START_MIN_OPS
+            or (selected is not None and start_has_generic and start_ops < 48)):
+        DECLINES['start entry too small or generic to repay its toll'] += 1
         start_region = None
     if start_region and (selected is None or (1, None) in selected):
         # The thrash guard bounds the cost of rare exits.
@@ -2707,6 +2879,17 @@ class _Body:
             if kind == OWN:
                 self.guard(root.safe_release(value), pc, before)
                 root.decref(value)
+        elif name == 'load_attr' and pc in plan.math_attr_loads:
+            attr_name, target_fn = plan.math_attr_loads[pc]
+            owner = self.as_obj(args[0])
+            self.guard(root.type_is(owner, types.ModuleType), pc, before)
+            mdict = root.call('PyModule_GetDict', root.p, [owner])
+            self.guard(b.icmp_unsigned('!=', mdict, ir.Constant(root.p, None)), pc, before)
+            val = root.call('PyDict_GetItemWithError', root.p, [mdict, root.addr(attr_name)])
+            self.guard(b.icmp_unsigned('==', val, root.addr(target_fn)), pc, before)
+            out = [(OBJ, val), (NULLK, ir.Constant(root.p, None))] if len(res) == 2 else [(OBJ, val)]
+        elif name == 'load_attr' and len(res) == 2 and res[0] in plan.float_is_int_loads:
+            out = [(OBJ, root.addr(None)), (F64, self.as_f64(args[0], pc, before))]
         elif name == 'load_attr' and len(res) == 2 and res[0] in plan.py_method_loads:
             load_pc, load_fb, func_obj = plan.py_method_loads[res[0]]
             owner_kind, owner = self.get(args[0])
@@ -2769,6 +2952,48 @@ class _Body:
                 self.guard(root.safe_release(owner), pc, before)
             code_ptr = root.addr(self.code)
             cdo = root.layout['code_data_offset']
+            if self.rewind is not None and not getattr(self, '_multi_sattr_checked', False):
+                pos = block.operations.index(op)
+                tail = block.operations[pos:]
+                if sum(1 for t in tail if t.name == 'store_attr') > 1:
+                    self._multi_sattr_checked = True
+                    # Pre-validate every tail store_attr and load_attr on self before the first
+                    # mutation so a deopt rewind can never observe partially mutated attributes.
+                    tp_pre = root.load(owner, 8, root.p)
+                    md_pre = root.load(owner, -24, root.p)
+                    bs_pre = root.load(tp_pre, 32, root.word)
+                    val_pre = b.load(b.gep(owner, [b.add(bs_pre, root.const(3))]))
+                    self.guard(b.and_(b.icmp_unsigned('==', md_pre, ir.Constant(root.p, None)),
+                                      b.icmp_unsigned('!=', val_pre, ir.Constant(ir.IntType(8), 0))), pc, before)
+                    written_attrs = set()
+                    for t_op in tail:
+                        tpc = t_op.offset
+                        if t_op.name == 'store_attr':
+                            self.guard(b.icmp_unsigned('==', root.load(code_ptr, cdo + tpc, ir.IntType(8)),
+                                                       ir.Constant(ir.IntType(8), _OP_STORE_ATTR_INSTANCE_VALUE)), pc, before)
+                            tver = root.load(code_ptr, cdo + tpc + 4, root.i32)
+                            toff = b.zext(root.load(code_ptr, cdo + tpc + 8, ir.IntType(16)), root.word)
+                            self.guard(b.and_(b.icmp_unsigned('!=', tver, ir.Constant(root.i32, 0)),
+                                              b.icmp_unsigned('==', root.load(tp_pre, 384, root.i32), tver)), pc, before)
+                            told = b.load(b.bitcast(b.gep(owner, [toff]), root.p.as_pointer()))
+                            self.guard(b.icmp_unsigned('!=', told, ir.Constant(root.p, None)), pc, before)
+                            self.guard(root.safe_release(told), pc, before)
+                            written_attrs.add(t_op.attributes['argval'])
+                        elif t_op.name == 'load_attr' and tpc in plan.inst_attr_loads:
+                            self.guard(b.icmp_unsigned('==', root.load(code_ptr, cdo + tpc, ir.IntType(8)),
+                                                       ir.Constant(ir.IntType(8), _OP_LOAD_ATTR_INSTANCE_VALUE)), pc, before)
+                            tver = root.load(code_ptr, cdo + tpc + 4, root.i32)
+                            toff = b.zext(root.load(code_ptr, cdo + tpc + 8, ir.IntType(16)), root.word)
+                            self.guard(b.and_(b.icmp_unsigned('!=', tver, ir.Constant(root.i32, 0)),
+                                              b.icmp_unsigned('==', root.load(tp_pre, 384, root.i32), tver)), pc, before)
+                            if t_op.attributes['argval'] not in written_attrs:
+                                tattr = b.load(b.bitcast(b.gep(owner, [toff]), root.p.as_pointer()))
+                                self.guard(b.icmp_unsigned('!=', tattr, ir.Constant(root.p, None)), pc, before)
+                                tk = plan.values[t_op.results[0].id]
+                                if tk == F64:
+                                    self.guard(root.type_is(tattr, float), pc, before)
+                                elif tk == I64:
+                                    self.unbox_int_guarded(tattr, pc, before)
             self.guard(b.icmp_unsigned('==', root.load(code_ptr, cdo + pc, ir.IntType(8)),
                                        ir.Constant(ir.IntType(8), _OP_STORE_ATTR_INSTANCE_VALUE)), pc, before)
             ver = root.load(code_ptr, cdo + pc + 4, root.i32)
@@ -2798,7 +3023,7 @@ class _Body:
                 b.branch(done)
                 b.position_at_end(boxed)
                 new = root.call('PyFloat_FromDouble', root.p, [vval])
-                self.guard(b.icmp_unsigned('!=', new, ir.Constant(root.p, None)), pc, before)
+                root.check_alloc(new)
                 b.store(new, slot_p)
                 root.decref(old)
                 b.branch(done)
@@ -3166,6 +3391,36 @@ class _Body:
                     root.decref(o1)
                 root.check_alloc(result)
                 self.vals[res[0]] = (OWN, result)
+                return True
+        if name == 'compare':
+            # Sync-free exact-PyLong comparison (< <= == != > >=) for bigints.
+            oparg = op.attributes['oparg']
+            which = oparg >> 5
+            k0, v0 = self.get(args[0])
+            k1, v1 = self.get(args[1])
+            if 0 <= which <= 5 and k0 in (I64, OBJ, OWN) and k1 in (I64, OBJ, OWN):
+                if k0 in (OBJ, OWN):
+                    self.guard(root.type_is(v0, int), pc, before)
+                if k1 in (OBJ, OWN):
+                    self.guard(root.type_is(v1, int), pc, before)
+                o0 = root.box_int(v0) if k0 == I64 else v0
+                o1 = root.box_int(v1) if k1 == I64 else v1
+                if k0 == I64:
+                    root.check_alloc(o0)
+                if k1 == I64:
+                    root.check_alloc(o1)
+                cmp = root.call('PyObject_RichCompareBool', root.i32, [o0, o1, ir.Constant(root.i32, which)])
+                if k0 in (I64, OWN):
+                    root.decref(o0)
+                if k1 in (I64, OWN):
+                    root.decref(o1)
+                is_true = b.icmp_signed('>', cmp, ir.Constant(root.i32, 0))
+                if oparg & 16:
+                    self.vals[res[0]] = (BOOL, is_true)
+                else:
+                    bobj = b.select(is_true, root.addr(True), root.addr(False))
+                    root.incref(bobj)
+                    self.vals[res[0]] = (OWN, bobj)
                 return True
         if name == 'binary' and op.attributes['oparg'] == SUBSCR and OBJ in prefix_kinds:
             container_kind, container = self.get(args[0])
@@ -4059,6 +4314,11 @@ class _Body:
             if akind == OWN:
                 root.decref(obj)
             return (I64, codepoint)
+        if detail[0] == 'float_is_integer':
+            x = self.as_f64(args[1], pc, before)
+            finite = b.fcmp_ordered('<', root.fabs(x), ir.Constant(root.dbl, float('inf')))
+            trunc_fn = b.module.declare_intrinsic('llvm.trunc', [root.dbl])
+            return (BOOL, b.and_(finite, b.fcmp_ordered('==', b.call(trunc_fn, [x]), x)))
         if detail[0] == 'sqrt':
             self.guard(b.icmp_unsigned('==', callee, root.addr(_math.sqrt)), pc, before)
             x = self.as_f64(args[2], pc, before)
@@ -4066,6 +4326,16 @@ class _Body:
             self.guard(b.fcmp_unordered('>=', x, ir.Constant(root.dbl, 0.0)), pc, before)
             sqrt_fn = b.module.declare_intrinsic('llvm.sqrt', [root.dbl])
             return (F64, b.call(sqrt_fn, [x]))
+        if detail[0] == 'isqrt':
+            self.guard(b.icmp_unsigned('==', callee, root.addr(_math.isqrt)), pc, before)
+            n = self.as_i64(args[2], pc, before)
+            self.guard(b.icmp_unsigned('<', n, root.const(1 << 52)), pc, before)
+            sqrt_fn = b.module.declare_intrinsic('llvm.sqrt', [root.dbl])
+            r = b.fptosi(b.call(sqrt_fn, [b.sitofp(n, root.dbl)]), root.word)
+            r = b.select(b.icmp_signed('>', b.mul(r, r), n), b.sub(r, root.const(1)), r)
+            rp1 = b.add(r, root.const(1))
+            r = b.select(b.icmp_signed('<=', b.mul(rp1, rp1), n), rp1, r)
+            return (I64, r)
         if detail[0] == 'math1':
             target, mname = detail[2], detail[3]
             self.guard(b.icmp_unsigned('==', callee, root.addr(target)), pc, before)
@@ -4444,11 +4714,22 @@ class _Body:
                 nz_res = b.select(diff_sign, b.fadd(mod, y), mod)
                 return (F64, b.select(mod_is_zero, zero_res, nz_res))
             if symbol == '**':
+                finite = lambda v: b.fcmp_ordered('<', root.fabs(v), ir.Constant(root.dbl, float('inf')))
+                if isinstance(y, ir.Constant) and y.constant == 0.5:
+                    # Finite x >= 0.0: x ** 0.5 == sqrt(x), canonicalizing (-0.0) ** 0.5 -> +0.0.
+                    ok = b.and_(b.fcmp_ordered('>=', x, ir.Constant(root.dbl, 0.0)), finite(x))
+                    self.guard(ok, pc, before)
+                    sqrt_fn = b.module.declare_intrinsic('llvm.sqrt', [root.dbl])
+                    return (F64, b.fadd(b.call(sqrt_fn, [x]), ir.Constant(root.dbl, 0.0)))
+                if isinstance(y, ir.Constant) and y.constant == 2.0:
+                    self.guard(finite(x), pc, before)
+                    result = b.fmul(x, x)
+                    self.guard(finite(result), pc, before)
+                    return (F64, result)
                 # x ** y for 0 < x < inf, finite y: the C library pow, as float_pow does.
                 # For IEEE 754 binary64, 0.0 < x < +inf iff 1 <= bitcast(x) <= 0x7fefffffffffffff.
                 xbits = b.bitcast(x, root.word)
                 pos_finite_x = b.icmp_unsigned('<', b.sub(xbits, root.const(1)), root.const(0x7fefffffffffffff))
-                finite = lambda v: b.fcmp_ordered('<', root.fabs(v), ir.Constant(root.dbl, float('inf')))
                 ok = b.and_(pos_finite_x, finite(y))
                 self.guard(ok, pc, before)
                 result = root.call('rc_typed_pow', root.dbl, [x, y])

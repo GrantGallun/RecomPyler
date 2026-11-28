@@ -229,6 +229,8 @@ def _snapshot(counts, limit, script, synth_feedback=None):
                           and (getattr(value, "__self__", None) is None
                                or type(getattr(value, "__self__", None)) is ModuleType)):
                         bindings[global_name] = 2, (value.__module__, value.__name__)
+                    elif type(value) is ModuleType and getattr(value, "__name__", None) == "math":
+                        bindings[global_name] = 4, "math"
                     else:
                         # Preserve shadowing without persisting application data.
                         bindings[global_name] = False, None

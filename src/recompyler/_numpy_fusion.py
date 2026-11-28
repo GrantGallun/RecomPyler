@@ -767,16 +767,22 @@ def _build_llvm_kernel(dag, np, binding, ir, tm):
     c0_fp = ir.Constant(fp, 0.0)
     inf_bits_val = 0x7F800000 if is_f32 else 0x7FF0000000000000
     abs_mask_val = 0x7FFFFFFF if is_f32 else 0x7FFFFFFFFFFFFFFF
+    min_norm_val = 0x00800000 if is_f32 else 0x0010000000000000
     exp_max_val = 88.72283935546875 if is_f32 else 709.782712893384
+    exp_min_val = -87.3365447505531 if is_f32 else -708.3964185322641
     c_inf_bits = ir.Constant(ibits, inf_bits_val)
     c_abs_mask = ir.Constant(ibits, abs_mask_val)
+    c_min_norm = ir.Constant(ibits, min_norm_val)
     c_exp_max = ir.Constant(fp, exp_max_val)
+    c_exp_min = ir.Constant(fp, exp_min_val)
     v0_fp = ir.Constant(vWfp, [0.0] * W)
     v0_i64 = ir.Constant(vWi64, [0] * W)
     v1_i64 = ir.Constant(vWi64, [1] * W)
     v_inf_bits = ir.Constant(vWibits, [inf_bits_val] * W)
     v_abs_mask = ir.Constant(vWibits, [abs_mask_val] * W)
+    v_min_norm = ir.Constant(vWibits, [min_norm_val] * W)
     v_exp_max = ir.Constant(vWfp, [exp_max_val] * W)
+    v_exp_min = ir.Constant(vWfp, [exp_min_val] * W)
     v0_i1 = ir.Constant(vWi1, [0] * W)
     v1_i1 = ir.Constant(vWi1, [1] * W)
     c0_i1 = ir.Constant(i1, 0)
@@ -807,18 +813,33 @@ def _build_llvm_kernel(dag, np, binding, ir, tm):
         else:
             builder.store(builder.or_(builder.load(fp_err_s_ptr), cond), fp_err_s_ptr)
 
-    def check_arith_overflow(builder, res, a, c, vec):
-        # Flag overflow to +/-inf OR newly created NaN (e.g., inf - inf, 0 * inf)
-        # without false-tripping on pre-existing input NaNs.
+    def check_arith_overflow(builder, res, a, c, vec, *, underflow_mode=None):
+        # Flag overflow to +/-inf, newly created NaN (e.g., inf - inf, 0 * inf),
+        # OR IEEE-754 underflow to subnormal/zero (when underflow_mode is 'mul' or 'div')
+        # so np.errstate(over/invalid/under="raise"|"warn") matches eager NumPy 100%!
         ri = builder.bitcast(res, vWibits if vec else ibits)
         am = v_abs_mask if vec else c_abs_mask
         ib = v_inf_bits if vec else c_inf_bits
-        is_inf = builder.icmp_unsigned("==", builder.and_(ri, am), ib)
+        res_abs = builder.and_(ri, am)
+        is_inf = builder.icmp_unsigned("==", res_abs, ib)
         res_nan = builder.fcmp_unordered("uno", res, res)
         in_nan = builder.or_(builder.fcmp_unordered("uno", a, a),
                              builder.fcmp_unordered("uno", c, c))
         new_nan = builder.and_(res_nan, builder.xor(in_nan, v1_i1 if vec else c1_i1))
-        flag_fp_err(builder, builder.or_(is_inf, new_nan), vec)
+        err = builder.or_(is_inf, new_nan)
+        if underflow_mode is not None:
+            z = v0_fp if vec else c0_fp
+            mn = v_min_norm if vec else c_min_norm
+            sub_or_z = builder.icmp_unsigned("<", res_abs, mn)
+            a_nz = builder.fcmp_ordered("!=", a, z)
+            if underflow_mode == "mul":
+                c_ok = builder.fcmp_ordered("!=", c, z)
+            else:
+                # div underflows when a != 0 and c is finite & nonzero and |a/c| < min_normal
+                c_abs = builder.and_(builder.bitcast(c, vWibits if vec else ibits), am)
+                c_ok = builder.icmp_unsigned("<", c_abs, ib)
+            err = builder.or_(err, builder.and_(sub_or_z, builder.and_(a_nz, c_ok)))
+        flag_fp_err(builder, err, vec)
 
     def eval_node(builder, node, idx_val, vec, memo):
         nid = id(node)
@@ -850,7 +871,7 @@ def _build_llvm_kernel(dag, np, binding, ir, tm):
                 res = builder.fneg(x)
             elif uop == "square":
                 res = builder.fmul(x, x)
-                check_arith_overflow(builder, res, x, x, vec)
+                check_arith_overflow(builder, res, x, x, vec, underflow_mode="mul")
             elif uop == "abs":
                 res = builder.call(fabs_v if vec else fabs_s, [x])
             elif uop == "sqrt":
@@ -862,7 +883,9 @@ def _build_llvm_kernel(dag, np, binding, ir, tm):
                 if uop == "log":
                     flag_fp_err(builder, builder.fcmp_ordered("<=", x, v0_fp if vec else c0_fp), vec)
                 elif uop == "exp":
-                    flag_fp_err(builder, builder.fcmp_ordered(">", x, v_exp_max if vec else c_exp_max), vec)
+                    ov = builder.fcmp_ordered(">", x, v_exp_max if vec else c_exp_max)
+                    un = builder.fcmp_ordered("<", x, v_exp_min if vec else c_exp_min)
+                    flag_fp_err(builder, builder.or_(ov, un), vec)
                 elif uop in ("sin", "cos"):
                     # sin/cos of +/-inf yields invalid NaN warning in NumPy
                     xi = builder.bitcast(x, vWibits if vec else ibits)
@@ -893,12 +916,12 @@ def _build_llvm_kernel(dag, np, binding, ir, tm):
                 check_arith_overflow(builder, res, a, c, vec)
             elif bop == "mul":
                 res = builder.fmul(a, c)
-                check_arith_overflow(builder, res, a, c, vec)
+                check_arith_overflow(builder, res, a, c, vec, underflow_mode="mul")
             elif bop == "div":
-                # Guard divide-by-zero (both x/0 and 0/0) plus overflow so np.errstate/warnings match
+                # Guard divide-by-zero (both x/0 and 0/0) plus overflow/underflow so np.errstate/warnings match
                 flag_fp_err(builder, builder.fcmp_ordered("==", c, v0_fp if vec else c0_fp), vec)
                 res = builder.fdiv(a, c)
-                check_arith_overflow(builder, res, a, c, vec)
+                check_arith_overflow(builder, res, a, c, vec, underflow_mode="div")
             elif bop == "and":
                 res = builder.and_(a, c)
             elif bop == "or":
@@ -1287,6 +1310,10 @@ def _build_llvm_kernel(dag, np, binding, ir, tm):
         mm_ok = kfn.append_basic_block("mm_ok")
         b.cbranch(cur_has, mm_ok, bail_bb)
         b.position_at_end(mm_ok)
+        # If final min/max is +/-0.0, bail to NumPy so exact signed-zero lane tie-breaking matches bit-for-bit!
+        mm_nz = kfn.append_basic_block("mm_nz")
+        b.cbranch(b.fcmp_ordered("==", cur_best, c0_fp), bail_bb, mm_nz)
+        b.position_at_end(mm_nz)
         b.store(b.fpext(cur_best, f64) if is_f32 else cur_best, ret_val_arg)
         b.ret(c0_i64)
     elif red_kind in ("any", "all"):

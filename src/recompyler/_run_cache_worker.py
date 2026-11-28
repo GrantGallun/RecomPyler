@@ -69,6 +69,8 @@ def compile_module(task, name):
             cls = type(key, (), {mname: entries[fid] for mname, fid in value.items() if fid in entries})
             cls.__module__ = name
             namespace[key] = cls
+        elif reference == 4:
+            namespace[key] = __import__(value)
         else:
             namespace[key] = value
     directory = os.path.dirname(task)

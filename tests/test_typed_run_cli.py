@@ -2017,6 +2017,189 @@ def test_binary_slice_extend_and_bigint_count_warm_cache(tmp_path):
     assert "deopts=" not in werr and "retired=" not in werr, werr
 
 
+def test_numpy_underflow_errstate_and_signed_zero_minmax():
+    import math
+    import types
+    np = pytest.importorskip("numpy")
+    from recompyler import _numpy_fusion as nf
+    from recompyler.ir import _fork_entry_native as fork
+
+    ns = {"np": np}
+    exec(
+        "def f_mul(a, b): return a * b + 1.0\n"
+        "def f_div(a, b): return a / b + 1.0\n"
+        "def f_sq(a): return np.square(a) + 1.0\n"
+        "def f_exp(a): return np.exp(a) + 1.0\n"
+        "def f_min(a, b): return (a + b).min()\n"
+        "def f_max(a, b): return (a + b).max()\n",
+        ns,
+    )
+    f_mul, f_div, f_sq, f_exp, f_min, f_max = (
+        ns["f_mul"], ns["f_div"], ns["f_sq"], ns["f_exp"], ns["f_min"], ns["f_max"]
+    )
+
+    def _frame(fn, args):
+        return types.SimpleNamespace(f_locals=dict(zip(fn.__code__.co_varnames[:len(args)], args)))
+
+    for dtype in (np.float64, np.float32):
+        tiny = np.full(1024, 1e-200 if dtype is np.float64 else 1e-25, dtype=dtype)
+        big = np.full(1024, 1e200 if dtype is np.float64 else 1e25, dtype=dtype)
+        neg = np.full(1024, -1000.0 if dtype is np.float64 else -100.0, dtype=dtype)
+        cases = [(f_mul, (tiny, tiny)), (f_div, (tiny, big)), (f_sq, (tiny,))]
+        if dtype is np.float64:
+            cases.append((f_exp, (neg,)))
+        for fn, args in cases:
+            res = nf.compile_fused_np(fn, frame=_frame(fn, args), min_size=16)
+            assert res is not None, (fn.__name__, dtype)
+            h = fork.install_fused_np(fn, *res[0])
+            try:
+                with np.errstate(under="raise"):
+                    with pytest.raises(FloatingPointError):
+                        fn(*args)
+            finally:
+                h.close()
+        for pair in ([-0.0, 0.0], [0.0, -0.0], [-0.0, -0.0], [0.0, 0.0]):
+            arr = np.array(pair * 64, dtype=dtype)
+            z = np.zeros_like(arr)
+            for fn in (f_min, f_max):
+                ref = fn(arr, z)
+                res = nf.compile_fused_np(fn, frame=_frame(fn, (arr, z)), min_size=16)
+                assert res is not None
+                h = fork.install_fused_np(fn, *res[0])
+                try:
+                    got = fn(arr, z)
+                    assert math.copysign(1.0, float(got)) == math.copysign(1.0, float(ref))
+                finally:
+                    h.close()
+
+
+def test_math_attrs_is_integer_pow_isqrt_iir_and_scalar_bigint_warm_cache(tmp_path):
+    import math
+    from recompyler.ir import typed
+
+    # Direct edge-case verification for (-0.0) ** 0.5 == +0.0, float.is_integer(), and math.isqrt
+    def pow_edge(x):
+        return (x ** 0.5, x ** 2.0, x.is_integer())
+
+    def isqrt_edge(n):
+        return math.isqrt(n)
+
+    for v in (0.0, -0.0, 4.0, 2.25):
+        ref = pow_edge(v)
+        assert ref[0] == v ** 0.5
+    typed.compile_typed(pow_edge)
+    typed.compile_typed(isqrt_edge)
+    try:
+        for v in (0.0, -0.0, 4.0, 2.25, float("inf"), float("nan")):
+            r0, r1, r2 = pow_edge(v)
+            if v == 0.0:
+                assert math.copysign(1.0, r0) == 1.0  # (-0.0) ** 0.5 is +0.0
+            assert r2 is v.is_integer()
+        for n in (0, 1, 2, 3, 4, 15, 16, 17, (1 << 50) - 1, 1 << 50, (1 << 50) + 1, 1 << 60):
+            assert isqrt_edge(n) == math.isqrt(n)
+    finally:
+        for fn in (pow_edge, isqrt_edge):
+            h = typed._HANDLES.pop(fn, None)
+            if h is not None:
+                h.close()
+
+    # End-to-end warm cache test covering: import math + math.sin, multi-store_attr method inlining,
+    # float.is_integer() + ** 0.5 inlining, and scalar bigint recurrence (fib_digits).
+    script = tmp_path / "general_warm.py"
+    script.write_text(
+        "import math\n"
+        "def is_pent(n):\n"
+        "    return (((1 + 24 * n) ** 0.5 + 1) / 6).is_integer()\n"
+        "def count_pent(limit):\n"
+        "    c = 0\n"
+        "    for i in range(1, limit):\n"
+        "        if is_pent(i):\n"
+        "            c += 1\n"
+        "    return c\n"
+        "class IIR:\n"
+        "    def __init__(self, b0, b1, b2, a1, a2):\n"
+        "        self.b0, self.b1, self.b2, self.a1, self.a2 = b0, b1, b2, a1, a2\n"
+        "        self.x1 = self.x2 = self.y1 = self.y2 = 0.0\n"
+        "    def process(self, x):\n"
+        "        y = self.b0 * x + self.b1 * self.x1 + self.b2 * self.x2 - self.a1 * self.y1 - self.a2 * self.y2\n"
+        "        self.x2 = self.x1\n"
+        "        self.x1 = x\n"
+        "        self.y2 = self.y1\n"
+        "        self.y1 = y\n"
+        "        return y\n"
+        "def run_iir(n):\n"
+        "    f = IIR(0.25, 0.5, 0.25, -0.5, 0.2)\n"
+        "    s = 0.0\n"
+        "    for i in range(n):\n"
+        "        s += f.process(math.sin(i * 0.01))\n"
+        "    return s\n"
+        "def fib_digits(target):\n"
+        "    a, b = 1, 1\n"
+        "    idx = 2\n"
+        "    limit = 10 ** (target - 1)\n"
+        "    while b < limit:\n"
+        "        a, b = b, a + b\n"
+        "        idx += 1\n"
+        "    return idx\n"
+        "print(count_pent(5000), run_iir(5000).hex(), fib_digits(1000))\n",
+        encoding="utf-8",
+    )
+    ref = invoke(tmp_path, str(script), plain=True)
+    cold = invoke(tmp_path, "--stats", str(script))
+    assert ref.returncode == 0 and cold.returncode == 0 and cold.stdout == ref.stdout
+    wait_for_publication(tmp_path)
+    warm = invoke(tmp_path, "--stats", str(script))
+    assert warm.returncode == 0 and warm.stdout == ref.stdout
+    werr = warm.stderr.decode("utf-8", errors="replace")
+    assert "mode=warm-cache" in werr and "__main__" in werr, werr
+    assert "hits=" in werr and "hits=0" not in werr, werr
+    assert "retired=" not in werr, werr
+    # Only the one-time CPython inline-cache specialization (<=8) may deopt on IIR attributes.
+    if "deopts=" in werr:
+        deopts = int(werr.split("deopts=", 1)[1].split()[0])
+        assert deopts <= 8, werr
+
+
+def test_deopt_ratio_self_retirement_and_generic_roi_gate():
+    from recompyler.ir import _fork_entry_native as fork
+    from recompyler.ir import typed
+
+    # 1. Alternating 50% hit/deopt self-retires at 64 entries.
+    def flaky_add(x):
+        return x + 1
+
+    for _ in range(100):
+        flaky_add(1)
+
+    class _Custom:
+        def __add__(self, other):
+            return 99
+
+    custom = _Custom()
+    typed.compile_typed(flaky_add)
+    try:
+        st0 = fork.runtime_stats()
+        for i in range(200):
+            assert flaky_add(1 if i % 2 == 0 else custom) == (2 if i % 2 == 0 else 99)
+        st1 = fork.runtime_stats()
+        assert st1["retired"] - st0["retired"] >= 1
+        assert st1["entries"] - st0["entries"] == 64
+        assert st1["deopts"] - st0["deopts"] == 32
+    finally:
+        h = typed._HANDLES.pop(flaky_add, None)
+        if h is not None:
+            h.close()
+
+    # 2. Compile-time ROI gate declines small loop-free generic start entries when trained.
+    def tiny_generic(x):
+        return str(x) + "!"
+
+    tiny_generic(42)
+    with pytest.raises(typed.UnsupportedBytecode):
+        typed.compile_typed(tiny_generic, install=False, _observed={id(tiny_generic.__code__): {(1, None)}})
+
+
+
 
 
 

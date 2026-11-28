@@ -30,7 +30,10 @@ typedef struct {
     void *address;
     int event, attempted;
     uint32_t consec_zero;
+    uint32_t total_entries;
+    uint32_t total_deopts;
     uint8_t retired;
+    uint8_t saw_return;
 } ForkEntry;
 typedef struct {
     PyObject_HEAD
@@ -42,6 +45,8 @@ typedef struct {
     int count, borrow_guards, generator_scope;
     uint8_t all_retired;
     uint32_t leaf_consec_zero;
+    uint32_t leaf_entries;
+    uint32_t leaf_deopts;
     unsigned long long calls, start, resume, backedge, yields, returns, declines;
 } ForkOwner;
 
@@ -181,13 +186,16 @@ static int dispatch_leaf(PyThreadState *thread, _PyInterpreterFrame *frame, int 
     }
     Py_RPNativeEntry leaf = (Py_RPNativeEntry)entry->address;
     g_rc_native_entries++;
+    self->leaf_entries++;
     int rc = leaf(thread, frame, event, object, result);
     if (rc == Py_RP_RETURN) {
         g_rc_native_completions++;
         self->leaf_consec_zero = 0;
     } else if (rc == Py_RP_DECLINE) {
         g_rc_native_deopts++;
-        if (++self->leaf_consec_zero >= RC_RETIRE_CONSEC_DEOPTS) {
+        self->leaf_deopts++;
+        if (++self->leaf_consec_zero >= RC_RETIRE_CONSEC_DEOPTS ||
+            (self->leaf_entries >= 64 && self->leaf_deopts * 2 >= self->leaf_entries)) {
             self->all_retired = 1;
             g_rc_native_retired++;
         }
@@ -254,6 +262,7 @@ static int dispatch(PyThreadState *thread, _PyInterpreterFrame *frame, int event
     }
     _Py_CODEUNIT *entry_ptr=frame->instr_ptr;
     g_rc_native_entries++;
+    matched->total_entries++;
     _Py_CODEUNIT *next=body(frame,frame->stackpointer,thread);
     if (!next) {
         if (!PyErr_Occurred()) PyErr_SetString(PyExc_SystemError,"fork LLVM body returned NULL without error");
@@ -274,6 +283,7 @@ static int dispatch(PyThreadState *thread, _PyInterpreterFrame *frame, int event
         if (opcode==RETURN_VALUE && frame->stackpointer==stack_base+1) {
             *result=PyStackRef_AsPyObjectSteal(*--frame->stackpointer);
             matched->consec_zero = 0;
+            matched->saw_return = 1;
             g_rc_native_completions++;
             if (self->count) self->returns++;
             return Py_RP_RETURN;
@@ -297,11 +307,15 @@ static int dispatch(PyThreadState *thread, _PyInterpreterFrame *frame, int event
             mid_deopt = (offset <= matched->offset);
         } else if (event == Py_RP_START && self->max_loop_offset >= 0) {
             mid_deopt = (offset <= self->max_loop_offset);
+        } else if (event == Py_RP_START && (matched->saw_return || offset <= matched->offset + 6)) {
+            mid_deopt = 1;
         }
     }
     if (mid_deopt) {
         g_rc_native_deopts++;
-        if (++matched->consec_zero >= RC_RETIRE_CONSEC_DEOPTS) {
+        matched->total_deopts++;
+        if (++matched->consec_zero >= RC_RETIRE_CONSEC_DEOPTS ||
+            (matched->total_entries >= 64 && matched->total_deopts * 2 >= matched->total_entries)) {
             matched->retired = 1;
             g_rc_native_retired++;
             int any_live = 0;
@@ -352,7 +366,7 @@ static PyObject *install(PyObject *module, PyObject *args) {
     self->function_ref=self->code_ref=self->owners=self->bytecode=self->provider=self->loaded=NULL;
     self->entries=NULL; self->size=PyTuple_GET_SIZE(entries); self->max_loop_offset=-1; self->observed=NULL;
     self->count=count; self->borrow_guards=borrow_guards; self->generator_scope=generator_scope;
-    self->all_retired=0; self->leaf_consec_zero=0;
+    self->all_retired=0; self->leaf_consec_zero=0; self->leaf_entries=0; self->leaf_deopts=0;
     self->calls=self->start=self->resume=self->backedge=0;
     self->yields=self->returns=self->declines=0;
     self->function_ref=PyWeakref_NewRef(function,NULL);
