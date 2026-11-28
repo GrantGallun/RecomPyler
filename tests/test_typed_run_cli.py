@@ -2370,16 +2370,136 @@ def test_inline_set_contains_len_tombstones_dict_get_and_isinstance():
                 h.close()
 
 
+def test_cold1_general_stencils_zero_llvm_and_guards(tmp_path):
+    import math
+    from recompyler._stencil_compile import compile_stencil
+    from recompyler.ir import _fork_entry_native as fork
 
+    # 1. Verify math.<fn> module-attribute guard catches monkey-patching math.sin!
+    ns_sin = {}
+    exec(
+        "import math\n"
+        "def sum_sin(n):\n"
+        "    s = 0.0\n"
+        "    for i in range(n):\n"
+        "        s += math.sin(i * 0.1)\n"
+        "    return s\n",
+        ns_sin,
+    )
+    sum_sin = ns_sin["sum_sin"]
 
+    spec = compile_stencil(sum_sin, require_loop=True)
+    assert spec is not None
+    h = fork.install_stencil(sum_sin, *spec)
+    orig_sin = math.sin
+    try:
+        ref = sum(orig_sin(i * 0.1) for i in range(20))
+        assert abs(sum_sin(20) - ref) < 1e-12
+        math.sin = lambda x: 1.0
+        assert sum_sin(20) == 20.0  # mguard must detect patched math.sin and bail cleanly!
+    finally:
+        math.sin = orig_sin
+        h.close()
 
+    # 2. Verify (-0.0) ** 0.5 == +0.0 and custom metaclass __instancecheck__ bailout in stencils.
+    def pow_half(x):
+        return x ** 0.5
 
+    sp_pow = compile_stencil(pow_half, arg_kinds=[1])  # ST_ARG_F64
+    assert sp_pow is not None
+    hp = fork.install_stencil(pow_half, *sp_pow)
+    try:
+        r_neg0 = pow_half(-0.0)
+        assert r_neg0 == 0.0 and math.copysign(1.0, r_neg0) == 1.0
+    finally:
+        hp.close()
 
+    ns_meta = {}
+    exec(
+        "class Meta(type):\n"
+        "    def __instancecheck__(cls, inst):\n"
+        "        return isinstance(inst, int)\n"
+        "class Custom(metaclass=Meta):\n"
+        "    pass\n"
+        "def count_custom(items, cls):\n"
+        "    c = 0\n"
+        "    for x in items:\n"
+        "        if isinstance(x, cls):\n"
+        "            c += 1\n"
+        "    return c\n",
+        ns_meta,
+    )
+    count_custom = ns_meta["count_custom"]
+    Custom = ns_meta["Custom"]
+    sp_cc = compile_stencil(count_custom, require_loop=True)
+    assert sp_cc is not None
+    hcc = fork.install_stencil(count_custom, *sp_cc)
+    try:
+        assert count_custom([1, "a", 2, 3], Custom) == 3
+    finally:
+        hcc.close()
 
-
-
-
-
-
-
-
+    # 3. End-to-end zero-flag Cold #1 CLI run: ALL 5 workloads must accelerate on Cold #1 via stencils (zero tier1_jit)!
+    script = tmp_path / "cold1_general_stencils.py"
+    script.write_text(
+        "import math\n"
+        "def is_pent(n):\n"
+        "    return (((1 + 24 * n) ** 0.5 + 1) / 6).is_integer()\n"
+        "def euler44(limit):\n"
+        "    best = 10**18\n"
+        "    for j in range(1, limit):\n"
+        "        pj = j * (3 * j - 1) // 2\n"
+        "        for k in range(j - 1, 0, -1):\n"
+        "            pk = k * (3 * k - 1) // 2\n"
+        "            d = pj - pk\n"
+        "            if d >= best:\n"
+        "                break\n"
+        "            if is_pent(pj + pk) and is_pent(d):\n"
+        "                best = d\n"
+        "    return best\n"
+        "def integrand(x):\n"
+        "    return math.sin(x) * math.exp(-0.1 * x)\n"
+        "def simpson(f, a, b, n):\n"
+        "    h = (b - a) / n\n"
+        "    s = f(a) + f(b)\n"
+        "    for i in range(1, n):\n"
+        "        x = a + i * h\n"
+        "        if i & 1:\n"
+        "            s += 4.0 * f(x)\n"
+        "        else:\n"
+        "            s += 2.0 * f(x)\n"
+        "    return s * h / 3.0\n"
+        "def count_in_set(s, n):\n"
+        "    c = 0\n"
+        "    for i in range(n):\n"
+        "        if i in s:\n"
+        "            c += 1\n"
+        "    return c\n"
+        "class Node: pass\n"
+        "class SubNode(Node): pass\n"
+        "def count_nodes(items):\n"
+        "    c = 0\n"
+        "    for x in items:\n"
+        "        if isinstance(x, Node):\n"
+        "            c += 1\n"
+        "    return c\n"
+        "def sum_isqrt(n):\n"
+        "    s = 0\n"
+        "    for i in range(n):\n"
+        "        s += math.isqrt(i)\n"
+        "    return s\n"
+        "s = set(range(0, 2000, 2))\n"
+        "for k in range(0, 1000, 4): s.remove(k)\n"
+        "items = [Node(), SubNode(), 1, 'a'] * 500\n"
+        "print(euler44(300), simpson(integrand, 0.0, math.pi, 5000).hex(),\n"
+        "      count_in_set(s, 5000), count_nodes(items), sum_isqrt(5000))\n",
+        encoding="utf-8",
+    )
+    ref = invoke(tmp_path, str(script), plain=True)
+    cold = invoke(tmp_path, "--stats", str(script))
+    assert ref.returncode == 0 and cold.returncode == 0 and cold.stdout == ref.stdout
+    err = cold.stderr.decode("utf-8", errors="replace")
+    assert "mode=cold" in err, err
+    assert "tier1_jit=" not in err, f"should stay zero-LLVM on Cold #1: {err}"
+    for fn_name in ("euler44", "simpson", "count_in_set", "count_nodes", "sum_isqrt"):
+        assert fn_name in err, f"{fn_name} did not compile as a Cold-1 stencil: {err}"

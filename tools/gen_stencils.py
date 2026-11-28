@@ -77,6 +77,13 @@ STENCIL_NAMES = [
     "ST_RET_I64_PAIR",
     "ST_RET_BOOL",
     "ST_DEOPT",
+    "ST_FISINT",
+    "ST_FPOW_HALF",
+    "ST_FPOW_SQ",
+    "ST_ISQRT",
+    "ST_RANGE_STEP_NEXT",
+    "ST_SET_HAS_I64",
+    "ST_ISINSTANCE_EXACT",
 ]
 
 
@@ -91,6 +98,7 @@ declare {{i64, i1}} @llvm.sadd.with.overflow.i64(i64, i64)
 declare {{i64, i1}} @llvm.ssub.with.overflow.i64(i64, i64)
 declare {{i64, i1}} @llvm.smul.with.overflow.i64(i64, i64)
 declare double @llvm.sqrt.f64(double)
+declare double @llvm.trunc.f64(double)
 
 define i64 @stencil_trampoline(ptr %entry_fn, ptr %slots, ptr %brk) {{
 entry:
@@ -860,6 +868,224 @@ define ghccc i64 @ST_RET_BOOL(ptr %slots, ptr %brk) {{
 
 define ghccc i64 @ST_DEOPT(ptr %slots, ptr %brk) {{
   ret i64 -1
+}}
+
+define ghccc i64 @ST_FISINT(ptr %slots, ptr %brk) {{
+  %pa = getelementptr i8, ptr %slots, i64 {A}
+  %pd = getelementptr i8, ptr %slots, i64 {D}
+  %va = load double, ptr %pa, align 8
+  %bits = bitcast double %va to i64
+  %sh = shl i64 %bits, 1
+  %fin = icmp ult i64 %sh, -9007199254740992
+  %tr = call double @llvm.trunc.f64(double %va)
+  %eq = fcmp oeq double %tr, %va
+  %ok = and i1 %fin, %eq
+  %b = zext i1 %ok to i64
+  store i64 %b, ptr %pd, align 8
+  %r = musttail call ghccc i64 @__next(ptr %slots, ptr %brk)
+  ret i64 %r
+}}
+
+define ghccc i64 @ST_FPOW_HALF(ptr %slots, ptr %brk) {{
+  %pa = getelementptr i8, ptr %slots, i64 {A}
+  %pd = getelementptr i8, ptr %slots, i64 {D}
+  %va = load double, ptr %pa, align 8
+  %bits = bitcast double %va to i64
+  %sh = shl i64 %bits, 1
+  %fin = icmp ult i64 %sh, -9007199254740992
+  %ge0 = fcmp oge double %va, 0.0
+  %ok = and i1 %fin, %ge0
+  br i1 %ok, label %good, label %bad
+good:
+  %sq = call double @llvm.sqrt.f64(double %va)
+  %res = fadd double %sq, 0.0
+  store double %res, ptr %pd, align 8
+  %r = musttail call ghccc i64 @__next(ptr %slots, ptr %brk)
+  ret i64 %r
+bad:
+  ret i64 -1
+}}
+
+define ghccc i64 @ST_FPOW_SQ(ptr %slots, ptr %brk) {{
+  %pa = getelementptr i8, ptr %slots, i64 {A}
+  %pd = getelementptr i8, ptr %slots, i64 {D}
+  %va = load double, ptr %pa, align 8
+  %abits = bitcast double %va to i64
+  %ash = shl i64 %abits, 1
+  %afin = icmp ult i64 %ash, -9007199254740992
+  br i1 %afin, label %comp, label %bad
+comp:
+  %res = fmul double %va, %va
+  %rbits = bitcast double %res to i64
+  %rsh = shl i64 %rbits, 1
+  %rfin = icmp ult i64 %rsh, -9007199254740992
+  br i1 %rfin, label %good, label %bad
+good:
+  store double %res, ptr %pd, align 8
+  %r = musttail call ghccc i64 @__next(ptr %slots, ptr %brk)
+  ret i64 %r
+bad:
+  ret i64 -1
+}}
+
+define ghccc i64 @ST_ISQRT(ptr %slots, ptr %brk) {{
+  %pa = getelementptr i8, ptr %slots, i64 {A}
+  %pd = getelementptr i8, ptr %slots, i64 {D}
+  %n = load i64, ptr %pa, align 8
+  %ok = icmp ult i64 %n, 4503599627370496
+  br i1 %ok, label %good, label %bad
+good:
+  %nf = sitofp i64 %n to double
+  %sq = call double @llvm.sqrt.f64(double %nf)
+  %r0 = fptosi double %sq to i64
+  %r0sq = mul i64 %r0, %r0
+  %hi = icmp sgt i64 %r0sq, %n
+  %r0m = sub i64 %r0, 1
+  %r1 = select i1 %hi, i64 %r0m, i64 %r0
+  %r1p = add i64 %r1, 1
+  %r1psq = mul i64 %r1p, %r1p
+  %lo = icmp sle i64 %r1psq, %n
+  %r2 = select i1 %lo, i64 %r1p, i64 %r1
+  store i64 %r2, ptr %pd, align 8
+  %r = musttail call ghccc i64 @__next(ptr %slots, ptr %brk)
+  ret i64 %r
+bad:
+  ret i64 -1
+}}
+
+define ghccc i64 @ST_RANGE_STEP_NEXT(ptr %slots, ptr %brk) {{
+  ; slots[A] = cur (i64), slots[A+8] = stop (i64), slots[B] = step (i64), slots[D] = item (i64)
+  %pcur  = getelementptr i8, ptr %slots, i64 {A}
+  %pstop = getelementptr i8, ptr %pcur, i64 8
+  %pstep = getelementptr i8, ptr %slots, i64 {B}
+  %pdst  = getelementptr i8, ptr %slots, i64 {D}
+  %cur  = load i64, ptr %pcur, align 8
+  %stop = load i64, ptr %pstop, align 8
+  %step = load i64, ptr %pstep, align 8
+  %is0 = icmp eq i64 %step, 0
+  br i1 %is0, label %bad, label %chk
+chk:
+  %pos = icmp sgt i64 %step, 0
+  %ge = icmp sge i64 %cur, %stop
+  %le = icmp sle i64 %cur, %stop
+  %done = select i1 %pos, i1 %ge, i1 %le
+  br i1 %done, label %exit, label %cont
+cont:
+  %ov = call {{i64, i1}} @llvm.sadd.with.overflow.i64(i64 %cur, i64 %step)
+  %ovf = extractvalue {{i64, i1}} %ov, 1
+  br i1 %ovf, label %bad, label %ok
+ok:
+  %nxt = extractvalue {{i64, i1}} %ov, 0
+  store i64 %cur, ptr %pdst, align 8
+  store i64 %nxt, ptr %pcur, align 8
+  %r1 = musttail call ghccc i64 @__next(ptr %slots, ptr %brk)
+  ret i64 %r1
+exit:
+  %r2 = musttail call ghccc i64 @__branch(ptr %slots, ptr %brk)
+  ret i64 %r2
+bad:
+  ret i64 -1
+}}
+
+define ghccc i64 @ST_SET_HAS_I64(ptr %slots, ptr %brk) {{
+  ; slots[A] = PySetObject.table, slots[A+8] = mask, slots[B] = key (i64), slots[D] = 0|1, IMM = &PyLong_Type
+  %ptbl  = getelementptr i8, ptr %slots, i64 {A}
+  %pmask = getelementptr i8, ptr %ptbl, i64 8
+  %pkey  = getelementptr i8, ptr %slots, i64 {B}
+  %pdst  = getelementptr i8, ptr %slots, i64 {D}
+  %key = load i64, ptr %pkey, align 8
+  %k_ok = icmp ult i64 %key, 1152921504606846976
+  br i1 %k_ok, label %start, label %bad
+start:
+  %tbl  = load ptr, ptr %ptbl, align 8
+  %mask = load i64, ptr %pmask, align 8
+  %idx0 = and i64 %key, %mask
+  %idx9 = add i64 %idx0, 9
+  %can_lin = icmp ule i64 %idx9, %mask
+  %rem0 = select i1 %can_lin, i64 10, i64 1
+  %long_tp = inttoptr i64 {IMM} to ptr
+  br label %probe
+probe:
+  %cur_i = phi i64 [ %idx0, %start ], [ %next_i, %step ]
+  %rem   = phi i64 [ %rem0, %start ], [ %next_rem, %step ]
+  %eoff  = shl i64 %cur_i, 4
+  %ep    = getelementptr i8, ptr %tbl, i64 %eoff
+  %ekey  = load ptr, ptr %ep, align 8
+  %isnull = icmp eq ptr %ekey, null
+  br i1 %isnull, label %done, label %chk_h
+chk_h:
+  %ehp   = getelementptr i8, ptr %ep, i64 8
+  %ehash = load i64, ptr %ehp, align 8
+  %heq   = icmp eq i64 %ehash, %key
+  br i1 %heq, label %chk_tp, label %step
+chk_tp:
+  %etpp = getelementptr i8, ptr %ekey, i64 8
+  %etp  = load ptr, ptr %etpp, align 8
+  %isint = icmp eq ptr %etp, %long_tp
+  br i1 %isint, label %unbox, label %bad
+unbox:
+  %tagp = getelementptr i8, ptr %ekey, i64 16
+  %tag  = load i64, ptr %tagp, align 8
+  %compact = icmp ult i64 %tag, 24
+  br i1 %compact, label %read_d, label %bad
+read_d:
+  %d0p = getelementptr i8, ptr %ekey, i64 24
+  %d0_32 = load i32, ptr %d0p, align 4
+  %d0 = zext i32 %d0_32 to i64
+  %one_d = icmp ult i64 %tag, 16
+  br i1 %one_d, label %chk_val, label %two_d
+two_d:
+  %d1p = getelementptr i8, ptr %ekey, i64 28
+  %d1_32 = load i32, ptr %d1p, align 4
+  %d1 = zext i32 %d1_32 to i64
+  %d1s = shl i64 %d1, 30
+  %mag2 = or i64 %d0, %d1s
+  br label %chk_val
+chk_val:
+  %mag = phi i64 [ %d0, %read_d ], [ %mag2, %two_d ]
+  %negb = and i64 %tag, 2
+  %isneg = icmp ne i64 %negb, 0
+  %nmag = sub i64 0, %mag
+  %ev = select i1 %isneg, i64 %nmag, i64 %mag
+  %veq = icmp eq i64 %ev, %key
+  br i1 %veq, label %done, label %step
+step:
+  %next_rem = sub i64 %rem, 1
+  %more = icmp sgt i64 %next_rem, 0
+  %next_i = add i64 %cur_i, 1
+  br i1 %more, label %probe, label %bad, !llvm.loop !0
+done:
+  %found = phi i64 [ 0, %probe ], [ 1, %chk_val ]
+  store i64 %found, ptr %pdst, align 8
+  %r = musttail call ghccc i64 @__next(ptr %slots, ptr %brk)
+  ret i64 %r
+bad:
+  ret i64 -1
+}}
+
+define ghccc i64 @ST_ISINSTANCE_EXACT(ptr %slots, ptr %brk) {{
+entry:
+  ; slots[A] = PyObject*, slots[B] = PyTypeObject* (exact type), slots[D] = 0|1, IMM = &PyType_IsSubtype
+  %pobj = getelementptr i8, ptr %slots, i64 {A}
+  %pcls = getelementptr i8, ptr %slots, i64 {B}
+  %pdst = getelementptr i8, ptr %slots, i64 {D}
+  %obj = load ptr, ptr %pobj, align 8
+  %cls = load ptr, ptr %pcls, align 8
+  %tpp = getelementptr i8, ptr %obj, i64 8
+  %tp  = load ptr, ptr %tpp, align 8
+  %eq  = icmp eq ptr %tp, %cls
+  br i1 %eq, label %done, label %sub
+sub:
+  %fn = inttoptr i64 {IMM} to ptr
+  %rc = call i32 %fn(ptr %tp, ptr %cls)
+  %nz = icmp ne i32 %rc, 0
+  %sub_res = zext i1 %nz to i64
+  br label %done
+done:
+  %ans = phi i64 [ 1, %entry ], [ %sub_res, %sub ]
+  store i64 %ans, ptr %pdst, align 8
+  %r = musttail call ghccc i64 @__next(ptr %slots, ptr %brk)
+  ret i64 %r
 }}
 
 !0 = distinct !{{!0, !1, !2}}

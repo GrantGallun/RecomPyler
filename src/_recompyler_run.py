@@ -485,7 +485,7 @@ def arm(adapter, script, cache_dir, paths, *, jit="auto", stats=False):
         except ValueError:
             pass
 
-    def _try_tier0_fn(fn, *, frame=None, caller_code=None, allow_retry=False):
+    def _try_tier0_fn(fn, *, frame=None, caller_code=None, allow_retry=False, arg0=None):
         nonlocal compiling, compile_ns
         if not has_fast_tier0 or compiling or finished:
             return False
@@ -523,14 +523,16 @@ def arm(adapter, script, cache_dir, paths, *, jit="auto", stats=False):
                         tier0_names.append(code.co_name)
             if handle is None and has_stencil and _may_have_stencil_loop(code):
                 from recompyler._stencil_compile import compile_stencil_with_feedback
-                sres = compile_stencil_with_feedback(fn, frame=frame, require_loop=True)
+                sres = compile_stencil_with_feedback(fn, frame=frame, require_loop=True, arg0=arg0)
                 if sres is not None:
-                    sspec, sfb, backedges, extra_fbs, obs_buf, seq_subscrs = sres
+                    sspec, sfb, backedges, extra_fbs, obs_buf, seq_subscrs, synth_calls = sres
                     handle = adapter.install_stencil(fn, *sspec)
                     if handle is not None:
                         stencil_names.append(code.co_name)
                         if seq_subscrs:
                             tier0_obs.append((key, obs_buf, seq_subscrs))
+                        if synth_calls:
+                            call_targets.setdefault(key, {}).update(synth_calls)
             if handle is not None:
                 tier0_handles.append(handle)
                 jit_attempted.add(key)
@@ -758,8 +760,13 @@ def arm(adapter, script, cache_dir, paths, *, jit="auto", stats=False):
         if _is_internal_module(mod):
             return disable
         if (has_fast_tier0 and type(callable_obj) is FunctionType
-                and tid not in tier0_checked and len(target.co_code) <= 2048):
-            if _try_tier0_fn(callable_obj, caller_code=code):
+                and len(target.co_code) <= 2048):
+            live_arg0 = None if arg0 is monitor.MISSING else arg0
+            can_try = (tid not in tier0_checked) or (
+                live_arg0 is not None and tid not in tier0_live_retried
+                and (type(live_arg0) is FunctionType or type(live_arg0).__name__ == "builtin_function_or_method")
+            )
+            if can_try and _try_tier0_fn(callable_obj, caller_code=code, allow_retry=(tid in tier0_checked), arg0=live_arg0):
                 return None
         if tid in tier0_checked and tid in counts:
             # Already checked and observed — disable this call site permanently!

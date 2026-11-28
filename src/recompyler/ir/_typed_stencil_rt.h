@@ -18,6 +18,10 @@ enum {
     ST_ARG_I64_SEQ_RO   = 5,
     ST_ARG_I64_SEQ_RW   = 6,
     ST_ARG_OBJ_F64_LIST = 7,
+    ST_ARG_CALLABLE     = 8,
+    ST_ARG_INT_SET      = 9,
+    ST_ARG_PYOBJ_LIST   = 10,
+    ST_ARG_EXACT_TYPE   = 11,
 };
 
 enum {
@@ -35,6 +39,7 @@ enum {
     ST_GUARD_ENUMERATE = 2048,
     ST_GUARD_MAP       = 4096,
     ST_GUARD_FILTER    = 8192,
+    ST_GUARD_ISINSTANCE = 16384,
 };
 
 enum {
@@ -90,6 +95,7 @@ typedef struct {
     PyObject *str_enumerate;
     PyObject *str_map;
     PyObject *str_filter;
+    PyObject *str_isinstance;
     PyObject *orig_ord;
     PyObject *orig_abs;
     PyObject *orig_len;
@@ -102,9 +108,14 @@ typedef struct {
     PyObject *orig_enumerate;
     PyObject *orig_map;
     PyObject *orig_filter;
+    PyObject *orig_isinstance;
     int n_gguards;
     PyObject *gguard_names[STENCIL_MAX_GGUARDS];
     PyObject *gguard_objs[STENCIL_MAX_GGUARDS];
+    int n_mguards;
+    PyObject *mguard_mods[STENCIL_MAX_GGUARDS];
+    PyObject *mguard_names[STENCIL_MAX_GGUARDS];
+    PyObject *mguard_objs[STENCIL_MAX_GGUARDS];
     int n_fields;
     PyObject *field_names[STENCIL_MAX_FIELDS];
     uint32_t dirty_field_mask;
@@ -112,6 +123,8 @@ typedef struct {
     uint8_t local_arr_slots[STENCIL_MAX_LOCAL_ARRS];
     int n_args;
     StencilArgSpec args[STENCIL_MAX_ARGS];
+    PyObject *arg_guard_objs[STENCIL_MAX_ARGS];
+    uint8_t needs_gil;
     PyObject *obs_buf; /* optional bytearray(>=8): [0]=ran, [4..7]=seen_list_mask */
     Py_ssize_t ret_pc;
     unsigned long long hits;
@@ -138,6 +151,7 @@ static void stencil_owner_dealloc(StencilOwner *self) {
     Py_XDECREF(self->str_enumerate);
     Py_XDECREF(self->str_map);
     Py_XDECREF(self->str_filter);
+    Py_XDECREF(self->str_isinstance);
     Py_XDECREF(self->orig_ord);
     Py_XDECREF(self->orig_abs);
     Py_XDECREF(self->orig_len);
@@ -150,9 +164,18 @@ static void stencil_owner_dealloc(StencilOwner *self) {
     Py_XDECREF(self->orig_enumerate);
     Py_XDECREF(self->orig_map);
     Py_XDECREF(self->orig_filter);
+    Py_XDECREF(self->orig_isinstance);
     for (int i = 0; i < self->n_gguards; i++) {
         Py_XDECREF(self->gguard_names[i]);
         Py_XDECREF(self->gguard_objs[i]);
+    }
+    for (int i = 0; i < self->n_mguards; i++) {
+        Py_XDECREF(self->mguard_mods[i]);
+        Py_XDECREF(self->mguard_names[i]);
+        Py_XDECREF(self->mguard_objs[i]);
+    }
+    for (int i = 0; i < self->n_args; i++) {
+        Py_XDECREF(self->arg_guard_objs[i]);
     }
     for (int i = 0; i < self->n_fields; i++) {
         Py_XDECREF(self->field_names[i]);
@@ -169,7 +192,7 @@ static PyTypeObject StencilOwner_Type = {
 };
 
 static int stencil_guards_ok(StencilOwner *self, _PyInterpreterFrame *frame) {
-    if (self->guard_flags == 0 && self->n_gguards == 0) return 1;
+    if (self->guard_flags == 0 && self->n_gguards == 0 && self->n_mguards == 0) return 1;
     PyObject *g = frame->f_globals;
     PyObject *b = frame->f_builtins;
     if (!g || !b || !PyDict_CheckExact(g) || !PyDict_CheckExact(b)) return 0;
@@ -229,8 +252,17 @@ static int stencil_guards_ok(StencilOwner *self, _PyInterpreterFrame *frame) {
         if (PyDict_GetItemWithError(g, self->str_filter) != NULL || PyErr_Occurred()) return 0;
         if (PyDict_GetItemWithError(b, self->str_filter) != self->orig_filter) return 0;
     }
+    if (self->guard_flags & ST_GUARD_ISINSTANCE) {
+        if (PyDict_GetItemWithError(g, self->str_isinstance) != NULL || PyErr_Occurred()) return 0;
+        if (PyDict_GetItemWithError(b, self->str_isinstance) != self->orig_isinstance) return 0;
+    }
     for (int i = 0; i < self->n_gguards; i++) {
         if (PyDict_GetItemWithError(g, self->gguard_names[i]) != self->gguard_objs[i])
+            return 0;
+    }
+    for (int i = 0; i < self->n_mguards; i++) {
+        PyObject *md = PyModule_GetDict(self->mguard_mods[i]);
+        if (!md || PyDict_GetItemWithError(md, self->mguard_names[i]) != self->mguard_objs[i])
             return 0;
     }
     return 1;
@@ -444,6 +476,29 @@ static int stencil_dispatch(PyThreadState *thread, _PyInterpreterFrame *frame, i
             slots[st]     = (int64_t)(uintptr_t)mat;
             slots[st + 1] = (int64_t)n;
         }
+        else if (kind == ST_ARG_CALLABLE) {
+            if (!self->arg_guard_objs[i] || obj != self->arg_guard_objs[i])
+                goto cleanup;
+        }
+        else if (kind == ST_ARG_INT_SET) {
+            if (!PySet_CheckExact(obj) && !PyFrozenSet_CheckExact(obj))
+                goto cleanup;
+            PySetObject *so = (PySetObject *)obj;
+            slots[st]     = (int64_t)(uintptr_t)so->table;
+            slots[st + 1] = (int64_t)so->mask;
+            slots[st + 2] = (int64_t)so->used;
+        }
+        else if (kind == ST_ARG_PYOBJ_LIST) {
+            if (!PyList_CheckExact(obj))
+                goto cleanup;
+            slots[st]     = (int64_t)(uintptr_t)((PyListObject *)obj)->ob_item;
+            slots[st + 1] = (int64_t)PyList_GET_SIZE(obj);
+        }
+        else if (kind == ST_ARG_EXACT_TYPE) {
+            if (!PyType_CheckExact(obj))
+                goto cleanup;
+            slots[st] = (int64_t)(uintptr_t)obj;
+        }
         else {
             goto cleanup;
         }
@@ -486,9 +541,13 @@ static int stencil_dispatch(PyThreadState *thread, _PyInterpreterFrame *frame, i
     }
 
     int64_t tag;
-    Py_BEGIN_ALLOW_THREADS
-    tag = ((StencilTrampolineFn)self->code_mem)(self->entry_pc, slots, &thread->eval_breaker);
-    Py_END_ALLOW_THREADS
+    if (self->needs_gil) {
+        tag = ((StencilTrampolineFn)self->code_mem)(self->entry_pc, slots, &thread->eval_breaker);
+    } else {
+        Py_BEGIN_ALLOW_THREADS
+        tag = ((StencilTrampolineFn)self->code_mem)(self->entry_pc, slots, &thread->eval_breaker);
+        Py_END_ALLOW_THREADS
+    }
     if (tag < 1 || tag > 5) goto cleanup;
 
     /* Transactional commit of writable buffers / lists / object fields ONLY on normal return! */
@@ -640,8 +699,8 @@ static PyObject *install_stencil(PyObject *module, PyObject *args) {
         if (!PyArg_ParseTuple(item, "iii", &py_slot, &kind, &st_slot) ||
             py_slot < 0 || py_slot >= code->co_nlocals ||
             st_slot < 0 || st_slot >= n_slots ||
-            (kind == ST_ARG_ASCII_STR && st_slot + 2 >= n_slots) ||
-            (kind >= ST_ARG_F64_SEQ_RO && kind <= ST_ARG_OBJ_F64_LIST && st_slot + 1 >= n_slots)) {
+            ((kind == ST_ARG_ASCII_STR || kind == ST_ARG_INT_SET) && st_slot + 2 >= n_slots) ||
+            (((kind >= ST_ARG_F64_SEQ_RO && kind <= ST_ARG_OBJ_F64_LIST) || kind == ST_ARG_PYOBJ_LIST) && st_slot + 1 >= n_slots)) {
             Py_DECREF(arg_seq);
             if (!PyErr_Occurred())
                 PyErr_SetString(PyExc_ValueError, "invalid stencil arg spec");
@@ -653,11 +712,13 @@ static PyObject *install_stencil(PyObject *module, PyObject *args) {
     }
     Py_DECREF(arg_seq);
 
-    /* Parse optional extra metadata: (global_guards, field_names, dirty_mask, local_arr_slots[, obs_buf]) */
-    PyObject *gguards_obj = NULL, *fields_obj = NULL, *local_arrs_obj = NULL, *obs_buf_obj = Py_None;
+    /* Parse optional extra metadata: (global_guards, field_names, dirty_mask, local_arr_slots[, obs_buf[, arg_guards[, mguards]]]) */
+    PyObject *gguards_obj = NULL, *fields_obj = NULL, *local_arrs_obj = NULL;
+    PyObject *obs_buf_obj = Py_None, *arg_guards_obj = Py_None, *mguards_obj = Py_None;
     unsigned int dirty_mask = 0;
     if (extra_obj != Py_None) {
-        if (!PyArg_ParseTuple(extra_obj, "OOIO|O", &gguards_obj, &fields_obj, &dirty_mask, &local_arrs_obj, &obs_buf_obj))
+        if (!PyArg_ParseTuple(extra_obj, "OOIO|OOO", &gguards_obj, &fields_obj, &dirty_mask,
+                              &local_arrs_obj, &obs_buf_obj, &arg_guards_obj, &mguards_obj))
             return NULL;
     }
 
@@ -744,9 +805,11 @@ static PyObject *install_stencil(PyObject *module, PyObject *args) {
                code_start - sizeof(STENCIL_TRAMPOLINE_CODE));
     }
 
+    uint8_t inst_needs_gil = 0;
     for (Py_ssize_t i = 0; i < n_insts; i++) {
         const ParsedInst *pi = &insts[i];
         const StencilDesc *desc = &STENCIL_DESCS[pi->st_id];
+        if (pi->st_id == ST_SET_HAS_I64 || pi->st_id == ST_ISINSTANCE_EXACT) inst_needs_gil = 1;
         unsigned char *dst = mem + offsets[i];
         memcpy(dst, STENCIL_CODE_BLOB + desc->code_off, desc->code_len);
         for (int k = 0; k < 4; k++) {
@@ -762,6 +825,8 @@ static PyObject *install_stencil(PyObject *module, PyObject *args) {
             if (pi->st_id == ST_POLL_BREAKER) v = (uint64_t)(_PY_EVAL_EVENTS_MASK & ~(uintptr_t)_PY_GIL_DROP_REQUEST_BIT);
             else if (pi->st_id == ST_INIT_RANGE || pi->st_id == ST_INIT_FILL) v = (uint64_t)STENCIL_LOCAL_ARR_CAP;
             else if (pi->st_id == ST_CALL_F64_1) v = (uint64_t)(uintptr_t)STENCIL_MATH_FNS[pi->imm64];
+            else if (pi->st_id == ST_SET_HAS_I64) v = (uint64_t)(uintptr_t)&PyLong_Type;
+            else if (pi->st_id == ST_ISINSTANCE_EXACT) v = (uint64_t)(uintptr_t)&PyType_IsSubtype;
             memcpy(dst + desc->off_imm, &v, 8);
         }
         if (desc->rel_next0 >= 0) {
@@ -815,6 +880,7 @@ static PyObject *install_stencil(PyObject *module, PyObject *args) {
     self->str_enumerate = (guard_flags & ST_GUARD_ENUMERATE) ? PyUnicode_InternFromString("enumerate") : NULL;
     self->str_map       = (guard_flags & ST_GUARD_MAP)       ? PyUnicode_InternFromString("map") : NULL;
     self->str_filter    = (guard_flags & ST_GUARD_FILTER)    ? PyUnicode_InternFromString("filter") : NULL;
+    self->str_isinstance = (guard_flags & ST_GUARD_ISINSTANCE) ? PyUnicode_InternFromString("isinstance") : NULL;
     self->orig_ord       = (guard_flags & ST_GUARD_ORD) && builtins ? Py_XNewRef(PyDict_GetItemString(builtins, "ord")) : NULL;
     self->orig_abs       = (guard_flags & ST_GUARD_ABS) && builtins ? Py_XNewRef(PyDict_GetItemString(builtins, "abs")) : NULL;
     self->orig_len       = (guard_flags & ST_GUARD_LEN) && builtins ? Py_XNewRef(PyDict_GetItemString(builtins, "len")) : NULL;
@@ -827,12 +893,22 @@ static PyObject *install_stencil(PyObject *module, PyObject *args) {
     self->orig_enumerate = (guard_flags & ST_GUARD_ENUMERATE) && builtins ? Py_XNewRef(PyDict_GetItemString(builtins, "enumerate")) : NULL;
     self->orig_map       = (guard_flags & ST_GUARD_MAP) && builtins ? Py_XNewRef(PyDict_GetItemString(builtins, "map")) : NULL;
     self->orig_filter    = (guard_flags & ST_GUARD_FILTER) && builtins ? Py_XNewRef(PyDict_GetItemString(builtins, "filter")) : NULL;
+    self->orig_isinstance = (guard_flags & ST_GUARD_ISINSTANCE) && builtins ? Py_XNewRef(PyDict_GetItemString(builtins, "isinstance")) : NULL;
     self->n_gguards = 0;
+    self->n_mguards = 0;
     self->n_fields = 0;
     self->dirty_field_mask = dirty_mask;
     self->n_local_arrs = 0;
     self->n_args = (int)n_args;
-    for (int i = 0; i < (int)n_args; i++) self->args[i] = parsed_args[i];
+    self->needs_gil = inst_needs_gil;
+    for (int i = 0; i < (int)n_args; i++) {
+        self->args[i] = parsed_args[i];
+        self->arg_guard_objs[i] = NULL;
+        if (parsed_args[i].kind == ST_ARG_INT_SET || parsed_args[i].kind == ST_ARG_PYOBJ_LIST ||
+            parsed_args[i].kind == ST_ARG_EXACT_TYPE) {
+            self->needs_gil = 1;
+        }
+    }
     self->obs_buf = (obs_buf_obj && PyByteArray_CheckExact(obs_buf_obj) && PyByteArray_GET_SIZE(obs_buf_obj) >= 8)
         ? Py_NewRef(obs_buf_obj) : NULL;
     self->ret_pc = ret_pc;
@@ -905,6 +981,50 @@ static PyObject *install_stencil(PyObject *module, PyObject *args) {
         Py_DECREF(seq);
     }
 
+    if (arg_guards_obj && arg_guards_obj != Py_None) {
+        PyObject *seq = PySequence_Fast(arg_guards_obj, "arg_guards must be a sequence");
+        if (!seq) { Py_DECREF(self); return NULL; }
+        Py_ssize_t na = PySequence_Fast_GET_SIZE(seq);
+        for (Py_ssize_t i = 0; i < na; i++) {
+            int aidx;
+            PyObject *aobj;
+            if (!PyArg_ParseTuple(PySequence_Fast_GET_ITEM(seq, i), "iO", &aidx, &aobj) ||
+                aidx < 0 || aidx >= self->n_args) {
+                Py_DECREF(seq); Py_DECREF(self);
+                if (!PyErr_Occurred()) PyErr_SetString(PyExc_ValueError, "invalid arg guard");
+                return NULL;
+            }
+            Py_XSETREF(self->arg_guard_objs[aidx], Py_NewRef(aobj));
+        }
+        Py_DECREF(seq);
+    }
+
+    if (mguards_obj && mguards_obj != Py_None) {
+        PyObject *seq = PySequence_Fast(mguards_obj, "mguards must be a sequence");
+        if (!seq) { Py_DECREF(self); return NULL; }
+        Py_ssize_t nm = PySequence_Fast_GET_SIZE(seq);
+        if (nm > STENCIL_MAX_GGUARDS) {
+            Py_DECREF(seq); Py_DECREF(self);
+            PyErr_SetString(PyExc_ValueError, "too many module attr guards");
+            return NULL;
+        }
+        for (Py_ssize_t i = 0; i < nm; i++) {
+            PyObject *mmod, *mname, *mobj;
+            if (!PyArg_ParseTuple(PySequence_Fast_GET_ITEM(seq, i), "OUO", &mmod, &mname, &mobj) ||
+                !PyModule_Check(mmod)) {
+                Py_DECREF(seq); Py_DECREF(self);
+                if (!PyErr_Occurred()) PyErr_SetString(PyExc_TypeError, "invalid module attr guard");
+                return NULL;
+            }
+            self->mguard_mods[self->n_mguards] = Py_NewRef(mmod);
+            self->mguard_names[self->n_mguards] = Py_NewRef(mname);
+            PyUnicode_InternInPlace(&self->mguard_names[self->n_mguards]);
+            self->mguard_objs[self->n_mguards] = Py_NewRef(mobj);
+            self->n_mguards++;
+        }
+        Py_DECREF(seq);
+    }
+
     if (!self->code_ref ||
         ((guard_flags & ST_GUARD_RANGE) && !self->str_range) ||
         ((guard_flags & ST_GUARD_ORD) && (!self->str_ord || !self->orig_ord)) ||
@@ -915,7 +1035,8 @@ static PyObject *install_stencil(PyObject *module, PyObject *args) {
         ((guard_flags & ST_GUARD_MAX) && (!self->str_max || !self->orig_max)) ||
         ((guard_flags & ST_GUARD_MIN) && (!self->str_min || !self->orig_min)) ||
         ((guard_flags & ST_GUARD_ANY) && (!self->str_any || !self->orig_any)) ||
-        ((guard_flags & ST_GUARD_ALL) && (!self->str_all || !self->orig_all))) {
+        ((guard_flags & ST_GUARD_ALL) && (!self->str_all || !self->orig_all)) ||
+        ((guard_flags & ST_GUARD_ISINSTANCE) && (!self->str_isinstance || !self->orig_isinstance))) {
         Py_DECREF(self);
         if (!PyErr_Occurred())
             PyErr_SetString(PyExc_RuntimeError, "stencil guard initialization failed");
