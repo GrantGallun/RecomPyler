@@ -541,18 +541,14 @@ def inspect_c_method_descr(descr_obj, attr_name):
     return d_type, ml_flags
 
 
-def emit_c_method_load_ic(body, pc, before, args, descr_obj, kinds, keep_list):
-    """Emit guarded inline-cache load for a C method descriptor (LOAD_ATTR_METHOD_NO_DICT)."""
+def emit_c_method_load_ic(body, pc, before, args, descr_obj, d_type, kinds, keep_list):
+    """Emit zero-deopt type guard for an immutable builtin C method descriptor (str/bytes/int/float)."""
     OBJ = kinds['OBJ']
-    root, b = body.root, body.root.b
+    root = body.root
     owner_kind, owner = body.get(args[0])
-    code_ptr = root.addr(body.code)
-    cdo = root.layout['code_data_offset']
-    _emit_type_version_guard(body, code_ptr, cdo, pc, before, owner, OP_LOAD_ATTR_METHOD_NO_DICT)
-    descr = root.load(code_ptr, cdo + pc + 12, root.p)
-    body.guard(b.icmp_unsigned('==', descr, root.addr(descr_obj)), pc, before)
+    body.guard(root.type_is(owner, d_type), pc, before)
     keep_list.append(descr_obj)
-    return [(OBJ, descr), (owner_kind, owner)]
+    return [(OBJ, root.addr(descr_obj)), (owner_kind, owner)]
 
 
 def emit_c_method_call(body, pc, before, args, descr_obj, d_type, ml_flags, target_kind, kinds, keep_list):

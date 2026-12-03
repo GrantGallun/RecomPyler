@@ -3003,9 +3003,9 @@ class _Body:
                 {'OBJ': OBJ}, _KEEP,
             )
         elif name == 'load_attr' and len(res) == 2 and res[0] in plan.c_method_loads:
-            _, descr_obj, _, _ = plan.c_method_loads[res[0]]
+            _, descr_obj, d_type, _ = plan.c_method_loads[res[0]]
             out = _attr_ic.emit_c_method_load_ic(
-                self, pc, before, args, descr_obj, {'OBJ': OBJ}, _KEEP,
+                self, pc, before, args, descr_obj, d_type, {'OBJ': OBJ}, _KEEP,
             )
         elif name == 'load_attr' and pc in plan.attr_ic_loads:
             out = _attr_ic.emit_load_attr_ic(

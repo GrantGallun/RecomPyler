@@ -144,6 +144,15 @@ def _functions(namespace):
             yield value
 
 
+_METHOD_DESCR_TYPE = type(str.lower)
+_BUILTIN_CMETHOD_BY_PTR = {
+    id(descr): (tp.__name__, aname)
+    for tp in (str, bytes, int, float)
+    for aname, descr in tp.__dict__.items()
+    if type(descr) is _METHOD_DESCR_TYPE and aname not in ("format", "format_map", "translate")
+}
+
+
 def _snapshot(counts, limit, script, synth_feedback=None, call_targets=None):
     hot = {}
     for weak, entries in counts.values():
@@ -218,7 +227,7 @@ def _snapshot(counts, limit, script, synth_feedback=None, call_targets=None):
                     n_bytes = len(adaptive)
                     for off in range(0, n_bytes - 18, 2):
                         op = adaptive[off]
-                        if op in (182, 183):  # LOAD_ATTR_METHOD_NO_DICT / WITH_VALUES
+                        if op in (181, 182, 183):  # LOAD_ATTR_METHOD_LAZY_DICT / NO_DICT / WITH_VALUES
                             ptr = _ct.c_void_p.from_address(base + off + 12).value
                             owner = method_owners.get(ptr)
                             if owner is not None:
@@ -226,6 +235,10 @@ def _snapshot(counts, limit, script, synth_feedback=None, call_targets=None):
                                 hints.append((off, ptr))
                                 class_methods.setdefault(cls_name, {})[attr_name] = ptr
                                 pending.append(mfn)
+                            else:
+                                cm = _BUILTIN_CMETHOD_BY_PTR.get(ptr)
+                                if cm is not None:
+                                    hints.append((off, ("cmethod", cm[0], cm[1])))
                 if locs or child is code:
                     sfb = synth_feedback.get(id(child), ()) if synth_feedback else ()
                     chints = []

@@ -61,7 +61,11 @@ def compile_module(task, name):
             for off, ckind, cval in chints:
                 call_hints.append((id(child), off, ckind, cval))
     for child_id, off, fid in method_hints:
-        target = entries.get(fid)
+        if isinstance(fid, tuple) and len(fid) == 3 and fid[0] == "cmethod":
+            tp = getattr(__import__("builtins"), fid[1], None)
+            target = getattr(tp, fid[2], None) if tp is not None else None
+        else:
+            target = entries.get(fid)
         if target is not None:
             feedback[("method", child_id, off)] = target
     for child_id, off, ckind, cval in call_hints:
