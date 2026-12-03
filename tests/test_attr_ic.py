@@ -657,3 +657,67 @@ def test_unboxed_vcomplex_arithmetic_and_return():
         assert got == expected
     finally:
         _close_fn(complex_work)
+
+
+def test_zero_copy_seq_slice_iteration():
+    _require_fork()
+
+    def sum_slice(seq, a, b):
+        total = 0
+        for x in seq[a:b]:
+            total = total + x
+        return total
+
+    data_list = list(range(100))
+    data_tuple = tuple(range(100))
+    for _ in range(20):
+        sum_slice(data_list, 5, 20)
+
+    expected = [
+        sum_slice(data_list, 5, 95),
+        sum_slice(data_tuple, 5, 95),
+        sum_slice(data_list, -10, -2),
+        sum_slice(data_tuple, -200, 200),
+        sum_slice(data_list, 50, 10),
+        sum_slice(data_list, None, 10),
+        sum_slice(data_tuple, 90, None),
+    ]
+    handle = typed.compile_typed(sum_slice, install=True)
+    assert handle is not None
+    try:
+        got = [
+            sum_slice(data_list, 5, 95),
+            sum_slice(data_tuple, 5, 95),
+            sum_slice(data_list, -10, -2),
+            sum_slice(data_tuple, -200, 200),
+            sum_slice(data_list, 50, 10),
+            sum_slice(data_list, None, 10),
+            sum_slice(data_tuple, 90, None),
+        ]
+        assert got == expected
+        # Mid-loop deopt must materialize the remaining slice iterator accurately.
+        mixed = [1, 2, 3, 4.5, 5, 6]
+        assert sum_slice(mixed, 1, 5) == 2 + 3 + 4.5 + 5
+    finally:
+        _close_fn(sum_slice)
+
+    # List mutation during slice iteration must still preserve snapshot semantics.
+    def sum_while_mutating(seq):
+        total = 0
+        for x in seq[1:-1]:
+            seq[2] = 999
+            total = total + x
+        return total
+
+    for _ in range(20):
+        sum_while_mutating([10, 20, 30, 40, 50])
+
+    s_expected = sum_while_mutating([10, 20, 30, 40, 50])
+    h2 = typed.compile_typed(sum_while_mutating, install=True)
+    assert h2 is not None
+    try:
+        arr = [10, 20, 30, 40, 50]
+        assert sum_while_mutating(arr) == s_expected == 20 + 30 + 40
+        assert arr[2] == 999
+    finally:
+        _close_fn(sum_while_mutating)

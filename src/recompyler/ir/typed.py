@@ -33,6 +33,7 @@ from ._typed_cache_bindings import _ShadowFloatList, _ShadowIntList
 F64, I64, OBJ, OWN, NUM, BOOL, VTUP, NULLK = 'f64', 'i64', 'obj', 'own', 'num', 'bool', 'vtup', 'null'
 VSLICE, VSUB, VCOPY = 'vslice', 'vsub', 'vcopy'
 VRANGE, VRANGE_ITER = 'vrange', 'vrange_iter'
+VSEQ_SLICE, VSEQ_SLICE_ITER = 'vseq_slice', 'vseq_slice_iter'
 VCHAR = 'vchar'      # unboxed compact-ASCII 1-char str codepoint (i64 0..127; boxed via PyUnicode_FromOrdinal)
 VSTR = 'vstr'        # virtual compact-ASCII str view: (ptr: i8*, len: i64, case_mode: i8)
 VCOMPLEX = 'vcomplex'  # unboxed complex number: (real: f64, imag: f64)
@@ -2637,7 +2638,21 @@ class _Body:
             self.classify_iterators()
         self.virtual_range_calls = set()
         self.virtual_range_iters = set()
+        self.virtual_slice_calls = set()
+        self.virtual_slice_iters = set()
+        self.region_mutates_list = False
         if self.rewind is None and not plan.generator and not plan.generic:
+            _mutating_ops = {'store_subscr', 'store_slice', 'delete_subscr'}
+            _pure_calls = {'range', 'len', 'abs', 'min', 'max', 'int', 'float', 'bool',
+                           'ord', 'chr', 'complex', 'type', 'isinstance'}
+            self.region_mutates_list = any(
+                (op.offset in plan.generic
+                 or op.name in _mutating_ops
+                 or (op.name in ('call', 'call_kw', 'call_ex')
+                     and plan.calls.get(op.offset, (None,))[0] not in _pure_calls))
+                for o_off in region
+                for op in graph.blocks[o_off].operations
+            )
             uses = {}
             for blk in graph.blocks.values():
                 for o in blk.operations:
@@ -2678,6 +2693,31 @@ class _Body:
                                 continue
                             self.virtual_range_calls.add(o.offset)
                             self.virtual_range_iters |= group
+                    elif (o.name == 'binary_slice'
+                          and plan.values.get(o.arguments[0].id) != VSTR
+                          and idx + 1 == len(ops) - 1):
+                        rid = o.results[0].id
+                        nxt_op = ops[idx + 1]
+                        if (nxt_op.name == 'get_iter' and len(uses.get(rid, ())) == 1
+                                and plan.alias.get(nxt_op.arguments[0].id, nxt_op.arguments[0].id) == rid):
+                            it_id = nxt_op.results[0].id
+                            if self.iter_kind.get(it_id) != 'seq':
+                                continue
+                            group = {it_id}
+                            while True:
+                                added = {pid for pid, srcs in param_edges.items()
+                                         if pid not in group and (srcs & group)}
+                                if not added:
+                                    break
+                                group |= added
+                            if group & entry_params:
+                                continue
+                            if any(not (param_edges[pid] <= group) for pid in group if pid in param_edges):
+                                continue
+                            self.virtual_slice_calls.add(o.offset)
+                            self.virtual_slice_iters |= group
+                            for pid in group:
+                                self.iter_kind[pid] = 'vseq_slice'
         self.iter_state = {}
         self.iter_phis = {}
         for offset, block in graph.blocks.items():
@@ -2685,7 +2725,9 @@ class _Body:
                 continue
             with b.goto_block(self.llvm_blocks[offset]):
                 for param in block.parameters:
-                    kind = VRANGE_ITER if param.id in self.virtual_range_iters else self.plan.values.get(param.id)
+                    kind = (VRANGE_ITER if param.id in self.virtual_range_iters
+                            else VSEQ_SLICE_ITER if param.id in self.virtual_slice_iters
+                            else self.plan.values.get(param.id))
                     self.vals[param.id] = (kind, b.phi(root.ltype(kind), name='s%d' % param.id))
                     if param.id in self.iter_kind:
                         phis = [b.phi(t) for t in self.state_types(self.iter_kind[param.id])]
@@ -2838,6 +2880,44 @@ class _Body:
                 rstate = self._try_emit_simd_vrange(block, res[0], rstate)
                 self.iter_state[res[0]] = rstate
                 out = [(VRANGE_ITER, ir.Constant(root.p, None))]
+            elif self.get(args[0])[0] == VSEQ_SLICE:
+                if not last:
+                    raise UnsupportedBytecode('typed tier: GET_ITER must end its block')
+                container, lo, hi, is_list, c_owned = self.get(args[0])[1]
+                if not self.region_mutates_list:
+                    if not c_owned:
+                        root.incref(container)
+                    self.iter_state[res[0]] = [lo, hi, container, is_list]
+                else:
+                    tup_bb = b.append_basic_block('vsl_tup_%d' % pc)
+                    lst_bb = b.append_basic_block('vsl_lst_%d' % pc)
+                    dn_bb = b.append_basic_block('vsl_dn_%d' % pc)
+                    b.cbranch(is_list, lst_bb, tup_bb)
+                    b.position_at_end(tup_bb)
+                    if not c_owned:
+                        root.incref(container)
+                    tup_end = b.block
+                    b.branch(dn_bb)
+                    b.position_at_end(lst_bb)
+                    snap = root.call('PyList_GetSlice', root.p, [container, lo, hi])
+                    root.check_alloc(snap)
+                    if c_owned:
+                        root.decref(container)
+                    snap_len = b.sub(hi, lo)
+                    lst_end = b.block
+                    b.branch(dn_bb)
+                    b.position_at_end(dn_bb)
+                    idx_phi = b.phi(root.word)
+                    idx_phi.add_incoming(lo, tup_end)
+                    idx_phi.add_incoming(root.const(0), lst_end)
+                    stop_phi = b.phi(root.word)
+                    stop_phi.add_incoming(hi, tup_end)
+                    stop_phi.add_incoming(snap_len, lst_end)
+                    seq_phi = b.phi(root.p)
+                    seq_phi.add_incoming(container, tup_end)
+                    seq_phi.add_incoming(snap, lst_end)
+                    self.iter_state[res[0]] = [idx_phi, stop_phi, seq_phi, is_list]
+                out = [(VSEQ_SLICE_ITER, ir.Constant(root.p, None))]
             else:
                 obj = self.as_obj(args[0])
                 ok = b.or_(b.or_(root.type_is(obj, range), root.type_is(obj, list)),
@@ -3179,39 +3259,51 @@ class _Body:
             lo = _slice_bound(skind, sraw, zero, 'lo')
             hi = _slice_bound(ekind, eraw, size, 'hi')
             hi = b.select(b.icmp_signed('<', hi, lo), lo, hi)
-            list_bb = b.append_basic_block('bsl_list_%d' % pc)
-            other_bb = b.append_basic_block('bsl_other_%d' % pc)
-            tup_bb = b.append_basic_block('bsl_tup_%d' % pc)
-            str_bb = b.append_basic_block('bsl_str_%d' % pc)
-            join_bb = b.append_basic_block('bsl_join_%d' % pc)
-            b.cbranch(is_list, list_bb, other_bb).set_weights([100, 1])
-            b.position_at_end(list_bb)
-            r_list = root.call('PyList_GetSlice', root.p, [container, lo, hi])
-            list_end = b.block
-            b.branch(join_bb)
-            b.position_at_end(other_bb)
-            b.cbranch(is_tuple, tup_bb, str_bb)
-            b.position_at_end(tup_bb)
-            r_tup = root.call('PyTuple_GetSlice', root.p, [container, lo, hi])
-            tup_end = b.block
-            b.branch(join_bb)
-            b.position_at_end(str_bb)
-            r_str = root.call('PyUnicode_Substring', root.p, [container, lo, hi])
-            str_end = b.block
-            b.branch(join_bb)
-            b.position_at_end(join_bb)
-            sliced = b.phi(root.p)
-            sliced.add_incoming(r_list, list_end)
-            sliced.add_incoming(r_tup, tup_end)
-            sliced.add_incoming(r_str, str_end)
-            self.guard(b.icmp_unsigned('!=', sliced, ir.Constant(root.p, None)), pc, before)
-            if ckind == OWN:
-                root.decref(container)
-            if skind == OWN:
-                root.decref(sraw)
-            if ekind == OWN:
-                root.decref(eraw)
-            out = [(OWN, sliced)]
+            if pc in self.virtual_slice_calls:
+                self.guard(b.or_(is_list, is_tuple), pc, before)
+                if skind == OWN:
+                    self.guard(root.safe_release(sraw), pc, before)
+                if ekind == OWN:
+                    self.guard(root.safe_release(eraw), pc, before)
+                if skind == OWN:
+                    root.decref(sraw)
+                if ekind == OWN:
+                    root.decref(eraw)
+                out = [(VSEQ_SLICE, (container, lo, hi, is_list, ckind == OWN))]
+            else:
+                list_bb = b.append_basic_block('bsl_list_%d' % pc)
+                other_bb = b.append_basic_block('bsl_other_%d' % pc)
+                tup_bb = b.append_basic_block('bsl_tup_%d' % pc)
+                str_bb = b.append_basic_block('bsl_str_%d' % pc)
+                join_bb = b.append_basic_block('bsl_join_%d' % pc)
+                b.cbranch(is_list, list_bb, other_bb).set_weights([100, 1])
+                b.position_at_end(list_bb)
+                r_list = root.call('PyList_GetSlice', root.p, [container, lo, hi])
+                list_end = b.block
+                b.branch(join_bb)
+                b.position_at_end(other_bb)
+                b.cbranch(is_tuple, tup_bb, str_bb)
+                b.position_at_end(tup_bb)
+                r_tup = root.call('PyTuple_GetSlice', root.p, [container, lo, hi])
+                tup_end = b.block
+                b.branch(join_bb)
+                b.position_at_end(str_bb)
+                r_str = root.call('PyUnicode_Substring', root.p, [container, lo, hi])
+                str_end = b.block
+                b.branch(join_bb)
+                b.position_at_end(join_bb)
+                sliced = b.phi(root.p)
+                sliced.add_incoming(r_list, list_end)
+                sliced.add_incoming(r_tup, tup_end)
+                sliced.add_incoming(r_str, str_end)
+                self.guard(b.icmp_unsigned('!=', sliced, ir.Constant(root.p, None)), pc, before)
+                if ckind == OWN:
+                    root.decref(container)
+                if skind == OWN:
+                    root.decref(sraw)
+                if ekind == OWN:
+                    root.decref(eraw)
+                out = [(OWN, sliced)]
         elif name == 'store_slice' and self.get(args[0])[0] == VSUB:
             self.store_reversed_prefix(op, before, args)
         elif name == 'store_slice':
@@ -3241,7 +3333,11 @@ class _Body:
         elif name == 'pop_iter':
             it_id = plan.alias.get(args[0], args[0])
             kind, it = self.get(it_id)
-            if kind != VRANGE_ITER:
+            if kind == VSEQ_SLICE_ITER:
+                seq = self.iter_state[it_id][2]
+                self.guard(root.safe_release(seq), pc, before)
+                root.decref(seq)
+            elif kind != VRANGE_ITER:
                 if it_id not in self.iter_kind:
                     with b.if_then(root.type_is(it, type(iter({}.items())))):
                         self.guard(self.dict_item_iter_safe(it, closing=True), pc, before)
@@ -5368,6 +5464,8 @@ class _Body:
         root = self.root
         if kind == 'range':
             return [root.word, root.word, root.word]    # start, len, step (promoted to 64-bit)
+        if kind == 'vseq_slice':
+            return [root.word, root.word, root.p, ir.IntType(1)]  # index, stop, seq (owned), is_list
         if kind in ('seq', 'bytes'):
             return [root.word, root.p, ir.IntType(1)]   # index, sequence, is_list / is_bytes
         if kind == 'str':
@@ -5553,6 +5651,21 @@ class _Body:
         state = self.iter_state[it_id]
         edges = {edge.kind: edge for edge in block.edges}
         exhausted, nxt = edges['exhausted'], edges['next']
+        if kind == 'vseq_slice':
+            index, stop_idx, seq, is_list = state
+            go = b.append_basic_block('vslice_next_%d' % pc)
+            done = b.append_basic_block('vslice_stop_%d' % pc)
+            b.cbranch(b.icmp_signed('<', index, stop_idx), go, done).set_weights([100, 1])
+            b.position_at_end(done)
+            self.jump(exhausted)
+            b.position_at_end(go)
+            items = b.select(is_list, root.load(seq, 24, root.p), b.gep(seq, [root.const(32)]))
+            items = b.bitcast(items, root.p.as_pointer())
+            item = b.load(b.gep(items, [index]))
+            self.iter_state[it_id] = [b.add(index, root.const(1)), stop_idx, seq, is_list]
+            self.vals[op.results[0].id] = (OBJ, item)
+            self.jump(nxt)
+            return
         if kind == 'range':
             start, length, step = state
             go = b.append_basic_block('range_next_%d' % pc)
@@ -6984,6 +7097,9 @@ class _Body:
             s = self.iter_state[resolved]
             lt, off = self.range_offsets()
             return root.materialize_vrange(s[0], s[1], s[2], lt, off)
+        if kind == VSEQ_SLICE_ITER:
+            s = self.iter_state[resolved]
+            return root.materialize_vseq_slice(s[0], s[1], s[2], s[3])
         if kind == OWN and resolved in getattr(self, 'iter_state', {}):
             self.write_state(self.iter_kind[resolved], v, self.iter_state[resolved])
         if kind == OWN:
@@ -7939,6 +8055,44 @@ class _Root:
             b.ret(self.stack_ref(obj))
             self.b = saved
         return self.b.call(fn, [start, length, step])
+
+    def materialize_vseq_slice(self, index, stop, seq, is_list):
+        """Cold outlined helper to materialize a virtual sequence-slice iterator stack word."""
+        module = self.b.module
+        name = 'typed_materialize_vseq_slice'
+        fn = module.globals.get(name)
+        if fn is None:
+            fn = ir.Function(module, ir.FunctionType(self.word, [self.word, self.word, self.p, ir.IntType(1)]), name=name)
+            fn.linkage = 'internal'
+            fn.attributes.add('noinline')
+            fn.attributes.add('cold')
+            saved = self.b
+            b = self.b = ir.IRBuilder(fn.append_basic_block('entry'))
+            idx_a, stop_a, seq_a, is_l = fn.args
+            lst_bb = b.append_basic_block('lst')
+            tup_bb = b.append_basic_block('tup')
+            dn_bb = b.append_basic_block('dn')
+            b.cbranch(is_l, lst_bb, tup_bb)
+            b.position_at_end(lst_bb)
+            r_lst = self.call('PyList_GetSlice', self.p, [seq_a, idx_a, stop_a])
+            lst_end = b.block
+            b.branch(dn_bb)
+            b.position_at_end(tup_bb)
+            r_tup = self.call('PyTuple_GetSlice', self.p, [seq_a, idx_a, stop_a])
+            tup_end = b.block
+            b.branch(dn_bb)
+            b.position_at_end(dn_bb)
+            rem = b.phi(self.p)
+            rem.add_incoming(r_lst, lst_end)
+            rem.add_incoming(r_tup, tup_end)
+            self.check_alloc(rem)
+            it = self.call('PyObject_GetIter', self.p, [rem])
+            self.check_alloc(it)
+            self.decref(rem)
+            self.decref(seq_a)
+            b.ret(self.stack_ref(it))
+            self.b = saved
+        return self.b.call(fn, [index, stop, seq, is_list])
 
     def dict_find_unicode_slot(self, d, k):
         """Return &ep->me_value (i8*) if found in combined unicode dict, (i8*)-1 on definite miss,
