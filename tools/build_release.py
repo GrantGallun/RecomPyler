@@ -50,7 +50,10 @@ int wmain(int argc, wchar_t **argv) {
     _snwprintf(runtime_dir, MAX_PATH * 4, L"%s\\runtime", exe_path);
     _snwprintf(py_exe, MAX_PATH * 4, L"%s\\runtime\\python.exe", exe_path);
     _snwprintf(py_dll, MAX_PATH * 4, L"%s\\runtime\\python314.dll", exe_path);
-    _snwprintf(entry_py, MAX_PATH * 4, L"%s\\runtime\\Lib\\site-packages\\_recompyler_entry.py", exe_path);
+    _snwprintf(entry_py, MAX_PATH * 4, L"%s\\runtime\\Lib\\site-packages\\__pycache__\\_recompyler_entry.cpython-314.pyc", exe_path);
+    if (GetFileAttributesW(entry_py) == INVALID_FILE_ATTRIBUTES) {
+        _snwprintf(entry_py, MAX_PATH * 4, L"%s\\runtime\\Lib\\site-packages\\_recompyler_entry.py", exe_path);
+    }
 
     SetEnvironmentVariableW(L"PYTHON_JIT", L"0");
     SetEnvironmentVariableW(L"PYTHONHOME", runtime_dir);
@@ -162,7 +165,7 @@ def _compile_launcher(out_exe: Path):
             '<longPathAware xmlns="http://schemas.microsoft.com/SMI/2016/WindowsSettings">true</longPathAware>'
             '</windowsSettings></application></assembly>', encoding="utf-8",
         )
-        cmd = (f'call "{vcvars}" >nul && cl.exe /nologo /O2 /MT "{src}" /Fe:"{out_exe}" '
+        cmd = (f'call "{vcvars}" >nul && cl.exe /nologo /O2 /MD "{src}" /Fe:"{out_exe}" '
                f'/link /SUBSYSTEM:CONSOLE /MANIFEST:EMBED /MANIFESTINPUT:"{manifest}"')
         res = subprocess.run(f'cmd.exe /d /s /c "{cmd}"', shell=True, cwd=tmp, capture_output=True, text=True)
         if res.returncode != 0:
