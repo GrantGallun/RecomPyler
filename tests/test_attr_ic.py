@@ -1,0 +1,515 @@
+"""Tests for generalized CPython 3.14 inline-cache attribute and method specialization."""
+from dataclasses import dataclass
+import types
+import pytest
+
+from recompyler.ir import fork_entry, typed
+
+
+def _require_fork():
+    try:
+        fork_entry._require_fork()
+    except RuntimeError as exc:
+        pytest.skip(str(exc))
+
+
+def _close_fn(fn):
+    h = typed._HANDLES.pop(fn, None)
+    if h is not None:
+        h.close()
+
+
+_TEST_HELPER_MOD = types.ModuleType("_rc_test_helper_mod")
+
+
+@dataclass(slots=True)
+class SlottedPoint:
+    x: float
+    y: float
+    count: int = 0
+    SCALE = 2.5
+
+    def step(self, dx: float, dy: float) -> float:
+        self.x = self.x + dx
+        self.y = self.y + dy
+        return self.x + self.y
+
+
+class SlottedUninit:
+    __slots__ = ("val",)
+
+
+class RegularWithConst:
+    BIAS = 1.25
+
+    def __init__(self, x: float):
+        self.x = x
+
+
+class InnerScaler:
+    __slots__ = ("k",)
+
+    def __init__(self, k: float):
+        self.k = k
+
+    def scale(self, v: float) -> float:
+        return v * self.k
+
+
+class OuterWrapper:
+    __slots__ = ("inner", "bias")
+
+    def __init__(self, inner: InnerScaler, bias: float):
+        self.inner = inner
+        self.bias = bias
+
+    def compute(self, v: float) -> float:
+        return self.inner.scale(v) + self.bias
+
+
+class StaticMath:
+    FACTOR = 3.0
+
+    @staticmethod
+    def quad(x: float) -> float:
+        return x * x + 1.0
+
+
+def test_slotted_load_and_store_exact_and_deopt():
+    _require_fork()
+
+    def advance(pts, n):
+        total = 0.0
+        for _ in range(n):
+            for p in pts:
+                p.x = p.x + 0.5
+                p.y = p.y - 0.25
+                p.count = p.count + 1
+                total = total + p.x + p.y + p.count
+        return total
+
+    pts_ref = [SlottedPoint(1.0, 2.0, 0), SlottedPoint(3.0, 4.0, 1)]
+    # Warm up adaptive specialization before compiling.
+    for _ in range(20):
+        advance([SlottedPoint(1.0, 2.0, 0)], 2)
+
+    expected = advance(pts_ref, 50)
+    plan = typed.Plan(advance)
+    assert any(spec.kind == "slot" for spec in plan.attr_ic_loads.values())
+    assert any(fb == "STORE_ATTR_SLOT" for fb in plan.attr_ic_stores.values())
+
+    handle = typed.compile_typed(advance, install=True)
+    assert handle is not None
+    try:
+        pts_nat = [SlottedPoint(1.0, 2.0, 0), SlottedPoint(3.0, 4.0, 1)]
+        got = advance(pts_nat, 50)
+        assert got == expected
+        assert [(p.x, p.y, p.count) for p in pts_nat] == [(p.x, p.y, p.count) for p in pts_ref]
+
+        # Deopt on different object shape (regular class instead of slotted).
+        class Duck:
+            def __init__(self):
+                self.x = 1.0
+                self.y = 2.0
+                self.count = 0
+
+        d = Duck()
+        res_duck = advance([d], 3)
+        assert d.count == 3
+        assert res_duck == pytest.approx(3 * (1.0 + 2.0) + 0.25 * (1 + 2 + 3) + (1 + 2 + 3))
+    finally:
+        _close_fn(advance)
+
+
+def test_slotted_store_from_uninitialized_null_slot():
+    _require_fork()
+
+    def set_val(obj, v):
+        obj.val = v
+        return obj.val
+
+    # Warm up STORE_ATTR_SLOT and LOAD_ATTR_SLOT.
+    for _ in range(20):
+        o = SlottedUninit()
+        set_val(o, 1.5)
+        set_val(o, 2.5)
+
+    handle = typed.compile_typed(set_val, install=True)
+    assert handle is not None
+    try:
+        fresh = SlottedUninit()
+        assert set_val(fresh, 7.25) == 7.25
+        assert fresh.val == 7.25
+        assert set_val(fresh, 9.5) == 9.5
+        assert fresh.val == 9.5
+    finally:
+        _close_fn(set_val)
+
+
+def test_class_and_nondesc_attrs_and_invalidation():
+    _require_fork()
+
+    class Box:
+        __slots__ = ("v",)
+        MULT = 2.0
+
+        def __init__(self, v):
+            self.v = v
+
+    def calc(b, r, n):
+        acc = 0.0
+        for _ in range(n):
+            acc = acc + b.v * b.MULT + Box.MULT + r.x + r.BIAS + StaticMath.quad(b.v)
+        return acc
+
+    b = Box(1.5)
+    r = RegularWithConst(2.0)
+    for _ in range(20):
+        calc(b, r, 2)
+
+    plan = typed.Plan(calc)
+    kinds = {spec.kind for spec in plan.attr_ic_loads.values()}
+    assert "slot" in kinds
+    assert "nondesc_no_dict" in kinds
+    assert "nondesc_values" in kinds
+    assert "class" in kinds
+
+    expected_before = calc(b, r, 30)
+    handle = typed.compile_typed(calc, install=True)
+    assert handle is not None
+    try:
+        assert calc(b, r, 30) == expected_before
+
+        # Mutate class constant -> type_version changes -> must deopt cleanly!
+        Box.MULT = 5.0
+        got_after = calc(b, r, 10)
+        expected_after = 10 * (1.5 * 5.0 + 5.0 + 2.0 + 1.25 + (1.5 * 1.5 + 1.0))
+        assert got_after == expected_after
+    finally:
+        Box.MULT = 2.0
+        _close_fn(calc)
+
+
+def test_module_attr_and_cross_module_inlining():
+    _require_fork()
+
+    _TEST_HELPER_MOD.FACTOR = 2.5
+
+    def transform(x):
+        return x * 3.0 + 1.0
+
+    _TEST_HELPER_MOD.transform = transform
+
+    def run_mod(n):
+        acc = 0.0
+        for i in range(n):
+            acc = acc + _TEST_HELPER_MOD.transform(float(i)) * _TEST_HELPER_MOD.FACTOR
+        return acc
+
+    for _ in range(20):
+        run_mod(5)
+
+    plan = typed.Plan(run_mod)
+    assert any(spec.kind == "module" for spec in plan.attr_ic_loads.values())
+    assert any(detail[0] == "inline" and detail[3] is transform for detail in plan.calls.values())
+
+    expected = run_mod(100)
+    handle = typed.compile_typed(run_mod, install=True)
+    assert handle is not None
+    try:
+        assert run_mod(100) == expected
+
+        # Mutating module constant must deopt cleanly.
+        _TEST_HELPER_MOD.FACTOR = 4.0
+        expected2 = sum((float(i) * 3.0 + 1.0) * 4.0 for i in range(20))
+        assert run_mod(20) == expected2
+
+        # Monkey-patching the module function must deopt cleanly.
+        _TEST_HELPER_MOD.transform = lambda x: x + 10.0
+        expected3 = sum((float(i) + 10.0) * 4.0 for i in range(20))
+        assert run_mod(20) == expected3
+    finally:
+        _close_fn(run_mod)
+
+
+def test_nested_method_inlining_and_slotted_multi_store_method():
+    _require_fork()
+
+    def run_nested(wrapper, pt, n):
+        acc = 0.0
+        for i in range(n):
+            acc = acc + wrapper.compute(float(i)) + pt.step(0.5, 0.25)
+        return acc
+
+    w = OuterWrapper(InnerScaler(3.0), 1.5)
+    p_warm = SlottedPoint(0.0, 0.0)
+    for _ in range(20):
+        run_nested(w, p_warm, 3)
+
+    plan = typed.Plan(run_nested)
+    inlined_methods = [d[3] for d in plan.calls.values() if d[0] == "inline_method"]
+    assert OuterWrapper.compute in inlined_methods
+    assert SlottedPoint.step in inlined_methods
+
+    p_ref = SlottedPoint(1.0, 2.0)
+    expected = run_nested(w, p_ref, 40)
+
+    handle = typed.compile_typed(run_nested, install=True)
+    assert handle is not None
+    try:
+        p_nat = SlottedPoint(1.0, 2.0)
+        got = run_nested(w, p_nat, 40)
+        assert got == expected
+        assert (p_nat.x, p_nat.y) == (p_ref.x, p_ref.y)
+
+        # Monkey-patch inner method -> must deopt and reflect new behavior.
+        orig_scale = InnerScaler.scale
+        try:
+            InnerScaler.scale = lambda self, v: v * 10.0
+            p_pat = SlottedPoint(0.0, 0.0)
+            got_pat = run_nested(w, p_pat, 5)
+            # compute(i) = i*10 + 1.5; step adds 0.75 cumulatively per iter: 0.75*(1+2+3+4+5)
+            expected_pat = sum(float(i) * 10.0 + 1.5 for i in range(5)) + 0.75 * 15
+            assert got_pat == expected_pat
+        finally:
+            InnerScaler.scale = orig_scale
+    finally:
+        _close_fn(run_nested)
+
+
+_GLOBAL_SCALE = 3.5
+
+
+def test_generalized_c_method_dispatch_str_and_exceptions():
+    _require_fork()
+
+    def parse_lines(lines):
+        hits = 0
+        total_pos = 0
+        for raw in lines:
+            s = raw.strip()
+            if s.startswith("key:"):
+                low = s.lower()
+                idx = low.find("val")
+                if idx >= 0:
+                    hits = hits + low.count("a")
+                    total_pos = total_pos + idx
+                    parts = low.replace(":", "=").split("=")
+                    if len(parts) > 1 and parts[1].isdigit():
+                        hits = hits + 10
+        return hits, total_pos
+
+    sample = [
+        "  key:val=123  ",
+        "  KEY:AlphaVal=456 ",
+        "other:line",
+        "key:val=abc",
+        "  key:val=999",
+    ] * 10
+
+    for _ in range(20):
+        parse_lines(sample[:5])
+
+    plan = typed.Plan(parse_lines)
+    c_methods = [d[2] for d in plan.calls.values() if d[0] == "c_method"]
+    assert str.strip in c_methods
+    assert str.startswith in c_methods
+    assert str.lower in c_methods
+    assert str.find in c_methods
+    assert str.count in c_methods
+    assert str.replace in c_methods
+    assert str.split in c_methods
+    assert str.isdigit in c_methods
+
+    expected = parse_lines(sample)
+    handle = typed.compile_typed(parse_lines, install=True)
+    assert handle is not None
+    try:
+        assert parse_lines(sample) == expected
+
+        # Deopt on custom duck-typed object instead of exact str.
+        class FakeStr:
+            def strip(self): return "key:val=7"
+        assert parse_lines([FakeStr()]) == (1, 4)
+    finally:
+        _close_fn(parse_lines)
+
+    # Verify exact CPython exception propagation from C method (str.index -> ValueError).
+    def find_exact(s, sub):
+        return s.index(sub)
+
+    for _ in range(20):
+        find_exact("abcdef", "cd")
+
+    h2 = typed.compile_typed(find_exact, install=True)
+    assert h2 is not None
+    try:
+        assert find_exact("abcdef", "ef") == 4
+        with pytest.raises(ValueError):
+            find_exact("abcdef", "zzz")
+    finally:
+        _close_fn(find_exact)
+
+
+def test_global_load_ic_and_mutation_fallback():
+    _require_fork()
+    global _GLOBAL_SCALE
+
+    def sum_scaled(xs):
+        acc = 0.0
+        n = len(xs)
+        for i in range(n):
+            acc = acc + xs[i] * _GLOBAL_SCALE
+        return acc
+
+    data = [float(i) for i in range(20)]
+    for _ in range(20):
+        sum_scaled(data)
+
+    expected1 = sum_scaled(data)
+    handle = typed.compile_typed(sum_scaled, install=True)
+    assert handle is not None
+    try:
+        assert sum_scaled(data) == expected1
+
+        # Mutate module global -> dk_version changes -> must fall back cleanly!
+        _GLOBAL_SCALE = 7.0
+        expected2 = sum(x * 7.0 for x in data)
+        assert sum_scaled(data) == expected2
+    finally:
+        _GLOBAL_SCALE = 3.5
+        _close_fn(sum_scaled)
+
+
+def test_generalized_to_bool_and_custom_deopt():
+    _require_fork()
+
+    def count_truthy(items):
+        c = 0
+        for x in items:
+            if x:
+                c = c + 1
+        return c
+
+    sample = [
+        None, False, True, "", "a", [], [1], (), (1,), {}, {"a": 1},
+        set(), {1}, b"", b"x", 0, 1, -5, 10**30,
+    ]
+    for _ in range(20):
+        count_truthy(sample)
+
+    plan = typed.Plan(count_truthy)
+    assert not plan.generic  # zero generic syncs for to_bool!
+
+    expected = count_truthy(sample)
+    handle = typed.compile_typed(count_truthy, install=True)
+    assert handle is not None
+    try:
+        assert count_truthy(sample) == expected
+
+        # Deopt on custom __bool__ object.
+        class CustomTruth:
+            def __init__(self, v): self.v = v
+            def __bool__(self): return self.v
+
+        assert count_truthy([CustomTruth(True), CustomTruth(False), "ok", ""]) == 2
+    finally:
+        _close_fn(count_truthy)
+
+
+def test_str_concat_and_non_numeric_dict_store():
+    _require_fork()
+
+    def build_index(pairs):
+        out = {}
+        for k, v in pairs:
+            tag = k + ":" + v
+            out[k] = tag
+        return out
+
+    pairs = [(f"k{i}", f"v{i}") for i in range(40)]
+    for _ in range(20):
+        build_index(pairs[:10])
+
+    plan = typed.Plan(build_index)
+    assert not plan.generic  # str + str and dict[str] = str both native!
+
+    expected = build_index(pairs)
+    handle = typed.compile_typed(build_index, install=True)
+    assert handle is not None
+    try:
+        assert build_index(pairs) == expected
+        # Update existing keys as well as inserting new ones.
+        pairs2 = [("k0", "new0"), ("k1", "new1"), ("fresh", "val")]
+        assert build_index(pairs2) == {"k0": "k0:new0", "k1": "k1:new1", "fresh": "fresh:val"}
+    finally:
+        _close_fn(build_index)
+
+
+def test_sync_ratio_cost_gate_skips_sync_dominated_trained_code():
+    _require_fork()
+
+    def mostly_generic(items, fn):
+        acc = 0
+        for x in items:
+            if fn(x):
+                acc = acc + 1
+        return acc
+
+    for _ in range(20):
+        mostly_generic([1, 2, 3], lambda v: v > 1)
+
+    # With selected (trained warm cache mode), sync-dominated loops/starts are skipped.
+    selected = {(1, None)}
+    entries = typed._compile_ordinary_entries(
+        typed.Plan(mostly_generic), None, selected, True
+    )
+    assert entries == []
+
+
+def test_native_build_tuple_list_type_isinstance_and_safe_builtins():
+    _require_fork()
+
+    class Base:
+        pass
+
+    class Child(Base):
+        pass
+
+    def classify_and_pack(items):
+        out = []
+        ints = 0
+        for x in items:
+            if isinstance(x, Base):
+                out.append((type(x), "base"))
+            elif isinstance(x, str):
+                out.append((int(x), chr(65 + (int(x) % 26))))
+                ints = ints + 1
+            elif isinstance(x, int):
+                out.append([x, str(x)])
+        return out, ints
+
+    sample = [Child(), Base(), "12", "3", 7, 99, 1.5]
+    for _ in range(20):
+        classify_and_pack(sample)
+
+    plan = typed.Plan(classify_and_pack)
+    generic_names = {
+        op.name for blk in plan.graph.blocks.values() for op in blk.operations
+        if op.offset in plan.generic
+    }
+    assert "build_tuple" not in generic_names
+    assert "build_list" not in generic_names
+    call_kinds = {d[0] for d in plan.calls.values()}
+    assert {"type1", "isinstance", "safe_builtin"} <= call_kinds
+
+    expected = classify_and_pack(sample)
+    handle = typed.compile_typed(classify_and_pack, install=True)
+    assert handle is not None
+    try:
+        assert classify_and_pack(sample) == expected
+        # Exception propagation on invalid int("bad") must match CPython exactly.
+        with pytest.raises(ValueError):
+            classify_and_pack(["bad"])
+    finally:
+        _close_fn(classify_and_pack)

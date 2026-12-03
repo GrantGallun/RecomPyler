@@ -81,7 +81,7 @@ GENERIC_OPS = {'call', 'call_kw', 'load_attr', 'store_attr', 'binary', 'compare'
                'contains', 'build_tuple', 'build_list', 'store_subscr', 'unary', 'format_simple',
                'format_spec', 'convert', 'build_string', 'call_ex', 'intrinsic_unary', 'for_iter'}
 # Typed ops that may consume an owned temporary without taking its reference.
-RELEASES_INPUTS = {'binary', 'compare', 'to_bool', 'unary', 'contains', 'is', 'store_subscr'}
+RELEASES_INPUTS = {'binary', 'compare', 'to_bool', 'unary', 'contains', 'is', 'store_subscr', 'build_tuple', 'build_list'}
 _BINARY_API = {0: 'Add', 1: 'And', 2: 'FloorDivide', 3: 'Lshift', 4: 'MatrixMultiply', 5: 'Multiply',
                6: 'Remainder', 7: 'Or', 8: 'Power', 9: 'Rshift', 10: 'Subtract', 11: 'TrueDivide', 12: 'Xor'}
 import array as _array
@@ -91,26 +91,12 @@ import opcode as _opcode
 _ARRAY_TYPE = _array.array
 _COUNT_TYPE = _itertools.count
 _DEFAULTDICT_TYPE = _collections.defaultdict
-_OP_LOAD_ATTR_INSTANCE_VALUE = _opcode._specialized_opmap.get('LOAD_ATTR_INSTANCE_VALUE', 0)
-_OP_STORE_ATTR_INSTANCE_VALUE = _opcode._specialized_opmap.get('STORE_ATTR_INSTANCE_VALUE', 0)
-_OP_LOAD_ATTR_METHOD_WITH_VALUES = _opcode._specialized_opmap.get('LOAD_ATTR_METHOD_WITH_VALUES', 0)
-_OP_LOAD_ATTR_METHOD_NO_DICT = _opcode._specialized_opmap.get('LOAD_ATTR_METHOD_NO_DICT', 0)
-
-
-def _find_ht_cached_keys_offset():
-    class _Outer:
-        class _Probe:
-            def __init__(self): self.a = 1
-    cls = _Outer._Probe
-    cls()
-    qid = id(cls.__qualname__)
-    for off in range(400, 1200, 8):
-        if _ct.c_void_p.from_address(id(cls) + off).value == qid:
-            return off + 8
-    return 0
-
-
-_HT_CACHED_KEYS_OFFSET = _find_ht_cached_keys_offset()
+from . import attr_ic as _attr_ic
+_OP_LOAD_ATTR_INSTANCE_VALUE = _attr_ic.OP_LOAD_ATTR_INSTANCE_VALUE
+_OP_STORE_ATTR_INSTANCE_VALUE = _attr_ic.OP_STORE_ATTR_INSTANCE_VALUE
+_OP_LOAD_ATTR_METHOD_WITH_VALUES = _attr_ic.OP_LOAD_ATTR_METHOD_WITH_VALUES
+_OP_LOAD_ATTR_METHOD_NO_DICT = _attr_ic.OP_LOAD_ATTR_METHOD_NO_DICT
+_HT_CACHED_KEYS_OFFSET = _attr_ic.HT_CACHED_KEYS_OFFSET
 _EMPTY_RANGE = range(0)
 _BYTES_ITER_TYPE = type(iter(b''))
 _BYTEARRAY_ITER_TYPE = type(iter(bytearray()))
@@ -294,8 +280,11 @@ class Plan:
         self.bad_blocks = set()   # blocks that cannot be entered natively
         self.method_of = {}       # value id -> list method name (bound method objects)
         self.local_method = {}    # slot -> list method name
-        self.inst_attr_loads = set()   # load_attr offsets specialized to LOAD_ATTR_INSTANCE_VALUE
+        self.inst_attr_loads = set()   # load_attr offsets backed by an inline-cache AttrLoadSpec
+        self.attr_ic_loads = {}        # load_attr offset -> attr_ic.AttrLoadSpec
+        self.attr_ic_stores = {}       # store_attr offset -> specialized store opname
         self.py_method_loads = {}      # result id -> (load_pc, fb, FunctionType) for inlineable methods
+        self.c_method_loads = {}       # result id -> (load_pc, descr_obj, d_type, ml_flags) for C methods
         self.math_attr_loads = {}      # load_attr offset -> (attr_name, math_fn) for `math.<fn>`
         self.float_is_int_loads = set()  # load_attr result ids for `float.is_integer`
         self.bigint_lists = set()      # local list slots fed by unbounded additive/multiplicative recurrence
@@ -567,7 +556,7 @@ class Plan:
             and next(iter(self.return_kinds)) in (I64, F64)
             and all(self.locals.get(s) in (I64, F64, OBJ) for s in range(code.co_argcount))
             and all(
-                op.name not in ('store_subscr', 'store_attr', 'store_slice', 'list_append', 'build_map')
+                op.name not in ('store_subscr', 'store_attr', 'store_slice', 'list_append', 'build_map', 'build_tuple', 'build_list')
                 and not (op.name == 'call' and self.calls.get(op.offset, (None,))[0] in ('method', 'list'))
                 for blk in self.graph.blocks.values() for op in blk.operations
             )
@@ -690,6 +679,10 @@ class Plan:
             self._call(op)
         elif name == 'build_map' and arg == 0 and not self.generator:
             v[r[0].id] = OWN
+        elif name in ('build_tuple', 'build_list') and not self.generator:
+            if not all(self.kind(a) in (F64, I64, BOOL, VCHAR, OBJ, OWN) for a in op.arguments):
+                raise UnsupportedBytecode('typed tier: %s element kind' % name)
+            v[r[0].id] = OWN
         elif name == 'get_iter':
             v[r[0].id] = OWN
             source = op.arguments[0]
@@ -752,8 +745,8 @@ class Plan:
             v[r[0].id] = BOOL
         elif name == 'to_bool':
             kind = self.kind(op.arguments[0])
-            if kind not in (BOOL, I64, F64, None) and self.feedback.get(op.offset) != 'TO_BOOL_INT':
-                raise UnsupportedBytecode('typed tier: truth of an object')
+            if kind not in (BOOL, I64, F64, OBJ, OWN, VCHAR, None):
+                raise UnsupportedBytecode('typed tier: truth of %s' % kind)
             v[r[0].id] = BOOL
         elif name == 'unary':
             if op.instruction.opname == 'UNARY_NOT':
@@ -788,41 +781,54 @@ class Plan:
                 v[r[0].id] = OBJ
                 v[r[1].id] = F64
                 return
-            if (not (arg & 1) and len(r) == 1
-                    and _OP_LOAD_ATTR_INSTANCE_VALUE
-                    and fb == 'LOAD_ATTR_INSTANCE_VALUE'):
-                v[r[0].id] = OWN
-                self.inst_attr_loads.add(op.offset)
+            owner_global = self.globals.get(self.alias.get(op.arguments[0].id, op.arguments[0].id))
+            cdo = provider.layout()['code_data_offset'] if self._feedback is None else 0
+            ic_spec, resolved_target = _attr_ic.classify_load_attr(
+                fb, arg, len(r), owner_global, attribute, self.code, cdo, op.offset
+            )
+            if ic_spec is not None:
+                self.attr_ic_loads[op.offset] = ic_spec
+                if not ic_spec.push_null:
+                    self.inst_attr_loads.add(op.offset)
+                if resolved_target is not None:
+                    self.globals[r[0].id] = resolved_target
+                    v[r[0].id] = OBJ
+                else:
+                    v[r[0].id] = OWN
+                if ic_spec.push_null:
+                    v[r[1].id] = NULLK
                 return
-            if ((arg & 1) and len(r) == 2 and not self.depth and not self.generator
-                    and _HT_CACHED_KEYS_OFFSET
-                    and fb in ('LOAD_ATTR_METHOD_WITH_VALUES', 'LOAD_ATTR_METHOD_NO_DICT')):
+            if ((arg & 1) and len(r) == 2 and self.depth < 3 and not self.generator
+                    and fb in _attr_ic.METHOD_IC_OPS and _attr_ic.METHOD_IC_OPS[fb]
+                    and (fb != 'LOAD_ATTR_METHOD_WITH_VALUES' or _HT_CACHED_KEYS_OFFSET)):
                 descr_obj = None
                 if self._feedback is not None:
                     descr_obj = self._feedback.get(('method', id(self.code), op.offset))
                 else:
-                    cdo = provider.layout()['code_data_offset']
-                    base = id(self.code) + cdo + op.offset
-                    want_op = (_OP_LOAD_ATTR_METHOD_WITH_VALUES if fb == 'LOAD_ATTR_METHOD_WITH_VALUES'
-                               else _OP_LOAD_ATTR_METHOD_NO_DICT)
-                    if ctypes.c_ubyte.from_address(base).value == want_op:
-                        descr_ptr = ctypes.c_void_p.from_address(base + 12).value
-                        if descr_ptr:
-                            descr_obj = ctypes.cast(descr_ptr, ctypes.py_object).value
+                    descr_obj = _attr_ic.read_method_descr(self.code, cdo, op.offset, fb)
                 if type(descr_obj) is types.FunctionType and self._method_load_inlineable(op, descr_obj):
                     self.py_method_loads[r[0].id] = (op.offset, fb, descr_obj)
                     v[r[0].id] = OBJ
                     v[r[1].id] = self.kind(op.arguments[0]) or OBJ
                     return
+                if fb == 'LOAD_ATTR_METHOD_NO_DICT' and descr_obj is not None:
+                    cm = _attr_ic.inspect_c_method_descr(descr_obj, attribute)
+                    if cm is not None:
+                        d_type, ml_flags = cm
+                        self.c_method_loads[r[0].id] = (op.offset, descr_obj, d_type, ml_flags)
+                        v[r[0].id] = OBJ
+                        v[r[1].id] = self.kind(op.arguments[0]) or OBJ
+                        return
             if self.depth or arg & 1 or attribute not in LIST_METHODS:
                 raise UnsupportedBytecode('typed tier: attribute ' + str(attribute))
             v[r[0].id] = OWN
             self.method_of[r[0].id] = attribute
         elif name == 'store_attr':
-            if (_OP_STORE_ATTR_INSTANCE_VALUE
-                    and self.feedback.get(op.offset) == 'STORE_ATTR_INSTANCE_VALUE'
+            fb = self.feedback.get(op.offset)
+            if (fb in _attr_ic.STORE_IC_OPS and _attr_ic.STORE_IC_OPS[fb]
                     and self.kind(op.arguments[0]) in (F64, I64, OBJ, OWN, BOOL, VCHAR, None)
                     and self.kind(op.arguments[1]) in (OBJ, OWN, None)):
+                self.attr_ic_stores[op.offset] = fb
                 return
             raise UnsupportedBytecode('typed tier: store_attr')
         elif name == 'build_slice':
@@ -839,8 +845,8 @@ class Plan:
                 'STORE_SUBSCR_LIST_INT', 'STORE_SUBSCR', 'STORE_SUBSCR_DICT'):
             raise UnsupportedBytecode('typed tier: store into an unknown container')
         elif (name == 'store_subscr' and not self.depth and self.feedback.get(op.offset) == 'STORE_SUBSCR_DICT'
-              and self.kind(op.arguments[0]) not in (F64, I64)):
-            raise UnsupportedBytecode('typed tier: non-numeric dict store_subscr')
+              and self.kind(op.arguments[0]) not in (F64, I64, OBJ, OWN, BOOL, VCHAR)):
+            raise UnsupportedBytecode('typed tier: unsupported dict store_subscr value')
         elif (name == 'store_subscr' and not self.depth and self.feedback.get(op.offset) == 'STORE_SUBSCR'
               and not (self.kind(op.arguments[2]) == I64 and self.kind(op.arguments[0]) in (F64, I64))):
             raise UnsupportedBytecode('typed tier: untyped store_subscr')
@@ -928,7 +934,8 @@ class Plan:
                     self.int_sites.add(op.offset)
                     self.values[op.results[0].id] = I64
                 elif (op.name == 'call' and op.offset in self.calls
-                      and self.calls[op.offset][0] == 'method' and self.calls[op.offset][2] == 'pop'
+                      and ((self.calls[op.offset][0] == 'method' and self.calls[op.offset][2] == 'pop')
+                           or self.calls[op.offset][0] == 'c_method')
                       and self.values.get(op.results[0].id) == OWN and wants_i64(op.results[0].id)):
                     self.int_sites.add(op.offset)
                     self.values[op.results[0].id] = I64
@@ -1404,6 +1411,8 @@ class Plan:
         # followed only by safe return/re-read/store_attr ops on self (pre-validated atomically).
         sattrs = [(blk, idx, o) for blk in sub.graph.blocks.values()
                   for idx, o in enumerate(blk.operations) if o.name == 'store_attr']
+        if self.depth > 0 and sattrs:
+            return False
         if len(sattrs) > 8:
             return False
         if len(sattrs) == 1:
@@ -1426,6 +1435,9 @@ class Plan:
             written_kinds = {}
             for tail_op in sblk.operations[sidx:]:
                 if tail_op.name in ('nop', 'constant', 'small_int', 'return') or tail_op.name in LOAD_OPS:
+                    continue
+                if (tail_op.name == 'binary' and ARITH.get(tail_op.attributes.get('oparg')) in ('+', '-', '*')
+                        and sub.kind(tail_op.arguments[0]) == F64 and sub.kind(tail_op.arguments[1]) == F64):
                     continue
                 if tail_op.name == 'store_attr':
                     owner_slot = sub.loads.get(sub.alias.get(tail_op.arguments[1].id, tail_op.arguments[1].id))
@@ -1465,6 +1477,15 @@ class Plan:
                 raise UnsupportedBytecode('typed tier: method return kind')
             self.calls[op.offset] = ('inline_method', r[0].id, sub, func_obj, load_pc, load_fb)
             self.values[r[0].id] = next(iter(sub.return_kinds))
+            return
+        c_method = self.c_method_loads.get(self.alias.get(callee_id, callee_id))
+        if c_method is not None:
+            load_pc, descr_obj, d_type, ml_flags = c_method
+            if (ml_flags == _attr_ic.METH_NOARGS and len(args) != 0) or (
+                    ml_flags == _attr_ic.METH_O and len(args) != 1):
+                raise UnsupportedBytecode('typed tier: c_method arity')
+            self.calls[op.offset] = ('c_method', r[0].id, descr_obj, d_type, ml_flags)
+            self.values[r[0].id] = OWN
             return
         if self.alias.get(callee_id, callee_id) in self.float_is_int_loads:
             if len(args) != 0:
@@ -1527,6 +1548,19 @@ class Plan:
         elif callee in (min, max) and len(args) >= 2 and all(self.kind(a) == I64 for a in args):
             self.calls[op.offset] = ('minmax', r[0].id, callee, I64)
             self.values[r[0].id] = I64
+        elif callee is type and len(args) == 1 and self.kind(args[0]) in (F64, I64, BOOL, VCHAR, OBJ, OWN):
+            self.calls[op.offset] = ('type1', r[0].id)
+            self.values[r[0].id] = OWN
+        elif (callee is isinstance and len(args) == 2
+              and self.kind(args[0]) in (F64, I64, BOOL, VCHAR, OBJ, OWN)
+              and self.kind(args[1]) in (OBJ, OWN)):
+            self.calls[op.offset] = ('isinstance', r[0].id)
+            self.values[r[0].id] = BOOL
+        elif (callee in _SAFE_BUILTINS
+              and _SAFE_BUILTINS[callee][0] <= len(args) <= _SAFE_BUILTINS[callee][1]
+              and all(self.kind(a) in (F64, I64, BOOL, VCHAR, OBJ, OWN) for a in args)):
+            self.calls[op.offset] = ('safe_builtin', r[0].id, callee, _SAFE_BUILTINS[callee][2])
+            self.values[r[0].id] = BOOL if callee is bool else OWN
         elif not self.depth and any(self.kind(a) == OWN for a in args):
             raise UnsupportedBytecode('typed tier: owned argument to a typed call')
         elif (callee is self.function and self.depth == 0 and not self.generator
@@ -1829,6 +1863,8 @@ class Plan:
             v[r[0].id] = I64
         elif fb == 'BINARY_OP_EXTEND' and (left == F64 or right == F64):
             v[r[0].id] = F64
+        elif symbol == '+' and fb == 'BINARY_OP_ADD_UNICODE' and left in (OBJ, OWN, VCHAR) and right in (OBJ, OWN, VCHAR):
+            v[r[0].id] = OWN
         elif left is None or right is None:
             pass
         else:
@@ -1980,7 +2016,20 @@ def _compile_ordinary_entries(plan, native_cache, selected, fork, *, opt_level=3
                         for op in graph.blocks[src].operations)
             for _, target, src in loops
         )
-    if start_region and (small_generic_start or (not start_has_loop and start_ops < START_MIN_OPS)):
+    def _region_sync_heavy(region):
+        if selected is None or not region:
+            return False
+        gen_ops = sum(1 for o in region for op in graph.blocks[o].operations
+                      if op.offset in plan.generic and op.offset not in plan.unsupported)
+        if not gen_ops:
+            return False
+        eff_ops = sum(1 for o in region for op in graph.blocks[o].operations
+                      if op.offset not in plan.unsupported and op.name not in ('resume', 'nop'))
+        return gen_ops * 3 > eff_ops
+
+    if start_region and (_region_sync_heavy(start_region)
+                         or small_generic_start
+                         or (not start_has_loop and start_ops < START_MIN_OPS)):
         DECLINES['start entry too small or generic to repay its toll'] += 1
         start_region = None
     if start_region and (selected is None or (1, None) in selected):
@@ -1998,6 +2047,9 @@ def _compile_ordinary_entries(plan, native_cache, selected, fork, *, opt_level=3
             if selected is not None and (4, jump_pc) not in selected:
                 continue
             if not reaches_backedge(target, src):
+                continue
+            if _region_sync_heavy(plan.region(target)):
+                DECLINES['loop entry generic sync ratio too high'] += 1
                 continue
             lowered = _emit_with_feedback(plan, target, 4, cache=native_cache,
                                           trained=selected is not None, opt_level=opt_level)
@@ -2097,12 +2149,13 @@ def _compile_generator_entries(plan, cache, selected=None):
 
 def _uses_adaptive_type(opname):
     return (opname in ('COMPARE_OP_INT', 'COMPARE_OP_FLOAT', 'TO_BOOL_INT',
+                       'TO_BOOL_STR', 'TO_BOOL_LIST', 'TO_BOOL_NONE', 'TO_BOOL_BOOL',
+                       'BINARY_OP_ADD_UNICODE',
                        'FOR_ITER_RANGE', 'FOR_ITER_LIST', 'FOR_ITER_TUPLE',
                        'STORE_SUBSCR_LIST_INT', 'BINARY_OP_SUBSCR_LIST_SLICE',
                        'BINARY_OP_SUBSCR_STR_INT',
-                       'BINARY_OP_SUBSCR_DICT', 'STORE_SUBSCR_DICT', 'CONTAINS_OP_DICT',
-                       'LOAD_ATTR_INSTANCE_VALUE', 'STORE_ATTR_INSTANCE_VALUE',
-                       'LOAD_ATTR_METHOD_WITH_VALUES', 'LOAD_ATTR_METHOD_NO_DICT')
+                       'BINARY_OP_SUBSCR_DICT', 'STORE_SUBSCR_DICT', 'CONTAINS_OP_DICT')
+            or opname in _attr_ic.ADAPTIVE_ATTR_OPS
             or opname.startswith('BINARY_OP_') and opname.endswith(('_INT', '_FLOAT')))
 
 
@@ -2693,6 +2746,11 @@ class _Body:
                 self.sync_out(pc, before)
                 self.error_exit(pc, before)
             out = [(OWN, value)]
+        elif name in ('build_tuple', 'build_list'):
+            out = [_attr_ic.emit_build_tuple_or_list(
+                self, name == 'build_tuple', args, pc, before,
+                {'OWN': OWN, 'OBJ': OBJ, 'F64': F64, 'I64': I64, 'BOOL': BOOL, 'VCHAR': VCHAR, 'NUM': NUM},
+            )]
         elif name == 'get_iter':
             if self.get(args[0])[0] == VRANGE:
                 if not last:
@@ -2823,8 +2881,12 @@ class _Body:
                 out = [(BOOL, b.icmp_signed('!=', v, root.const(0)))]
             elif kind == F64:
                 out = [(BOOL, b.fcmp_unordered('!=', v, ir.Constant(root.dbl, 0.0)))]
+            elif kind == VCHAR:
+                out = [(BOOL, ir.Constant(ir.IntType(1), 1))]
             elif kind == OBJ and plan.feedback.get(pc) == 'TO_BOOL_INT':
                 out = [(BOOL, b.icmp_signed('!=', self.as_i64(args[0], pc, before), root.const(0)))]
+            elif kind in (OBJ, OWN):
+                out = [(BOOL, _attr_ic.emit_to_bool_obj(self, kind, v, pc, before, {'OWN': OWN}))]
             else:
                 raise UnsupportedBytecode('typed tier: to_bool of %s' % kind)
         elif name == 'unary':
@@ -2936,156 +2998,27 @@ class _Body:
             out = [(OBJ, root.addr(None)), (F64, self.as_f64(args[0], pc, before))]
         elif name == 'load_attr' and len(res) == 2 and res[0] in plan.py_method_loads:
             load_pc, load_fb, func_obj = plan.py_method_loads[res[0]]
-            owner_kind, owner = self.get(args[0])
-            code_ptr = root.addr(self.code)
-            cdo = root.layout['code_data_offset']
-            want_op = (_OP_LOAD_ATTR_METHOD_WITH_VALUES if load_fb == 'LOAD_ATTR_METHOD_WITH_VALUES'
-                       else _OP_LOAD_ATTR_METHOD_NO_DICT)
-            self.guard(b.icmp_unsigned('==', root.load(code_ptr, cdo + pc, ir.IntType(8)),
-                                       ir.Constant(ir.IntType(8), want_op)), pc, before)
-            tver = root.load(code_ptr, cdo + pc + 4, root.i32)
-            descr = root.load(code_ptr, cdo + pc + 12, root.p)
-            tp = root.load(owner, 8, root.p)
-            self.guard(b.and_(b.icmp_unsigned('!=', tver, ir.Constant(root.i32, 0)),
-                              b.icmp_unsigned('==', root.load(tp, 384, root.i32), tver)), pc, before)
-            if load_fb == 'LOAD_ATTR_METHOD_WITH_VALUES':
-                basicsize = root.load(tp, 32, root.word)
-                valid = b.load(b.gep(owner, [b.add(basicsize, root.const(3))]))
-                kver = root.load(code_ptr, cdo + pc + 8, root.i32)
-                cached_keys = root.load(tp, _HT_CACHED_KEYS_OFFSET, root.p)
-                self.guard(b.and_(b.icmp_unsigned('!=', valid, ir.Constant(ir.IntType(8), 0)),
-                                  b.icmp_unsigned('==', root.load(cached_keys, 12, root.i32), kver)), pc, before)
-            self.guard(b.icmp_unsigned('==', descr, root.addr(func_obj)), pc, before)
-            _KEEP.append(func_obj)
-            out = [(OBJ, descr), (owner_kind, owner)]
-        elif name == 'load_attr' and pc in plan.inst_attr_loads:
-            owner_kind, owner = self.get(args[0])
-            if owner_kind == OWN:
-                self.guard(root.safe_release(owner), pc, before)
-            code_ptr = root.addr(self.code)
-            cdo = root.layout['code_data_offset']
-            self.guard(b.icmp_unsigned('==', root.load(code_ptr, cdo + pc, ir.IntType(8)),
-                                       ir.Constant(ir.IntType(8), _OP_LOAD_ATTR_INSTANCE_VALUE)), pc, before)
-            ver = root.load(code_ptr, cdo + pc + 4, root.i32)
-            offset = b.zext(root.load(code_ptr, cdo + pc + 8, ir.IntType(16)), root.word)
-            tp = root.load(owner, 8, root.p)
-            self.guard(b.and_(b.icmp_unsigned('!=', ver, ir.Constant(root.i32, 0)),
-                              b.icmp_unsigned('==', root.load(tp, 384, root.i32), ver)), pc, before)
-            basicsize = root.load(tp, 32, root.word)
-            valid = b.load(b.gep(owner, [b.add(basicsize, root.const(3))]))
-            self.guard(b.icmp_unsigned('!=', valid, ir.Constant(ir.IntType(8), 0)), pc, before)
-            attr = b.load(b.bitcast(b.gep(owner, [offset]), root.p.as_pointer()))
-            self.guard(b.icmp_unsigned('!=', attr, ir.Constant(root.p, None)), pc, before)
-            target_kind = plan.values[res[0]]
-            if target_kind == F64:
-                self.vals['__iattr_%d' % pc] = (OBJ, attr)
-                val_out = (F64, self.as_f64('__iattr_%d' % pc, pc, before, ints=False))
-            elif target_kind == I64:
-                val_out = (I64, self.unbox_int_guarded(attr, pc, before))
-            else:
-                root.incref(attr)
-                val_out = (OWN, attr)
-            if owner_kind == OWN:
-                root.decref(owner)
-            out = [val_out]
+            out = _attr_ic.emit_method_load_ic(
+                self, pc, before, args, load_fb, func_obj,
+                {'OBJ': OBJ}, _KEEP,
+            )
+        elif name == 'load_attr' and len(res) == 2 and res[0] in plan.c_method_loads:
+            _, descr_obj, _, _ = plan.c_method_loads[res[0]]
+            out = _attr_ic.emit_c_method_load_ic(
+                self, pc, before, args, descr_obj, {'OBJ': OBJ}, _KEEP,
+            )
+        elif name == 'load_attr' and pc in plan.attr_ic_loads:
+            out = _attr_ic.emit_load_attr_ic(
+                self, op, pc, before, args, res, plan.attr_ic_loads[pc],
+                {'OBJ': OBJ, 'OWN': OWN, 'F64': F64, 'I64': I64, 'NULLK': NULLK}, _KEEP,
+            )
         elif name == 'store_attr':
-            val_id, owner_id = args
-            vkind, vval = self.get(val_id)
-            owner_kind, owner = self.get(owner_id)
-            if owner_kind == OWN:
-                self.guard(root.safe_release(owner), pc, before)
-            code_ptr = root.addr(self.code)
-            cdo = root.layout['code_data_offset']
-            if self.rewind is not None and not getattr(self, '_multi_sattr_checked', False):
-                pos = block.operations.index(op)
-                tail = block.operations[pos:]
-                if sum(1 for t in tail if t.name == 'store_attr') > 1:
-                    self._multi_sattr_checked = True
-                    # Pre-validate every tail store_attr and load_attr on self before the first
-                    # mutation so a deopt rewind can never observe partially mutated attributes.
-                    tp_pre = root.load(owner, 8, root.p)
-                    md_pre = root.load(owner, -24, root.p)
-                    bs_pre = root.load(tp_pre, 32, root.word)
-                    val_pre = b.load(b.gep(owner, [b.add(bs_pre, root.const(3))]))
-                    self.guard(b.and_(b.icmp_unsigned('==', md_pre, ir.Constant(root.p, None)),
-                                      b.icmp_unsigned('!=', val_pre, ir.Constant(ir.IntType(8), 0))), pc, before)
-                    written_attrs = set()
-                    for t_op in tail:
-                        tpc = t_op.offset
-                        if t_op.name == 'store_attr':
-                            self.guard(b.icmp_unsigned('==', root.load(code_ptr, cdo + tpc, ir.IntType(8)),
-                                                       ir.Constant(ir.IntType(8), _OP_STORE_ATTR_INSTANCE_VALUE)), pc, before)
-                            tver = root.load(code_ptr, cdo + tpc + 4, root.i32)
-                            toff = b.zext(root.load(code_ptr, cdo + tpc + 8, ir.IntType(16)), root.word)
-                            self.guard(b.and_(b.icmp_unsigned('!=', tver, ir.Constant(root.i32, 0)),
-                                              b.icmp_unsigned('==', root.load(tp_pre, 384, root.i32), tver)), pc, before)
-                            told = b.load(b.bitcast(b.gep(owner, [toff]), root.p.as_pointer()))
-                            self.guard(b.icmp_unsigned('!=', told, ir.Constant(root.p, None)), pc, before)
-                            self.guard(root.safe_release(told), pc, before)
-                            written_attrs.add(t_op.attributes['argval'])
-                        elif t_op.name == 'load_attr' and tpc in plan.inst_attr_loads:
-                            self.guard(b.icmp_unsigned('==', root.load(code_ptr, cdo + tpc, ir.IntType(8)),
-                                                       ir.Constant(ir.IntType(8), _OP_LOAD_ATTR_INSTANCE_VALUE)), pc, before)
-                            tver = root.load(code_ptr, cdo + tpc + 4, root.i32)
-                            toff = b.zext(root.load(code_ptr, cdo + tpc + 8, ir.IntType(16)), root.word)
-                            self.guard(b.and_(b.icmp_unsigned('!=', tver, ir.Constant(root.i32, 0)),
-                                              b.icmp_unsigned('==', root.load(tp_pre, 384, root.i32), tver)), pc, before)
-                            if t_op.attributes['argval'] not in written_attrs:
-                                tattr = b.load(b.bitcast(b.gep(owner, [toff]), root.p.as_pointer()))
-                                self.guard(b.icmp_unsigned('!=', tattr, ir.Constant(root.p, None)), pc, before)
-                                tk = plan.values[t_op.results[0].id]
-                                if tk == F64:
-                                    self.guard(root.type_is(tattr, float), pc, before)
-                                elif tk == I64:
-                                    self.unbox_int_guarded(tattr, pc, before)
-            self.guard(b.icmp_unsigned('==', root.load(code_ptr, cdo + pc, ir.IntType(8)),
-                                       ir.Constant(ir.IntType(8), _OP_STORE_ATTR_INSTANCE_VALUE)), pc, before)
-            ver = root.load(code_ptr, cdo + pc + 4, root.i32)
-            offset = b.zext(root.load(code_ptr, cdo + pc + 8, ir.IntType(16)), root.word)
-            tp = root.load(owner, 8, root.p)
-            self.guard(b.and_(b.icmp_unsigned('!=', ver, ir.Constant(root.i32, 0)),
-                              b.icmp_unsigned('==', root.load(tp, 384, root.i32), ver)), pc, before)
-            # No materialized managed dict (MANAGED_DICT_OFFSET = -24) and inline values valid.
-            managed_dict = root.load(owner, -24, root.p)
-            basicsize = root.load(tp, 32, root.word)
-            valid = b.load(b.gep(owner, [b.add(basicsize, root.const(3))]))
-            self.guard(b.and_(b.icmp_unsigned('==', managed_dict, ir.Constant(root.p, None)),
-                              b.icmp_unsigned('!=', valid, ir.Constant(ir.IntType(8), 0))), pc, before)
-            slot_p = b.bitcast(b.gep(owner, [offset]), root.p.as_pointer())
-            old = b.load(slot_p)
-            self.guard(b.icmp_unsigned('!=', old, ir.Constant(root.p, None)), pc, before)
-            self.guard(root.safe_release(old), pc, before)
-            if vkind == F64:
-                reuse = b.and_(root.type_is(old, float),
-                               b.icmp_signed('==', root.load(old, 0, root.i32), ir.Constant(root.i32, 1)))
-                in_place = b.append_basic_block('sattr_reuse_%d' % pc)
-                boxed = b.append_basic_block('sattr_box_%d' % pc)
-                done = b.append_basic_block('sattr_done_%d' % pc)
-                b.cbranch(reuse, in_place, boxed)
-                b.position_at_end(in_place)
-                b.store(vval, root.field(old, FLOAT_VALUE, root.dbl))
-                b.branch(done)
-                b.position_at_end(boxed)
-                new = root.call('PyFloat_FromDouble', root.p, [vval])
-                root.check_alloc(new)
-                b.store(new, slot_p)
-                root.decref(old)
-                b.branch(done)
-                b.position_at_end(done)
-            else:
-                if vkind in (I64, VCHAR, NUM):
-                    new = root.box(vkind, vval)
-                elif vkind == BOOL:
-                    new = b.select(vval, root.addr(True), root.addr(False))
-                elif vkind == OBJ:
-                    root.incref(vval)
-                    new = vval
-                else:   # OWN: steal reference
-                    new = vval
-                b.store(new, slot_p)
-                root.decref(old)
-            if owner_kind == OWN:
-                root.decref(owner)
+            store_fb = plan.attr_ic_stores.get(pc, 'STORE_ATTR_INSTANCE_VALUE')
+            _attr_ic.emit_store_attr_ic(
+                self, block, op, pc, before, args, store_fb,
+                {'OBJ': OBJ, 'OWN': OWN, 'F64': F64, 'I64': I64, 'BOOL': BOOL, 'VCHAR': VCHAR, 'NUM': NUM},
+                FLOAT_VALUE,
+            )
         elif name == 'load_attr':
             obj = self.as_obj(args[0])
             if plan.values.get(args[0]) == OWN:
@@ -4365,6 +4298,16 @@ class _Body:
         b.position_at_end(miss)
         g = root.addr(self.plan.function.__globals__)
         bi = root.addr(self.plan.function.__builtins__)
+        fb = self.plan.feedback.get(pc, '')
+        slow_miss = b.append_basic_block('global_slow_%d' % pc)
+        ic_res = _attr_ic.emit_global_load_ic(self, pc, fb, g, bi, slow_miss)
+        if ic_res is not None:
+            ic_val, ic_hit_bb = ic_res
+            b.store(ic_val, cache)
+            b.branch(done)
+        else:
+            b.branch(slow_miss)
+        b.position_at_end(slow_miss)
         k = root.addr(key)
         found = root.call('PyDict_GetItemWithError', root.p, [g, k])
         in_globals = b.block
@@ -4386,12 +4329,39 @@ class _Body:
         b.position_at_end(done)
         result = b.phi(root.p)
         result.add_incoming(cached, origin)
+        if ic_res is not None:
+            result.add_incoming(ic_val, ic_hit_bb)
         result.add_incoming(value, miss_end)
         return result
 
     def call(self, op, pc, before, args):
         root, b, plan = self.root, self.root.b, self.plan
         detail = plan.calls[pc]
+        if detail[0] == 'c_method':
+            _, res_id, descr_obj, d_type, ml_flags = detail
+            return _attr_ic.emit_c_method_call(
+                self, pc, before, args, descr_obj, d_type, ml_flags,
+                plan.values[res_id],
+                {'OBJ': OBJ, 'OWN': OWN, 'F64': F64, 'I64': I64, 'BOOL': BOOL, 'VCHAR': VCHAR, 'NUM': NUM},
+                _KEEP,
+            )
+        if detail[0] == 'type1':
+            return _attr_ic.emit_type1_call(
+                self, pc, before, args,
+                {'OWN': OWN, 'F64': F64, 'I64': I64, 'BOOL': BOOL, 'VCHAR': VCHAR},
+            )
+        if detail[0] == 'isinstance':
+            return _attr_ic.emit_isinstance_call(
+                self, pc, before, args,
+                {'OWN': OWN, 'F64': F64, 'I64': I64, 'BOOL': BOOL, 'VCHAR': VCHAR},
+            )
+        if detail[0] == 'safe_builtin':
+            _, res_id, fn_obj, accepted = detail
+            return _attr_ic.emit_safe_builtin_call(
+                self, pc, before, args, fn_obj, accepted, plan.values[res_id],
+                {'OWN': OWN, 'F64': F64, 'I64': I64, 'BOOL': BOOL, 'VCHAR': VCHAR, 'NUM': NUM},
+                _KEEP,
+            )
         callee = self.as_obj(args[0])
         if detail[0] == 'method':
             method = detail[2]
@@ -4832,6 +4802,8 @@ class _Body:
         kind = self.plan.values[op.results[0].id]
         if arg == SUBSCR and self.plan.feedback.get(pc) == 'BINARY_OP_SUBSCR_DICT':
             return self.read_dict_item(args[0], args[1], kind, pc, before)
+        if ARITH.get(arg) == '+' and self.plan.feedback.get(pc) == 'BINARY_OP_ADD_UNICODE' and kind == OWN:
+            return _attr_ic.emit_str_concat(self, args[0], args[1], pc, before, {'OWN': OWN, 'VCHAR': VCHAR})
         if arg == SUBSCR and kind == VCOPY:
             container = self.as_obj(args[0])
             self.guard(b.or_(root.type_is(container, list), root.type_is(container, _ShadowIntList)), pc, before)
@@ -5048,7 +5020,7 @@ class _Body:
         container = self.as_obj(container_id)
         fb = self.plan.feedback.get(pc, '')
         vkind, vval = self.get(value_id)
-        if fb == 'STORE_SUBSCR_DICT' and vkind in (F64, I64) and self.rewind is None:
+        if fb == 'STORE_SUBSCR_DICT' and vkind in (F64, I64, OBJ, OWN, BOOL, VCHAR) and self.rewind is None:
             self.store_dict_item(container, index_id, vkind, vval, pc, before)
             return
         index = self.as_i64(index_id, pc, before)
@@ -6496,13 +6468,58 @@ class _Body:
         return (OWN, val)
 
     def store_dict_item(self, container, key_id, vkind, vval, pc, before):
-        """d[k] = num on an exact unwatched safe dict: inline unicode slot update or PyDict_SetItem."""
+        """d[k] = val on an exact unwatched safe dict: inline unicode/int slot update or PyDict_SetItem."""
         root, b = self.root, self.root.b
         null = ir.Constant(root.p, None)
         miss_sentinel = root.const((1 << 64) - 1).inttoptr(root.p)
         self.guard(root.type_is(container, dict), pc, before)
         self.guard(b.icmp_unsigned('==', root.load(container, 24), root.const(0)), pc, before)   # unwatched
         kkind, kval = self.get(key_id)
+
+        def _store_into_slot(slot_p, old, done_bb):
+            if vkind == F64:
+                reuse = b.and_(root.type_is(old, float),
+                               b.icmp_signed('==', root.load(old, 0, root.i32), ir.Constant(root.i32, 1)))
+                in_place = b.append_basic_block('dstore_reuse_%d' % pc)
+                boxed = b.append_basic_block('dstore_box_%d' % pc)
+                b.cbranch(reuse, in_place, boxed)
+                b.position_at_end(in_place)
+                b.store(vval, root.field(old, FLOAT_VALUE, root.dbl))
+                b.branch(done_bb)
+                b.position_at_end(boxed)
+                new = root.call('PyFloat_FromDouble', root.p, [vval])
+                self.guard(b.icmp_unsigned('!=', new, null), pc, before)
+                b.store(new, slot_p)
+                root.decref(old)
+                b.branch(done_bb)
+                return
+            if vkind == I64:
+                new = root.box_int(vval)
+                self.guard(b.icmp_unsigned('!=', new, null), pc, before)
+            elif vkind == VCHAR:
+                new = root.box(VCHAR, vval)
+            elif vkind == BOOL:
+                new = b.select(vval, root.addr(True), root.addr(False))
+                root.incref(new)
+            else:  # OBJ or OWN: store_subscr is in RELEASES_INPUTS, so always incref for the dict slot
+                root.incref(vval)
+                new = vval
+            b.store(new, slot_p)
+            root.decref(old)
+            b.branch(done_bb)
+
+        def _set_item_call(kobj):
+            if vkind in (F64, I64, VCHAR):
+                new_s = root.box(vkind, vval)
+                status = root.call('PyDict_SetItem', root.i32, [container, kobj, new_s])
+                root.decref(new_s)
+            elif vkind == BOOL:
+                new_s = b.select(vval, root.addr(True), root.addr(False))
+                status = root.call('PyDict_SetItem', root.i32, [container, kobj, new_s])
+            else:  # OBJ or OWN: PyDict_SetItem borrows vval; RELEASES_INPUTS releases OWN inputs
+                status = root.call('PyDict_SetItem', root.i32, [container, kobj, vval])
+            return status
+
         if kkind in (OBJ, OWN):
             kobj = kval
             is_str = root.type_is(kobj, str)
@@ -6519,27 +6536,7 @@ class _Body:
             slot_p = b.bitcast(slot, root.p.as_pointer())
             old = b.load(slot_p)
             self.guard(root.safe_release(old), pc, before)
-            if vkind == F64:
-                reuse = b.and_(root.type_is(old, float),
-                               b.icmp_signed('==', root.load(old, 0, root.i32), ir.Constant(root.i32, 1)))
-                in_place = b.append_basic_block('dstore_reuse_%d' % pc)
-                boxed = b.append_basic_block('dstore_box_%d' % pc)
-                b.cbranch(reuse, in_place, boxed)
-                b.position_at_end(in_place)
-                b.store(vval, root.field(old, FLOAT_VALUE, root.dbl))
-                b.branch(done)
-                b.position_at_end(boxed)
-                new = root.call('PyFloat_FromDouble', root.p, [vval])
-                self.guard(b.icmp_unsigned('!=', new, null), pc, before)
-                b.store(new, slot_p)
-                root.decref(old)
-                b.branch(done)
-            else:
-                new = root.box_int(vval)
-                self.guard(b.icmp_unsigned('!=', new, null), pc, before)
-                b.store(new, slot_p)
-                root.decref(old)
-                b.branch(done)
+            _store_into_slot(slot_p, old, done)
             b.position_at_end(slow_blk)
             key_ok = b.or_(b.or_(is_str, root.type_is(kobj, int)),
                            b.or_(root.type_is(kobj, float), root.type_is(kobj, bool)))
@@ -6548,9 +6545,7 @@ class _Body:
             old_s = root.call('PyDict_GetItemWithError', root.p, [container, kobj])
             has_old = b.icmp_unsigned('!=', old_s, null)
             self.guard(self.release_ok(has_old, old_s), pc, before)
-            new_s = root.box(vkind, vval)
-            status = root.call('PyDict_SetItem', root.i32, [container, kobj, new_s])
-            root.decref(new_s)
+            status = _set_item_call(kobj)
             with b.if_then(b.icmp_signed('<', status, ir.Constant(root.i32, 0)), likely=False):
                 root.call('Py_FatalError', ir.VoidType(), [root.cstring(b'typed tier: dict set failed')])
             b.branch(done)
@@ -6570,27 +6565,7 @@ class _Body:
             slot_p = b.bitcast(slot, root.p.as_pointer())
             old = b.load(slot_p)
             self.guard(root.safe_release(old), pc, before)
-            if vkind == F64:
-                reuse = b.and_(root.type_is(old, float),
-                               b.icmp_signed('==', root.load(old, 0, root.i32), ir.Constant(root.i32, 1)))
-                in_place = b.append_basic_block('distore_reuse_%d' % pc)
-                boxed = b.append_basic_block('distore_box_%d' % pc)
-                b.cbranch(reuse, in_place, boxed)
-                b.position_at_end(in_place)
-                b.store(vval, root.field(old, FLOAT_VALUE, root.dbl))
-                b.branch(done)
-                b.position_at_end(boxed)
-                new = root.call('PyFloat_FromDouble', root.p, [vval])
-                self.guard(b.icmp_unsigned('!=', new, null), pc, before)
-                b.store(new, slot_p)
-                root.decref(old)
-                b.branch(done)
-            else:
-                new = root.box_int(vval)
-                self.guard(b.icmp_unsigned('!=', new, null), pc, before)
-                b.store(new, slot_p)
-                root.decref(old)
-                b.branch(done)
+            _store_into_slot(slot_p, old, done)
             b.position_at_end(miss_or_fb)
             b.cbranch(is_miss, ins_blk, fb_blk).set_weights([1000, 1])
             b.position_at_end(ins_blk)
@@ -6598,9 +6573,7 @@ class _Body:
             # no key __eq__ on probe chain. Insert directly via PyDict_SetItem.
             kobj_i = root.box_int(kval)
             self.guard(b.icmp_unsigned('!=', kobj_i, null), pc, before)
-            new_i = root.box(vkind, vval)
-            status_i = root.call('PyDict_SetItem', root.i32, [container, kobj_i, new_i])
-            root.decref(new_i)
+            status_i = _set_item_call(kobj_i)
             root.decref(kobj_i)
             with b.if_then(b.icmp_signed('<', status_i, ir.Constant(root.i32, 0)), likely=False):
                 root.call('Py_FatalError', ir.VoidType(), [root.cstring(b'typed tier: dict set failed')])
@@ -6629,9 +6602,7 @@ class _Body:
                 self.exit_to(pc, before)
         else:
             self.guard(ok_rel, pc, before)
-        new_s = root.box(vkind, vval)
-        status = root.call('PyDict_SetItem', root.i32, [container, kobj, new_s])
-        root.decref(new_s)
+        status = _set_item_call(kobj)
         if kowned:
             root.decref(kobj)
         with b.if_then(b.icmp_signed('<', status, ir.Constant(root.i32, 0)), likely=False):
