@@ -51,7 +51,7 @@ def _build_id():
     digest = sha256()
     for path in (Path(buffer.value), Path(provider.__file__),
                  *(Path(__file__).with_name(name) for name in (
-                     'typed.py', 'attr_ic.py', 'typed_cache.py', '_typed_cache_bindings.py', 'lower_llvm.py', 'llvm_semantics.py',
+                     'typed.py', 'attr_ic.py', 'vstr.py', 'typed_cache.py', '_typed_cache_bindings.py', 'lower_llvm.py', 'llvm_semantics.py',
                      'builder.py', 'bytecode.py', 'semantics.py', 'symbols.py'))):
         digest.update(sha256(path.read_bytes()).digest())
     digest.update(_encode((sys.version, llvmlite.__version__, binding.llvm_version_info,
@@ -63,7 +63,8 @@ def _qualified(obj):
     kind = next((kind for kind, typ in _REFERENCE_TYPES.items() if type(obj) is typ), None)
     if kind is None:
         raise ValueError('unqualified object')
-    module, name = obj.__module__, obj.__qualname__
+    module = obj.__objclass__.__module__ if kind == 'method_descriptor' else obj.__module__
+    name = obj.__qualname__
     if type(module) is not str or type(name) is not str or '<locals>' in name.split('.'):
         raise ValueError('unqualified object')
     descriptor = ('qualified', module, name, kind)

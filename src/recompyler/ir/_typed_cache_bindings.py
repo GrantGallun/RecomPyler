@@ -8,7 +8,8 @@ from types import BuiltinFunctionType, CodeType, FunctionType, ModuleType
 _CONSTANT_TYPES = (str, bytes, int, float, complex, tuple, frozenset, type(None),
                    type(Ellipsis), bool, slice)
 _CONSTANT_TYPE_IDS = frozenset(map(id, _CONSTANT_TYPES))
-_REFERENCE_TYPES = {'function': FunctionType, 'builtin': BuiltinFunctionType, 'type': type}
+_REFERENCE_TYPES = {'function': FunctionType, 'builtin': BuiltinFunctionType, 'type': type,
+                    'method_descriptor': type(str.lower)}
 
 
 

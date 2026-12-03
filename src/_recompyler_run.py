@@ -192,7 +192,7 @@ def _snapshot(counts, limit, script, synth_feedback=None, call_targets=None):
                             and len(member.__code__.co_code) <= _MAX_CODE):
                         method_owners[id(member)] = (cls_name, attr_name, member)
         cdo = 0
-        if method_owners:
+        if method_owners or _BUILTIN_CMETHOD_BY_PTR:
             try:
                 import ctypes as _ct
                 from recompyler._source_frames_native import layout as _frame_layout

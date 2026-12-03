@@ -312,11 +312,12 @@ def test_generalized_c_method_dispatch_str_and_exceptions():
 
     plan = typed.Plan(parse_lines)
     c_methods = [d[2] for d in plan.calls.values() if d[0] == "c_method"]
-    assert str.strip in c_methods
-    assert str.startswith in c_methods
-    assert str.lower in c_methods
-    assert str.find in c_methods
-    assert str.count in c_methods
+    vstr_methods = [d[2] for d in plan.calls.values() if d[0] in ("vstr_op", "vstr_pred", "vstr_scan")]
+    assert "strip" in vstr_methods
+    assert "startswith" in vstr_methods
+    assert "lower" in vstr_methods
+    assert "find" in vstr_methods
+    assert "count" in vstr_methods
     assert str.replace in c_methods
     assert str.split in c_methods
     assert str.isdigit in c_methods
@@ -513,3 +514,49 @@ def test_native_build_tuple_list_type_isinstance_and_safe_builtins():
             classify_and_pack(["bad"])
     finally:
         _close_fn(classify_and_pack)
+
+
+def test_virtual_ascii_string_views_and_unicode_deopt():
+    _require_fork()
+
+    def scan_logs(lines):
+        hits = 0
+        total_pos = 0
+        total_len = 0
+        for raw in lines:
+            s = raw.strip()
+            if s and s.startswith("key:"):
+                low = s.lower()
+                idx = low.find("val")
+                if idx >= 0 and low.endswith("9"):
+                    hits = hits + low.count("a")
+                    total_pos = total_pos + idx
+                    total_len = total_len + len(low)
+        return hits, total_pos, total_len
+
+    sample = [
+        "  key:val=999  ",
+        "\tkey:AlphaVal=9\n",
+        "   ",
+        "other:val=9",
+        "key:VAL=0",
+        "\x1c key:aAaVal=9 \x1f",
+    ] * 10
+    for _ in range(20):
+        scan_logs(sample[:6])
+
+    plan = typed.Plan(scan_logs)
+    call_kinds = {d[0] for d in plan.calls.values()}
+    assert {"vstr_op", "vstr_pred", "vstr_scan"} <= call_kinds
+    assert any(k == typed.VSTR for k in plan.locals.values())
+
+    expected = scan_logs(sample)
+    handle = typed.compile_typed(scan_logs, install=True)
+    assert handle is not None
+    try:
+        assert scan_logs(sample) == expected
+        # Non-ASCII Unicode string must deopt cleanly and materialize exact CPython result.
+        mixed_unicode = ["  key:val=9  ", "  key:caféVal=9  ", "  key:ßval=9  "]
+        assert scan_logs(mixed_unicode) == (4, 17, 32)
+    finally:
+        _close_fn(scan_logs)

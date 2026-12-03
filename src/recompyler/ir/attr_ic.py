@@ -544,9 +544,11 @@ def inspect_c_method_descr(descr_obj, attr_name):
 def emit_c_method_load_ic(body, pc, before, args, descr_obj, d_type, kinds, keep_list):
     """Emit zero-deopt type guard for an immutable builtin C method descriptor (str/bytes/int/float)."""
     OBJ = kinds['OBJ']
+    VSTR = kinds.get('VSTR')
     root = body.root
     owner_kind, owner = body.get(args[0])
-    body.guard(root.type_is(owner, d_type), pc, before)
+    if not (VSTR is not None and owner_kind == VSTR and d_type is str):
+        body.guard(root.type_is(owner, d_type), pc, before)
     keep_list.append(descr_obj)
     return [(OBJ, root.addr(descr_obj)), (owner_kind, owner)]
 

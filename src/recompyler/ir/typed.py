@@ -34,6 +34,7 @@ F64, I64, OBJ, OWN, NUM, BOOL, VTUP, NULLK = 'f64', 'i64', 'obj', 'own', 'num', 
 VSLICE, VSUB, VCOPY = 'vslice', 'vsub', 'vcopy'
 VRANGE, VRANGE_ITER = 'vrange', 'vrange_iter'
 VCHAR = 'vchar'      # unboxed compact-ASCII 1-char str codepoint (i64 0..127; boxed via PyUnicode_FromOrdinal)
+VSTR = 'vstr'        # virtual compact-ASCII str view: (ptr: i8*, len: i64, case_mode: i8)
 MAYBE = 'maybe'      # owned object or NULL (LOAD_FAST_AND_CLEAR of a possibly unbound local)   # VCOPY: list[:] about to be stored to a local   # virtual slice object; virtual list[slice] awaiting its consumer
 ARITH = {0: '+', 13: '+', 10: '-', 23: '-', 5: '*', 18: '*', 11: '/', 24: '/',
          8: '**', 21: '**', 2: '//', 15: '//', 6: '%', 19: '%',
@@ -92,6 +93,7 @@ _ARRAY_TYPE = _array.array
 _COUNT_TYPE = _itertools.count
 _DEFAULTDICT_TYPE = _collections.defaultdict
 from . import attr_ic as _attr_ic
+from . import vstr as _vstr
 _OP_LOAD_ATTR_INSTANCE_VALUE = _attr_ic.OP_LOAD_ATTR_INSTANCE_VALUE
 _OP_STORE_ATTR_INSTANCE_VALUE = _attr_ic.OP_STORE_ATTR_INSTANCE_VALUE
 _OP_LOAD_ATTR_METHOD_WITH_VALUES = _attr_ic.OP_LOAD_ATTR_METHOD_WITH_VALUES
@@ -497,6 +499,12 @@ class Plan:
                     raise UnsupportedBytecode('typed tier: local mixes owned objects and other values')
                 self.locals[slot] = OWN
                 continue
+            if kinds == {VSTR} and not self.generator and not self.depth:
+                self.locals[slot] = VSTR
+                continue
+            if VSTR in kinds:
+                self.locals[slot] = OWN
+                continue
             numeric = kinds & {F64, I64, NUM}
             if len(numeric) > 1 or NUM in numeric:
                 self.locals[slot] = NUM
@@ -745,7 +753,7 @@ class Plan:
             v[r[0].id] = BOOL
         elif name == 'to_bool':
             kind = self.kind(op.arguments[0])
-            if kind not in (BOOL, I64, F64, OBJ, OWN, VCHAR, None):
+            if kind not in (BOOL, I64, F64, OBJ, OWN, VCHAR, VSTR, None):
                 raise UnsupportedBytecode('typed tier: truth of %s' % kind)
             v[r[0].id] = BOOL
         elif name == 'unary':
@@ -1481,6 +1489,24 @@ class Plan:
         c_method = self.c_method_loads.get(self.alias.get(callee_id, callee_id))
         if c_method is not None:
             load_pc, descr_obj, d_type, ml_flags = c_method
+            mname = descr_obj.__name__
+            recv_kind = self.kind(op.arguments[1])
+            if (d_type is str and not self.generator and not self.depth
+                    and recv_kind in (OBJ, VSTR)):
+                if mname in _vstr.VSTR_PRODUCERS and len(args) == 0:
+                    self.calls[op.offset] = ('vstr_op', r[0].id, mname, descr_obj)
+                    self.values[r[0].id] = VSTR
+                    return
+                if mname in _vstr.VSTR_PREDICATES and len(args) == 1 and self.kind(args[0]) in (OBJ, VSTR):
+                    self.calls[op.offset] = ('vstr_pred', r[0].id, mname, descr_obj)
+                    self.values[r[0].id] = BOOL
+                    return
+                if mname in _vstr.VSTR_SCANS and len(args) == 1 and self.kind(args[0]) in (OBJ, VSTR):
+                    self.calls[op.offset] = ('vstr_scan', r[0].id, mname, descr_obj)
+                    self.values[r[0].id] = I64
+                    return
+            if recv_kind == VSTR:
+                raise UnsupportedBytecode('typed tier: non-vstr method on vstr')
             if (ml_flags == _attr_ic.METH_NOARGS and len(args) != 0) or (
                     ml_flags == _attr_ic.METH_O and len(args) != 1):
                 raise UnsupportedBytecode('typed tier: c_method arity')
@@ -1508,7 +1534,7 @@ class Plan:
         elif callee is enumerate and len(args) == 1 and not self.depth:
             self.calls[op.offset] = ('enumerate', r[0].id)
             self.values[r[0].id] = OWN
-        elif callee is len and len(args) == 1 and self.kind(args[0]) in (OBJ, OWN):
+        elif callee is len and len(args) == 1 and self.kind(args[0]) in (OBJ, OWN, VSTR):
             self.calls[op.offset] = ('len', r[0].id)
             self.values[r[0].id] = I64
         elif callee is ord and len(args) == 1 and self.kind(args[0]) in (OBJ, OWN, VCHAR):
@@ -2258,10 +2284,12 @@ class _Body:
                 flag = None if slot < 64 else b.alloca(ir.IntType(1), name='set_%d' % slot)
                 if kind == NUM:
                     storage = (b.alloca(ir.IntType(1)), b.alloca(root.word), b.alloca(root.dbl))
+                elif kind == VSTR:
+                    storage = (b.alloca(root.p), b.alloca(root.word), b.alloca(ir.IntType(8)))
                 else:
                     storage = b.alloca(root.ltype(kind), name='local_%d' % slot)
                 self.slots[slot] = (kind, storage, flag)
-                if frame_backed and kind in (F64, I64, NUM, VCHAR):
+                if frame_backed and kind in (F64, I64, NUM, VCHAR, VSTR):
                     self.dirty[slot] = None if slot < 64 else b.alloca(ir.IntType(1), name='dirty_%d' % slot)
         if not frame_backed:
             # Inlined callee: locals start unbound where the call happens.
@@ -2352,6 +2380,16 @@ class _Body:
                 with b.if_then(b.not_(ok), likely=False):
                     on_fail()
                 values = [b.zext(root.load(obj, 40, ir.IntType(8)), root.word)]
+            elif kind == VSTR:
+                is_str = root.type_is(obj, str)
+                state = root.load(obj, _vstr.ASCII_STATE_OFFSET, root.i32)
+                is_ca = b.icmp_unsigned('==', b.and_(state, ir.Constant(root.i32, _vstr.ASCII_COMPACT_MASK)),
+                                        ir.Constant(root.i32, _vstr.ASCII_COMPACT_MASK))
+                with b.if_then(b.not_(b.and_(is_str, is_ca)), likely=False):
+                    on_fail()
+                values = [b.gep(obj, [root.const(_vstr.ASCII_DATA_OFFSET)]),
+                          root.load(obj, _vstr.ASCII_LENGTH_OFFSET),
+                          ir.Constant(ir.IntType(8), 0)]
             else:   # NUM
                 is_float = root.type_is(obj, float)
                 ival, iok = root.unbox_int(obj)
@@ -2361,7 +2399,7 @@ class _Body:
             check_end = b.block
             b.branch(done)
             b.position_at_end(done)
-            stores = storage if kind == NUM else (storage,)
+            stores = storage if kind in (NUM, VSTR) else (storage,)
             phis = []
             for value in values:
                 phi = b.phi(value.type)
@@ -2707,8 +2745,8 @@ class _Body:
                     continue
                 kind, storage, flag = self.slots[slot]
                 self.guard(self.is_bound(slot), pc, before)   # unbound -> interpreter raises
-                if kind == NUM:
-                    out.append((NUM, tuple(b.load(s) for s in storage)))
+                if kind in (NUM, VSTR):
+                    out.append((kind, tuple(b.load(s) for s in storage)))
                 elif kind == OWN and name in ('frame.load', 'frame.load_load', 'frame.load_check'):
                     value = b.load(storage)
                     root.incref(value)                     # LOAD_FAST: a reference of its own
@@ -2883,6 +2921,8 @@ class _Body:
                 out = [(BOOL, b.fcmp_unordered('!=', v, ir.Constant(root.dbl, 0.0)))]
             elif kind == VCHAR:
                 out = [(BOOL, ir.Constant(ir.IntType(1), 1))]
+            elif kind == VSTR:
+                out = [(BOOL, b.icmp_signed('!=', v[1], root.const(0)))]
             elif kind == OBJ and plan.feedback.get(pc) == 'TO_BOOL_INT':
                 out = [(BOOL, b.icmp_signed('!=', self.as_i64(args[0], pc, before), root.const(0)))]
             elif kind in (OBJ, OWN):
@@ -2937,8 +2977,8 @@ class _Body:
                 value = b.load(storage)
                 root.incref(value)
                 out = [(OWN, value)]
-            elif kind == NUM:
-                out = [(NUM, tuple(b.load(x) for x in storage))]
+            elif kind in (NUM, VSTR):
+                out = [(kind, tuple(b.load(x) for x in storage))]
             else:
                 out = [(kind, b.load(storage))]
         elif name == 'list_append':
@@ -3005,7 +3045,7 @@ class _Body:
         elif name == 'load_attr' and len(res) == 2 and res[0] in plan.c_method_loads:
             _, descr_obj, d_type, _ = plan.c_method_loads[res[0]]
             out = _attr_ic.emit_c_method_load_ic(
-                self, pc, before, args, descr_obj, d_type, {'OBJ': OBJ}, _KEEP,
+                self, pc, before, args, descr_obj, d_type, {'OBJ': OBJ, 'VSTR': VSTR}, _KEEP,
             )
         elif name == 'load_attr' and pc in plan.attr_ic_loads:
             out = _attr_ic.emit_load_attr_ic(
@@ -4202,7 +4242,15 @@ class _Body:
                     b.store(x, s)
             else:
                 raise UnsupportedBytecode('typed tier: object stored to a number local')
-        elif kind == OWN and self.frame_backed and self.get(value_id)[0] in (OBJ, NULLK, F64, I64, NUM, BOOL, VCHAR):
+        elif kind == VSTR:
+            vkind, v = self.get(value_id)
+            if vkind != VSTR:
+                raise UnsupportedBytecode('typed tier: non-vstr stored to vstr local')
+            if slot in self.dirty:
+                self.set_dirty(slot, True)
+            for s, x in zip(storage, v):
+                b.store(x, s)
+        elif kind == OWN and self.frame_backed and self.get(value_id)[0] in (OBJ, NULLK, F64, I64, NUM, BOOL, VCHAR, VSTR):
             vkind, value = self.get(value_id)
             old = b.load(storage)
             was_set = self.is_bound(slot)
@@ -4337,6 +4385,31 @@ class _Body:
     def call(self, op, pc, before, args):
         root, b, plan = self.root, self.root.b, self.plan
         detail = plan.calls[pc]
+        if detail[0] == 'vstr_op':
+            _, _, mname, descr_obj = detail
+            callee = self.as_obj(args[0])
+            self.guard(b.icmp_unsigned('==', callee, root.addr(descr_obj)), pc, before)
+            _KEEP.append(descr_obj)
+            vv = _vstr.as_vstr(self, args[1], pc, before, VSTR)
+            if mname in ('lower', 'upper'):
+                return (VSTR, _vstr.emit_vstr_case(vv, mname))
+            return (VSTR, _vstr.emit_vstr_strip(self, vv, mname, pc))
+        if detail[0] == 'vstr_pred':
+            _, _, mname, descr_obj = detail
+            callee = self.as_obj(args[0])
+            self.guard(b.icmp_unsigned('==', callee, root.addr(descr_obj)), pc, before)
+            _KEEP.append(descr_obj)
+            vv = _vstr.as_vstr(self, args[1], pc, before, VSTR)
+            return (BOOL, _vstr.emit_vstr_starts_ends(self, vv, args[2], mname == 'endswith', pc, before, VSTR))
+        if detail[0] == 'vstr_scan':
+            _, _, mname, descr_obj = detail
+            callee = self.as_obj(args[0])
+            self.guard(b.icmp_unsigned('==', callee, root.addr(descr_obj)), pc, before)
+            _KEEP.append(descr_obj)
+            vv = _vstr.as_vstr(self, args[1], pc, before, VSTR)
+            if mname == 'find':
+                return (I64, _vstr.emit_vstr_find(self, vv, args[2], pc, before, VSTR))
+            return (I64, _vstr.emit_vstr_count(self, vv, args[2], pc, before, VSTR))
         if detail[0] == 'c_method':
             _, res_id, descr_obj, d_type, ml_flags = detail
             return _attr_ic.emit_c_method_call(
@@ -4445,6 +4518,8 @@ class _Body:
         if detail[0] == 'len':
             self.guard(b.icmp_unsigned('==', callee, root.addr(len)), pc, before)
             akind, obj = self.get(args[2])
+            if akind == VSTR:
+                return (I64, obj[1])
             if akind == OWN:
                 self.guard(root.safe_release(obj), pc, before)
             ok = b.or_(b.or_(root.type_is(obj, list), root.type_is(obj, tuple)),
@@ -6873,7 +6948,7 @@ class _Body:
                         b.store(root.stack_ref(b.load(storage)), place)   # slot was cleared at entry
                     continue
                 with b.if_then(self.is_dirty(slot)):
-                    value = tuple(b.load(x) for x in storage) if kind == NUM else b.load(storage)
+                    value = tuple(b.load(x) for x in storage) if kind in (NUM, VSTR) else b.load(storage)
                     new = root.box(kind, value)
                     old = b.load(place)
                     b.store(root.stack_ref(new), place)
@@ -6882,8 +6957,8 @@ class _Body:
             return
         for slot, (kind, storage, flag) in self.slots.items():
             with b.if_then(self.is_bound(slot)):
-                if kind == NUM:
-                    obj = root.box(NUM, tuple(b.load(s) for s in storage))
+                if kind in (NUM, VSTR):
+                    obj = root.box(kind, tuple(b.load(s) for s in storage))
                 elif kind == OBJ:
                     obj = b.load(storage)
                     root.incref(obj)
@@ -8157,6 +8232,8 @@ class _Root:
             obj = self.box_int(v)
         elif kind == VCHAR:
             obj = self.call('PyUnicode_FromOrdinal', self.p, [b.trunc(v, self.i32)])
+        elif kind == VSTR:
+            obj = _vstr.emit_box_vstr(self, v)
         elif kind == NUM:
             isf, i, f = v
             as_float = b.append_basic_block('box_f'); as_int = b.append_basic_block('box_i'); done = b.append_basic_block('box_done')

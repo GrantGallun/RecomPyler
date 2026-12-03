@@ -113,7 +113,8 @@ static PyObject *warm_qualified(PyObject *module_name, PyObject *name, PyObject 
     }
     if (object && ((warm_is(kind, "function") && PyFunction_Check(object)) ||
                    (warm_is(kind, "builtin") && PyCFunction_CheckExact(object)) ||
-                   (warm_is(kind, "type") && Py_IS_TYPE(object, &PyType_Type)))) return object;
+                   (warm_is(kind, "type") && Py_IS_TYPE(object, &PyType_Type)) ||
+                   (warm_is(kind, "method_descriptor") && Py_IS_TYPE(object, &PyMethodDescr_Type)))) return object;
     Py_XDECREF(object);
     return warm_miss();
 }
