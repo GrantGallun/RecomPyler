@@ -51,7 +51,7 @@ def _build_id():
     digest = sha256()
     for path in (Path(buffer.value), Path(provider.__file__),
                  *(Path(__file__).with_name(name) for name in (
-                     'typed.py', 'attr_ic.py', 'vstr.py', 'typed_cache.py', '_typed_cache_bindings.py', 'lower_llvm.py', 'llvm_semantics.py',
+                     'typed.py', 'attr_ic.py', 'vstr.py', 'vcomplex.py', 'typed_cache.py', '_typed_cache_bindings.py', 'lower_llvm.py', 'llvm_semantics.py',
                      'builder.py', 'bytecode.py', 'semantics.py', 'symbols.py'))):
         digest.update(sha256(path.read_bytes()).digest())
     digest.update(_encode((sys.version, llvmlite.__version__, binding.llvm_version_info,

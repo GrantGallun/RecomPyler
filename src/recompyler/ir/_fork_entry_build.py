@@ -6,7 +6,7 @@ import sysconfig
 
 
 _COMPILER_FILES = (
-    'typed.py', 'attr_ic.py', 'vstr.py', 'typed_cache.py', '_typed_cache_bindings.py', '_typed_image.py',
+    'typed.py', 'attr_ic.py', 'vstr.py', 'vcomplex.py', 'typed_cache.py', '_typed_cache_bindings.py', '_typed_image.py',
     'typed_loader.py', 'lower_llvm.py', 'llvm_semantics.py', 'builder.py',
     'bytecode.py', 'semantics.py', 'symbols.py', '_fork_entry_build.py',
     '_fork_entry_native.c', '_typed_warm.h', '_typed_warm_inputs.h',

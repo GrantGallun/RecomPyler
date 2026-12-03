@@ -560,3 +560,100 @@ def test_virtual_ascii_string_views_and_unicode_deopt():
         assert scan_logs(mixed_unicode) == (4, 17, 32)
     finally:
         _close_fn(scan_logs)
+
+
+def test_vstr_slicing_equality_contains_and_bytes():
+    _require_fork()
+
+    def parse_str_slices(lines):
+        hits = 0
+        for raw in lines:
+            s = raw.strip()
+            if s.startswith("HDR:") and "ok" in s.lower():
+                body = s[4:-1]
+                if body.lower() == "data":
+                    hits = hits + 1
+                elif body != "skip" and "x" not in body:
+                    hits = hits + 10
+        return hits
+
+    s_lines = [
+        "  HDR:Data!  ",
+        "HDR:OK_val!",
+        "  HDR:OK_x! ",
+        "HDR:skip!",
+        "NOPE:ok!",
+    ] * 10
+    for _ in range(20):
+        parse_str_slices(s_lines[:5])
+
+    plan = typed.Plan(parse_str_slices)
+    assert any(k == typed.VSTR for k in plan.locals.values())
+
+    expected_s = parse_str_slices(s_lines)
+    h1 = typed.compile_typed(parse_str_slices, install=True)
+    assert h1 is not None
+    try:
+        assert parse_str_slices(s_lines) == expected_s
+    finally:
+        _close_fn(parse_str_slices)
+
+    def parse_bytes(chunks):
+        hits = 0
+        for raw in chunks:
+            b = raw.strip()
+            if b.startswith(b"GET ") and b"http" in b.lower():
+                path = b[4:-9]
+                if path == b"/api":
+                    hits = hits + 1
+                else:
+                    hits = hits + path.count(b"/")
+        return hits
+
+    b_chunks = [
+        b"  GET /api HTTP/1.1\r\n",
+        b"GET /a/b/c HTTP/1.1\n",
+        b"POST /api HTTP/1.1",
+    ] * 10
+    for _ in range(20):
+        parse_bytes(b_chunks[:3])
+
+    plan_b = typed.Plan(parse_bytes)
+    assert any(k == typed.VSTR for k in plan_b.locals.values())
+
+    expected_b = parse_bytes(b_chunks)
+    h2 = typed.compile_typed(parse_bytes, install=True)
+    assert h2 is not None
+    try:
+        assert parse_bytes(b_chunks) == expected_b
+    finally:
+        _close_fn(parse_bytes)
+
+
+def test_unboxed_vcomplex_arithmetic_and_return():
+    _require_fork()
+
+    def complex_work(n):
+        acc = complex(0.0, 0.0)
+        c = 0.25 - 0.5j
+        for i in range(n):
+            z = complex(float(i) * 0.01, -0.1)
+            z = z * z + c - (-c)
+            if z and z != 0j:
+                acc = acc + z
+        return acc.real + acc.imag, acc
+
+    for _ in range(20):
+        complex_work(10)
+
+    plan = typed.Plan(complex_work)
+    assert any(k == typed.VCOMPLEX for k in plan.locals.values())
+
+    expected = complex_work(200)
+    handle = typed.compile_typed(complex_work, install=True)
+    assert handle is not None
+    try:
+        got = complex_work(200)
+        assert got == expected
+    finally:
+        _close_fn(complex_work)

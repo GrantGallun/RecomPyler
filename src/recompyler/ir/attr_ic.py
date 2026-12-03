@@ -547,7 +547,7 @@ def emit_c_method_load_ic(body, pc, before, args, descr_obj, d_type, kinds, keep
     VSTR = kinds.get('VSTR')
     root = body.root
     owner_kind, owner = body.get(args[0])
-    if not (VSTR is not None and owner_kind == VSTR and d_type is str):
+    if not (VSTR is not None and owner_kind == VSTR and d_type in (str, bytes)):
         body.guard(root.type_is(owner, d_type), pc, before)
     keep_list.append(descr_obj)
     return [(OBJ, root.addr(descr_obj)), (owner_kind, owner)]

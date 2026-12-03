@@ -35,6 +35,7 @@ VSLICE, VSUB, VCOPY = 'vslice', 'vsub', 'vcopy'
 VRANGE, VRANGE_ITER = 'vrange', 'vrange_iter'
 VCHAR = 'vchar'      # unboxed compact-ASCII 1-char str codepoint (i64 0..127; boxed via PyUnicode_FromOrdinal)
 VSTR = 'vstr'        # virtual compact-ASCII str view: (ptr: i8*, len: i64, case_mode: i8)
+VCOMPLEX = 'vcomplex'  # unboxed complex number: (real: f64, imag: f64)
 MAYBE = 'maybe'      # owned object or NULL (LOAD_FAST_AND_CLEAR of a possibly unbound local)   # VCOPY: list[:] about to be stored to a local   # virtual slice object; virtual list[slice] awaiting its consumer
 ARITH = {0: '+', 13: '+', 10: '-', 23: '-', 5: '*', 18: '*', 11: '/', 24: '/',
          8: '**', 21: '**', 2: '//', 15: '//', 6: '%', 19: '%',
@@ -94,6 +95,7 @@ _COUNT_TYPE = _itertools.count
 _DEFAULTDICT_TYPE = _collections.defaultdict
 from . import attr_ic as _attr_ic
 from . import vstr as _vstr
+from . import vcomplex as _vcomplex
 _OP_LOAD_ATTR_INSTANCE_VALUE = _attr_ic.OP_LOAD_ATTR_INSTANCE_VALUE
 _OP_STORE_ATTR_INSTANCE_VALUE = _attr_ic.OP_STORE_ATTR_INSTANCE_VALUE
 _OP_LOAD_ATTR_METHOD_WITH_VALUES = _attr_ic.OP_LOAD_ATTR_METHOD_WITH_VALUES
@@ -502,7 +504,10 @@ class Plan:
             if kinds == {VSTR} and not self.generator and not self.depth:
                 self.locals[slot] = VSTR
                 continue
-            if VSTR in kinds:
+            if kinds == {VCOMPLEX} and not self.generator and not self.depth:
+                self.locals[slot] = VCOMPLEX
+                continue
+            if VSTR in kinds or VCOMPLEX in kinds:
                 self.locals[slot] = OWN
                 continue
             numeric = kinds & {F64, I64, NUM}
@@ -633,6 +638,7 @@ class Plan:
         elif name == 'constant':
             value = op.attributes['argval']
             v[r[0].id] = (OBJ if self.generator else F64 if type(value) is float
+                          else VCOMPLEX if type(value) is complex and not self.depth
                           else I64 if type(value) is int and abs(value) < EXACT53 else OBJ)
         elif name == 'small_int':
             v[r[0].id] = I64
@@ -739,7 +745,9 @@ class Plan:
             vchar_cmp = (VCHAR in ak and all(
                 k == VCHAR or self.alias.get(a.id, a.id) in self.const_ascii_chars
                 for a, k in zip(op.arguments, ak)))
-            if not (vchar_cmp or set(ak) <= {I64, F64, NUM, None}
+            vstr_cmp = (VSTR in ak and set(ak) <= {VSTR, OBJ} and op.attributes.get('oparg', 0) >> 5 in (2, 3))
+            vcmp_cmp = (VCOMPLEX in ak and set(ak) <= {VCOMPLEX, F64, I64, OBJ} and op.attributes.get('oparg', 0) >> 5 in (2, 3))
+            if not (vchar_cmp or vstr_cmp or vcmp_cmp or set(ak) <= {I64, F64, NUM, None}
                     or self.feedback.get(op.offset, '') in ('COMPARE_OP_INT', 'COMPARE_OP_FLOAT')):
                 raise UnsupportedBytecode('typed tier: object comparison')
             v[r[0].id] = BOOL
@@ -747,13 +755,17 @@ class Plan:
             if any(self.kind(a) in (I64, F64, NUM, BOOL) for a in op.arguments):
                 raise UnsupportedBytecode('typed tier: identity of numbers')
             v[r[0].id] = BOOL
+        elif name == 'contains' and not self.depth and self.kind(op.arguments[1]) == VSTR:
+            if self.kind(op.arguments[0]) not in (OBJ, VSTR):
+                raise UnsupportedBytecode('typed tier: non-str contains on vstr')
+            v[r[0].id] = BOOL
         elif name == 'contains' and not self.depth and self.feedback.get(op.offset) in ('CONTAINS_OP_DICT', 'CONTAINS_OP_SET'):
             if self.kind(op.arguments[1]) not in (OBJ, OWN) or self.kind(op.arguments[0]) in (None, VSLICE, VSUB, VCOPY, VTUP):
                 raise UnsupportedBytecode('typed tier: untyped container contains')
             v[r[0].id] = BOOL
         elif name == 'to_bool':
             kind = self.kind(op.arguments[0])
-            if kind not in (BOOL, I64, F64, OBJ, OWN, VCHAR, VSTR, None):
+            if kind not in (BOOL, I64, F64, OBJ, OWN, VCHAR, VSTR, VCOMPLEX, None):
                 raise UnsupportedBytecode('typed tier: truth of %s' % kind)
             v[r[0].id] = BOOL
         elif name == 'unary':
@@ -761,7 +773,7 @@ class Plan:
                 v[r[0].id] = BOOL
             elif op.instruction.opname == 'UNARY_INVERT' and self.kind(op.arguments[0]) == I64:
                 v[r[0].id] = I64
-            elif op.instruction.opname == 'UNARY_NEGATIVE' and self.kind(op.arguments[0]) in (I64, F64):
+            elif op.instruction.opname == 'UNARY_NEGATIVE' and self.kind(op.arguments[0]) in (I64, F64, VCOMPLEX):
                 v[r[0].id] = self.kind(op.arguments[0])
             else:
                 raise UnsupportedBytecode('typed tier: unary op on an object')
@@ -788,6 +800,9 @@ class Plan:
                 self.float_is_int_loads.add(r[0].id)
                 v[r[0].id] = OBJ
                 v[r[1].id] = F64
+                return
+            if not (arg & 1) and len(r) == 1 and attribute in ('real', 'imag') and self.kind(op.arguments[0]) == VCOMPLEX:
+                v[r[0].id] = F64
                 return
             owner_global = self.globals.get(self.alias.get(op.arguments[0].id, op.arguments[0].id))
             cdo = provider.layout()['code_data_offset'] if self._feedback is None else 0
@@ -843,6 +858,11 @@ class Plan:
             v[r[0].id] = VSLICE
         elif name == 'binary_slice':
             if (not self.depth
+                    and self.kind(op.arguments[0]) == VSTR
+                    and self.kind(op.arguments[1]) in (I64, OBJ, OWN)
+                    and self.kind(op.arguments[2]) in (I64, OBJ, OWN)):
+                v[r[0].id] = VSTR
+            elif (not self.depth
                     and self.kind(op.arguments[0]) in (OBJ, OWN)
                     and self.kind(op.arguments[1]) in (I64, OBJ, OWN)
                     and self.kind(op.arguments[2]) in (I64, OBJ, OWN)):
@@ -1491,18 +1511,19 @@ class Plan:
             load_pc, descr_obj, d_type, ml_flags = c_method
             mname = descr_obj.__name__
             recv_kind = self.kind(op.arguments[1])
-            if (d_type is str and not self.generator and not self.depth
+            if (d_type in (str, bytes) and not self.generator and not self.depth
                     and recv_kind in (OBJ, VSTR)):
+                is_bytes = (d_type is bytes)
                 if mname in _vstr.VSTR_PRODUCERS and len(args) == 0:
-                    self.calls[op.offset] = ('vstr_op', r[0].id, mname, descr_obj)
+                    self.calls[op.offset] = ('vstr_op', r[0].id, mname, descr_obj, is_bytes)
                     self.values[r[0].id] = VSTR
                     return
                 if mname in _vstr.VSTR_PREDICATES and len(args) == 1 and self.kind(args[0]) in (OBJ, VSTR):
-                    self.calls[op.offset] = ('vstr_pred', r[0].id, mname, descr_obj)
+                    self.calls[op.offset] = ('vstr_pred', r[0].id, mname, descr_obj, is_bytes)
                     self.values[r[0].id] = BOOL
                     return
                 if mname in _vstr.VSTR_SCANS and len(args) == 1 and self.kind(args[0]) in (OBJ, VSTR):
-                    self.calls[op.offset] = ('vstr_scan', r[0].id, mname, descr_obj)
+                    self.calls[op.offset] = ('vstr_scan', r[0].id, mname, descr_obj, is_bytes)
                     self.values[r[0].id] = I64
                     return
             if recv_kind == VSTR:
@@ -1561,6 +1582,10 @@ class Plan:
         elif callee is float and len(args) == 1 and self.kind(args[0]) in (F64, I64):
             self.calls[op.offset] = ('float', r[0].id)
             self.values[r[0].id] = F64
+        elif (callee is complex and 0 <= len(args) <= 2 and not self.generator and not self.depth
+              and all(self.kind(a) in (F64, I64) for a in args)):
+            self.calls[op.offset] = ('complex', r[0].id)
+            self.values[r[0].id] = VCOMPLEX
         elif callee is int and len(args) == 1 and self.kind(args[0]) in (F64, I64):
             self.calls[op.offset] = ('int', r[0].id)
             self.values[r[0].id] = I64
@@ -1852,6 +1877,10 @@ class Plan:
                      or self.loads.get(op.arguments[1].id) in self.bigint_slots)):
             self.bigint_vals.add(r[0].id)
             raise UnsupportedBytecode('typed tier: bigint arithmetic')
+        if (VCOMPLEX in (left, right) and symbol in ('+', '-', '*')
+                and left in (VCOMPLEX, F64, I64, OBJ) and right in (VCOMPLEX, F64, I64, OBJ)):
+            v[r[0].id] = VCOMPLEX
+            return
         if symbol in BITWISE_SYMBOLS:
             if F64 in (left, right) or NUM in (left, right):
                 raise UnsupportedBytecode('typed tier: bitwise op on non-int')
@@ -2286,10 +2315,12 @@ class _Body:
                     storage = (b.alloca(ir.IntType(1)), b.alloca(root.word), b.alloca(root.dbl))
                 elif kind == VSTR:
                     storage = (b.alloca(root.p), b.alloca(root.word), b.alloca(ir.IntType(8)))
+                elif kind == VCOMPLEX:
+                    storage = (b.alloca(root.dbl), b.alloca(root.dbl))
                 else:
                     storage = b.alloca(root.ltype(kind), name='local_%d' % slot)
                 self.slots[slot] = (kind, storage, flag)
-                if frame_backed and kind in (F64, I64, NUM, VCHAR, VSTR):
+                if frame_backed and kind in (F64, I64, NUM, VCHAR, VSTR, VCOMPLEX):
                     self.dirty[slot] = None if slot < 64 else b.alloca(ir.IntType(1), name='dirty_%d' % slot)
         if not frame_backed:
             # Inlined callee: locals start unbound where the call happens.
@@ -2381,15 +2412,21 @@ class _Body:
                     on_fail()
                 values = [b.zext(root.load(obj, 40, ir.IntType(8)), root.word)]
             elif kind == VSTR:
+                is_bytes = root.type_is(obj, bytes)
                 is_str = root.type_is(obj, str)
                 state = root.load(obj, _vstr.ASCII_STATE_OFFSET, root.i32)
-                is_ca = b.icmp_unsigned('==', b.and_(state, ir.Constant(root.i32, _vstr.ASCII_COMPACT_MASK)),
-                                        ir.Constant(root.i32, _vstr.ASCII_COMPACT_MASK))
-                with b.if_then(b.not_(b.and_(is_str, is_ca)), likely=False):
+                is_ca = b.and_(is_str, b.icmp_unsigned('==', b.and_(state, ir.Constant(root.i32, _vstr.ASCII_COMPACT_MASK)),
+                                                       ir.Constant(root.i32, _vstr.ASCII_COMPACT_MASK)))
+                with b.if_then(b.not_(b.or_(is_ca, is_bytes)), likely=False):
                     on_fail()
-                values = [b.gep(obj, [root.const(_vstr.ASCII_DATA_OFFSET)]),
-                          root.load(obj, _vstr.ASCII_LENGTH_OFFSET),
-                          ir.Constant(ir.IntType(8), 0)]
+                data_off = b.select(is_bytes, root.const(_vstr.BYTES_DATA_OFFSET), root.const(_vstr.ASCII_DATA_OFFSET))
+                flags = b.select(is_bytes, ir.Constant(ir.IntType(8), _vstr.FLAG_BYTES_BIT), ir.Constant(ir.IntType(8), 0))
+                values = [b.gep(obj, [data_off]), root.load(obj, _vstr.ASCII_LENGTH_OFFSET), flags]
+            elif kind == VCOMPLEX:
+                with b.if_then(b.not_(root.type_is(obj, complex)), likely=False):
+                    on_fail()
+                values = [root.load(obj, _vcomplex.COMPLEX_REAL_OFFSET, root.dbl),
+                          root.load(obj, _vcomplex.COMPLEX_IMAG_OFFSET, root.dbl)]
             else:   # NUM
                 is_float = root.type_is(obj, float)
                 ival, iok = root.unbox_int(obj)
@@ -2399,7 +2436,7 @@ class _Body:
             check_end = b.block
             b.branch(done)
             b.position_at_end(done)
-            stores = storage if kind in (NUM, VSTR) else (storage,)
+            stores = storage if kind in (NUM, VSTR, VCOMPLEX) else (storage,)
             phis = []
             for value in values:
                 phi = b.phi(value.type)
@@ -2732,7 +2769,11 @@ class _Body:
             kind = plan.values[res[0]]
             if not root.plan.generator:
                 _KEEP.append(value)
-            out = [(kind, ir.Constant(root.dbl, value) if kind == F64 else root.const(value) if kind == I64 else root.addr(value))]
+            out = [(kind,
+                    ir.Constant(root.dbl, value) if kind == F64
+                    else (ir.Constant(root.dbl, value.real), ir.Constant(root.dbl, value.imag)) if kind == VCOMPLEX
+                    else root.const(value) if kind == I64
+                    else root.addr(value))]
         elif name == 'small_int':
             out = [(I64, root.const(op.attributes['argval']))]
         elif name in LOAD_OPS:
@@ -2745,7 +2786,7 @@ class _Body:
                     continue
                 kind, storage, flag = self.slots[slot]
                 self.guard(self.is_bound(slot), pc, before)   # unbound -> interpreter raises
-                if kind in (NUM, VSTR):
+                if kind in (NUM, VSTR, VCOMPLEX):
                     out.append((kind, tuple(b.load(s) for s in storage)))
                 elif kind == OWN and name in ('frame.load', 'frame.load_load', 'frame.load_check'):
                     value = b.load(storage)
@@ -2906,7 +2947,10 @@ class _Body:
             same = b.icmp_unsigned('==', left, right)
             out = [(BOOL, b.not_(same) if arg else same)]
         elif name == 'contains':
-            if plan.feedback.get(pc) == 'CONTAINS_OP_SET':
+            if self.get(args[1])[0] == VSTR:
+                idx = _vstr.emit_vstr_find(self, self.get(args[1])[1], args[0], pc, before, VSTR)
+                found = b.icmp_signed('>=', idx, root.const(0))
+            elif plan.feedback.get(pc) == 'CONTAINS_OP_SET':
                 found = self.set_contains(args[1], args[0], pc, before)
             else:
                 found = self.dict_contains(args[1], args[0], pc, before)
@@ -2923,6 +2967,8 @@ class _Body:
                 out = [(BOOL, ir.Constant(ir.IntType(1), 1))]
             elif kind == VSTR:
                 out = [(BOOL, b.icmp_signed('!=', v[1], root.const(0)))]
+            elif kind == VCOMPLEX:
+                out = [(BOOL, _vcomplex.emit_complex_to_bool(root, v))]
             elif kind == OBJ and plan.feedback.get(pc) == 'TO_BOOL_INT':
                 out = [(BOOL, b.icmp_signed('!=', self.as_i64(args[0], pc, before), root.const(0)))]
             elif kind in (OBJ, OWN):
@@ -2938,6 +2984,8 @@ class _Body:
                 out = [(I64, b.xor(v, root.const(-1)))]
             elif opname == 'UNARY_NEGATIVE' and kind == F64:
                 out = [(F64, b.fneg(v))]
+            elif opname == 'UNARY_NEGATIVE' and kind == VCOMPLEX:
+                out = [(VCOMPLEX, (b.fneg(v[0]), b.fneg(v[1])))]
             elif opname == 'UNARY_NEGATIVE' and kind == I64:
                 out = [(I64, b.sub(root.const(0), v))]
             else:
@@ -2977,7 +3025,7 @@ class _Body:
                 value = b.load(storage)
                 root.incref(value)
                 out = [(OWN, value)]
-            elif kind in (NUM, VSTR):
+            elif kind in (NUM, VSTR, VCOMPLEX):
                 out = [(kind, tuple(b.load(x) for x in storage))]
             else:
                 out = [(kind, b.load(storage))]
@@ -3025,6 +3073,9 @@ class _Body:
             if kind == OWN:
                 self.guard(root.safe_release(value), pc, before)
                 root.decref(value)
+        elif name == 'load_attr' and self.get(args[0])[0] == VCOMPLEX and op.attributes['argval'] in ('real', 'imag'):
+            zv = self.get(args[0])[1]
+            out = [(F64, zv[0] if op.attributes['argval'] == 'real' else zv[1])]
         elif name == 'load_attr' and pc in plan.math_attr_loads:
             attr_name, target_fn = plan.math_attr_loads[pc]
             owner = self.as_obj(args[0])
@@ -3077,6 +3128,10 @@ class _Body:
                 if kind == OBJ:   # only None or exact ints: building the slice runs no Python code
                     self.guard(b.or_(root.type_is(value, int), b.icmp_unsigned('==', value, root.addr(None))), pc, before)
             out = [(VSLICE, tuple(parts))]
+        elif name == 'binary_slice' and self.get(args[0])[0] == VSTR:
+            container_id, start_id, stop_id = args
+            out = [(VSTR, _vstr.emit_vstr_slice(self, self.get(container_id)[1], start_id, stop_id, pc, before,
+                                                {'I64': I64, 'OBJ': OBJ, 'OWN': OWN}))]
         elif name == 'binary_slice':
             container_id, start_id, stop_id = args
             ckind, container = self.get(container_id)
@@ -4250,7 +4305,15 @@ class _Body:
                 self.set_dirty(slot, True)
             for s, x in zip(storage, v):
                 b.store(x, s)
-        elif kind == OWN and self.frame_backed and self.get(value_id)[0] in (OBJ, NULLK, F64, I64, NUM, BOOL, VCHAR, VSTR):
+        elif kind == VCOMPLEX:
+            vkind, v = self.get(value_id)
+            if vkind != VCOMPLEX:
+                raise UnsupportedBytecode('typed tier: non-vcomplex stored to vcomplex local')
+            if slot in self.dirty:
+                self.set_dirty(slot, True)
+            for s, x in zip(storage, v):
+                b.store(x, s)
+        elif kind == OWN and self.frame_backed and self.get(value_id)[0] in (OBJ, NULLK, F64, I64, NUM, BOOL, VCHAR, VSTR, VCOMPLEX):
             vkind, value = self.get(value_id)
             old = b.load(storage)
             was_set = self.is_bound(slot)
@@ -4385,28 +4448,35 @@ class _Body:
     def call(self, op, pc, before, args):
         root, b, plan = self.root, self.root.b, self.plan
         detail = plan.calls[pc]
+        if detail[0] == 'complex':
+            callee = self.as_obj(args[0])
+            self.guard(b.icmp_unsigned('==', callee, root.addr(complex)), pc, before)
+            z0 = ir.Constant(root.dbl, 0.0)
+            re = self.as_f64(args[2], pc, before) if len(args) >= 3 else z0
+            im = self.as_f64(args[3], pc, before) if len(args) >= 4 else z0
+            return (VCOMPLEX, (re, im))
         if detail[0] == 'vstr_op':
-            _, _, mname, descr_obj = detail
+            _, _, mname, descr_obj, is_bytes = detail
             callee = self.as_obj(args[0])
             self.guard(b.icmp_unsigned('==', callee, root.addr(descr_obj)), pc, before)
             _KEEP.append(descr_obj)
-            vv = _vstr.as_vstr(self, args[1], pc, before, VSTR)
+            vv = _vstr.as_vstr(self, args[1], pc, before, VSTR, expect_bytes=is_bytes)
             if mname in ('lower', 'upper'):
-                return (VSTR, _vstr.emit_vstr_case(vv, mname))
+                return (VSTR, _vstr.emit_vstr_case(self, vv, mname))
             return (VSTR, _vstr.emit_vstr_strip(self, vv, mname, pc))
         if detail[0] == 'vstr_pred':
-            _, _, mname, descr_obj = detail
+            _, _, mname, descr_obj, is_bytes = detail
             callee = self.as_obj(args[0])
             self.guard(b.icmp_unsigned('==', callee, root.addr(descr_obj)), pc, before)
             _KEEP.append(descr_obj)
-            vv = _vstr.as_vstr(self, args[1], pc, before, VSTR)
+            vv = _vstr.as_vstr(self, args[1], pc, before, VSTR, expect_bytes=is_bytes)
             return (BOOL, _vstr.emit_vstr_starts_ends(self, vv, args[2], mname == 'endswith', pc, before, VSTR))
         if detail[0] == 'vstr_scan':
-            _, _, mname, descr_obj = detail
+            _, _, mname, descr_obj, is_bytes = detail
             callee = self.as_obj(args[0])
             self.guard(b.icmp_unsigned('==', callee, root.addr(descr_obj)), pc, before)
             _KEEP.append(descr_obj)
-            vv = _vstr.as_vstr(self, args[1], pc, before, VSTR)
+            vv = _vstr.as_vstr(self, args[1], pc, before, VSTR, expect_bytes=is_bytes)
             if mname == 'find':
                 return (I64, _vstr.emit_vstr_find(self, vv, args[2], pc, before, VSTR))
             return (I64, _vstr.emit_vstr_count(self, vv, args[2], pc, before, VSTR))
@@ -4875,6 +4945,11 @@ class _Body:
     def binary(self, op, before, args):
         root, b, pc, arg = self.root, self.root.b, op.offset, op.attributes.get('oparg')
         kind = self.plan.values[op.results[0].id]
+        if kind == VCOMPLEX and ARITH.get(arg) in ('+', '-', '*'):
+            return (VCOMPLEX, _vcomplex.emit_complex_binary(
+                self, ARITH[arg], args[0], args[1], pc, before,
+                {'VCOMPLEX': VCOMPLEX, 'F64': F64, 'I64': I64},
+            ))
         if arg == SUBSCR and self.plan.feedback.get(pc) == 'BINARY_OP_SUBSCR_DICT':
             return self.read_dict_item(args[0], args[1], kind, pc, before)
         if ARITH.get(arg) == '+' and self.plan.feedback.get(pc) == 'BINARY_OP_ADD_UNICODE' and kind == OWN:
@@ -5041,6 +5116,14 @@ class _Body:
         kinds = [self.plan.kind(a) for a in op.arguments]
         fb = self.plan.feedback.get(pc, '')
         ints = ('<', '<=', '==', '!=', '>', '>=')[which]
+        if VSTR in kinds and which in (2, 3):
+            eq = _vstr.emit_vstr_eq(self, args[0], args[1], pc, before, VSTR)
+            return b.not_(eq) if which == 3 else eq
+        if VCOMPLEX in kinds and which in (2, 3):
+            return _vcomplex.emit_complex_eq(
+                self, args[0], args[1], which == 3, pc, before,
+                {'VCOMPLEX': VCOMPLEX, 'F64': F64, 'I64': I64},
+            )
         if VCHAR in kinds:
             vals = []
             for aid in args:
@@ -6948,7 +7031,7 @@ class _Body:
                         b.store(root.stack_ref(b.load(storage)), place)   # slot was cleared at entry
                     continue
                 with b.if_then(self.is_dirty(slot)):
-                    value = tuple(b.load(x) for x in storage) if kind in (NUM, VSTR) else b.load(storage)
+                    value = tuple(b.load(x) for x in storage) if kind in (NUM, VSTR, VCOMPLEX) else b.load(storage)
                     new = root.box(kind, value)
                     old = b.load(place)
                     b.store(root.stack_ref(new), place)
@@ -6957,7 +7040,7 @@ class _Body:
             return
         for slot, (kind, storage, flag) in self.slots.items():
             with b.if_then(self.is_bound(slot)):
-                if kind in (NUM, VSTR):
+                if kind in (NUM, VSTR, VCOMPLEX):
                     obj = root.box(kind, tuple(b.load(s) for s in storage))
                 elif kind == OBJ:
                     obj = b.load(storage)
@@ -8234,6 +8317,8 @@ class _Root:
             obj = self.call('PyUnicode_FromOrdinal', self.p, [b.trunc(v, self.i32)])
         elif kind == VSTR:
             obj = _vstr.emit_box_vstr(self, v)
+        elif kind == VCOMPLEX:
+            obj = _vcomplex.emit_box_vcomplex(self, v)
         elif kind == NUM:
             isf, i, f = v
             as_float = b.append_basic_block('box_f'); as_int = b.append_basic_block('box_i'); done = b.append_basic_block('box_done')
