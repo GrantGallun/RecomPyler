@@ -721,3 +721,36 @@ def test_zero_copy_seq_slice_iteration():
         assert arr[2] == 999
     finally:
         _close_fn(sum_while_mutating)
+
+
+def _vntup_step(x, y):
+    return x + 1, y * 1.5 + 0.25
+
+
+def test_virtual_ntuples_multi_return_and_indexing():
+    _require_fork()
+
+    def run_steps(n):
+        x = 0
+        y = 1.0
+        for _ in range(n):
+            x, y = _vntup_step(x, y)
+            pair = (x, y)
+            y = pair[1] - 0.1
+            x = pair[0] + 1
+        return x, y
+
+    for _ in range(20):
+        run_steps(5)
+
+    plan = typed.Plan(run_steps)
+    assert any(k == typed.VNTUP for k in plan.values.values())
+    assert any(k == typed.VNTUP for k in plan.locals.values())
+
+    expected = run_steps(40)
+    handle = typed.compile_typed(run_steps, install=True)
+    assert handle is not None
+    try:
+        assert run_steps(40) == expected
+    finally:
+        _close_fn(run_steps)

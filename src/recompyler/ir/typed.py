@@ -37,6 +37,7 @@ VSEQ_SLICE, VSEQ_SLICE_ITER = 'vseq_slice', 'vseq_slice_iter'
 VCHAR = 'vchar'      # unboxed compact-ASCII 1-char str codepoint (i64 0..127; boxed via PyUnicode_FromOrdinal)
 VSTR = 'vstr'        # virtual compact-ASCII str view: (ptr: i8*, len: i64, case_mode: i8)
 VCOMPLEX = 'vcomplex'  # unboxed complex number: (real: f64, imag: f64)
+VNTUP = 'vntup'        # generalized virtual N-tuple: tuple of (elem_kind, elem_val)
 MAYBE = 'maybe'      # owned object or NULL (LOAD_FAST_AND_CLEAR of a possibly unbound local)   # VCOPY: list[:] about to be stored to a local   # virtual slice object; virtual list[slice] awaiting its consumer
 ARITH = {0: '+', 13: '+', 10: '-', 23: '-', 5: '*', 18: '*', 11: '/', 24: '/',
          8: '**', 21: '**', 2: '//', 15: '//', 6: '%', 19: '%',
@@ -55,6 +56,7 @@ FUNC_DEFAULTS = 56
 FUNC_CLOSURE = 72
 PURE_OPS = {'resume', 'nop', 'constant', 'small_int', 'copy', 'swap', 'binary', 'compare', 'branch',
             'to_bool', 'jump', 'return', 'unary', 'call', 'global.load', 'null', 'load_attr', 'store_attr',
+            'build_tuple', 'unpack',
             'frame.borrow', 'frame.load', 'frame.load_check',
             'frame.borrow_borrow', 'frame.load_load', 'frame.store', 'frame.store_store'}
 LOAD_OPS = ('frame.borrow', 'frame.load', 'frame.load_check', 'frame.borrow_borrow', 'frame.load_load')
@@ -295,6 +297,17 @@ class Plan:
         self.bigint_lists = set()      # local list slots fed by unbounded additive/multiplicative recurrence
         self.bigint_slots = set()      # local scalar slots participating in unbounded bigint recurrence
         self.bigint_vals = set()       # SSA value ids carrying potential bigints
+        self.vntup_shapes = {}         # value id -> tuple of element kinds for VNTUP
+        self.vntup_slot_shapes = {}    # local slot -> tuple of element kinds for VNTUP locals
+        self.vntup_subscr_idx = {}     # binary SUBSCR offset -> normalized constant index for VNTUP
+        self.vntup_return_shape = None # common VNTUP return shape across return ops
+        self._const_ints = {}
+        for _blk in self.graph.blocks.values():
+            for _op in _blk.operations:
+                if _op.name == 'small_int' and _op.results:
+                    self._const_ints[_op.results[0].id] = _op.attributes['argval']
+                elif _op.name == 'constant' and _op.results and type(_op.attributes['argval']) is int:
+                    self._const_ints[_op.results[0].id] = _op.attributes['argval']
         self.argcount = self.code.co_argcount
         code = self.code
         # Slots CPython binds before RESUME: positional, keyword-only, *args, **kwargs.
@@ -508,7 +521,29 @@ class Plan:
             if kinds == {VCOMPLEX} and not self.generator and not self.depth:
                 self.locals[slot] = VCOMPLEX
                 continue
-            if VSTR in kinds or VCOMPLEX in kinds:
+            if kinds == {VNTUP} and not self.generator and not self.depth:
+                shapes = set()
+                for _blk in self.graph.blocks.values():
+                    for _op in _blk.operations:
+                        if _op.name == 'frame.store' and _op.attributes.get('oparg') == slot:
+                            _s = self.vntup_shapes.get(self.alias.get(_op.arguments[0].id, _op.arguments[0].id))
+                            if _s is not None:
+                                shapes.add(_s)
+                        elif _op.name == 'frame.store_store':
+                            _s1, _s2 = _op.attributes['slots']
+                            if _s1 == slot:
+                                _s = self.vntup_shapes.get(self.alias.get(_op.arguments[1].id, _op.arguments[1].id))
+                                if _s is not None: shapes.add(_s)
+                            if _s2 == slot:
+                                _s = self.vntup_shapes.get(self.alias.get(_op.arguments[0].id, _op.arguments[0].id))
+                                if _s is not None: shapes.add(_s)
+                if len(shapes) == 1:
+                    _sh = next(iter(shapes))
+                    if all(k in (I64, F64, BOOL, VCHAR) for k in _sh):
+                        self.locals[slot] = VNTUP
+                        self.vntup_slot_shapes[slot] = _sh
+                        continue
+            if VSTR in kinds or VCOMPLEX in kinds or VNTUP in kinds:
                 self.locals[slot] = OWN
                 continue
             numeric = kinds & {F64, I64, NUM}
@@ -662,6 +697,8 @@ class Plan:
                     # Frame-backed object slots own their references even when inferred as OBJ.
                     kind = OWN if name in ('frame.load', 'frame.load_load', 'frame.load_check') else OBJ
                 v[result.id] = kind
+                if kind == VNTUP and slot in self.vntup_slot_shapes:
+                    self.vntup_shapes[result.id] = self.vntup_slot_shapes[slot]
                 if slot in self.local_method:
                     self.method_of[result.id] = self.local_method[slot]
         elif name == 'frame.take':
@@ -694,7 +731,20 @@ class Plan:
             self._call(op)
         elif name == 'build_map' and arg == 0 and not self.generator:
             v[r[0].id] = OWN
-        elif name in ('build_tuple', 'build_list') and not self.generator:
+        elif name == 'build_tuple' and not self.generator:
+            ekinds = tuple(self.kind(a) for a in op.arguments)
+            if (1 <= len(ekinds) <= 4
+                    and all(k in (I64, F64, BOOL, VCHAR, OBJ) for k in ekinds)
+                    and self._vntup_uses_ok(r[0].id, len(ekinds), ekinds)):
+                v[r[0].id] = VNTUP
+                self.vntup_shapes[r[0].id] = ekinds
+            elif self.depth:
+                raise UnsupportedBytecode('typed tier: inlined build_tuple must be virtual')
+            else:
+                if not all(k in (F64, I64, BOOL, VCHAR, OBJ, OWN) for k in ekinds):
+                    raise UnsupportedBytecode('typed tier: %s element kind' % name)
+                v[r[0].id] = OWN
+        elif name == 'build_list' and not self.generator:
             if not all(self.kind(a) in (F64, I64, BOOL, VCHAR, OBJ, OWN) for a in op.arguments):
                 raise UnsupportedBytecode('typed tier: %s element kind' % name)
             v[r[0].id] = OWN
@@ -733,6 +783,12 @@ class Plan:
                 if arg != 2:
                     raise UnsupportedBytecode('typed tier: enumerate pair unpack')
                 v[r[0].id], v[r[1].id] = OBJ, I64
+            elif self.kind(op.arguments[0]) == VNTUP:
+                shape = self.vntup_shapes.get(self.alias.get(op.arguments[0].id, op.arguments[0].id))
+                if shape is None or arg != len(shape):
+                    raise UnsupportedBytecode('typed tier: vntup unpack arity')
+                for i, result in enumerate(r):
+                    v[result.id] = shape[len(shape) - 1 - i]
             else:
                 owned = self.kind(op.arguments[0]) == OWN
                 for result in r:
@@ -782,6 +838,14 @@ class Plan:
             kind = self.kind(op.arguments[0])
             if kind is not None:
                 self.return_kinds.add(kind)
+                if kind == VNTUP:
+                    shape = self.vntup_shapes.get(self.alias.get(op.arguments[0].id, op.arguments[0].id))
+                    if shape is None:
+                        raise UnsupportedBytecode('typed tier: vntup return without shape')
+                    if self.vntup_return_shape is None:
+                        self.vntup_return_shape = shape
+                    elif self.vntup_return_shape != shape:
+                        raise UnsupportedBytecode('typed tier: mixed vntup return shape')
         elif name == 'null':
             v[r[0].id] = NULLK
         elif name == 'load_attr':
@@ -1505,7 +1569,10 @@ class Plan:
             if len(sub.return_kinds) != 1:
                 raise UnsupportedBytecode('typed tier: method return kind')
             self.calls[op.offset] = ('inline_method', r[0].id, sub, func_obj, load_pc, load_fb)
-            self.values[r[0].id] = next(iter(sub.return_kinds))
+            rk = next(iter(sub.return_kinds))
+            self.values[r[0].id] = rk
+            if rk == VNTUP:
+                self.vntup_shapes[r[0].id] = sub.vntup_return_shape
             return
         c_method = self.c_method_loads.get(self.alias.get(callee_id, callee_id))
         if c_method is not None:
@@ -1646,9 +1713,78 @@ class Plan:
             if len(sub.return_kinds) != 1:
                 raise UnsupportedBytecode('typed tier: callee return kind')
             self.calls[op.offset] = ('inline', r[0].id, sub, callee)
-            self.values[r[0].id] = next(iter(sub.return_kinds))
+            rk = next(iter(sub.return_kinds))
+            self.values[r[0].id] = rk
+            if rk == VNTUP:
+                self.vntup_shapes[r[0].id] = sub.vntup_return_shape
         else:
             raise UnsupportedBytecode('typed tier: call to %r' % (callee,))
+
+    def _vntup_uses_ok(self, rid, arity, elem_kinds):
+        """True iff every use of a build_tuple result can stay unboxed as VNTUP."""
+        for blk in self.graph.blocks.values():
+            for edge in blk.edges:
+                if any(self.alias.get(a.id, a.id) == rid for a in edge.arguments):
+                    return False
+        used = False
+        for blk in self.graph.blocks.values():
+            for op in blk.operations:
+                if not any(self.alias.get(a.id, a.id) == rid for a in op.arguments):
+                    continue
+                used = True
+                if op.name == 'return':
+                    if not self.depth:
+                        return False
+                elif op.name == 'unpack':
+                    if op.attributes.get('oparg') != arity:
+                        return False
+                elif op.name == 'binary' and op.attributes.get('oparg') == SUBSCR:
+                    if self.alias.get(op.arguments[0].id, op.arguments[0].id) != rid:
+                        return False
+                    cidx = self._const_ints.get(self.alias.get(op.arguments[1].id, op.arguments[1].id))
+                    if cidx is None or not (-arity <= cidx < arity):
+                        return False
+                elif op.name == 'frame.store' and not self.generator and not self.depth:
+                    slot = op.attributes.get('oparg')
+                    if slot < self.bound_args or not all(k in (I64, F64, BOOL, VCHAR) for k in elem_kinds):
+                        return False
+                    if not self._vntup_slot_uses_ok(slot, arity):
+                        return False
+                else:
+                    return False
+        return used
+
+    def _vntup_slot_uses_ok(self, slot, arity):
+        """True iff every load of local `slot` is only unpacked, const-indexed, or returned."""
+        load_ids = set()
+        for blk in self.graph.blocks.values():
+            for op in blk.operations:
+                if op.name == 'frame.take' and op.attributes.get('oparg') == slot:
+                    return False
+                if op.name in LOAD_OPS:
+                    for s, res in zip(op.attributes.get('slots', (op.attributes.get('oparg'),)), op.results):
+                        if s == slot:
+                            load_ids.add(res.id)
+                elif op.name == 'frame.store_load' and op.attributes['slots'][1] == slot:
+                    return False
+        for blk in self.graph.blocks.values():
+            for edge in blk.edges:
+                if any(self.alias.get(a.id, a.id) in load_ids for a in edge.arguments):
+                    return False
+            for op in blk.operations:
+                if not any(self.alias.get(a.id, a.id) in load_ids for a in op.arguments):
+                    continue
+                if op.name == 'return':
+                    continue
+                if op.name == 'unpack' and op.attributes.get('oparg') == arity:
+                    continue
+                if op.name == 'binary' and op.attributes.get('oparg') == SUBSCR:
+                    if self.alias.get(op.arguments[0].id, op.arguments[0].id) in load_ids:
+                        cidx = self._const_ints.get(self.alias.get(op.arguments[1].id, op.arguments[1].id))
+                        if cidx is not None and -arity <= cidx < arity:
+                            continue
+                return False
+        return True
 
     def _copy_into_local(self, op):
         """seq[:] with a constant full slice whose result goes straight into STORE_FAST."""
@@ -1849,6 +1985,15 @@ class Plan:
         left, right = (self.kind(a) for a in op.arguments)
         fb = self.feedback.get(op.offset, '')
         v = self.values
+        if arg == SUBSCR and left == VNTUP:
+            shape = self.vntup_shapes.get(self.alias.get(op.arguments[0].id, op.arguments[0].id))
+            cidx = self._const_ints.get(self.alias.get(op.arguments[1].id, op.arguments[1].id))
+            if shape is None or cidx is None or not (-len(shape) <= cidx < len(shape)):
+                raise UnsupportedBytecode('typed tier: vntup subscript')
+            norm = cidx + len(shape) if cidx < 0 else cidx
+            self.vntup_subscr_idx[op.offset] = norm
+            v[r[0].id] = shape[norm]
+            return
         if arg == SUBSCR and self._copy_into_local(op):
             v[r[0].id] = VCOPY
             return
@@ -2318,10 +2463,12 @@ class _Body:
                     storage = (b.alloca(root.p), b.alloca(root.word), b.alloca(ir.IntType(8)))
                 elif kind == VCOMPLEX:
                     storage = (b.alloca(root.dbl), b.alloca(root.dbl))
+                elif kind == VNTUP:
+                    storage = tuple(b.alloca(root.ltype(ek)) for ek in plan.vntup_slot_shapes[slot])
                 else:
                     storage = b.alloca(root.ltype(kind), name='local_%d' % slot)
                 self.slots[slot] = (kind, storage, flag)
-                if frame_backed and kind in (F64, I64, NUM, VCHAR, VSTR, VCOMPLEX):
+                if frame_backed and kind in (F64, I64, NUM, VCHAR, VSTR, VCOMPLEX, VNTUP):
                     self.dirty[slot] = None if slot < 64 else b.alloca(ir.IntType(1), name='dirty_%d' % slot)
         if not frame_backed:
             # Inlined callee: locals start unbound where the call happens.
@@ -2428,6 +2575,38 @@ class _Body:
                     on_fail()
                 values = [root.load(obj, _vcomplex.COMPLEX_REAL_OFFSET, root.dbl),
                           root.load(obj, _vcomplex.COMPLEX_IMAG_OFFSET, root.dbl)]
+            elif kind == VNTUP:
+                shape = self.plan.vntup_slot_shapes[slot]
+                with b.if_then(b.not_(b.and_(root.type_is(obj, tuple),
+                                             b.icmp_unsigned('==', root.load(obj, 16), root.const(len(shape))))), likely=False):
+                    on_fail()
+                items = b.bitcast(b.gep(obj, [root.const(32)]), root.p.as_pointer())
+                values = []
+                for idx_e, ek in enumerate(shape):
+                    eobj = b.load(b.gep(items, [root.const(idx_e)]))
+                    if ek == I64:
+                        ev, eok = root.unbox_int(eobj)
+                        with b.if_then(b.not_(eok), likely=False):
+                            on_fail()
+                        values.append(ev)
+                    elif ek == F64:
+                        with b.if_then(b.not_(root.type_is(eobj, float)), likely=False):
+                            on_fail()
+                        values.append(root.load(eobj, FLOAT_VALUE, root.dbl))
+                    elif ek == BOOL:
+                        with b.if_then(b.not_(root.type_is(eobj, bool)), likely=False):
+                            on_fail()
+                        values.append(b.icmp_unsigned('==', eobj, root.addr(True)))
+                    elif ek == VCHAR:
+                        is_s = root.type_is(eobj, str)
+                        st = root.load(eobj, _vstr.ASCII_STATE_OFFSET, root.i32)
+                        ok_c = b.and_(is_s, b.and_(
+                            b.icmp_unsigned('==', root.load(eobj, _vstr.ASCII_LENGTH_OFFSET), root.const(1)),
+                            b.icmp_unsigned('==', b.and_(st, ir.Constant(root.i32, _vstr.ASCII_COMPACT_MASK)),
+                                            ir.Constant(root.i32, _vstr.ASCII_COMPACT_MASK))))
+                        with b.if_then(b.not_(ok_c), likely=False):
+                            on_fail()
+                        values.append(b.zext(root.load(eobj, _vstr.ASCII_DATA_OFFSET, ir.IntType(8)), root.word))
             else:   # NUM
                 is_float = root.type_is(obj, float)
                 ival, iok = root.unbox_int(obj)
@@ -2437,7 +2616,7 @@ class _Body:
             check_end = b.block
             b.branch(done)
             b.position_at_end(done)
-            stores = storage if kind in (NUM, VSTR, VCOMPLEX) else (storage,)
+            stores = storage if kind in (NUM, VSTR, VCOMPLEX, VNTUP) else (storage,)
             phis = []
             for value in values:
                 phi = b.phi(value.type)
@@ -2830,6 +3009,9 @@ class _Body:
                 self.guard(self.is_bound(slot), pc, before)   # unbound -> interpreter raises
                 if kind in (NUM, VSTR, VCOMPLEX):
                     out.append((kind, tuple(b.load(s) for s in storage)))
+                elif kind == VNTUP:
+                    shape = self.plan.vntup_slot_shapes[slot]
+                    out.append((VNTUP, tuple((ek, b.load(s)) for ek, s in zip(shape, storage))))
                 elif kind == OWN and name in ('frame.load', 'frame.load_load', 'frame.load_check'):
                     value = b.load(storage)
                     root.incref(value)                     # LOAD_FAST: a reference of its own
@@ -2867,6 +3049,8 @@ class _Body:
                 self.sync_out(pc, before)
                 self.error_exit(pc, before)
             out = [(OWN, value)]
+        elif name == 'build_tuple' and plan.values.get(res[0]) == VNTUP:
+            out = [(VNTUP, tuple(self.get(a) for a in args))]
         elif name in ('build_tuple', 'build_list'):
             out = [_attr_ic.emit_build_tuple_or_list(
                 self, name == 'build_tuple', args, pc, before,
@@ -2984,6 +3168,9 @@ class _Body:
             if kind == VTUP:
                 index, item = obj
                 out = [(OBJ, item), (I64, index)]
+            elif kind == VNTUP:
+                n = len(obj)
+                out = [obj[n - 1 - i] for i in range(n)]
             elif pc in plan.float_sites:
                 out = self.unpack_floats(args[0], obj, arg, pc, before)
             elif kind == OWN:
@@ -3385,7 +3572,7 @@ class _Body:
             self.exit_to(pc, before)
             return None
         prefix_kinds = {self.get(i)[0] for i in prefix}
-        virtual = prefix_kinds.intersection((VSLICE, VSUB, VCOPY, VTUP))
+        virtual = prefix_kinds.intersection((VSLICE, VSUB, VCOPY, VTUP, VNTUP))
         if not plan.generator and not virtual and self.guarded_builtin(op, before, args, prefix, prefix_kinds):
             if last:
                 self.branch_edges(block)
@@ -4409,7 +4596,15 @@ class _Body:
                 self.set_dirty(slot, True)
             for s, x in zip(storage, v):
                 b.store(x, s)
-        elif kind == OWN and self.frame_backed and self.get(value_id)[0] in (OBJ, NULLK, F64, I64, NUM, BOOL, VCHAR, VSTR, VCOMPLEX):
+        elif kind == VNTUP:
+            vkind, v = self.get(value_id)
+            if vkind != VNTUP:
+                raise UnsupportedBytecode('typed tier: non-vntup stored to vntup local')
+            if slot in self.dirty:
+                self.set_dirty(slot, True)
+            for s, (_ek, ex) in zip(storage, v):
+                b.store(ex, s)
+        elif kind == OWN and self.frame_backed and self.get(value_id)[0] in (OBJ, NULLK, F64, I64, NUM, BOOL, VCHAR, VSTR, VCOMPLEX, VNTUP):
             vkind, value = self.get(value_id)
             old = b.load(storage)
             was_set = self.is_bound(slot)
@@ -4955,6 +5150,17 @@ class _Body:
                 error.pc = pc
                 raise
             b.position_at_end(cont)
+            if result_kind == VNTUP:
+                shape = sub.vntup_return_shape
+                out_elems = []
+                for idx_e, ek in enumerate(shape):
+                    ephi = b.phi(root.ltype(ek))
+                    for value, blk in incoming:
+                        ephi.add_incoming(value[idx_e][1], blk)
+                    out_elems.append((ek, ephi))
+                if self_kind == OWN:
+                    root.decref(self_val)
+                return (VNTUP, tuple(out_elems))
             phi = b.phi(root.ltype(result_kind))
             for value, block in incoming:
                 phi.add_incoming(value, block)
@@ -5031,6 +5237,17 @@ class _Body:
             error.pc = pc                                # the whole inlined call stays in the interpreter
             raise
         b.position_at_end(cont)
+        if result_kind == VNTUP:
+            shape = sub.vntup_return_shape
+            out_elems = []
+            for idx_e, ek in enumerate(shape):
+                ephi = b.phi(root.ltype(ek))
+                for value, blk in incoming:
+                    ephi.add_incoming(value[idx_e][1], blk)
+                out_elems.append((ek, ephi))
+            if callee_kind == OWN:
+                root.decref(callee)
+            return (VNTUP, tuple(out_elems))
         phi = b.phi(root.ltype(result_kind))
         for value, block in incoming:
             phi.add_incoming(value, block)
@@ -5040,6 +5257,8 @@ class _Body:
 
     def binary(self, op, before, args):
         root, b, pc, arg = self.root, self.root.b, op.offset, op.attributes.get('oparg')
+        if arg == SUBSCR and self.get(args[0])[0] == VNTUP:
+            return self.get(args[0])[1][self.plan.vntup_subscr_idx[pc]]
         kind = self.plan.values[op.results[0].id]
         if kind == VCOMPLEX and ARITH.get(arg) in ('+', '-', '*'):
             return (VCOMPLEX, _vcomplex.emit_complex_binary(
@@ -5569,7 +5788,7 @@ class _Body:
         """FOR_ITER over any iterator: PyIter_Next at a sync point (generators may run)."""
         root, b, pc = self.root, self.root.b, op.offset
         before = list(stack)
-        if any(self.get(i)[0] in (OBJ, VSLICE, VSUB, VCOPY, VTUP) for i in before) or self.rewind is not None:
+        if any(self.get(i)[0] in (OBJ, VSLICE, VSUB, VCOPY, VTUP, VNTUP) for i in before) or self.rewind is not None:
             self.exit_to(pc, before)
             return
         it = self.get(op.arguments[0].id)[1]
@@ -7147,7 +7366,11 @@ class _Body:
                         b.store(root.stack_ref(b.load(storage)), place)   # slot was cleared at entry
                     continue
                 with b.if_then(self.is_dirty(slot)):
-                    value = tuple(b.load(x) for x in storage) if kind in (NUM, VSTR, VCOMPLEX) else b.load(storage)
+                    if kind == VNTUP:
+                        shape = self.plan.vntup_slot_shapes[slot]
+                        value = tuple((ek, b.load(x)) for ek, x in zip(shape, storage))
+                    else:
+                        value = tuple(b.load(x) for x in storage) if kind in (NUM, VSTR, VCOMPLEX) else b.load(storage)
                     new = root.box(kind, value)
                     old = b.load(place)
                     b.store(root.stack_ref(new), place)
@@ -7158,6 +7381,9 @@ class _Body:
             with b.if_then(self.is_bound(slot)):
                 if kind in (NUM, VSTR, VCOMPLEX):
                     obj = root.box(kind, tuple(b.load(s) for s in storage))
+                elif kind == VNTUP:
+                    shape = self.plan.vntup_slot_shapes[slot]
+                    obj = root.box(VNTUP, tuple((ek, b.load(s)) for ek, s in zip(shape, storage)))
                 elif kind == OBJ:
                     obj = b.load(storage)
                     root.incref(obj)
@@ -8473,6 +8699,21 @@ class _Root:
             obj = _vstr.emit_box_vstr(self, v)
         elif kind == VCOMPLEX:
             obj = _vcomplex.emit_box_vcomplex(self, v)
+        elif kind == VNTUP:
+            n = len(v)
+            obj = self.call('PyTuple_New', self.p, [self.const(n)])
+            self.check_alloc(obj)
+            items = b.bitcast(b.gep(obj, [self.const(32)]), self.p.as_pointer())
+            for i_e, (ek, ev) in enumerate(v):
+                if ek == OBJ:
+                    self.incref(ev)
+                    eobj = ev
+                elif ek == BOOL:
+                    eobj = b.select(ev, self.addr(True), self.addr(False))
+                    self.incref(eobj)
+                else:
+                    eobj = self.box(ek, ev)
+                b.store(eobj, b.gep(items, [self.const(i_e)]))
         elif kind == NUM:
             isf, i, f = v
             as_float = b.append_basic_block('box_f'); as_int = b.append_basic_block('box_i'); done = b.append_basic_block('box_done')
