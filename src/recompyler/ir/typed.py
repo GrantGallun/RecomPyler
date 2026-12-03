@@ -301,6 +301,7 @@ class Plan:
         self.vntup_slot_shapes = {}    # local slot -> tuple of element kinds for VNTUP locals
         self.vntup_subscr_idx = {}     # binary SUBSCR offset -> normalized constant index for VNTUP
         self.vntup_return_shape = None # common VNTUP return shape across return ops
+        self.vstr_const_slices = {}    # binary SUBSCR offset -> (start, stop) for constant slice on VSTR
         self._const_ints = {}
         for _blk in self.graph.blocks.values():
             for _op in _blk.operations:
@@ -1985,6 +1986,19 @@ class Plan:
         left, right = (self.kind(a) for a in op.arguments)
         fb = self.feedback.get(op.offset, '')
         v = self.values
+        if arg == SUBSCR and left == VSTR:
+            sl_id = self.alias.get(op.arguments[1].id, op.arguments[1].id)
+            const_sl = next((o.attributes['argval'] for blk in self.graph.blocks.values()
+                             for o in blk.operations
+                             if o.name == 'constant' and o.results and o.results[0].id == sl_id
+                             and type(o.attributes['argval']) is slice
+                             and o.attributes['argval'].step is None
+                             and (o.attributes['argval'].start is None or type(o.attributes['argval'].start) is int)
+                             and (o.attributes['argval'].stop is None or type(o.attributes['argval'].stop) is int)), None)
+            if const_sl is not None:
+                self.vstr_const_slices[op.offset] = (const_sl.start, const_sl.stop)
+                v[r[0].id] = VSTR
+                return
         if arg == SUBSCR and left == VNTUP:
             shape = self.vntup_shapes.get(self.alias.get(op.arguments[0].id, op.arguments[0].id))
             cidx = self._const_ints.get(self.alias.get(op.arguments[1].id, op.arguments[1].id))
@@ -5257,6 +5271,14 @@ class _Body:
 
     def binary(self, op, before, args):
         root, b, pc, arg = self.root, self.root.b, op.offset, op.attributes.get('oparg')
+        if arg == SUBSCR and self.get(args[0])[0] == VSTR and pc in self.plan.vstr_const_slices:
+            c_start, c_stop = self.plan.vstr_const_slices[pc]
+            s_key = '__vsl_s_%d' % pc
+            e_key = '__vsl_e_%d' % pc
+            self.vals[s_key] = (OBJ, root.addr(None)) if c_start is None else (I64, root.const(c_start))
+            self.vals[e_key] = (OBJ, root.addr(None)) if c_stop is None else (I64, root.const(c_stop))
+            return (VSTR, _vstr.emit_vstr_slice(self, self.get(args[0])[1], s_key, e_key, pc, before,
+                                                {'I64': I64, 'OBJ': OBJ, 'OWN': OWN}))
         if arg == SUBSCR and self.get(args[0])[0] == VNTUP:
             return self.get(args[0])[1][self.plan.vntup_subscr_idx[pc]]
         kind = self.plan.values[op.results[0].id]
