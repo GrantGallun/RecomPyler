@@ -16,6 +16,7 @@
 #include "internal/pycore_list.h"
 #include "internal/pycore_dict.h"
 #include "internal/pycore_setobject.h"
+#include "internal/pycore_range.h"
 #include "_typed_stencils_gen.h"
 
 typedef char _rc_assert_dict_ma_used[offsetof(PyDictObject, ma_used) == 16 ? 1 : -1];
@@ -3735,6 +3736,343 @@ static PyObject *install_fused_np(PyObject *module, PyObject *args) {
     PyObject *handle = set_native
         ? set_native(function, code, fused_np_dispatch, (PyObject *)self)
         : PyUnstable_RPCode_SetNative(code, fused_np_dispatch, (PyObject *)self, Py_RP_START);
+    Py_DECREF(self);
+    return handle;
+}
+
+/* Tier-0 Py_RP_BACKEDGE list comprehension loop accelerator (PEP 709 inlined listcomps). */
+#define STENCIL_MAX_LC_LOOPS 8
+
+typedef struct {
+    Py_ssize_t header_pc;
+    Py_ssize_t exit_pc;
+    uint8_t elem_is_f64;
+    uint8_t retired;
+    int n_extra;
+    StencilArgSpec extra[STENCIL_MAX_ARGS];
+    unsigned char *code_mem;
+    void *entry_pc;
+    size_t code_size;
+} ListCompLoopEntry;
+
+typedef struct {
+    PyObject_HEAD
+    PyObject *code_ref;
+    int n_loops;
+    ListCompLoopEntry loops[STENCIL_MAX_LC_LOOPS];
+    unsigned long long hits;
+} ListCompOwner;
+
+static void listcomp_owner_dealloc(ListCompOwner *self) {
+    for (int i = 0; i < self->n_loops; i++) {
+        if (self->loops[i].code_mem) {
+            VirtualFree(self->loops[i].code_mem, 0, MEM_RELEASE);
+            self->loops[i].code_mem = NULL;
+        }
+    }
+    Py_XDECREF(self->code_ref);
+    Py_TYPE(self)->tp_free((PyObject *)self);
+}
+
+static PyTypeObject ListCompOwner_Type = {
+    PyVarObject_HEAD_INIT(NULL, 0)
+    .tp_name = "recompyler.ir.Tier0ListCompOwner",
+    .tp_basicsize = sizeof(ListCompOwner),
+    .tp_flags = Py_TPFLAGS_DEFAULT,
+    .tp_dealloc = (destructor)listcomp_owner_dealloc,
+};
+
+static int listcomp_unobserved(PyThreadState *thread, PyCodeObject *code) {
+    if (thread->c_tracefunc || thread->c_profilefunc ||
+        _PyInterpreterState_GetEvalFrameFunc(thread->interp) != _PyEval_EvalFrameDefault)
+        return 0;
+    if (_Py_atomic_load_uintptr_relaxed(&thread->eval_breaker) & _PY_EVAL_EVENTS_MASK)
+        return 0;
+    /* Straight-line arithmetic listcomp loop cannot trigger PY_START/RESUME/RETURN/YIELD/CALL (0..4). */
+    for (int i = 5; i < _PY_MONITORING_UNGROUPED_EVENTS; i++)
+        if (thread->interp->monitors.tools[i]) return 0;
+    if (code->_co_monitoring)
+        for (int i = 5; i < _PY_MONITORING_LOCAL_EVENTS; i++)
+            if (code->_co_monitoring->local_monitors.tools[i]) return 0;
+    return 1;
+}
+
+static int listcomp_dispatch(PyThreadState *thread, _PyInterpreterFrame *frame, int event,
+                             PyObject *object, PyObject **result) {
+    (void)result;
+    if (event != Py_RP_BACKEDGE) return Py_RP_DECLINE;
+    ListCompOwner *self = (ListCompOwner *)object;
+    PyCodeObject *code = _PyFrame_GetCode(frame);
+    if (!self->code_ref || PyWeakref_GET_OBJECT(self->code_ref) != (PyObject *)code)
+        return Py_RP_DECLINE;
+    if (thread->current_frame != frame || !listcomp_unobserved(thread, code))
+        return Py_RP_DECLINE;
+
+    Py_ssize_t cur_pc = (frame->instr_ptr - _PyCode_CODE(code)) * 2;
+    ListCompLoopEntry *lp = NULL;
+    for (int i = 0; i < self->n_loops; i++) {
+        if (self->loops[i].header_pc == cur_pc || self->loops[i].exit_pc == cur_pc) { lp = &self->loops[i]; break; }
+    }
+    if (!lp || lp->retired) return Py_RP_DECLINE;
+
+    _PyStackRef *base = _PyFrame_Stackbase(frame);
+    if (frame->stackpointer - base < 2) return Py_RP_DECLINE;
+    PyObject *iter_obj = PyStackRef_AsPyObjectBorrow(frame->stackpointer[-1]);
+    PyObject *list_obj = PyStackRef_AsPyObjectBorrow(frame->stackpointer[-2]);
+    if (!iter_obj || !list_obj || Py_TYPE(iter_obj) != &PyRangeIter_Type ||
+        !PyList_CheckExact(list_obj) || Py_REFCNT(list_obj) != 1)
+        return Py_RP_DECLINE;
+
+    _PyRangeIterObject *r = (_PyRangeIterObject *)iter_obj;
+    long rem = r->len;
+    if (rem < 16) return Py_RP_DECLINE;
+    long cur = r->start;
+    long step = r->step;
+
+    int64_t slots[STENCIL_MAX_SLOTS + 4];
+    memset(slots, 0, sizeof(slots));
+    slots[ST_SLOT_OSR_ID] = -1;
+
+    for (int i = 0; i < lp->n_extra; i++) {
+        uint8_t py_slot = lp->extra[i].py_slot;
+        _PyStackRef ref = frame->localsplus[py_slot];
+        if (PyStackRef_IsNull(ref)) return Py_RP_DECLINE;
+        PyObject *obj = PyStackRef_AsPyObjectBorrow(ref);
+        uint8_t st = lp->extra[i].st_slot;
+        if (lp->extra[i].kind == ST_ARG_I64) {
+            if (!PyLong_CheckExact(obj)) return Py_RP_DECLINE;
+            int ovf = 0;
+            long long v = PyLong_AsLongLongAndOverflow(obj, &ovf);
+            if (ovf) return Py_RP_DECLINE;
+            slots[st] = (int64_t)v;
+        } else if (lp->extra[i].kind == ST_ARG_F64) {
+            if (!PyFloat_CheckExact(obj)) return Py_RP_DECLINE;
+            double dv = PyFloat_AS_DOUBLE(obj);
+            memcpy(&slots[st], &dv, 8);
+        } else {
+            return Py_RP_DECLINE;
+        }
+    }
+
+    int64_t *out_buf = (int64_t *)PyMem_Malloc((size_t)rem * sizeof(int64_t));
+    if (!out_buf) return Py_RP_DECLINE;
+
+    slots[0] = (int64_t)(uintptr_t)out_buf;
+    slots[1] = (int64_t)rem;
+    slots[2] = (int64_t)cur;
+    slots[3] = (int64_t)step;
+    slots[4] = 0;
+
+    int64_t tag;
+    Py_BEGIN_ALLOW_THREADS
+    tag = ((StencilTrampolineFn)lp->code_mem)(lp->entry_pc, slots, &thread->eval_breaker);
+    Py_END_ALLOW_THREADS
+
+    if (tag != 3) {
+        PyMem_Free(out_buf);
+        if (tag == -1) lp->retired = 1;
+        return Py_RP_DECLINE;
+    }
+
+    Py_ssize_t old_len = PyList_GET_SIZE(list_obj);
+    Py_ssize_t new_len = old_len + (Py_ssize_t)rem;
+    PyObject *new_list = PyList_New(new_len);
+    if (!new_list) {
+        PyErr_Clear();
+        PyMem_Free(out_buf);
+        return Py_RP_DECLINE;
+    }
+    for (Py_ssize_t j = 0; j < old_len; j++) {
+        PyList_SET_ITEM(new_list, j, Py_NewRef(PyList_GET_ITEM(list_obj, j)));
+    }
+    if (lp->elem_is_f64) {
+        const double *dbuf = (const double *)out_buf;
+        for (Py_ssize_t k = 0; k < (Py_ssize_t)rem; k++) {
+            PyObject *fv = PyFloat_FromDouble(dbuf[k]);
+            if (!fv) { PyErr_Clear(); Py_DECREF(new_list); PyMem_Free(out_buf); return Py_RP_DECLINE; }
+            PyList_SET_ITEM(new_list, old_len + k, fv);
+        }
+    } else {
+        for (Py_ssize_t k = 0; k < (Py_ssize_t)rem; k++) {
+            int64_t iv = out_buf[k];
+            PyObject *lv = ((uint64_t)iv < 256ULL)
+                ? Py_NewRef(rc_st_get_small_int(iv))
+                : PyLong_FromLongLong((long long)iv);
+            if (!lv) { PyErr_Clear(); Py_DECREF(new_list); PyMem_Free(out_buf); return Py_RP_DECLINE; }
+            PyList_SET_ITEM(new_list, old_len + k, lv);
+        }
+    }
+    PyMem_Free(out_buf);
+
+    _PyStackRef old_ref = frame->stackpointer[-2];
+    frame->stackpointer[-2] = PyStackRef_FromPyObjectSteal(new_list);
+    PyStackRef_CLOSE(old_ref);
+    r->start += r->step * r->len;
+    r->len = 0;
+    frame->instr_ptr = _PyCode_CODE(code) + (lp->exit_pc + 2) / 2;
+    self->hits++;
+    g_rc_native_entries++;
+    g_rc_native_completions++;
+    return Py_RP_CONTINUE;
+}
+
+static int rc_st_stitch_simple(PyObject *instrs_obj, int n_slots,
+                               unsigned char **out_mem, void **out_entry, size_t *out_sz) {
+    PyObject *inst_seq = PySequence_Fast(instrs_obj, "instrs must be a sequence");
+    if (!inst_seq) return 0;
+    Py_ssize_t n_insts = PySequence_Fast_GET_SIZE(inst_seq);
+    if (n_insts <= 0 || n_insts > STENCIL_MAX_INSTS || n_slots < 5 || n_slots > STENCIL_MAX_SLOTS) {
+        Py_DECREF(inst_seq);
+        PyErr_SetString(PyExc_ValueError, "invalid listcomp stencil");
+        return 0;
+    }
+    typedef struct { int st_id; int off_a; int off_b; int off_d; int64_t imm64; int target; } LcInst;
+    LcInst *insts = (LcInst *)PyMem_Malloc((size_t)n_insts * sizeof(LcInst));
+    size_t *offsets = (size_t *)PyMem_Malloc((size_t)(n_insts + 1) * sizeof(size_t));
+    if (!insts || !offsets) {
+        PyMem_Free(insts); PyMem_Free(offsets); Py_DECREF(inst_seq);
+        PyErr_NoMemory();
+        return 0;
+    }
+    size_t code_start = (sizeof(STENCIL_TRAMPOLINE_CODE) + 15) & ~(size_t)15;
+    size_t cur = code_start;
+    for (Py_ssize_t i = 0; i < n_insts; i++) {
+        int st_id, off_a, off_b, off_d, target;
+        long long imm64;
+        if (!PyArg_ParseTuple(PySequence_Fast_GET_ITEM(inst_seq, i), "iiiiLi",
+                              &st_id, &off_a, &off_b, &off_d, &imm64, &target) ||
+            st_id < 0 || st_id >= STENCIL_COUNT) {
+            PyMem_Free(insts); PyMem_Free(offsets); Py_DECREF(inst_seq);
+            if (!PyErr_Occurred()) PyErr_SetString(PyExc_ValueError, "invalid listcomp inst");
+            return 0;
+        }
+        insts[i].st_id = st_id; insts[i].off_a = off_a; insts[i].off_b = off_b;
+        insts[i].off_d = off_d; insts[i].imm64 = (int64_t)imm64; insts[i].target = target;
+        offsets[i] = cur;
+        cur += STENCIL_DESCS[st_id].code_len;
+    }
+    offsets[n_insts] = cur;
+    Py_DECREF(inst_seq);
+
+    unsigned char *mem = (unsigned char *)VirtualAlloc(NULL, cur, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE);
+    if (!mem) {
+        PyMem_Free(insts); PyMem_Free(offsets);
+        PyErr_SetFromWindowsErr(0);
+        return 0;
+    }
+    memcpy(mem, STENCIL_TRAMPOLINE_CODE, sizeof(STENCIL_TRAMPOLINE_CODE));
+    if (code_start > sizeof(STENCIL_TRAMPOLINE_CODE))
+        memset(mem + sizeof(STENCIL_TRAMPOLINE_CODE), 0xCC, code_start - sizeof(STENCIL_TRAMPOLINE_CODE));
+    for (Py_ssize_t i = 0; i < n_insts; i++) {
+        const LcInst *pi = &insts[i];
+        const StencilDesc *desc = &STENCIL_DESCS[pi->st_id];
+        unsigned char *dst = mem + offsets[i];
+        memcpy(dst, STENCIL_CODE_BLOB + desc->code_off, desc->code_len);
+        if (desc->off_c >= 0) { int32_t v = (int32_t)(uint32_t)pi->imm64; memcpy(dst + desc->off_c, &v, 4); }
+        if (desc->off_mask >= 0) { int32_t v = (int32_t)(pi->imm64 >> 32); memcpy(dst + desc->off_mask, &v, 4); }
+        for (int k = 0; k < 4; k++) {
+            if (desc->off_a[k] >= 0) { int32_t v = (int32_t)pi->off_a; memcpy(dst + desc->off_a[k], &v, 4); }
+            if (desc->off_a8[k] >= 0) { int32_t v = (int32_t)(pi->off_a + 8); memcpy(dst + desc->off_a8[k], &v, 4); }
+        }
+        for (int k = 0; k < 2; k++) {
+            if (desc->off_b[k] >= 0) { int32_t v = (int32_t)pi->off_b; memcpy(dst + desc->off_b[k], &v, 4); }
+            if (desc->off_d[k] >= 0) { int32_t v = (int32_t)pi->off_d; memcpy(dst + desc->off_d[k], &v, 4); }
+        }
+        if (desc->off_imm >= 0) {
+            uint64_t v = (uint64_t)pi->imm64;
+            if (pi->st_id == ST_POLL_BREAKER) v = (uint64_t)(_PY_EVAL_EVENTS_MASK & ~(uintptr_t)_PY_GIL_DROP_REQUEST_BIT);
+            else if (pi->st_id == ST_CALL_F64_1) v = (uint64_t)(uintptr_t)STENCIL_MATH_FNS[pi->imm64];
+            memcpy(dst + desc->off_imm, &v, 8);
+        }
+        if (desc->rel_next0 >= 0) {
+            int32_t rel = (int32_t)((intptr_t)offsets[i + 1] - (intptr_t)(offsets[i] + (size_t)desc->rel_next0 + 4));
+            memcpy(dst + desc->rel_next0, &rel, 4);
+        }
+        if (desc->rel_next1 >= 0) {
+            int32_t rel = (int32_t)((intptr_t)offsets[i + 1] - (intptr_t)(offsets[i] + (size_t)desc->rel_next1 + 4));
+            memcpy(dst + desc->rel_next1, &rel, 4);
+        }
+        if (desc->rel_branch >= 0) {
+            int32_t rel = (int32_t)((intptr_t)offsets[pi->target] - (intptr_t)(offsets[i] + (size_t)desc->rel_branch + 4));
+            memcpy(dst + desc->rel_branch, &rel, 4);
+        }
+    }
+    PyMem_Free(insts);
+    PyMem_Free(offsets);
+    DWORD old_prot = 0;
+    if (!VirtualProtect(mem, cur, PAGE_EXECUTE_READ, &old_prot) ||
+        !FlushInstructionCache(GetCurrentProcess(), mem, cur)) {
+        VirtualFree(mem, 0, MEM_RELEASE);
+        PyErr_SetFromWindowsErr(0);
+        return 0;
+    }
+    *out_mem = mem;
+    *out_entry = mem + code_start;
+    *out_sz = cur;
+    return 1;
+}
+
+static PyObject *install_listcomp_loops(PyObject *module, PyObject *args) {
+    (void)module;
+    if (PyType_Ready(&ListCompOwner_Type) < 0)
+        return NULL;
+    PyObject *fn, *loops_obj;
+    if (!PyArg_ParseTuple(args, "OO", &fn, &loops_obj))
+        return NULL;
+    PyCodeObject *code = NULL;
+    if (PyFunction_Check(fn)) code = (PyCodeObject *)PyFunction_GET_CODE(fn);
+    else if (PyCode_Check(fn)) code = (PyCodeObject *)fn;
+    else { PyErr_SetString(PyExc_TypeError, "expected function or code"); return NULL; }
+
+    PyObject *seq = PySequence_Fast(loops_obj, "loops must be a sequence");
+    if (!seq) return NULL;
+    Py_ssize_t n_loops = PySequence_Fast_GET_SIZE(seq);
+    if (n_loops <= 0 || n_loops > STENCIL_MAX_LC_LOOPS) {
+        Py_DECREF(seq);
+        PyErr_SetString(PyExc_ValueError, "invalid loop count");
+        return NULL;
+    }
+    ListCompOwner *self = PyObject_New(ListCompOwner, &ListCompOwner_Type);
+    if (!self) { Py_DECREF(seq); return NULL; }
+    self->code_ref = PyWeakref_NewRef((PyObject *)code, NULL);
+    self->n_loops = 0;
+    self->hits = 0;
+    for (Py_ssize_t i = 0; i < n_loops; i++) {
+        Py_ssize_t hdr_pc, exit_pc;
+        int is_f64, n_slots;
+        PyObject *extra_obj, *instrs_obj;
+        if (!PyArg_ParseTuple(PySequence_Fast_GET_ITEM(seq, i), "nniiOO",
+                              &hdr_pc, &exit_pc, &is_f64, &n_slots, &extra_obj, &instrs_obj)) {
+            Py_DECREF(self); Py_DECREF(seq); return NULL;
+        }
+        ListCompLoopEntry *lp = &self->loops[self->n_loops];
+        memset(lp, 0, sizeof(*lp));
+        lp->header_pc = hdr_pc;
+        lp->exit_pc = exit_pc;
+        lp->elem_is_f64 = (uint8_t)(is_f64 ? 1 : 0);
+        PyObject *eseq = PySequence_Fast(extra_obj, "extra must be a sequence");
+        if (!eseq) { Py_DECREF(self); Py_DECREF(seq); return NULL; }
+        Py_ssize_t ne = PySequence_Fast_GET_SIZE(eseq);
+        if (ne > STENCIL_MAX_ARGS) { Py_DECREF(eseq); Py_DECREF(self); Py_DECREF(seq); return NULL; }
+        for (Py_ssize_t j = 0; j < ne; j++) {
+            int ps, kd, ss;
+            if (!PyArg_ParseTuple(PySequence_Fast_GET_ITEM(eseq, j), "iii", &ps, &kd, &ss)) {
+                Py_DECREF(eseq); Py_DECREF(self); Py_DECREF(seq); return NULL;
+            }
+            lp->extra[j].py_slot = (uint8_t)ps;
+            lp->extra[j].kind = (uint8_t)kd;
+            lp->extra[j].st_slot = (uint8_t)ss;
+        }
+        lp->n_extra = (int)ne;
+        Py_DECREF(eseq);
+        if (!rc_st_stitch_simple(instrs_obj, n_slots, &lp->code_mem, &lp->entry_pc, &lp->code_size)) {
+            Py_DECREF(self); Py_DECREF(seq); return NULL;
+        }
+        self->n_loops++;
+    }
+    Py_DECREF(seq);
+
+    PyObject *handle = PyUnstable_RPCode_SetNative(code, listcomp_dispatch, (PyObject *)self, Py_RP_BACKEDGE);
     Py_DECREF(self);
     return handle;
 }

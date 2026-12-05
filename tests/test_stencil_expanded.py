@@ -650,6 +650,30 @@ def test_stencil_vdict_vset_sbo_heap_order_and_deopt():
     assert escaping_dict_fn(4) == {0: 1, 1: 2, 2: 3, 3: 4}
 
 
+def test_stencil_listcomp_backedge_loops_and_deopt():
+    ad = _adapter()
+
+    def build_two(n, scale):
+        xs = [(i * 37) % 1024 for i in range(n)]
+        ys = [((i * 13) % 97) * 0.125 for i in range(n)]
+        zs = [i * scale + 1 for i in range(n)]
+        return xs, ys, zs
+
+    ref = build_two(500, 3)
+    lloops = sc.compile_listcomp_loops(build_two)
+    assert lloops is not None and len(lloops) == 3
+    h = ad.install_listcomp_loops(build_two, lloops)
+    assert h is not None
+    assert build_two(500, 3) == ref
+    # Small n (<16) and negative/overflow scale deopt cleanly
+    assert build_two(5, 3) == ([(i * 37) % 1024 for i in range(5)],
+                               [((i * 13) % 97) * 0.125 for i in range(5)],
+                               [i * 3 + 1 for i in range(5)])
+    big_scale = 1 << 62
+    assert build_two(20, big_scale)[2] == [i * big_scale + 1 for i in range(20)]
+
+
+
 
 
 

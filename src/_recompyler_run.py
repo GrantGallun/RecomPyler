@@ -600,6 +600,32 @@ def arm(adapter, script, cache_dir, paths, *, jit="auto", stats=False):
                             tier0_obs.append((key, obs_buf, seq_subscrs))
                         if synth_calls:
                             call_targets.setdefault(key, {}).update(synth_calls)
+            if handle is None and has_stencil and _may_have_stencil_loop(code) and hasattr(adapter, "install_listcomp_loops"):
+                from recompyler._stencil_compile import compile_listcomp_loops
+                lloops = compile_listcomp_loops(fn)
+                if lloops:
+                    lc_handle = adapter.install_listcomp_loops(fn, lloops)
+                    if lc_handle is not None:
+                        tier0_handles.append(lc_handle)
+                        jit_attempted.add(key)
+                        object_bound.add(key)
+                        stencil_names.append(f"{code.co_name}[lc]")
+                        # Pre-compile any global function callees so we can turn off
+                        # sys.monitoring (required for _PyRP_Dispatch observed()==0).
+                        _fg = getattr(fn, "__globals__", None)
+                        if _fg:
+                            compiling = False
+                            for _gnm in code.co_names:
+                                _gfn = _fg.get(_gnm)
+                                if (type(_gfn) is FunctionType
+                                        and not _is_internal_module(getattr(_gfn, "__module__", None))
+                                        and id(_gfn.__code__) not in jit_attempted):
+                                    _try_tier0_fn(_gfn, caller_code=None)
+                            compiling = True
+                        monitor.set_events(tool, 0)
+                        if caller_code is not None and caller_code is not code and not _skip_code(caller_code):
+                            _watch_code_for_rearm(caller_code)
+                        return True
             if handle is not None:
                 tier0_handles.append(handle)
                 jit_attempted.add(key)

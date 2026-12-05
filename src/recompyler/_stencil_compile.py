@@ -4444,3 +4444,190 @@ def compile_stencil(fn, frame=None, arg_kinds=None, *, require_loop=False, arg0=
 def compile_stencil_with_feedback(fn, frame=None, arg_kinds=None, *, require_loop=False, arg0=None):
     """Compile to a Tier-0 stencil spec plus synthesized Tier-2 type feedback."""
     return _compile_stencil_auto(fn, frame=frame, arg_kinds=arg_kinds, require_loop=require_loop, arg0=arg0)
+
+
+def compile_listcomp_loops(fn):
+    """Compile inlined PEP-709 range list comprehensions inside `fn` to Py_RP_BACKEDGE stencils."""
+    code = getattr(fn, "__code__", fn if type(fn) is CodeType else None)
+    if code is None or len(code.co_code) > STENCIL_MAX_CODE * 2:
+        return None
+    ops, offset_to_idx, _ = _expand_bytecode(code)
+    if not ops:
+        return None
+    var_to_py = {nm: i for i, nm in enumerate(code.co_varnames)}
+    loops = []
+    n = len(ops)
+    for fi, (hdr_pc, op, _arg, exit_pc) in enumerate(ops):
+        if op != "FOR_ITER" or fi + 4 >= n:
+            continue
+        if ops[fi + 1][1] != "STORE_FAST":
+            continue
+        exit_idx = offset_to_idx.get(exit_pc)
+        if exit_idx is None or exit_idx < fi + 4 or exit_idx >= n:
+            continue
+        if (ops[exit_idx][1] not in ("NOP", "POP_ITER", "END_FOR")
+                or ops[exit_idx - 1][1] != "JUMP_BACKWARD"
+                or ops[exit_idx - 1][3] != hdr_pc
+                or ops[exit_idx - 2][1] != "LIST_APPEND"
+                or ops[exit_idx - 2][2] != 2):
+            continue
+        var_nm = ops[fi + 1][3]
+        body_ops = ops[fi + 2:exit_idx - 2]
+        if not body_ops:
+            continue
+
+        # Slots: 0=out_ptr, 1=rem, 2=cur(i), 3=step, 4=k
+        next_s = 5
+        const_slots = {}
+        const_inits = []
+        extra_slots = {}
+        extra_specs = []
+        body_ir = []
+
+        def _alloc(cnt=1):
+            nonlocal next_s
+            if next_s + cnt > STENCIL_MAX_SLOTS:
+                return None
+            s = next_s
+            next_s += cnt
+            return s
+
+        def _const(typ, bits):
+            key = (typ, bits)
+            s = const_slots.get(key)
+            if s is not None:
+                return s
+            s = _alloc(1)
+            if s is None:
+                return None
+            const_slots[key] = s
+            const_inits.append((ST_CONST_I64 if typ == T_I64 else ST_CONST_F64, s, bits))
+            return s
+
+        def _emit(st_id, sa=0, sb=0, sd=0, imm=0, tgt=-1):
+            idx_ir = len(body_ir)
+            body_ir.append([st_id, sa * 8, sb * 8, sd * 8, imm, tgt])
+            return idx_ir
+
+        one_s = _const(T_I64, 1)
+        if one_s is None:
+            continue
+        hdr_ir = len(body_ir)
+        j_done = _emit(ST_BR_IGE, sa=4, sb=1)
+        _emit(ST_POLL_BREAKER)
+
+        stack = []
+        ok = True
+        for _, bop_nm, bop_arg, bop_val in body_ops:
+            if bop_nm == "LOAD_CONST":
+                tv = type(bop_val)
+                if tv is int and -(1 << 62) < bop_val < (1 << 62):
+                    cs = _const(T_I64, _i64_bits(bop_val))
+                    if cs is None:
+                        ok = False; break
+                    stack.append((T_I64, cs))
+                elif tv is float:
+                    cs = _const(T_F64, _f64_bits(bop_val))
+                    if cs is None:
+                        ok = False; break
+                    stack.append((T_F64, cs))
+                else:
+                    ok = False; break
+            elif bop_nm == "LOAD_FAST":
+                if bop_val == var_nm:
+                    stack.append((T_I64, 2))
+                elif bop_val in var_to_py:
+                    es = extra_slots.get(bop_val)
+                    if es is None:
+                        es = _alloc(1)
+                        if es is None or len(extra_specs) >= 16:
+                            ok = False; break
+                        extra_slots[bop_val] = es
+                        extra_specs.append((var_to_py[bop_val], ST_ARG_I64, es))
+                    stack.append((T_I64, es))
+                else:
+                    ok = False; break
+            elif bop_nm == "UNARY_NEGATIVE":
+                if not stack:
+                    ok = False; break
+                vt, vs = stack.pop()
+                ds = _alloc(1)
+                if ds is None:
+                    ok = False; break
+                _emit(ST_INEG if vt == T_I64 else ST_FNEG, sa=vs, sd=ds)
+                stack.append((vt, ds))
+            elif bop_nm == "BINARY_OP":
+                if len(stack) < 2:
+                    ok = False; break
+                rt, rs = stack.pop()
+                lt, ls = stack.pop()
+                ds = _alloc(1)
+                if ds is None:
+                    ok = False; break
+                if bop_arg in _TRUEDIV_OPS:
+                    conv_op = ST_I64_TO_F64_EXACT if (lt == T_I64 and rt == T_I64) else ST_I64_TO_F64
+                    if lt == T_I64:
+                        cl = _alloc(1)
+                        if cl is None:
+                            ok = False; break
+                        _emit(conv_op, sa=ls, sd=cl)
+                        ls = cl
+                    if rt == T_I64:
+                        cr = _alloc(1)
+                        if cr is None:
+                            ok = False; break
+                        _emit(conv_op, sa=rs, sd=cr)
+                        rs = cr
+                    _emit(ST_FDIV, sa=ls, sb=rs, sd=ds)
+                    stack.append((T_F64, ds))
+                elif lt == T_I64 and rt == T_I64 and bop_arg in _I_BINOPS:
+                    _emit(_I_BINOPS[bop_arg], sa=ls, sb=rs, sd=ds)
+                    stack.append((T_I64, ds))
+                elif bop_arg in _F_BINOPS:
+                    if lt == T_I64:
+                        cl = _alloc(1)
+                        if cl is None:
+                            ok = False; break
+                        _emit(ST_I64_TO_F64, sa=ls, sd=cl)
+                        ls = cl
+                    if rt == T_I64:
+                        cr = _alloc(1)
+                        if cr is None:
+                            ok = False; break
+                        _emit(ST_I64_TO_F64, sa=rs, sd=cr)
+                        rs = cr
+                    _emit(_F_BINOPS[bop_arg], sa=ls, sb=rs, sd=ds)
+                    stack.append((T_F64, ds))
+                else:
+                    ok = False; break
+            else:
+                ok = False; break
+
+        if not ok or len(stack) != 1 or stack[0][0] not in (T_I64, T_F64):
+            continue
+        res_t, res_s = stack[0]
+        _emit(ST_ARR_STORE, sa=0, sb=4, sd=res_s)
+        _emit(ST_IADD, sa=2, sb=3, sd=2)
+        _emit(ST_IADD, sa=4, sb=one_s, sd=4)
+        _emit(ST_JMP, tgt=hdr_ir)
+        body_ir[j_done][5] = len(body_ir)
+        _emit(ST_RET_NONE)
+
+        nonneg = {s * 8: bits for kind, s, bits in const_inits
+                  if kind == ST_CONST_I64 and 0 <= bits < (1 << 63)}
+        body_ir = _fuse_masked_arithmetic(body_ir, nonneg)
+        prologue = [(st_id, 0, 0, s * 8, bits, 0) for st_id, s, bits in const_inits]
+        shift = len(prologue)
+        if shift + len(body_ir) > STENCIL_MAX_INSTS:
+            continue
+        for it in body_ir:
+            if it[5] >= 0:
+                it[5] += shift
+        final_ir = tuple(prologue) + tuple(
+            (it[0], it[1], it[2], it[3], it[4], it[5] if it[5] >= 0 else 0) for it in body_ir
+        )
+        backedge_pc = ops[exit_idx - 1][0]
+        loops.append((backedge_pc, exit_pc, 1 if res_t == T_F64 else 0, max(next_s, 5), tuple(extra_specs), final_ir))
+        if len(loops) >= 8:
+            break
+    return tuple(loops) if loops else None
