@@ -1292,6 +1292,8 @@ def _compile_stencil_impl(fn, frame=None, arg_kinds=None, *, require_loop=False,
         return True
 
     body_ir = []
+    vobj_mutated_slots = set()
+    vobj_aliased_slots = set()
 
     def compile_body(c_ops, c_off_to_idx, c_local_slot, c_local_type, *,
                      depth=0, fb_dict=None, record_be=True, inline_ret_slot=None,
@@ -1920,6 +1922,12 @@ def _compile_stencil_impl(fn, frame=None, arg_kinds=None, *, require_loop=False,
                         ephemeral_vstr_slots.add(dst)
                 elif typ == T_VOBJ:
                     cls_o, flds_o, elems_o = val
+                    src_slots = tuple(es for _et, es in elems_o)
+                    is_alias_copy = any(
+                        k != nm and c_local_type.get(k) == T_VOBJ
+                        and tuple(es for _et, es in c_local_slot[k][2]) == src_slots
+                        for k in c_local_slot
+                    )
                     if nm in c_local_slot:
                         if c_local_type[nm] != T_VOBJ:
                             return False, None
@@ -1936,6 +1944,9 @@ def _compile_stencil_impl(fn, frame=None, arg_kinds=None, *, require_loop=False,
                         d_elems = tuple(d_elems)
                         c_local_slot[nm] = (cls_o, flds_o, d_elems)
                         c_local_type[nm] = T_VOBJ
+                    if is_alias_copy:
+                        vobj_aliased_slots.update(src_slots)
+                        vobj_aliased_slots.update(ds for _dt, ds in d_elems)
                     for (_dt, ds), (_vt, vs) in zip(d_elems, elems_o):
                         if vs != ds:
                             emit(ST_MOV, sa=vs, sd=ds)
@@ -2206,6 +2217,12 @@ def _compile_stencil_impl(fn, frame=None, arg_kinds=None, *, require_loop=False,
                     if argval in vflds:
                         stack.append(velems[vflds.index(argval)])
                         continue
+                    mfn = _vcls.__dict__.get(argval)
+                    if depth < 2 and _is_inlineable_fn(mfn) and mfn.__globals__ is fn_globals:
+                        if not add_mguard(_vcls, argval, mfn):
+                            return False, None
+                        stack.append((T_BOUND_METHOD, (T_VOBJ, os, mfn)))
+                        continue
                     return False, None
                 if ot in (T_PYOBJ, T_STR, T_VSTR, T_VBYTES) and argval in (
                         "strip", "lstrip", "rstrip", "lower", "upper",
@@ -2239,6 +2256,17 @@ def _compile_stencil_impl(fn, frame=None, arg_kinds=None, *, require_loop=False,
                     return False, None
                 ot, os = stack.pop()
                 vt, vs = stack.pop()
+                if ot == T_VOBJ:
+                    _vcls, vflds, velems = os
+                    if argval not in vflds:
+                        return False, None
+                    ft, fs = velems[vflds.index(argval)]
+                    if vt != ft:
+                        return False, None
+                    if vs != fs:
+                        emit(ST_MOV, sa=vs, sd=fs)
+                    vobj_mutated_slots.add(fs)
+                    continue
                 if ot != T_OBJ_PTR or argval not in field_index or vt not in (T_I64, T_F64):
                     return False, None
                 if vt == T_I64:
@@ -2790,6 +2818,13 @@ def _compile_stencil_impl(fn, frame=None, arg_kinds=None, *, require_loop=False,
                     stack.append((T_BOOL, dst))
                     continue
 
+                if callee_t == T_BOUND_METHOD and callee_v[0] == T_VOBJ:
+                    _rt_v, recv_vobj, mfn = callee_v
+                    callee_t = T_USER_FN
+                    callee_v = (None, mfn)
+                    call_args = [(T_VOBJ, recv_vobj)] + call_args
+                    argc += 1
+
                 if callee_t == T_BOUND_METHOD:
                     recv_t, recv_s, mname = callee_v
                     if has_caller_mut and mname in ("append", "add"):
@@ -2959,18 +2994,41 @@ def _compile_stencil_impl(fn, frame=None, arg_kinds=None, *, require_loop=False,
 
                 if callee_t == T_EXACT_TYPE:
                     vfields = _inspect_vobj_class_stencil(callee_v)
-                    if (vfields is not None and argc == len(vfields)
-                            and all(t in (T_I64, T_F64, T_BOOL) for t, _ in call_args)):
-                        if not add_mguard(callee_v, "__init__", callee_v.__init__):
-                            return False, None
-                        stack.append((T_VOBJ, (callee_v, vfields, tuple(call_args))))
-                        continue
+                    if vfields is not None:
+                        init_fn = callee_v.__dict__.get("__init__")
+                        init_defs = getattr(init_fn, "__defaults__", None) or ()
+                        min_args = len(vfields) - len(init_defs)
+                        if min_args <= argc <= len(vfields) and all(
+                            t in (T_I64, T_F64, T_BOOL) for t, _ in call_args
+                        ):
+                            full_args = list(call_args)
+                            for dv in init_defs[argc - min_args:]:
+                                tdv = type(dv)
+                                if tdv is bool:
+                                    ds = get_const_slot(T_I64, 1 if dv else 0)
+                                    dt = T_BOOL
+                                elif tdv is int and -(1 << 62) < dv < (1 << 62):
+                                    ds = get_const_slot(T_I64, _i64_bits(dv))
+                                    dt = T_I64
+                                elif tdv is float:
+                                    ds = get_const_slot(T_F64, _f64_bits(dv))
+                                    dt = T_F64
+                                else:
+                                    ds = None
+                                    dt = None
+                                if ds is None:
+                                    full_args = None
+                                    break
+                                full_args.append((dt, ds))
+                            if full_args is not None and add_mguard(callee_v, "__init__", init_fn):
+                                stack.append((T_VOBJ, (callee_v, vfields, tuple(full_args))))
+                                continue
                     return False, None
 
                 if callee_t in (T_USER_FN, T_PARAM_FN):
                     if callee_t == T_USER_FN:
                         cname, cfn = callee_v
-                        if not add_gguard(cname, cfn):
+                        if cname is not None and not add_gguard(cname, cfn):
                             return False, None
                     else:
                         cfn = callee_v
@@ -2979,8 +3037,15 @@ def _compile_stencil_impl(fn, frame=None, arg_kinds=None, *, require_loop=False,
                     ccode = cfn.__code__
                     if argc != ccode.co_argcount or cfn.__globals__ is not fn_globals:
                         return False, None
-                    if any(t not in (T_I64, T_F64) for t, _ in call_args):
+                    if any(t not in (T_I64, T_F64, T_BOOL, T_COMPLEX, T_VOBJ) for t, _ in call_args):
                         return False, None
+                    seen_vobj_slots = set()
+                    for at, av in call_args:
+                        if at == T_VOBJ:
+                            for _et, es in av[2]:
+                                if es in seen_vobj_slots:
+                                    vobj_aliased_slots.add(es)
+                                seen_vobj_slots.add(es)
                     in_ops, in_o2i, in_ret = _expand_bytecode(ccode)
                     if not in_ops or in_ret is None:
                         return False, None
@@ -2988,13 +3053,26 @@ def _compile_stencil_impl(fn, frame=None, arg_kinds=None, *, require_loop=False,
                     in_ltype = {}
                     for k, (at, av) in enumerate(call_args):
                         anm = ccode.co_varnames[k]
-                        # Copy arg into dedicated inline param slot so callee writes can't alias caller.
-                        ps = alloc_slot(1)
-                        if ps is None:
-                            return False, None
-                        emit(ST_MOV, sa=av, sd=ps)
-                        in_lslot[anm] = ps
-                        in_ltype[anm] = at
+                        if at == T_VOBJ:
+                            in_lslot[anm] = av
+                            in_ltype[anm] = T_VOBJ
+                        elif at == T_COMPLEX:
+                            pr = alloc_slot(1)
+                            pi = alloc_slot(1)
+                            if pr is None or pi is None:
+                                return False, None
+                            emit(ST_MOV, sa=av[0], sd=pr)
+                            emit(ST_MOV, sa=av[1], sd=pi)
+                            in_lslot[anm] = (pr, pi)
+                            in_ltype[anm] = T_COMPLEX
+                        else:
+                            # Copy arg into dedicated inline param slot so callee writes can't alias caller.
+                            ps = alloc_slot(1)
+                            if ps is None:
+                                return False, None
+                            emit(ST_MOV, sa=av, sd=ps)
+                            in_lslot[anm] = ps
+                            in_ltype[anm] = at
                     ret_slot = get_temp_slot(("inret", depth, len(stack)), stack)
                     if ret_slot is None:
                         return False, None
@@ -3009,6 +3087,8 @@ def _compile_stencil_impl(fn, frame=None, arg_kinds=None, *, require_loop=False,
                         stack.append(rtype)
                     elif rtype in (T_I64, T_F64, T_BOOL):
                         stack.append((rtype, ret_slot))
+                    elif rtype == T_NONE:
+                        stack.append((T_NONE, -1))
                     else:
                         return False, None
                     continue
@@ -3750,6 +3830,15 @@ def _compile_stencil_impl(fn, frame=None, arg_kinds=None, *, require_loop=False,
                             j_idx = len(body_ir)
                             body_ir.append([ST_JMP, 0, 0, 0, 0, -1])
                             inline_ret_jumps.append(j_idx)
+                    elif rt == T_NONE:
+                        if inline_ret_type is None:
+                            inline_ret_type = T_NONE
+                        elif inline_ret_type != T_NONE:
+                            return False, None
+                        if idx < idx_end - 1:
+                            j_idx = len(body_ir)
+                            body_ir.append([ST_JMP, 0, 0, 0, 0, -1])
+                            inline_ret_jumps.append(j_idx)
                     else:
                         return False, None
                 else:
@@ -3808,7 +3897,7 @@ def _compile_stencil_impl(fn, frame=None, arg_kinds=None, *, require_loop=False,
         return True, inline_ret_type
 
     ok, _ = compile_body(ops, offset_to_idx, local_slot, local_type, depth=0, fb_dict=synth_fb, record_be=True)
-    if not ok or not body_ir:
+    if not ok or not body_ir or (vobj_mutated_slots & vobj_aliased_slots):
         return None
 
     prologue = [

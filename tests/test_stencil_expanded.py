@@ -314,3 +314,84 @@ def test_stencil_vstr_split_unpack_deopt():
     with pytest.raises(ValueError):
         unpack_two(["1:2:3"])
 
+
+class _Vec2Mut:
+    __slots__ = ("x", "y")
+
+    def __init__(self, x, y=1.5):
+        self.x = x
+        self.y = y
+
+    def norm2(self):
+        return self.x * self.x + self.y * self.y
+
+    def move(self, dx, dy):
+        self.x += dx
+        self.y += dy
+
+    def add(self, other):
+        return _Vec2Mut(self.x + other.x, self.y + other.y)
+
+
+def _add_vec2(a, b):
+    return _Vec2Mut(a.x + b.x, a.y + b.y)
+
+
+def test_stencil_vobj_methods_helpers_mutation_and_defaults():
+    ad = _adapter()
+
+    def sim_particle(n):
+        p = _Vec2Mut(0.5)  # uses default y=1.5
+        v = _Vec2Mut(0.25, -0.125)
+        acc = 0.0
+        for _ in range(n):
+            p.move(v.x, v.y)
+            p.x += 0.1
+            q = _add_vec2(p, v)
+            r = q.add(v)
+            acc += r.norm2()
+        return p.x + p.y + acc
+
+    ref = sim_particle(50)
+    spec = sc.compile_stencil(sim_particle, require_loop=True)
+    assert spec is not None
+    h = ad.install_stencil(sim_particle, *spec)
+    assert h is not None
+    assert sim_particle(50) == ref
+
+    # Monkey-patching a guarded method must deopt cleanly.
+    orig_move = _Vec2Mut.move
+    try:
+        def _alt_move(self, dx, dy):
+            self.x -= dx
+            self.y -= dy
+        _Vec2Mut.move = _alt_move
+        res_patched = sim_particle(10)
+        # Compute fresh reference with patched method
+        p = _Vec2Mut(0.5)
+        v = _Vec2Mut(0.25, -0.125)
+        acc = 0.0
+        for _ in range(10):
+            p.move(v.x, v.y)
+            p.x += 0.1
+            q = _add_vec2(p, v)
+            r = q.add(v)
+            acc += r.norm2()
+        assert res_patched == p.x + p.y + acc
+    finally:
+        _Vec2Mut.move = orig_move
+
+
+def test_stencil_vobj_aliased_mutation_declines():
+    def aliased_mut(n):
+        p = _Vec2Mut(1.0, 2.0)
+        q = p
+        for _ in range(n):
+            p.x += 1.0
+        return q.x
+
+    # Must decline because p and q alias the same object and p is mutated.
+    assert sc.compile_stencil(aliased_mut, require_loop=True) is None
+    assert aliased_mut(5) == 6.0
+
+
