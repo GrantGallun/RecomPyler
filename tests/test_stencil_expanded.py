@@ -212,3 +212,105 @@ def test_stencil_to_bool_and_dict_getitem_and_deopt():
             return self.v
 
     assert tally([_CustomBool(True), _CustomBool(False), 1, 0], [5, 5]) == 6
+
+
+def test_stencil_vstr_split_strip_case_count_and_parse_csv():
+    ad = _adapter()
+
+    def parse_csv(text):
+        total = 0.0
+        n_rows = 0
+        for raw in text.split("\n"):
+            line = raw.lstrip().rstrip()
+            if not line:
+                continue
+            low = line.lower()
+            if low.startswith("#") or low.startswith("header"):
+                continue
+            if line.count(",") != 2:
+                continue
+            tag_s, qty_s, price_s = line.split(",")
+            tag = tag_s.strip().upper()
+            if tag == "BUY":
+                total += int(qty_s) * float(price_s)
+                n_rows += 1
+            elif tag == "SELL":
+                total -= int(qty_s) * float(price_s)
+                n_rows += 1
+        return total + n_rows
+
+    sample = (
+        "HEADER,qty,price\n"
+        "  # comment line\n"
+        "  buy , 10 , 2.5 \n"
+        "SELL, 4, 1.25e0\n"
+        "bad_row_no_commas\n"
+        "  Buy, -3, 0.5\n"
+        "\n"
+    )
+    ref = parse_csv(sample)
+    spec = sc.compile_stencil(parse_csv, require_loop=True)
+    assert spec is not None
+    h = ad.install_stencil(parse_csv, *spec)
+    assert h is not None
+    assert parse_csv(sample) == ref
+    # Non-ASCII deopt
+    assert parse_csv("BUY,2,3.0\ncaf\u00e9,1,1.0") == 7.0
+    # Invalid int/float ValueError deopt
+    with pytest.raises(ValueError):
+        parse_csv("BUY,notanint,1.0")
+    with pytest.raises(ValueError):
+        parse_csv("BUY,1,not_a_float")
+    # Big int (>64-bit) overflow deopt
+    big_row = "BUY,100000000000000000000,1.0"
+    assert parse_csv(big_row) == 100000000000000000000.0 + 1
+    # Underscore literal deopt
+    assert parse_csv("BUY,1_000,2.5") == 2501.0
+
+
+def test_stencil_vstr_avx2_find_count_and_ws_split_bytes():
+    ad = _adapter()
+
+    def scan_blob(blob):
+        n_comma = blob.count(b",")
+        n_ab = blob.count(b"ab")
+        n_empty = blob.count(b"")
+        pos_z = blob.find(b"z")
+        pos_xyz = blob.find(b"xyz")
+        ws_sum = 0
+        for tok in blob.split():
+            if tok.startswith(b"v="):
+                ws_sum += int(tok[2:])
+        return n_comma + n_ab * 10 + n_empty + pos_z + pos_xyz + ws_sum
+
+    blob = (b"  ab,cd,ab,ef," * 15) + b" v=42  v=-7  xyz  " + (b"0123456789" * 10)
+    ref = scan_blob(blob)
+    spec = sc.compile_stencil(scan_blob, require_loop=True)
+    assert spec is not None
+    h = ad.install_stencil(scan_blob, *spec)
+    assert h is not None
+    assert scan_blob(blob) == ref
+
+
+def test_stencil_vstr_split_unpack_deopt():
+    ad = _adapter()
+
+    def unpack_two(lines):
+        acc = 0
+        for line in lines:
+            a, b = line.split(":")
+            acc += int(a) + int(b)
+        return acc
+
+    data = ["1:2", "10:20", "-3:5"]
+    ref = unpack_two(data)
+    spec = sc.compile_stencil(unpack_two, require_loop=True)
+    assert spec is not None
+    h = ad.install_stencil(unpack_two, *spec)
+    assert h is not None
+    assert unpack_two(data) == ref
+    with pytest.raises(ValueError):
+        unpack_two(["1:2", "only_one"])
+    with pytest.raises(ValueError):
+        unpack_two(["1:2:3"])
+

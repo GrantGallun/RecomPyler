@@ -8,6 +8,11 @@
 
 #include <math.h>
 #include <stddef.h>
+#if defined(_MSC_VER) && defined(_M_X64)
+#include <immintrin.h>
+#include <intrin.h>
+#define RC_ST_HAS_X64_INTRIN 1
+#endif
 #include "internal/pycore_list.h"
 #include "internal/pycore_dict.h"
 #include "_typed_stencils_gen.h"
@@ -90,9 +95,24 @@ enum {
     ST_HELPER_VSTR_FIND        = 25,
     ST_HELPER_VSTR_EQ          = 26,
     ST_HELPER_TO_BOOL_PYOBJ    = 27,
-    ST_HELPER_DICT_GETITEM_I64 = 28,
-    ST_HELPER_DICT_INC_I64     = 29,
-    ST_HELPER_COUNT            = 30,
+    ST_HELPER_DICT_GETITEM_I64    = 28,
+    ST_HELPER_DICT_INC_I64        = 29,
+    ST_HELPER_VSTR_LSTRIP_STR     = 30,
+    ST_HELPER_VSTR_LSTRIP_BYTES   = 31,
+    ST_HELPER_VSTR_RSTRIP_STR     = 32,
+    ST_HELPER_VSTR_RSTRIP_BYTES   = 33,
+    ST_HELPER_VSTR_COUNT          = 34,
+    ST_HELPER_VSTR_LOWER          = 35,
+    ST_HELPER_VSTR_UPPER          = 36,
+    ST_HELPER_VSTR_SPLIT_NEXT     = 37,
+    ST_HELPER_VSTR_WS_SPLIT_STR   = 38,
+    ST_HELPER_VSTR_WS_SPLIT_BYTES = 39,
+    ST_HELPER_VSTR_UNPACK_CHECK   = 40,
+    ST_HELPER_VSTR_PARSE_INT_STR  = 41,
+    ST_HELPER_VSTR_PARSE_INT_BYTES = 42,
+    ST_HELPER_VSTR_PARSE_FLOAT_STR = 43,
+    ST_HELPER_VSTR_PARSE_FLOAT_BYTES = 44,
+    ST_HELPER_COUNT               = 45,
 };
 
 enum {
@@ -107,7 +127,7 @@ enum {
 #define STENCIL_MAX_SLOTS      128
 #define STENCIL_MAX_ARGS       16
 #define STENCIL_MAX_INSTS      4096
-#define STENCIL_MAX_GGUARDS    8
+#define STENCIL_MAX_GGUARDS    16
 #define STENCIL_MAX_FIELDS     16
 #define STENCIL_MAX_LOCAL_ARRS 8
 #define STENCIL_LOCAL_ARR_CAP  1024
@@ -852,6 +872,75 @@ static int64_t rc_st_vstr_endswith(int64_t *slots, int64_t off_a, int64_t off_b,
     return 0;
 }
 
+#ifdef RC_ST_HAS_X64_INTRIN
+static int rc_st_avx2_state = -1;
+
+static int rc_st_has_avx2(void) {
+    if (rc_st_avx2_state < 0) {
+        int info[4];
+        __cpuid(info, 0);
+        int max_leaf = info[0];
+        int ok = 0;
+        if (max_leaf >= 7) {
+            __cpuid(info, 1);
+            int has_osxsave = (info[2] & (1 << 27)) != 0;
+            int has_popcnt  = (info[2] & (1 << 23)) != 0;
+            if (has_osxsave && has_popcnt && ((_xgetbv(0) & 0x6) == 0x6)) {
+                __cpuidex(info, 7, 0);
+                if (info[1] & (1 << 5)) ok = 1;
+            }
+        }
+        rc_st_avx2_state = ok;
+    }
+    return rc_st_avx2_state;
+}
+
+static inline const uint8_t *rc_st_memchr_fast(const uint8_t *p, uint8_t needle, size_t n) {
+    if (n >= 32 && rc_st_has_avx2()) {
+        __m256i vn = _mm256_set1_epi8((char)needle);
+        size_t i = 0;
+        for (; i + 32 <= n; i += 32) {
+            __m256i chunk = _mm256_loadu_si256((const __m256i *)(p + i));
+            uint32_t mask = (uint32_t)_mm256_movemask_epi8(_mm256_cmpeq_epi8(chunk, vn));
+            if (mask) {
+                unsigned long bit;
+                _BitScanForward(&bit, mask);
+                return p + i + bit;
+            }
+        }
+        if (i < n) return (const uint8_t *)memchr(p + i, needle, n - i);
+        return NULL;
+    }
+    return (const uint8_t *)memchr(p, needle, n);
+}
+
+static inline int64_t rc_st_count_byte_fast(const uint8_t *p, uint8_t needle, size_t n) {
+    int64_t cnt = 0;
+    size_t i = 0;
+    if (n >= 32 && rc_st_has_avx2()) {
+        __m256i vn = _mm256_set1_epi8((char)needle);
+        for (; i + 32 <= n; i += 32) {
+            __m256i chunk = _mm256_loadu_si256((const __m256i *)(p + i));
+            uint32_t mask = (uint32_t)_mm256_movemask_epi8(_mm256_cmpeq_epi8(chunk, vn));
+            cnt += (int64_t)__popcnt(mask);
+        }
+    }
+    for (; i < n; i++) {
+        if (p[i] == needle) cnt++;
+    }
+    return cnt;
+}
+#else
+static inline const uint8_t *rc_st_memchr_fast(const uint8_t *p, uint8_t needle, size_t n) {
+    return (const uint8_t *)memchr(p, needle, n);
+}
+static inline int64_t rc_st_count_byte_fast(const uint8_t *p, uint8_t needle, size_t n) {
+    int64_t cnt = 0;
+    for (size_t i = 0; i < n; i++) if (p[i] == needle) cnt++;
+    return cnt;
+}
+#endif
+
 static int64_t rc_st_vstr_find(int64_t *slots, int64_t off_a, int64_t off_b, int64_t off_d) {
     int a = (int)(off_a >> 3);
     int b = (int)(off_b >> 3);
@@ -862,14 +951,14 @@ static int64_t rc_st_vstr_find(int64_t *slots, int64_t off_a, int64_t off_b, int
     if (m == 0) { slots[off_d >> 3] = 0; return 0; }
     if (m > n) { slots[off_d >> 3] = -1; return 0; }
     if (m == 1) {
-        const uint8_t *hit = (const uint8_t *)memchr(p, q[0], (size_t)n);
+        const uint8_t *hit = rc_st_memchr_fast(p, q[0], (size_t)n);
         slots[off_d >> 3] = hit ? (int64_t)(hit - p) : -1;
         return 0;
     }
     const uint8_t *cur = p;
     const uint8_t *end = p + (n - m + 1);
     while (cur < end) {
-        const uint8_t *hit = (const uint8_t *)memchr(cur, q[0], (size_t)(end - cur));
+        const uint8_t *hit = rc_st_memchr_fast(cur, q[0], (size_t)(end - cur));
         if (!hit) break;
         if (memcmp(hit + 1, q + 1, (size_t)(m - 1)) == 0) {
             slots[off_d >> 3] = (int64_t)(hit - p);
@@ -879,6 +968,340 @@ static int64_t rc_st_vstr_find(int64_t *slots, int64_t off_a, int64_t off_b, int
     }
     slots[off_d >> 3] = -1;
     return 0;
+}
+
+static int64_t rc_st_vstr_lstrip_str(int64_t *slots, int64_t off_a, int64_t off_b, int64_t off_d) {
+    (void)off_b;
+    int a = (int)(off_a >> 3), d = (int)(off_d >> 3);
+    const uint8_t *p = (const uint8_t *)(uintptr_t)slots[a];
+    int64_t n = slots[a + 1], lo = 0;
+    while (lo < n && rc_st_is_str_ws(p[lo])) lo++;
+    slots[d] = (int64_t)(uintptr_t)(p + lo);
+    slots[d + 1] = n - lo;
+    return 0;
+}
+
+static int64_t rc_st_vstr_lstrip_bytes(int64_t *slots, int64_t off_a, int64_t off_b, int64_t off_d) {
+    (void)off_b;
+    int a = (int)(off_a >> 3), d = (int)(off_d >> 3);
+    const uint8_t *p = (const uint8_t *)(uintptr_t)slots[a];
+    int64_t n = slots[a + 1], lo = 0;
+    while (lo < n && rc_st_is_bytes_ws(p[lo])) lo++;
+    slots[d] = (int64_t)(uintptr_t)(p + lo);
+    slots[d + 1] = n - lo;
+    return 0;
+}
+
+static int64_t rc_st_vstr_rstrip_str(int64_t *slots, int64_t off_a, int64_t off_b, int64_t off_d) {
+    (void)off_b;
+    int a = (int)(off_a >> 3), d = (int)(off_d >> 3);
+    const uint8_t *p = (const uint8_t *)(uintptr_t)slots[a];
+    int64_t hi = slots[a + 1];
+    while (hi > 0 && rc_st_is_str_ws(p[hi - 1])) hi--;
+    slots[d] = (int64_t)(uintptr_t)p;
+    slots[d + 1] = hi;
+    return 0;
+}
+
+static int64_t rc_st_vstr_rstrip_bytes(int64_t *slots, int64_t off_a, int64_t off_b, int64_t off_d) {
+    (void)off_b;
+    int a = (int)(off_a >> 3), d = (int)(off_d >> 3);
+    const uint8_t *p = (const uint8_t *)(uintptr_t)slots[a];
+    int64_t hi = slots[a + 1];
+    while (hi > 0 && rc_st_is_bytes_ws(p[hi - 1])) hi--;
+    slots[d] = (int64_t)(uintptr_t)p;
+    slots[d + 1] = hi;
+    return 0;
+}
+
+static int64_t rc_st_vstr_count(int64_t *slots, int64_t off_a, int64_t off_b, int64_t off_d) {
+    int a = (int)(off_a >> 3), b = (int)(off_b >> 3);
+    const uint8_t *p = (const uint8_t *)(uintptr_t)slots[a];
+    int64_t n = slots[a + 1];
+    const uint8_t *q = (const uint8_t *)(uintptr_t)slots[b];
+    int64_t m = slots[b + 1];
+    if (m == 0) { slots[off_d >> 3] = n + 1; return 0; }
+    if (m > n) { slots[off_d >> 3] = 0; return 0; }
+    if (m == 1) {
+        slots[off_d >> 3] = rc_st_count_byte_fast(p, q[0], (size_t)n);
+        return 0;
+    }
+    int64_t cnt = 0;
+    const uint8_t *cur = p;
+    const uint8_t *end = p + (n - m + 1);
+    while (cur < end) {
+        const uint8_t *hit = rc_st_memchr_fast(cur, q[0], (size_t)(end - cur));
+        if (!hit) break;
+        if (memcmp(hit + 1, q + 1, (size_t)(m - 1)) == 0) {
+            cnt++;
+            cur = hit + m;
+        } else {
+            cur = hit + 1;
+        }
+    }
+    slots[off_d >> 3] = cnt;
+    return 0;
+}
+
+static int64_t rc_st_vstr_case_impl(int64_t *slots, int64_t off_a, int64_t off_b, int64_t off_d, int to_upper) {
+    int a = (int)(off_a >> 3), b = (int)(off_b >> 3), d = (int)(off_d >> 3);
+    const uint8_t *p = (const uint8_t *)(uintptr_t)slots[a];
+    int64_t n = slots[a + 1];
+    uint8_t lo_c = to_upper ? 'a' : 'A';
+    uint8_t hi_c = to_upper ? 'z' : 'Z';
+    int has_chg = 0;
+    for (int64_t i = 0; i < n; i++) {
+        uint8_t c = p[i];
+        if (c >= lo_c && c <= hi_c) { has_chg = 1; break; }
+    }
+    if (!has_chg) {
+        slots[d] = (int64_t)(uintptr_t)p;
+        slots[d + 1] = n;
+        return 0;
+    }
+    PyObject *ba = rc_st_is_owned(slots, b) ? (PyObject *)(uintptr_t)slots[b] : NULL;
+    if (!ba) {
+        Py_ssize_t cap = (n < 64) ? 64 : (Py_ssize_t)n;
+        ba = PyByteArray_FromStringAndSize(NULL, cap);
+        if (!ba) { PyErr_Clear(); return -1; }
+        rc_st_store_owned(slots, b, ba);
+    } else if (PyByteArray_GET_SIZE(ba) < (Py_ssize_t)n) {
+        if (PyByteArray_Resize(ba, (Py_ssize_t)n) < 0) { PyErr_Clear(); return -1; }
+    }
+    uint8_t *out = (uint8_t *)PyByteArray_AS_STRING(ba);
+    for (int64_t i = 0; i < n; i++) {
+        uint8_t c = p[i];
+        if (c >= lo_c && c <= hi_c) c = (uint8_t)(to_upper ? (c - 32) : (c + 32));
+        out[i] = c;
+    }
+    slots[d] = (int64_t)(uintptr_t)out;
+    slots[d + 1] = n;
+    return 0;
+}
+
+static int64_t rc_st_vstr_lower(int64_t *slots, int64_t off_a, int64_t off_b, int64_t off_d) {
+    return rc_st_vstr_case_impl(slots, off_a, off_b, off_d, 0);
+}
+
+static int64_t rc_st_vstr_upper(int64_t *slots, int64_t off_a, int64_t off_b, int64_t off_d) {
+    return rc_st_vstr_case_impl(slots, off_a, off_b, off_d, 1);
+}
+
+static int64_t rc_st_vstr_split_next(int64_t *slots, int64_t off_a, int64_t off_b, int64_t off_d) {
+    int a = (int)(off_a >> 3), b = (int)(off_b >> 3), d = (int)(off_d >> 3);
+    int64_t pos = slots[a + 2];
+    if (pos < 0) {
+        slots[d] = 0;
+        slots[d + 1] = -1;
+        return 0;
+    }
+    const uint8_t *p = (const uint8_t *)(uintptr_t)slots[a];
+    int64_t n = slots[a + 1];
+    const uint8_t *q = (const uint8_t *)(uintptr_t)slots[b];
+    int64_t m = slots[b + 1];
+    const uint8_t *start = p + pos;
+    int64_t rem = n - pos;
+    if (m <= 0) return -1;
+    if (m <= rem) {
+        if (m == 1) {
+            const uint8_t *hit = rc_st_memchr_fast(start, q[0], (size_t)rem);
+            if (hit) {
+                slots[d] = (int64_t)(uintptr_t)start;
+                slots[d + 1] = (int64_t)(hit - start);
+                slots[a + 2] = (int64_t)(hit - p) + 1;
+                return 0;
+            }
+        } else {
+            const uint8_t *cur = start;
+            const uint8_t *end = p + (n - m + 1);
+            while (cur < end) {
+                const uint8_t *hit = rc_st_memchr_fast(cur, q[0], (size_t)(end - cur));
+                if (!hit) break;
+                if (memcmp(hit + 1, q + 1, (size_t)(m - 1)) == 0) {
+                    slots[d] = (int64_t)(uintptr_t)start;
+                    slots[d + 1] = (int64_t)(hit - start);
+                    slots[a + 2] = (int64_t)(hit - p) + m;
+                    return 0;
+                }
+                cur = hit + 1;
+            }
+        }
+    }
+    slots[d] = (int64_t)(uintptr_t)start;
+    slots[d + 1] = rem;
+    slots[a + 2] = -1;
+    return 0;
+}
+
+static int64_t rc_st_vstr_ws_split_str(int64_t *slots, int64_t off_a, int64_t off_b, int64_t off_d) {
+    (void)off_b;
+    int a = (int)(off_a >> 3), d = (int)(off_d >> 3);
+    int64_t pos = slots[a + 2];
+    const uint8_t *p = (const uint8_t *)(uintptr_t)slots[a];
+    int64_t n = slots[a + 1];
+    if (pos < 0) { slots[d] = 0; slots[d + 1] = -1; return 0; }
+    while (pos < n && rc_st_is_str_ws(p[pos])) pos++;
+    if (pos >= n) {
+        slots[a + 2] = -1;
+        slots[d] = 0;
+        slots[d + 1] = -1;
+        return 0;
+    }
+    int64_t start = pos;
+    while (pos < n && !rc_st_is_str_ws(p[pos])) pos++;
+    slots[d] = (int64_t)(uintptr_t)(p + start);
+    slots[d + 1] = pos - start;
+    slots[a + 2] = (pos < n) ? pos : -1;
+    return 0;
+}
+
+static int64_t rc_st_vstr_ws_split_bytes(int64_t *slots, int64_t off_a, int64_t off_b, int64_t off_d) {
+    (void)off_b;
+    int a = (int)(off_a >> 3), d = (int)(off_d >> 3);
+    int64_t pos = slots[a + 2];
+    const uint8_t *p = (const uint8_t *)(uintptr_t)slots[a];
+    int64_t n = slots[a + 1];
+    if (pos < 0) { slots[d] = 0; slots[d + 1] = -1; return 0; }
+    while (pos < n && rc_st_is_bytes_ws(p[pos])) pos++;
+    if (pos >= n) {
+        slots[a + 2] = -1;
+        slots[d] = 0;
+        slots[d + 1] = -1;
+        return 0;
+    }
+    int64_t start = pos;
+    while (pos < n && !rc_st_is_bytes_ws(p[pos])) pos++;
+    slots[d] = (int64_t)(uintptr_t)(p + start);
+    slots[d + 1] = pos - start;
+    slots[a + 2] = (pos < n) ? pos : -1;
+    return 0;
+}
+
+static int64_t rc_st_vstr_unpack_check(int64_t *slots, int64_t off_a, int64_t off_b, int64_t off_d) {
+    (void)off_d;
+    if (slots[off_a >> 3] < 0 || slots[off_b >> 3] >= 0) return -1;
+    return 0;
+}
+
+static int64_t rc_st_vstr_parse_int_impl(int64_t *slots, int64_t off_a, int64_t off_d, int is_bytes) {
+    int a = (int)(off_a >> 3);
+    const uint8_t *p = (const uint8_t *)(uintptr_t)slots[a];
+    int64_t n = slots[a + 1];
+    int64_t lo = 0, hi = n;
+    if (is_bytes) {
+        while (lo < hi && rc_st_is_bytes_ws(p[lo])) lo++;
+        while (hi > lo && rc_st_is_bytes_ws(p[hi - 1])) hi--;
+    } else {
+        while (lo < hi && rc_st_is_str_ws(p[lo])) lo++;
+        while (hi > lo && rc_st_is_str_ws(p[hi - 1])) hi--;
+    }
+    if (lo >= hi) return -1;
+    int neg = 0;
+    if (p[lo] == '-') { neg = 1; lo++; }
+    else if (p[lo] == '+') { lo++; }
+    if (lo >= hi) return -1;
+    uint64_t acc = 0;
+    uint64_t limit = neg ? ((uint64_t)INT64_MAX + 1ULL) : (uint64_t)INT64_MAX;
+    for (int64_t i = lo; i < hi; i++) {
+        uint8_t c = p[i];
+        if (c < '0' || c > '9') return -1;
+        uint64_t digit = (uint64_t)(c - '0');
+        if (acc > (limit - digit) / 10ULL) return -1;
+        acc = acc * 10ULL + digit;
+    }
+    int64_t val = neg ? (acc == ((uint64_t)INT64_MAX + 1ULL) ? INT64_MIN : -(int64_t)acc) : (int64_t)acc;
+    slots[off_d >> 3] = val;
+    return 0;
+}
+
+static int64_t rc_st_vstr_parse_int_str(int64_t *slots, int64_t off_a, int64_t off_b, int64_t off_d) {
+    (void)off_b;
+    return rc_st_vstr_parse_int_impl(slots, off_a, off_d, 0);
+}
+
+static int64_t rc_st_vstr_parse_int_bytes(int64_t *slots, int64_t off_a, int64_t off_b, int64_t off_d) {
+    (void)off_b;
+    return rc_st_vstr_parse_int_impl(slots, off_a, off_d, 1);
+}
+
+static const double rc_st_pow10_tab[16] = {
+    1e0, 1e1, 1e2, 1e3, 1e4, 1e5, 1e6, 1e7,
+    1e8, 1e9, 1e10, 1e11, 1e12, 1e13, 1e14, 1e15
+};
+
+static int64_t rc_st_vstr_parse_float_impl(int64_t *slots, int64_t off_a, int64_t off_d, int is_bytes) {
+    int a = (int)(off_a >> 3);
+    const uint8_t *p = (const uint8_t *)(uintptr_t)slots[a];
+    int64_t n = slots[a + 1];
+    int64_t lo = 0, hi = n;
+    if (is_bytes) {
+        while (lo < hi && rc_st_is_bytes_ws(p[lo])) lo++;
+        while (hi > lo && rc_st_is_bytes_ws(p[hi - 1])) hi--;
+    } else {
+        while (lo < hi && rc_st_is_str_ws(p[lo])) lo++;
+        while (hi > lo && rc_st_is_str_ws(p[hi - 1])) hi--;
+    }
+    int64_t slen = hi - lo;
+    if (slen <= 0) return -1;
+
+    /* Fast exact IEEE-754 path: [-+]?digits(.digits)? with <= 15 total digits */
+    int64_t i = lo;
+    int neg = 0;
+    if (p[i] == '-') { neg = 1; i++; }
+    else if (p[i] == '+') { i++; }
+    uint64_t mant = 0;
+    int digits = 0, frac = 0, seen_dot = 0, fast_ok = 1;
+    while (i < hi) {
+        uint8_t c = p[i];
+        if (c >= '0' && c <= '9') {
+            digits++;
+            if (digits > 15) { fast_ok = 0; break; }
+            mant = mant * 10ULL + (uint64_t)(c - '0');
+            if (seen_dot) frac++;
+            i++;
+        } else if (c == '.' && !seen_dot) {
+            seen_dot = 1;
+            i++;
+        } else {
+            fast_ok = 0;
+            break;
+        }
+    }
+    if (fast_ok && digits > 0 && frac <= 15) {
+        double dv = (frac == 0) ? (double)mant : ((double)mant / rc_st_pow10_tab[frac]);
+        if (neg) dv = -dv;
+        memcpy(&slots[off_d >> 3], &dv, 8);
+        return 0;
+    }
+
+    /* Fallback to CPython's exact David Gay PyOS_string_to_double for exponents / inf / nan / >15 digits.
+       Bail out on '_' so CPython's underscore validation rules apply identically. */
+    if (slen >= 127) return -1;
+    char buf[128];
+    for (int64_t k = 0; k < slen; k++) {
+        uint8_t c = p[lo + k];
+        if (c == '_' || c == 0) return -1;
+        buf[k] = (char)c;
+    }
+    buf[slen] = '\0';
+    char *endptr = NULL;
+    double dv = PyOS_string_to_double(buf, &endptr, NULL);
+    if (PyErr_Occurred() || endptr != buf + slen) {
+        PyErr_Clear();
+        return -1;
+    }
+    memcpy(&slots[off_d >> 3], &dv, 8);
+    return 0;
+}
+
+static int64_t rc_st_vstr_parse_float_str(int64_t *slots, int64_t off_a, int64_t off_b, int64_t off_d) {
+    (void)off_b;
+    return rc_st_vstr_parse_float_impl(slots, off_a, off_d, 0);
+}
+
+static int64_t rc_st_vstr_parse_float_bytes(int64_t *slots, int64_t off_a, int64_t off_b, int64_t off_d) {
+    (void)off_b;
+    return rc_st_vstr_parse_float_impl(slots, off_a, off_d, 1);
 }
 
 static int64_t rc_st_vstr_eq(int64_t *slots, int64_t off_a, int64_t off_b, int64_t off_d) {
@@ -1030,6 +1453,21 @@ static const StencilHelperFn STENCIL_HELPERS[ST_HELPER_COUNT] = {
     rc_st_to_bool_pyobj,
     rc_st_dict_getitem_i64_i64,
     rc_st_dict_inc_i64,
+    rc_st_vstr_lstrip_str,
+    rc_st_vstr_lstrip_bytes,
+    rc_st_vstr_rstrip_str,
+    rc_st_vstr_rstrip_bytes,
+    rc_st_vstr_count,
+    rc_st_vstr_lower,
+    rc_st_vstr_upper,
+    rc_st_vstr_split_next,
+    rc_st_vstr_ws_split_str,
+    rc_st_vstr_ws_split_bytes,
+    rc_st_vstr_unpack_check,
+    rc_st_vstr_parse_int_str,
+    rc_st_vstr_parse_int_bytes,
+    rc_st_vstr_parse_float_str,
+    rc_st_vstr_parse_float_bytes,
 };
 
 static int stencil_osr_materialize(StencilOwner *self, _PyInterpreterFrame *frame, PyCodeObject *code,
