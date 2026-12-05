@@ -125,7 +125,14 @@ enum {
     ST_HELPER_DICT_NEXT_ITEM_F64   = 54,
     ST_HELPER_SET_ITER_INIT        = 55,
     ST_HELPER_SET_NEXT_I64         = 56,
-    ST_HELPER_COUNT                = 57,
+    ST_HELPER_COMPLEX_DIV          = 57,
+    ST_HELPER_COMPLEX_ABS          = 58,
+    ST_HELPER_INT_POW              = 59,
+    ST_HELPER_MATH_FLOOR           = 60,
+    ST_HELPER_MATH_CEIL            = 61,
+    ST_HELPER_MATH_TRUNC           = 62,
+    ST_HELPER_MATH_ATAN2           = 63,
+    ST_HELPER_COUNT                = 64,
 };
 
 enum {
@@ -1671,6 +1678,127 @@ static int64_t rc_st_set_next_i64(int64_t *slots, int64_t off_a, int64_t off_b, 
     return 0;
 }
 
+static int64_t rc_st_complex_div(int64_t *slots, int64_t off_a, int64_t off_b, int64_t off_d) {
+    int a_i = (int)(off_a >> 3), b_i = (int)(off_b >> 3), d_i = (int)(off_d >> 3);
+    double a, b, c, d;
+    memcpy(&a, &slots[a_i], 8);
+    memcpy(&b, &slots[a_i + 1], 8);
+    memcpy(&c, &slots[b_i], 8);
+    memcpy(&d, &slots[b_i + 1], 8);
+    if (isnan(c) || isnan(d)) return -1;
+    double abs_c = fabs(c), abs_d = fabs(d);
+    double out_re, out_im;
+    if (abs_c >= abs_d) {
+        if (abs_c == 0.0) return -1; /* ZeroDivisionError */
+        double ratio = d / c;
+        double denom = c + d * ratio;
+        out_re = (a + b * ratio) / denom;
+        out_im = (b - a * ratio) / denom;
+    } else {
+        double ratio = c / d;
+        double denom = d + c * ratio;
+        out_re = (a * ratio + b) / denom;
+        out_im = (b * ratio - a) / denom;
+    }
+    memcpy(&slots[d_i], &out_re, 8);
+    memcpy(&slots[d_i + 1], &out_im, 8);
+    return 0;
+}
+
+static int64_t rc_st_complex_abs(int64_t *slots, int64_t off_a, int64_t off_b, int64_t off_d) {
+    double re, im;
+    memcpy(&re, &slots[off_a >> 3], 8);
+    memcpy(&im, &slots[off_b >> 3], 8);
+    double res = hypot(re, im);
+    if (isinf(res) && !isinf(re) && !isinf(im)) return -1; /* OverflowError */
+    memcpy(&slots[off_d >> 3], &res, 8);
+    return 0;
+}
+
+static inline int rc_st_mul_i64_checked(int64_t a, int64_t b, int64_t *out) {
+    if (a == 0 || b == 0) { *out = 0; return 1; }
+    if (a == INT64_MIN || b == INT64_MIN) {
+        if (a == 1) { *out = b; return 1; }
+        if (b == 1) { *out = a; return 1; }
+        return 0;
+    }
+    uint64_t ua = (a < 0) ? (uint64_t)(-a) : (uint64_t)a;
+    uint64_t ub = (b < 0) ? (uint64_t)(-b) : (uint64_t)b;
+    int neg = (a < 0) != (b < 0);
+    uint64_t lim = neg ? ((uint64_t)INT64_MAX + 1ULL) : (uint64_t)INT64_MAX;
+    if (ua > lim / ub) return 0;
+    uint64_t prod = ua * ub;
+    *out = neg ? (prod == ((uint64_t)INT64_MAX + 1ULL) ? INT64_MIN : -(int64_t)prod) : (int64_t)prod;
+    return 1;
+}
+
+static int64_t rc_st_int_pow(int64_t *slots, int64_t off_a, int64_t off_b, int64_t off_d) {
+    int64_t base = slots[off_a >> 3];
+    int64_t exp = slots[off_b >> 3];
+    if (exp < 0) return -1;
+    if (exp == 0) { slots[off_d >> 3] = 1; return 0; }
+    if (base == 0) { slots[off_d >> 3] = 0; return 0; }
+    if (base == 1) { slots[off_d >> 3] = 1; return 0; }
+    if (base == -1) { slots[off_d >> 3] = (exp & 1) ? -1 : 1; return 0; }
+    if (exp > 63) return -1;
+    int64_t res = 1;
+    int64_t b = base;
+    uint64_t e = (uint64_t)exp;
+    while (e > 0) {
+        if (e & 1ULL) {
+            if (!rc_st_mul_i64_checked(res, b, &res)) return -1;
+        }
+        e >>= 1;
+        if (e > 0) {
+            if (!rc_st_mul_i64_checked(b, b, &b)) return -1;
+        }
+    }
+    slots[off_d >> 3] = res;
+    return 0;
+}
+
+static int64_t rc_st_math_floor(int64_t *slots, int64_t off_a, int64_t off_b, int64_t off_d) {
+    (void)off_b;
+    double x;
+    memcpy(&x, &slots[off_a >> 3], 8);
+    if (!isfinite(x)) return -1;
+    double r = floor(x);
+    if (r < -9223372036854775808.0 || r >= 9223372036854775808.0) return -1;
+    slots[off_d >> 3] = (int64_t)r;
+    return 0;
+}
+
+static int64_t rc_st_math_ceil(int64_t *slots, int64_t off_a, int64_t off_b, int64_t off_d) {
+    (void)off_b;
+    double x;
+    memcpy(&x, &slots[off_a >> 3], 8);
+    if (!isfinite(x)) return -1;
+    double r = ceil(x);
+    if (r < -9223372036854775808.0 || r >= 9223372036854775808.0) return -1;
+    slots[off_d >> 3] = (int64_t)r;
+    return 0;
+}
+
+static int64_t rc_st_math_trunc(int64_t *slots, int64_t off_a, int64_t off_b, int64_t off_d) {
+    (void)off_b;
+    double x;
+    memcpy(&x, &slots[off_a >> 3], 8);
+    if (!isfinite(x)) return -1;
+    double r = trunc(x);
+    if (r < -9223372036854775808.0 || r >= 9223372036854775808.0) return -1;
+    slots[off_d >> 3] = (int64_t)r;
+    return 0;
+}
+
+static int64_t rc_st_math_atan2(int64_t *slots, int64_t off_a, int64_t off_b, int64_t off_d) {
+    double y, x;
+    memcpy(&y, &slots[off_a >> 3], 8);
+    memcpy(&x, &slots[off_b >> 3], 8);
+    double r = atan2(y, x);
+    memcpy(&slots[off_d >> 3], &r, 8);
+    return 0;
+}
+
 static const StencilHelperFn STENCIL_HELPERS[ST_HELPER_COUNT] = {
     rc_st_list_new,
     rc_st_dict_new,
@@ -1729,6 +1857,13 @@ static const StencilHelperFn STENCIL_HELPERS[ST_HELPER_COUNT] = {
     rc_st_dict_next_item_f64,
     rc_st_set_iter_init,
     rc_st_set_next_i64,
+    rc_st_complex_div,
+    rc_st_complex_abs,
+    rc_st_int_pow,
+    rc_st_math_floor,
+    rc_st_math_ceil,
+    rc_st_math_trunc,
+    rc_st_math_atan2,
 };
 
 static int stencil_osr_materialize(StencilOwner *self, _PyInterpreterFrame *frame, PyCodeObject *code,

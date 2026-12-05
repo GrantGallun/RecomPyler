@@ -219,6 +219,13 @@ ST_HELPER_DICT_NEXT_ITEM_I64 = 53
 ST_HELPER_DICT_NEXT_ITEM_F64 = 54
 ST_HELPER_SET_ITER_INIT = 55
 ST_HELPER_SET_NEXT_I64 = 56
+ST_HELPER_COMPLEX_DIV = 57
+ST_HELPER_COMPLEX_ABS = 58
+ST_HELPER_INT_POW = 59
+ST_HELPER_MATH_FLOOR = 60
+ST_HELPER_MATH_CEIL = 61
+ST_HELPER_MATH_TRUNC = 62
+ST_HELPER_MATH_ATAN2 = 63
 
 # OSR value kinds (sync with _typed_stencil_rt.h)
 ST_OSR_I64 = 0
@@ -279,8 +286,12 @@ _MATH_BUILTIN_BY_OBJ = {
     math.log: "log",
     math.fabs: "fabs",
     math.isqrt: "isqrt",
+    math.floor: "floor",
+    math.ceil: "ceil",
+    math.trunc: "trunc",
+    math.atan2: "atan2",
 }
-_MATH_MOD_ATTRS = frozenset(("sqrt", "exp", "sin", "cos", "log", "fabs", "isqrt"))
+_MATH_MOD_ATTRS = frozenset(("sqrt", "exp", "sin", "cos", "log", "fabs", "isqrt", "floor", "ceil", "trunc", "atan2"))
 
 STENCIL_MAX_SLOTS = 128
 STENCIL_MAX_INSTS = 4096
@@ -355,6 +366,7 @@ T_VSTR_SPLIT_ITER = "vstr_split_iter"
 T_DICT_VIEW = "dict_view"
 T_DICT_ITER = "dict_iter"
 T_SET_ITER = "set_iter"
+T_CONST_KWNAMES = "const_kwnames"
 T_VOBJ_CLS = "vobj_cls"
 T_VOBJ = "vobj"
 T_SELF_FN = "self_fn"
@@ -588,9 +600,9 @@ def _analyze_usage(code, ops):
                 has_float_context = True
             elif op == "BINARY_OP" and arg in _INT_ONLY_OPS:
                 has_int_elem_ops = True
-            elif op == "LOAD_GLOBAL" and argval in ("sqrt", "exp", "sin", "cos", "log", "fabs"):
+            elif op == "LOAD_GLOBAL" and argval in ("sqrt", "exp", "sin", "cos", "log", "fabs", "floor", "ceil", "trunc", "atan2"):
                 has_float_context = True
-            elif op == "LOAD_ATTR" and argval in ("sqrt", "exp", "sin", "cos", "log", "fabs", "is_integer"):
+            elif op == "LOAD_ATTR" and argval in ("sqrt", "exp", "sin", "cos", "log", "fabs", "is_integer", "floor", "ceil", "trunc", "atan2"):
                 has_float_context = True
             elif op == "LOAD_GLOBAL" and argval == "ord":
                 uses_ord = True
@@ -1819,6 +1831,8 @@ def _compile_stencil_impl(fn, frame=None, arg_kinds=None, *, require_loop=False,
                     stack.append((T_CONST_SLICE, (argval.start, argval.stop)))
                 elif argval is None:
                     stack.append((T_NONE, -1))
+                elif tv is tuple and len(argval) > 0 and all(type(x) is str for x in argval):
+                    stack.append((T_CONST_KWNAMES, argval))
                 elif (tv is CodeType and (
                       ((argval.co_flags & 0x20) and argval.co_name == "<genexpr>"
                        and not (argval.co_flags & 0x28C) and not argval.co_kwonlyargcount)
@@ -2044,6 +2058,10 @@ def _compile_stencil_impl(fn, frame=None, arg_kinds=None, *, require_loop=False,
                     if not add_gguard("isqrt", math.isqrt):
                         return False, None
                     stack.append((T_GLOBAL, "isqrt"))
+                elif name in ("floor", "ceil", "trunc", "atan2") and fn_globals.get(name) is getattr(math, name):
+                    if not add_gguard(name, getattr(math, name)):
+                        return False, None
+                    stack.append((T_GLOBAL, name))
                 elif name in _MATH_1_IDS and fn_globals.get(name) is _MATH_1_IDS[name][1]:
                     if not add_gguard(name, _MATH_1_IDS[name][1]):
                         return False, None
@@ -2565,8 +2583,8 @@ def _compile_stencil_impl(fn, frame=None, arg_kinds=None, *, require_loop=False,
                     stack.append((T_I64_ARR_LOCAL if et == T_I64 else T_F64_ARR_LOCAL, arr_slot))
                     continue
 
-                # Complex arithmetic: +, -, * (complex with complex, float, or int)
-                if (lt == T_COMPLEX or rt == T_COMPLEX) and bop in (0, 13, 10, 23, 5, 18):
+                # Complex arithmetic: +, -, *, / (complex with complex, float, or int)
+                if (lt == T_COMPLEX or rt == T_COMPLEX) and bop in (0, 13, 10, 23, 5, 18, 11, 24):
                     fzero_s = get_const_slot(T_F64, 0)
                     if fzero_s is None:
                         return False, None
@@ -2586,6 +2604,19 @@ def _compile_stencil_impl(fn, frame=None, arg_kinds=None, *, require_loop=False,
                     b_re, b_im = _as_cplx(rt, rs, "clx_r")
                     if a_re is None or b_re is None:
                         return False, None
+                    if bop in (11, 24):  # /
+                        lp = alloc_slot(2)
+                        rp = alloc_slot(2)
+                        dp = alloc_slot(2)
+                        if lp is None or rp is None or dp is None:
+                            return False, None
+                        emit(ST_MOV, sa=a_re, sd=lp)
+                        emit(ST_MOV, sa=a_im, sd=lp + 1)
+                        emit(ST_MOV, sa=b_re, sd=rp)
+                        emit(ST_MOV, sa=b_im, sd=rp + 1)
+                        emit(ST_CALL_HELPER, sa=lp, sb=rp, sd=dp, imm=ST_HELPER_COMPLEX_DIV)
+                        stack.append((T_COMPLEX, (dp, dp + 1)))
+                        continue
                     live_c = stack + [(T_F64, a_re), (T_F64, a_im), (T_F64, b_re), (T_F64, b_im)]
                     d_re = get_temp_slot(("cre", depth, len(stack)), live_c)
                     d_im = get_temp_slot(("cim", depth, len(stack)), live_c + [(T_F64, d_re)])
@@ -2626,6 +2657,9 @@ def _compile_stencil_impl(fn, frame=None, arg_kinds=None, *, require_loop=False,
                         ls = conv_l
                     emit(ST_FPOW_HALF if f64_const_val[rs] == 0.5 else ST_FPOW_SQ, sa=ls, sd=dst)
                     stack.append((T_F64, dst))
+                elif bop in (8, 21) and lt == T_I64 and rt == T_I64:
+                    emit(ST_CALL_HELPER, sa=ls, sb=rs, sd=dst, imm=ST_HELPER_INT_POW)
+                    stack.append((T_I64, dst))
                 elif bop in _TRUEDIV_OPS:
                     # int / int requires exact |v| <= 2^53 conversion to match long_true_divide bit-for-bit;
                     # float / int and int / float use CPython's float(int) = sitofp conversion.
@@ -2853,10 +2887,17 @@ def _compile_stencil_impl(fn, frame=None, arg_kinds=None, *, require_loop=False,
                 body_ir[j_ok][5] = len(body_ir)
                 stack.append((T_SEQ_SLICE, (ct, cs, lo_s, hi_s)))
 
-            elif op == "CALL":
+            elif op in ("CALL", "CALL_KW"):
                 argc = argval
+                kw_names = None
+                if op == "CALL_KW":
+                    if not stack or stack[-1][0] != T_CONST_KWNAMES:
+                        return False, None
+                    _, kw_names = stack.pop()
+                    if len(kw_names) > argc:
+                        return False, None
                 # CPython 3.14 generator expression invocation: [T_GEN_FN, iter] with CALL 0
-                if argc == 0 and len(stack) >= 2 and stack[-2][0] == T_GEN_FN:
+                if op == "CALL" and argc == 0 and len(stack) >= 2 and stack[-2][0] == T_GEN_FN:
                     iter_arg = stack.pop()
                     _, (gen_code, citems) = stack.pop()
                     if (len(citems) != len(gen_code.co_freevars)
@@ -2872,6 +2913,67 @@ def _compile_stencil_impl(fn, frame=None, arg_kinds=None, *, require_loop=False,
                 call_args.reverse()
                 callee_t, callee_v = stack.pop()
 
+                def _const_to_typed(dv):
+                    tdv = type(dv)
+                    if tdv is bool:
+                        ds = get_const_slot(T_I64, 1 if dv else 0)
+                        return None if ds is None else (T_BOOL, ds)
+                    if tdv is int and -(1 << 62) < dv < (1 << 62):
+                        ds = get_const_slot(T_I64, _i64_bits(dv))
+                        return None if ds is None else (T_I64, ds)
+                    if tdv is float:
+                        ds = get_const_slot(T_F64, _f64_bits(dv))
+                        return None if ds is None else (T_F64, ds)
+                    if tdv is complex:
+                        rs = get_const_slot(T_F64, _f64_bits(dv.real))
+                        ims = get_const_slot(T_F64, _f64_bits(dv.imag))
+                        return None if (rs is None or ims is None) else (T_COMPLEX, (rs, ims))
+                    return None
+
+                def _bind_args(pnames, defs, args_list, kwn):
+                    n_params = len(pnames)
+                    n_defs = len(defs) if defs else 0
+                    bound = [None] * n_params
+                    if kwn is not None:
+                        n_kw = len(kwn)
+                        n_pos = len(args_list) - n_kw
+                        if n_pos > n_params:
+                            return None
+                        for pi in range(n_pos):
+                            bound[pi] = args_list[pi]
+                        for ki, knm in enumerate(kwn):
+                            if knm not in pnames:
+                                return None
+                            pidx = pnames.index(knm)
+                            if bound[pidx] is not None:
+                                return None
+                            bound[pidx] = args_list[n_pos + ki]
+                    else:
+                        if len(args_list) > n_params:
+                            return None
+                        for pi, av_item in enumerate(args_list):
+                            bound[pi] = av_item
+                    def_start = n_params - n_defs
+                    for pi in range(n_params):
+                        if bound[pi] is None:
+                            if pi < def_start:
+                                return None
+                            cval = _const_to_typed(defs[pi - def_start])
+                            if cval is None:
+                                return None
+                            bound[pi] = cval
+                    return bound
+
+                if callee_t == T_BOUND_METHOD and callee_v[0] == T_VOBJ:
+                    _rt_v, recv_vobj, mfn = callee_v
+                    callee_t = T_USER_FN
+                    callee_v = (None, mfn)
+                    call_args = [(T_VOBJ, recv_vobj)] + call_args
+                    argc += 1
+
+                if kw_names is not None and callee_t not in (T_USER_FN, T_PARAM_FN, T_EXACT_TYPE, T_GLOBAL):
+                    return False, None
+
                 if callee_t == T_FLOAT_ISINT:
                     if argc != 0:
                         return False, None
@@ -2881,13 +2983,6 @@ def _compile_stencil_impl(fn, frame=None, arg_kinds=None, *, require_loop=False,
                     emit(ST_FISINT, sa=callee_v, sd=dst)
                     stack.append((T_BOOL, dst))
                     continue
-
-                if callee_t == T_BOUND_METHOD and callee_v[0] == T_VOBJ:
-                    _rt_v, recv_vobj, mfn = callee_v
-                    callee_t = T_USER_FN
-                    callee_v = (None, mfn)
-                    call_args = [(T_VOBJ, recv_vobj)] + call_args
-                    argc += 1
 
                 if callee_t == T_BOUND_METHOD:
                     recv_t, recv_s, mname = callee_v
@@ -3074,32 +3169,13 @@ def _compile_stencil_impl(fn, frame=None, arg_kinds=None, *, require_loop=False,
                     if vfields is not None:
                         init_fn = callee_v.__dict__.get("__init__")
                         init_defs = getattr(init_fn, "__defaults__", None) or ()
-                        min_args = len(vfields) - len(init_defs)
-                        if min_args <= argc <= len(vfields) and all(
-                            t in (T_I64, T_F64, T_BOOL) for t, _ in call_args
-                        ):
-                            full_args = list(call_args)
-                            for dv in init_defs[argc - min_args:]:
-                                tdv = type(dv)
-                                if tdv is bool:
-                                    ds = get_const_slot(T_I64, 1 if dv else 0)
-                                    dt = T_BOOL
-                                elif tdv is int and -(1 << 62) < dv < (1 << 62):
-                                    ds = get_const_slot(T_I64, _i64_bits(dv))
-                                    dt = T_I64
-                                elif tdv is float:
-                                    ds = get_const_slot(T_F64, _f64_bits(dv))
-                                    dt = T_F64
-                                else:
-                                    ds = None
-                                    dt = None
-                                if ds is None:
-                                    full_args = None
-                                    break
-                                full_args.append((dt, ds))
-                            if full_args is not None and add_mguard(callee_v, "__init__", init_fn):
-                                stack.append((T_VOBJ, (callee_v, vfields, tuple(full_args))))
-                                continue
+                        init_pnames = init_fn.__code__.co_varnames[1:1 + len(vfields)]
+                        full_args = _bind_args(init_pnames, init_defs, call_args, kw_names)
+                        if (full_args is not None
+                                and all(t in (T_I64, T_F64, T_BOOL) for t, _ in full_args)
+                                and add_mguard(callee_v, "__init__", init_fn)):
+                            stack.append((T_VOBJ, (callee_v, vfields, tuple(full_args))))
+                            continue
                     return False, None
 
                 if callee_t in (T_USER_FN, T_PARAM_FN):
@@ -3112,8 +3188,14 @@ def _compile_stencil_impl(fn, frame=None, arg_kinds=None, *, require_loop=False,
                         if depth == 0:
                             synth_calls[off] = cfn
                     ccode = cfn.__code__
-                    if argc != ccode.co_argcount or cfn.__globals__ is not fn_globals:
+                    if cfn.__globals__ is not fn_globals:
                         return False, None
+                    c_pnames = ccode.co_varnames[:ccode.co_argcount]
+                    c_defs = getattr(cfn, "__defaults__", None) or ()
+                    bound_args = _bind_args(c_pnames, c_defs, call_args, kw_names)
+                    if bound_args is None:
+                        return False, None
+                    call_args = bound_args
                     if any(t not in (T_I64, T_F64, T_BOOL, T_COMPLEX, T_VOBJ) for t, _ in call_args):
                         return False, None
                     seen_vobj_slots = set()
@@ -3173,6 +3255,15 @@ def _compile_stencil_impl(fn, frame=None, arg_kinds=None, *, require_loop=False,
                 if callee_t != T_GLOBAL:
                     return False, None
                 callee_nm = callee_v
+                if kw_names is not None:
+                    if callee_nm == "complex":
+                        bound_c = _bind_args(("real", "imag"), (0.0, 0.0), call_args, kw_names)
+                        if bound_c is None:
+                            return False, None
+                        call_args = bound_c
+                        argc = 2
+                    else:
+                        return False, None
                 if callee_nm == "complex" and argc in (0, 1, 2):
                     if any(t not in (T_I64, T_F64) for t, _ in call_args):
                         return False, None
@@ -3490,6 +3581,9 @@ def _compile_stencil_impl(fn, frame=None, arg_kinds=None, *, require_loop=False,
                     elif at == T_F64:
                         emit(ST_FABS, sa=av, sd=dst)
                         stack.append((T_F64, dst))
+                    elif at == T_COMPLEX:
+                        emit(ST_CALL_HELPER, sa=av[0], sb=av[1], sd=dst, imm=ST_HELPER_COMPLEX_ABS)
+                        stack.append((T_F64, dst))
                     else:
                         return False, None
                 elif callee_nm == "fabs" and argc == 1:
@@ -3597,6 +3691,42 @@ def _compile_stencil_impl(fn, frame=None, arg_kinds=None, *, require_loop=False,
                         stack.append((T_F64, dst))
                     else:
                         return False, None
+                elif callee_nm in ("floor", "ceil", "trunc") and argc == 1:
+                    at, av = call_args[0]
+                    if at == T_I64:
+                        stack.append((T_I64, av))
+                    elif at == T_F64:
+                        dst = get_temp_slot(("mf", depth, len(stack)), stack)
+                        if dst is None:
+                            return False, None
+                        hid = (ST_HELPER_MATH_FLOOR if callee_nm == "floor"
+                               else ST_HELPER_MATH_CEIL if callee_nm == "ceil"
+                               else ST_HELPER_MATH_TRUNC)
+                        emit(ST_CALL_HELPER, sa=av, sd=dst, imm=hid)
+                        stack.append((T_I64, dst))
+                    else:
+                        return False, None
+                elif callee_nm == "atan2" and argc == 2:
+                    (yt, yv), (xt, xv) = call_args
+                    if yt not in (T_I64, T_F64) or xt not in (T_I64, T_F64):
+                        return False, None
+                    if yt == T_I64:
+                        cy = get_temp_slot(("ay", depth, len(stack)), stack)
+                        if cy is None:
+                            return False, None
+                        emit(ST_I64_TO_F64, sa=yv, sd=cy)
+                        yv = cy
+                    if xt == T_I64:
+                        cx = get_temp_slot(("ax", depth, len(stack)), stack + [(T_F64, yv)])
+                        if cx is None:
+                            return False, None
+                        emit(ST_I64_TO_F64, sa=xv, sd=cx)
+                        xv = cx
+                    dst = get_temp_slot(("at2", depth, len(stack)), stack)
+                    if dst is None:
+                        return False, None
+                    emit(ST_CALL_HELPER, sa=yv, sb=xv, sd=dst, imm=ST_HELPER_MATH_ATAN2)
+                    stack.append((T_F64, dst))
                 elif callee_nm in _MATH_1_IDS and argc == 1:
                     at, av = call_args[0]
                     if at not in (T_I64, T_F64):

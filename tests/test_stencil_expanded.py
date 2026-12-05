@@ -1,5 +1,6 @@
 """Unit tests for expanded Tier-0 copy-and-patch stencils."""
 from dataclasses import dataclass
+import math
 import pytest
 
 from recompyler import _stencil_compile as sc
@@ -463,6 +464,88 @@ def test_stencil_dict_i64_iter_set_iter_and_deopt():
     assert h2 is not None
     with pytest.raises(RuntimeError):
         bad_mut_iter(3)
+
+
+def _scale_add(x, scale=2.0, bias=1.5):
+    return x * scale + bias
+
+
+def test_stencil_complex_div_abs_int_pow_math_and_call_kw():
+    ad = _adapter()
+
+    def numeric_mix(n, denom_re):
+        z = complex(imag=1.5, real=2.5)
+        w = complex(denom_re, 0.5)
+        acc = 0.0
+        p_acc = 0
+        v = _Vec2Mut(y=3.0, x=1.0)
+        for i in range(1, n + 1):
+            q = z / w
+            acc += abs(q) + math.atan2(q.imag, q.real)
+            acc += _scale_add(float(i), bias=0.25)
+            acc += _scale_add(float(i))
+            v.move(dy=0.1, dx=0.2)
+            p_acc += (i % 5) ** (i % 4)
+            p_acc += math.floor(acc) - math.ceil(acc * 0.5) + math.trunc(-acc * 0.25)
+            z = z + complex(0.1, -0.05)
+        return acc + p_acc + v.x + v.y
+
+    ref = numeric_mix(40, 1.25)
+    spec = sc.compile_stencil(numeric_mix, require_loop=True)
+    assert spec is not None
+    h = ad.install_stencil(numeric_mix, *spec)
+    assert h is not None
+    assert abs(numeric_mix(40, 1.25) - ref) < 1e-12
+
+    # Complex ZeroDivisionError deopt
+    def cdiv_zero(n, d):
+        z = complex(1.0, 2.0)
+        w = complex(d, 0.0)
+        acc = 0.0
+        for _ in range(n):
+            acc += abs(z / w)
+        return acc
+
+    spec_cz = sc.compile_stencil(cdiv_zero, require_loop=True)
+    assert spec_cz is not None
+    h_cz = ad.install_stencil(cdiv_zero, *spec_cz)
+    assert h_cz is not None
+    assert abs(cdiv_zero(5, 2.0) - 5.0 * abs(complex(1.0, 2.0) / 2.0)) < 1e-12
+    with pytest.raises(ZeroDivisionError):
+        cdiv_zero(5, 0.0)
+
+    # int ** int overflow & negative exponent deopt
+    def ipow_loop(base, exp, n):
+        acc = 0
+        for _ in range(n):
+            acc += base ** exp
+        return acc
+
+    spec_p = sc.compile_stencil(ipow_loop, require_loop=True)
+    assert spec_p is not None
+    h_p = ad.install_stencil(ipow_loop, *spec_p)
+    assert h_p is not None
+    assert ipow_loop(3, 5, 4) == 4 * (3 ** 5)
+    assert ipow_loop(2, 80, 2) == 2 * (2 ** 80)  # >64-bit overflow deopt
+    assert ipow_loop(2, -1, 3) == 1.5  # negative exp float deopt
+
+    # math.floor NaN/Inf ValueError/OverflowError deopt
+    def floor_loop(x, n):
+        acc = 0
+        for _ in range(n):
+            acc += math.floor(x)
+        return acc
+
+    spec_f = sc.compile_stencil(floor_loop, require_loop=True)
+    assert spec_f is not None
+    h_f = ad.install_stencil(floor_loop, *spec_f)
+    assert h_f is not None
+    assert floor_loop(-2.3, 4) == -12
+    with pytest.raises(ValueError):
+        floor_loop(float("nan"), 2)
+    with pytest.raises(OverflowError):
+        floor_loop(float("inf"), 2)
+
 
 
 
