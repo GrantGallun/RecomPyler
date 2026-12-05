@@ -580,6 +580,7 @@ def _analyze_usage(code, ops):
     py_list_args = set()
     pyobj_elem_candidates = set()
     numeric_vars = set()
+    int_seq_args = set()
     obj_vars = {}   # local_name -> source_arg_name
     obj_fields = {} # source_arg_name -> set of field names
 
@@ -658,9 +659,13 @@ def _analyze_usage(code, ops):
 
         elif op == "CALL" and argval in (1, 2, 3):
             if i >= argval + 1 and ops[i - argval - 1][1] == "LOAD_ATTR" and ops[i - argval - 1][3] in ("get", "append", "add"):
+                _m_attr = ops[i - argval - 1][3]
                 for k in range(1, argval + 1):
                     if ops[i - k][1] == "LOAD_FAST" and ops[i - k][3] in obj_vars:
-                        pyobj_elem_candidates.add(ops[i - k][3])
+                        _anm = ops[i - k][3]
+                        pyobj_elem_candidates.add(_anm)
+                        if (_m_attr == "get" and k == argval) or _m_attr == "add":
+                            int_seq_args.add(obj_vars[_anm])
             if i >= argval + 1 and ops[i - argval - 1][1] == "LOAD_GLOBAL":
                 gname = ops[i - argval - 1][3]
                 if gname == "range":
@@ -793,7 +798,7 @@ def _analyze_usage(code, ops):
 
     return (subscr_read, subscr_write, iterated, int_args, float_hint_args, obj_fields,
             seq_is_float, uses_ord, set_args, callable_args, pyobj_list_args, type_args,
-            dict_args, py_list_args, str_args)
+            dict_args, py_list_args, str_args, int_seq_args)
 
 
 def _infer_arg_types_static(code, ops, arg0=None):
@@ -802,7 +807,7 @@ def _infer_arg_types_static(code, ops, arg0=None):
     names = code.co_varnames[:nargs]
     (subscr_read, subscr_write, iterated, int_args, float_hint_args, obj_fields,
      has_float_ctx, uses_ord, set_args, callable_args, pyobj_list_args, type_args,
-     dict_args, py_list_args, str_args) = _analyze_usage(code, ops)
+     dict_args, py_list_args, str_args, int_seq_args) = _analyze_usage(code, ops)
     has_bytes_const = any(type(c) is bytes for c in code.co_consts)
 
     if len(obj_fields) > 1:
@@ -842,9 +847,9 @@ def _infer_arg_types_static(code, ops, arg0=None):
         elif nm == obj_arg:
             kinds.append(ST_ARG_OBJ_F64_LIST)
         elif nm in subscr_write:
-            kinds.append(ST_ARG_F64_SEQ_RW if has_float_ctx else ST_ARG_I64_SEQ_RW)
+            kinds.append(ST_ARG_I64_SEQ_RW if (nm in int_seq_args or not has_float_ctx) else ST_ARG_F64_SEQ_RW)
         elif nm in subscr_read:
-            kinds.append(ST_ARG_F64_SEQ_RO if has_float_ctx else ST_ARG_I64_SEQ_RO)
+            kinds.append(ST_ARG_I64_SEQ_RO if (nm in int_seq_args or not has_float_ctx) else ST_ARG_F64_SEQ_RO)
         elif nm in iterated:
             if uses_ord:
                 kinds.append(ST_ARG_ASCII_STR)
@@ -864,7 +869,7 @@ def _extract_live_arg_types(code, ops, frame):
     nargs = code.co_argcount
     f_locals = frame.f_locals
     (_, subscr_write, _, _, _, obj_fields, _, _, set_args, callable_args, pyobj_list_args, type_args,
-     dict_args, py_list_args, _str_args) = _analyze_usage(code, ops)
+     dict_args, py_list_args, _str_args, _int_seq_args) = _analyze_usage(code, ops)
     if len(obj_fields) > 1:
         return None, (), {}
     field_names = ()
