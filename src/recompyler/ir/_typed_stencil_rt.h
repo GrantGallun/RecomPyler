@@ -921,15 +921,34 @@ static int64_t rc_st_to_bool_pyobj(int64_t *slots, int64_t off_a, int64_t off_b,
     return 0;
 }
 
+static PyObject *rc_st_small_ints[256];
+static int rc_st_small_ints_ready = 0;
+
+static inline PyObject *rc_st_get_small_int(int64_t kv) {
+    if (!rc_st_small_ints_ready) {
+        for (int i = 0; i < 256; i++) {
+            rc_st_small_ints[i] = PyLong_FromLong(i);
+        }
+        rc_st_small_ints_ready = 1;
+    }
+    return rc_st_small_ints[kv];
+}
+
 static int64_t rc_st_dict_getitem_i64_i64(int64_t *slots, int64_t off_a, int64_t off_b, int64_t off_d) {
     PyObject *d = (PyObject *)(uintptr_t)slots[off_a >> 3];
     int64_t kv = slots[off_b >> 3];
-    PyObject *k = PyLong_FromLongLong((long long)kv);
-    if (!k) { PyErr_Clear(); return -1; }
-    PyObject *v = (kv >= 0 && kv < ((1LL << 61) - 1))
-        ? _PyDict_GetItem_KnownHash(d, k, (Py_hash_t)kv)
-        : PyDict_GetItemWithError(d, k);
-    Py_DECREF(k);
+    PyObject *v;
+    if ((uint64_t)kv < 256ULL) {
+        PyObject *k = rc_st_get_small_int(kv);
+        v = _PyDict_GetItem_KnownHash(d, k, (Py_hash_t)kv);
+    } else {
+        PyObject *k = PyLong_FromLongLong((long long)kv);
+        if (!k) { PyErr_Clear(); return -1; }
+        v = (kv >= 0 && kv < ((1LL << 61) - 1))
+            ? _PyDict_GetItem_KnownHash(d, k, (Py_hash_t)kv)
+            : PyDict_GetItemWithError(d, k);
+        Py_DECREF(k);
+    }
     if (!v || !PyLong_CheckExact(v)) { PyErr_Clear(); return -1; }
     if (PyUnstable_Long_IsCompact((PyLongObject *)v)) {
         slots[off_d >> 3] = (int64_t)PyUnstable_Long_CompactValue((PyLongObject *)v);
@@ -946,34 +965,36 @@ static int64_t rc_st_dict_inc_i64(int64_t *slots, int64_t off_a, int64_t off_b, 
     PyObject *d = (PyObject *)(uintptr_t)slots[off_a >> 3];
     int64_t kv = slots[off_b >> 3];
     int64_t delta = slots[off_d >> 3];
-    PyObject *k = PyLong_FromLongLong((long long)kv);
+    int is_small = ((uint64_t)kv < 256ULL);
+    int fast_h = is_small || (kv >= 0 && kv < ((1LL << 61) - 1));
+    PyObject *k = is_small ? rc_st_get_small_int(kv) : PyLong_FromLongLong((long long)kv);
     if (!k) { PyErr_Clear(); return -1; }
-    int fast_h = (kv >= 0 && kv < ((1LL << 61) - 1));
     PyObject *cur = fast_h ? _PyDict_GetItem_KnownHash(d, k, (Py_hash_t)kv) : PyDict_GetItemWithError(d, k);
-    if (!cur && PyErr_Occurred()) { Py_DECREF(k); PyErr_Clear(); return -1; }
+    if (!cur && PyErr_Occurred()) { if (!is_small) Py_DECREF(k); PyErr_Clear(); return -1; }
     int64_t next_v = delta;
     if (cur != NULL) {
-        if (!PyLong_CheckExact(cur)) { Py_DECREF(k); return -1; }
+        if (!PyLong_CheckExact(cur)) { if (!is_small) Py_DECREF(k); return -1; }
         int64_t cv;
         if (PyUnstable_Long_IsCompact((PyLongObject *)cur)) {
             cv = (int64_t)PyUnstable_Long_CompactValue((PyLongObject *)cur);
         } else {
             int ovf = 0;
             long long clv = PyLong_AsLongLongAndOverflow(cur, &ovf);
-            if (ovf) { Py_DECREF(k); return -1; }
+            if (ovf) { if (!is_small) Py_DECREF(k); return -1; }
             cv = (int64_t)clv;
         }
         if ((delta > 0 && cv > INT64_MAX - delta) || (delta < 0 && cv < INT64_MIN - delta)) {
-            Py_DECREF(k);
+            if (!is_small) Py_DECREF(k);
             return -1;
         }
         next_v = cv + delta;
     }
-    PyObject *nv = PyLong_FromLongLong((long long)next_v);
-    if (!nv) { Py_DECREF(k); PyErr_Clear(); return -1; }
+    int nv_small = ((uint64_t)next_v < 256ULL);
+    PyObject *nv = nv_small ? rc_st_get_small_int(next_v) : PyLong_FromLongLong((long long)next_v);
+    if (!nv) { if (!is_small) Py_DECREF(k); PyErr_Clear(); return -1; }
     int rc = fast_h ? _PyDict_SetItem_KnownHash(d, k, nv, (Py_hash_t)kv) : PyDict_SetItem(d, k, nv);
-    Py_DECREF(k);
-    Py_DECREF(nv);
+    if (!is_small) Py_DECREF(k);
+    if (!nv_small) Py_DECREF(nv);
     if (rc < 0) { PyErr_Clear(); return -1; }
     return 0;
 }

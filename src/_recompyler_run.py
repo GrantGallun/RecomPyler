@@ -619,7 +619,7 @@ def arm(adapter, script, cache_dir, paths, *, jit="auto", stats=False):
                         outer_boff = max(backedges)
                         if titem[1].get((4, outer_boff), 0) < limit:
                             titem[1][(4, outer_boff)] = limit
-                    if not tier0_only and not bg_spawn_started and not seq_subscrs:
+                    if not tier0_only and not bg_spawn_started:
                         _kick_bg_spawn()
                 monitor.set_events(tool, 0)
                 if caller_code is not None and caller_code is not code and not _skip_code(caller_code):
