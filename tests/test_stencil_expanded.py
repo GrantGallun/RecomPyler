@@ -1,0 +1,214 @@
+"""Unit tests for expanded Tier-0 copy-and-patch stencils."""
+from dataclasses import dataclass
+import pytest
+
+from recompyler import _stencil_compile as sc
+import _recompyler_adapter
+
+
+def _adapter():
+    ad = getattr(_recompyler_adapter, "adapter", None)
+    if ad is None or not hasattr(ad, "install_stencil"):
+        pytest.skip("Tier-0 stencil adapter unavailable")
+    return ad
+
+
+def test_stencil_complex_mandelbrot_and_neg():
+    ad = _adapter()
+
+    def cplx_sum(n):
+        acc = 0.0
+        c = complex(0.25, -0.5)
+        z = complex(0.0, 0.0)
+        for _ in range(n):
+            z = z * z + c
+            w = -z
+            acc += z.real - w.imag
+            if z.real * z.real + z.imag * z.imag > 4.0:
+                z = 0j
+        return acc
+
+    ref = cplx_sum(50)
+    spec = sc.compile_stencil(cplx_sum, require_loop=True)
+    assert spec is not None
+    h = ad.install_stencil(cplx_sum, *spec)
+    assert h is not None
+    assert cplx_sum(50) == ref
+
+
+def test_stencil_vstr_and_vbytes_and_non_ascii_deopt():
+    ad = _adapter()
+
+    def parse_str(lines):
+        total = 0
+        for raw in lines:
+            s = raw.strip()
+            if s.startswith("GET ") and s.endswith(" OK"):
+                if "api" in s:
+                    pos = s.find("?")
+                    if s[:7] == "GET /ap":
+                        total += len(s) + pos
+        return total
+
+    def parse_b(chunks):
+        total = 0
+        for raw in chunks:
+            b = raw.strip()
+            if b.startswith(b"H:") and b.endswith(b":E"):
+                if b"OK" in b and b[:2] == b"H:":
+                    total += len(b)
+        return total
+
+    s_data = ["  GET /api/x?a=1 OK  ", "  POST /x OK ", "  GET /api/y OK\n"]
+    b_data = [b"  H:OK:1:E ", b"  H:NO:2:E ", b"\tH:OK:99:E\n"]
+    ref_s = parse_str(s_data)
+    ref_b = parse_b(b_data)
+
+    spec_s = sc.compile_stencil(parse_str, require_loop=True)
+    spec_b = sc.compile_stencil(parse_b, require_loop=True)
+    assert spec_s is not None and spec_b is not None
+    hs = ad.install_stencil(parse_str, *spec_s)
+    hb = ad.install_stencil(parse_b, *spec_b)
+    assert hs is not None and hb is not None
+
+    assert parse_str(s_data) == ref_s
+    assert parse_b(b_data) == ref_b
+    # Non-ASCII str must bail out cleanly to CPython and produce exact result.
+    non_ascii = ["  GET /api/caf\u00e9?x=1 OK  "]
+    assert parse_str(non_ascii) == len("GET /api/caf\u00e9?x=1 OK") + "GET /api/caf\u00e9?x=1 OK".find("?")
+
+
+@dataclass(slots=True)
+class _StVec2:
+    x: float
+    y: float
+
+
+class _StPt:
+    __slots__ = ("a", "b")
+
+    def __init__(self, a, b):
+        self.a = a
+        self.b = b
+
+
+def _st_make_pt(i):
+    return _StPt(i + 1, i * 2)
+
+
+def test_stencil_vobj_slotted_and_monkeypatch_deopt():
+    ad = _adapter()
+
+    def sim(n):
+        p = _StVec2(0.0, 1.0)
+        acc = 0.0
+        for i in range(n):
+            q = _StVec2(p.x + 0.5, p.y * 1.01)
+            pt = _st_make_pt(i)
+            acc += q.x + q.y + pt.a + pt.b
+            p = q
+        return _StVec2(p.x, acc)
+
+    ref = sim(40)
+    spec = sc.compile_stencil(sim, require_loop=True)
+    assert spec is not None
+    h = ad.install_stencil(sim, *spec)
+    assert h is not None
+
+    got = sim(40)
+    assert type(got) is _StVec2
+    assert got == ref
+
+    # Monkey-patching __init__ must trip mguard and fall back to CPython.
+    orig_init = _StVec2.__init__
+    try:
+        def _patched(self, x, y):
+            self.x = x + 100.0
+            self.y = y
+        _StVec2.__init__ = _patched
+        patched = sim(3)
+        assert patched.x > 100.0
+    finally:
+        _StVec2.__init__ = orig_init
+
+
+def _st_step(x, y):
+    return x + 1, y * 1.25 + 0.5
+
+
+def test_stencil_vntup_multireturn_and_indexing():
+    ad = _adapter()
+
+    def run_steps(n):
+        x = 0
+        y = 1.0
+        acc = 0.0
+        for _ in range(n):
+            x, y = _st_step(x, y)
+            pair = (x, y)
+            acc += pair[0] * 0.5 + pair[1]
+        return acc + x
+
+    ref = run_steps(30)
+    spec = sc.compile_stencil(run_steps, require_loop=True)
+    assert spec is not None
+    h = ad.install_stencil(run_steps, *spec)
+    assert h is not None
+    assert run_steps(30) == ref
+
+
+def test_stencil_seq_slice_iter_list_and_tuple():
+    ad = _adapter()
+
+    def sum_slices(lst, tup):
+        total = 0
+        for x in lst[2:-2]:
+            total += x
+        for x in tup[:10]:
+            total += x
+        return total
+
+    lst = list(range(20))
+    tup = tuple(range(20))
+    ref = sum_slices(lst, tup)
+    spec = sc.compile_stencil(sum_slices, require_loop=True)
+    assert spec is not None
+    h = ad.install_stencil(sum_slices, *spec)
+    assert h is not None
+    assert sum_slices(lst, tup) == ref
+    assert sum_slices([1, 2], (1, 2, 3)) == 6
+
+
+def test_stencil_to_bool_and_dict_getitem_and_deopt():
+    ad = _adapter()
+
+    def tally(items, keys):
+        c = 0
+        for x in items:
+            if x:
+                c += 1
+        d = {}
+        for k in keys:
+            d[k] = d.get(k, 0) + 1
+        total = c
+        for k in keys:
+            total += d[k]
+        return total
+
+    items = [None, False, True, "", "x", [], [1], (), (1,), {}, {"a": 1}, 0, 1, -3]
+    keys = [1, 2, 1, 3, 2, 1]
+    ref = tally(items, keys)
+    spec = sc.compile_stencil(tally, require_loop=True)
+    assert spec is not None
+    h = ad.install_stencil(tally, *spec)
+    assert h is not None
+    assert tally(items, keys) == ref
+
+    # Custom __bool__ must bail out cleanly to CPython.
+    class _CustomBool:
+        def __init__(self, v):
+            self.v = v
+        def __bool__(self):
+            return self.v
+
+    assert tally([_CustomBool(True), _CustomBool(False), 1, 0], [5, 5]) == 6

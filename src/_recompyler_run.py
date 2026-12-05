@@ -478,6 +478,7 @@ def arm(adapter, script, cache_dir, paths, *, jit="auto", stats=False):
     tier0_live_retried = set()
     np_checked = set()
     tier0_handles = []
+    object_bound = set()
     tier0_names = []
     stencil_names = []
     np_fused_names = []

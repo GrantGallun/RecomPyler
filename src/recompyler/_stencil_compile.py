@@ -180,6 +180,17 @@ ST_HELPER_DICT_HAS_I64 = 14
 ST_HELPER_SELF_CALL_I64_1 = 15
 ST_HELPER_SELF_CALL_I64_2 = 16
 ST_HELPER_CALL_PY_OBJ_1 = 17
+ST_HELPER_VOBJ_NEW = 18
+ST_HELPER_VSTR_FROM_STR = 19
+ST_HELPER_VSTR_FROM_BYTES = 20
+ST_HELPER_VSTR_STRIP_STR = 21
+ST_HELPER_VSTR_STRIP_BYTES = 22
+ST_HELPER_VSTR_STARTSWITH = 23
+ST_HELPER_VSTR_ENDSWITH = 24
+ST_HELPER_VSTR_FIND = 25
+ST_HELPER_VSTR_EQ = 26
+ST_HELPER_TO_BOOL_PYOBJ = 27
+ST_HELPER_DICT_GETITEM_I64 = 28
 
 # OSR value kinds (sync with _typed_stencil_rt.h)
 ST_OSR_I64 = 0
@@ -303,6 +314,16 @@ T_PY_LIST = "py_list"
 T_PY_DICT = "py_dict"
 T_PY_SET = "py_set"
 T_BOUND_METHOD = "bound_method"
+T_COMPLEX = "complex"
+T_CONST_SLICE = "const_slice"
+T_SEQ_SLICE = "seq_slice"
+T_SEQ_SLICE_ITER = "seq_slice_iter"
+T_VSTR = "vstr"
+T_VBYTES = "vbytes"
+T_CONST_VSTR = "const_vstr"
+T_CONST_VBYTES = "const_vbytes"
+T_VOBJ_CLS = "vobj_cls"
+T_VOBJ = "vobj"
 T_SELF_FN = "self_fn"
 
 
@@ -316,6 +337,66 @@ def _is_inlineable_fn(obj):
         and not obj.__code__.co_freevars
         and not obj.__code__.co_exceptiontable
     )
+
+
+def _inspect_vobj_class_stencil(cls):
+    """Return positional slot names if `cls` is a pure slotted class with simple __init__."""
+    if not isinstance(cls, type):
+        return None
+    if (cls.__new__ is not object.__new__
+            or "__new__" in cls.__dict__
+            or cls.__getattribute__ is not object.__getattribute__
+            or hasattr(cls, "__del__")
+            or getattr(cls, "__dictoffset__", 1) != 0
+            or getattr(cls, "__weakrefoffset__", 1) != 0):
+        return None
+    init = cls.__dict__.get("__init__")
+    if type(init) is not FunctionType:
+        return None
+    code = init.__code__
+    nargs = code.co_argcount - 1
+    if (not (1 <= nargs <= 4)
+            or (code.co_flags & 0x2AC)
+            or code.co_kwonlyargcount or code.co_cellvars or code.co_freevars):
+        return None
+    ins = [i for i in dis.get_instructions(init) if i.opname != "RESUME"]
+    pos_to_attr = {}
+    idx = 0
+    n = len(ins)
+    while idx < n:
+        op = ins[idx]
+        if op.opname == "RETURN_CONST" and op.argval is None and idx == n - 1:
+            break
+        if (op.opname == "LOAD_CONST" and op.argval is None
+                and idx + 1 == n - 1 and ins[idx + 1].opname == "RETURN_VALUE"):
+            break
+        if op.opname in ("LOAD_FAST_BORROW_LOAD_FAST_BORROW", "LOAD_FAST_LOAD_FAST"):
+            val_slot, self_slot = op.arg >> 4, op.arg & 0xF
+            if self_slot != 0 or not (1 <= val_slot <= nargs):
+                return None
+            if idx + 1 >= n or ins[idx + 1].opname != "STORE_ATTR":
+                return None
+            attr = ins[idx + 1].argval
+            idx += 2
+        elif op.opname in ("LOAD_FAST", "LOAD_FAST_BORROW"):
+            val_slot = op.arg
+            if not (1 <= val_slot <= nargs):
+                return None
+            if (idx + 2 >= n or ins[idx + 1].opname not in ("LOAD_FAST", "LOAD_FAST_BORROW")
+                    or ins[idx + 1].arg != 0 or ins[idx + 2].opname != "STORE_ATTR"):
+                return None
+            attr = ins[idx + 2].argval
+            idx += 3
+        else:
+            return None
+        if val_slot in pos_to_attr or attr in pos_to_attr.values():
+            return None
+        if type(getattr(cls, attr, None)).__name__ != "member_descriptor":
+            return None
+        pos_to_attr[val_slot] = attr
+    if len(pos_to_attr) != nargs:
+        return None
+    return tuple(pos_to_attr[k] for k in range(1, nargs + 1))
 
 _STREAM_TYPES = (
     T_GENEXPR, T_LISTCOMP_STREAM, T_ZIP_STREAM,
@@ -496,7 +577,19 @@ def _analyze_usage(code, ops):
                     gc = ops[i - back - 1][3]
                     if type(gc) is CodeType:
                         gen_iter_arg[gc] = src_arg
+        elif op == "BINARY_SLICE" and i >= 3 and ops[i - 3][1] == "LOAD_FAST" and ops[i - 3][3] in arg_names:
+            subscr_read.add(ops[i - 3][3])
+        elif (op == "BINARY_OP" and arg == 26 and i >= 2
+              and ops[i - 2][1] == "LOAD_FAST" and ops[i - 2][3] in arg_names
+              and ops[i - 1][1] == "LOAD_CONST" and type(ops[i - 1][3]) is slice):
+            subscr_read.add(ops[i - 2][3])
 
+        elif op == "LOAD_ATTR" and argval in ("strip", "startswith", "endswith", "find"):
+            if i > 0 and ops[i - 1][1] == "LOAD_FAST" and ops[i - 1][3] in obj_vars:
+                pyobj_list_args.add(obj_vars[ops[i - 1][3]])
+        elif op in ("POP_JUMP_IF_FALSE", "POP_JUMP_IF_TRUE") and i >= 2:
+            if ops[i - 1][1] == "NOP" and ops[i - 2][1] == "LOAD_FAST" and ops[i - 2][3] in obj_vars:
+                pyobj_list_args.add(obj_vars[ops[i - 2][3]])
         elif op == "CONTAINS_OP":
             if i >= 2 and ops[i - 2][1] == "LOAD_FAST" and ops[i - 2][3] in obj_vars:
                 pyobj_elem_candidates.add(ops[i - 2][3])
@@ -767,6 +860,16 @@ def _extract_live_arg_types(code, ops, frame):
                 kinds.append(ST_ARG_I64_SEQ_RW if rw else ST_ARG_I64_SEQ_RO)
             else:
                 kinds.append(ST_ARG_PYOBJ_LIST)
+        elif tv is tuple:
+            if len(v) == 0 or nm in subscr_write:
+                return None, (), {}
+            t0 = type(v[0])
+            if t0 is float:
+                kinds.append(ST_ARG_F64_SEQ_RO)
+            elif t0 is int:
+                kinds.append(ST_ARG_I64_SEQ_RO)
+            else:
+                return None, (), {}
         else:
             rw = nm in subscr_write
             try:
@@ -997,6 +1100,22 @@ def _compile_stencil_impl(fn, frame=None, arg_kinds=None, *, require_loop=False,
     const_slots = {}
     const_inits = []
     f64_const_val = {}
+    i64_const_val = {}
+    vlit_slots = {}
+
+    def get_vlit_slot(obj):
+        key = (type(obj), id(obj))
+        s = vlit_slots.get(key)
+        if s is not None:
+            return s
+        s = alloc_slot(2)
+        if s is None:
+            return None
+        ptr = id(obj) + (40 if type(obj) is str else 32)
+        const_inits.append((ST_CONST_I64, s, _i64_bits(ptr)))
+        const_inits.append((ST_CONST_I64, s + 1, _i64_bits(len(obj))))
+        vlit_slots[key] = s
+        return s
 
     def get_const_slot(typ, bits):
         key = (typ, bits)
@@ -1010,6 +1129,8 @@ def _compile_stencil_impl(fn, frame=None, arg_kinds=None, *, require_loop=False,
         const_inits.append((ST_CONST_I64 if typ == T_I64 else ST_CONST_F64, s, bits))
         if typ == T_F64:
             f64_const_val[s] = struct.unpack("<d", struct.pack("<Q", bits))[0]
+        elif typ == T_I64:
+            i64_const_val[s] = struct.unpack("<q", struct.pack("<Q", bits & 0xFFFFFFFFFFFFFFFF))[0]
         return s
 
     temp_slots = {}
@@ -1018,8 +1139,25 @@ def _compile_stencil_impl(fn, frame=None, arg_kinds=None, *, require_loop=False,
         live = set()
         if live_stack:
             for st_t, st_v in live_stack:
-                if st_t in (T_I64, T_F64, T_CHAR, T_OBJ_PTR, T_PYOBJ):
+                if st_t in (T_I64, T_F64, T_CHAR, T_OBJ_PTR, T_PYOBJ, T_BOOL):
                     live.add(st_v)
+                elif st_t in (T_COMPLEX, T_I64_PAIR):
+                    live.add(st_v[0])
+                    live.add(st_v[1])
+                elif st_t == T_VTUP:
+                    for _et, _ev in st_v:
+                        if _et in (T_I64, T_F64, T_BOOL, T_CHAR):
+                            live.add(_ev)
+                elif st_t == T_SEQ_SLICE:
+                    live.add(st_v[2])
+                    live.add(st_v[3])
+                elif st_t in (T_VSTR, T_VBYTES):
+                    live.add(st_v)
+                    live.add(st_v + 1)
+                elif st_t == T_VOBJ:
+                    for _et, _ev in st_v[2]:
+                        if _et in (T_I64, T_F64, T_BOOL, T_CHAR):
+                            live.add(_ev)
         k = key
         n = 0
         while True:
@@ -1200,6 +1338,14 @@ def _compile_stencil_impl(fn, frame=None, arg_kinds=None, *, require_loop=False,
                     return False
                 st = ST_BR_FNE if is_true else ST_BR_FEQ
                 return emit_jump(st, target_idx, stack_tuple, sa=top_v, sb=fzero_s)
+            if top_t == T_PYOBJ:
+                zero_s = get_const_slot(T_I64, 0)
+                bs = get_temp_slot(("tb", depth, len(stack_tuple)), stack_tuple)
+                if zero_s is None or bs is None:
+                    return False
+                emit(ST_CALL_HELPER, sa=top_v, sd=bs, imm=ST_HELPER_TO_BOOL_PYOBJ)
+                st = ST_BR_INE if is_true else ST_BR_IEQ
+                return emit_jump(st, target_idx, stack_tuple, sa=bs, sb=zero_s)
             return False
 
         def emit_truthy_raw(top_t, top_v, is_true, out_jumps):
@@ -1585,6 +1731,20 @@ def _compile_stencil_impl(fn, frame=None, arg_kinds=None, *, require_loop=False,
                     if cs is None:
                         return False, None
                     stack.append((T_BOOL, cs))
+                elif tv is complex:
+                    re_s = get_const_slot(T_F64, _f64_bits(argval.real))
+                    im_s = get_const_slot(T_F64, _f64_bits(argval.imag))
+                    if re_s is None or im_s is None:
+                        return False, None
+                    stack.append((T_COMPLEX, (re_s, im_s)))
+                elif tv is str and argval.isascii():
+                    stack.append((T_CONST_VSTR, argval))
+                elif tv is bytes:
+                    stack.append((T_CONST_VBYTES, argval))
+                elif (tv is slice and argval.step is None
+                      and (argval.start is None or type(argval.start) is int)
+                      and (argval.stop is None or type(argval.stop) is int)):
+                    stack.append((T_CONST_SLICE, (argval.start, argval.stop)))
                 elif argval is None:
                     stack.append((T_NONE, -1))
                 elif (tv is CodeType and (
@@ -1650,6 +1810,93 @@ def _compile_stencil_impl(fn, frame=None, arg_kinds=None, *, require_loop=False,
                         return False, None
                     c_local_slot[nm] = val
                     c_local_type[nm] = typ
+                elif typ == T_COMPLEX:
+                    if nm in c_local_slot:
+                        if c_local_type[nm] != T_COMPLEX:
+                            return False, None
+                        dst_re, dst_im = c_local_slot[nm]
+                    else:
+                        dst_re = alloc_slot(1)
+                        dst_im = alloc_slot(1)
+                        if dst_re is None or dst_im is None:
+                            return False, None
+                        c_local_slot[nm] = (dst_re, dst_im)
+                        c_local_type[nm] = T_COMPLEX
+                    if val[0] != dst_re:
+                        emit(ST_MOV, sa=val[0], sd=dst_re)
+                    if val[1] != dst_im:
+                        emit(ST_MOV, sa=val[1], sd=dst_im)
+                elif typ == T_VTUP:
+                    if nm in c_local_slot:
+                        if c_local_type[nm] != T_VTUP:
+                            return False, None
+                        dst_elems = c_local_slot[nm]
+                        if len(dst_elems) != len(val) or any(d[0] != v[0] for d, v in zip(dst_elems, val)):
+                            return False, None
+                    else:
+                        dst_elems = []
+                        for et, _ev in val:
+                            ds = alloc_slot(1)
+                            if ds is None:
+                                return False, None
+                            dst_elems.append((et, ds))
+                        dst_elems = tuple(dst_elems)
+                        c_local_slot[nm] = dst_elems
+                        c_local_type[nm] = T_VTUP
+                    for (_dt, ds), (_vt, vs) in zip(dst_elems, val):
+                        if vs != ds:
+                            emit(ST_MOV, sa=vs, sd=ds)
+                elif typ == T_I64_PAIR:
+                    if nm in c_local_slot:
+                        if c_local_type[nm] != T_I64_PAIR:
+                            return False, None
+                        d0, d1 = c_local_slot[nm]
+                    else:
+                        d0 = alloc_slot(1)
+                        d1 = alloc_slot(1)
+                        if d0 is None or d1 is None:
+                            return False, None
+                        c_local_slot[nm] = (d0, d1)
+                        c_local_type[nm] = T_I64_PAIR
+                    if val[0] != d0:
+                        emit(ST_MOV, sa=val[0], sd=d0)
+                    if val[1] != d1:
+                        emit(ST_MOV, sa=val[1], sd=d1)
+                elif typ in (T_VSTR, T_VBYTES):
+                    if nm in c_local_slot:
+                        if c_local_type[nm] != typ:
+                            return False, None
+                        dst = c_local_slot[nm]
+                    else:
+                        dst = alloc_slot(2)
+                        if dst is None:
+                            return False, None
+                        c_local_slot[nm] = dst
+                        c_local_type[nm] = typ
+                    if val != dst:
+                        emit(ST_MOV, sa=val, sd=dst)
+                        emit(ST_MOV, sa=val + 1, sd=dst + 1)
+                elif typ == T_VOBJ:
+                    cls_o, flds_o, elems_o = val
+                    if nm in c_local_slot:
+                        if c_local_type[nm] != T_VOBJ:
+                            return False, None
+                        d_cls, d_flds, d_elems = c_local_slot[nm]
+                        if d_cls is not cls_o or d_flds != flds_o or any(d[0] != v[0] for d, v in zip(d_elems, elems_o)):
+                            return False, None
+                    else:
+                        d_elems = []
+                        for et, _ev in elems_o:
+                            ds = alloc_slot(1)
+                            if ds is None:
+                                return False, None
+                            d_elems.append((et, ds))
+                        d_elems = tuple(d_elems)
+                        c_local_slot[nm] = (cls_o, flds_o, d_elems)
+                        c_local_type[nm] = T_VOBJ
+                    for (_dt, ds), (_vt, vs) in zip(d_elems, elems_o):
+                        if vs != ds:
+                            emit(ST_MOV, sa=vs, sd=ds)
                 elif typ in (T_I64, T_F64, T_BOOL, T_CHAR, T_OBJ_PTR, T_PYOBJ):
                     if nm in c_local_slot:
                         if c_local_type[nm] != typ:
@@ -1678,6 +1925,10 @@ def _compile_stencil_impl(fn, frame=None, arg_kinds=None, *, require_loop=False,
                 if name in ("range", "ord", "abs", "len", "list", "sum", "max", "min", "any", "all",
                             "zip", "enumerate", "map", "filter", "isinstance", "set", "dict"):
                     stack.append((T_GLOBAL, name))
+                elif name == "complex" and fn_globals.get("complex", complex) is complex:
+                    if not add_gguard("complex", complex):
+                        return False, None
+                    stack.append((T_GLOBAL, "complex"))
                 elif depth == 0 and all_args_i64 and name == code.co_name and fn_globals.get(name) is fn:
                     if not add_gguard(name, fn):
                         return False, None
@@ -1792,9 +2043,17 @@ def _compile_stencil_impl(fn, frame=None, arg_kinds=None, *, require_loop=False,
 
             elif op == "UNPACK_SEQUENCE":
                 cnt = argval
-                if not stack or stack[-1][0] != T_VTUP:
+                if not stack:
                     return False, None
-                _, elems = stack.pop()
+                ut, uv = stack[-1]
+                if ut == T_VTUP:
+                    stack.pop()
+                    elems = uv
+                elif ut == T_I64_PAIR:
+                    stack.pop()
+                    elems = ((T_I64, uv[0]), (T_I64, uv[1]))
+                else:
+                    return False, None
                 if len(elems) != cnt:
                     return False, None
                 # CPython UNPACK_SEQUENCE pushes elems in reverse so elems[0] is TOS
@@ -1815,6 +2074,8 @@ def _compile_stencil_impl(fn, frame=None, arg_kinds=None, *, require_loop=False,
                 items.reverse()
                 if cnt == 2 and items[0][0] == T_I64 and items[1][0] == T_I64:
                     stack.append((T_I64_PAIR, (items[0][1], items[1][1])))
+                elif cnt <= 4 and all(t in (T_I64, T_F64, T_BOOL, T_CHAR) for t, _ in items):
+                    stack.append((T_VTUP, tuple(items)))
                 elif all(t in (T_I64, T_F64, T_BOOL, T_STR, T_OBJ_LIST) + _ALL_ARRS for t, _ in items):
                     stack.append((T_CLOSURE, tuple(items)))
                 else:
@@ -1840,6 +2101,8 @@ def _compile_stencil_impl(fn, frame=None, arg_kinds=None, *, require_loop=False,
                     return False, None
                 if ct == T_CLOSURE:
                     citems = cv
+                elif ct == T_VTUP:
+                    citems = cv
                 elif ct == T_I64_PAIR:
                     citems = ((T_I64, cv[0]), (T_I64, cv[1]))
                 else:
@@ -1858,6 +2121,18 @@ def _compile_stencil_impl(fn, frame=None, arg_kinds=None, *, require_loop=False,
                     if not add_mguard(math, argval, mfn):
                         return False, None
                     stack.append((T_GLOBAL, argval))
+                    continue
+                if ot == T_COMPLEX and argval in ("real", "imag"):
+                    stack.append((T_F64, os[0] if argval == "real" else os[1]))
+                    continue
+                if ot == T_VOBJ:
+                    _vcls, vflds, velems = os
+                    if argval in vflds:
+                        stack.append(velems[vflds.index(argval)])
+                        continue
+                    return False, None
+                if ot in (T_PYOBJ, T_VSTR, T_VBYTES) and argval in ("strip", "startswith", "endswith", "find"):
+                    stack.append((T_BOUND_METHOD, (ot, os, argval)))
                     continue
                 if ot == T_F64 and argval == "is_integer":
                     stack.append((T_FLOAT_ISINT, os))
@@ -1967,6 +2242,13 @@ def _compile_stencil_impl(fn, frame=None, arg_kinds=None, *, require_loop=False,
                 elif typ == T_F64:
                     emit(ST_FNEG, sa=val, sd=dst)
                     stack.append((T_F64, dst))
+                elif typ == T_COMPLEX:
+                    dst_im = get_temp_slot(("u_im", depth, len(stack)), stack + [(T_F64, dst)])
+                    if dst_im is None:
+                        return False, None
+                    emit(ST_FNEG, sa=val[0], sd=dst)
+                    emit(ST_FNEG, sa=val[1], sd=dst_im)
+                    stack.append((T_COMPLEX, (dst, dst_im)))
                 else:
                     return False, None
 
@@ -1977,8 +2259,92 @@ def _compile_stencil_impl(fn, frame=None, arg_kinds=None, *, require_loop=False,
                 lt, ls = stack.pop()
                 bop = arg
 
-                # Subscript: arr[i] or obj_list[i]
+                # Subscript: arr[i], arr[const_slice], vtup[const_i], or obj_list[i]
                 if bop == 26:
+                    if lt in (T_VTUP, T_I64_PAIR) and rt == T_I64 and rs in i64_const_val:
+                        elems = ls if lt == T_VTUP else ((T_I64, ls[0]), (T_I64, ls[1]))
+                        cidx = i64_const_val[rs]
+                        if not (-len(elems) <= cidx < len(elems)):
+                            return False, None
+                        norm = cidx + len(elems) if cidx < 0 else cidx
+                        stack.append(elems[norm])
+                        continue
+                    if lt in (T_VSTR, T_VBYTES) and rt == T_CONST_SLICE:
+                        c_start, c_stop = rs
+                        len_s = ls + 1
+                        zero_s = get_const_slot(T_I64, 0)
+                        lo_s = alloc_slot(1)
+                        hi_s = alloc_slot(1)
+                        dst_v = alloc_slot(2)
+                        if zero_s is None or lo_s is None or hi_s is None or dst_v is None:
+                            return False, None
+                        def _emit_vstr_bound(cval, default_s, dst_s):
+                            if cval is None:
+                                emit(ST_MOV, sa=default_s, sd=dst_s)
+                                return True
+                            cs = get_const_slot(T_I64, _i64_bits(cval))
+                            if cs is None:
+                                return False
+                            if cval < 0:
+                                emit(ST_IADD, sa=cs, sb=len_s, sd=dst_s)
+                                j_ge0 = emit(ST_BR_IGE, sa=dst_s, sb=zero_s)
+                                emit(ST_MOV, sa=zero_s, sd=dst_s)
+                                body_ir[j_ge0][5] = len(body_ir)
+                            else:
+                                emit(ST_MOV, sa=cs, sd=dst_s)
+                            j_le = emit(ST_BR_ILE, sa=dst_s, sb=len_s)
+                            emit(ST_MOV, sa=len_s, sd=dst_s)
+                            body_ir[j_le][5] = len(body_ir)
+                            return True
+                        if not _emit_vstr_bound(c_start, zero_s, lo_s) or not _emit_vstr_bound(c_stop, len_s, hi_s):
+                            return False, None
+                        j_ok = emit(ST_BR_IGE, sa=hi_s, sb=lo_s)
+                        emit(ST_MOV, sa=lo_s, sd=hi_s)
+                        body_ir[j_ok][5] = len(body_ir)
+                        emit(ST_IADD, sa=ls, sb=lo_s, sd=dst_v)
+                        emit(ST_ISUB, sa=hi_s, sb=lo_s, sd=dst_v + 1)
+                        stack.append((lt, dst_v))
+                        continue
+                    if lt == T_PY_DICT and rt == T_I64:
+                        dst = get_temp_slot(("dgi", depth, len(stack)), stack)
+                        if dst is None:
+                            return False, None
+                        emit(ST_CALL_HELPER, sa=ls, sb=rs, sd=dst, imm=ST_HELPER_DICT_GETITEM_I64)
+                        stack.append((T_I64, dst))
+                        continue
+                    if lt in _ALL_ARRS and rt == T_CONST_SLICE:
+                        c_start, c_stop = rs
+                        len_s = ls + 1
+                        zero_s = get_const_slot(T_I64, 0)
+                        lo_s = alloc_slot(1)
+                        hi_s = alloc_slot(1)
+                        if zero_s is None or lo_s is None or hi_s is None:
+                            return False, None
+                        def _emit_const_bound(cval, default_s, dst_s):
+                            if cval is None:
+                                emit(ST_MOV, sa=default_s, sd=dst_s)
+                                return True
+                            cs = get_const_slot(T_I64, _i64_bits(cval))
+                            if cs is None:
+                                return False
+                            if cval < 0:
+                                emit(ST_IADD, sa=cs, sb=len_s, sd=dst_s)
+                                j_ge0 = emit(ST_BR_IGE, sa=dst_s, sb=zero_s)
+                                emit(ST_MOV, sa=zero_s, sd=dst_s)
+                                body_ir[j_ge0][5] = len(body_ir)
+                            else:
+                                emit(ST_MOV, sa=cs, sd=dst_s)
+                            j_le = emit(ST_BR_ILE, sa=dst_s, sb=len_s)
+                            emit(ST_MOV, sa=len_s, sd=dst_s)
+                            body_ir[j_le][5] = len(body_ir)
+                            return True
+                        if not _emit_const_bound(c_start, zero_s, lo_s) or not _emit_const_bound(c_stop, len_s, hi_s):
+                            return False, None
+                        j_ok = emit(ST_BR_IGE, sa=hi_s, sb=lo_s)
+                        emit(ST_MOV, sa=lo_s, sd=hi_s)
+                        body_ir[j_ok][5] = len(body_ir)
+                        stack.append((T_SEQ_SLICE, (lt, ls, lo_s, hi_s)))
+                        continue
                     if rt != T_I64:
                         return False, None
                     if lt in _ALL_ARRS:
@@ -2024,6 +2390,53 @@ def _compile_stencil_impl(fn, frame=None, arg_kinds=None, *, require_loop=False,
                     local_arr_slots.append(arr_slot)
                     emit(ST_INIT_FILL, sa=arr_slot, sb=n_slot, sd=es)
                     stack.append((T_I64_ARR_LOCAL if et == T_I64 else T_F64_ARR_LOCAL, arr_slot))
+                    continue
+
+                # Complex arithmetic: +, -, * (complex with complex, float, or int)
+                if (lt == T_COMPLEX or rt == T_COMPLEX) and bop in (0, 13, 10, 23, 5, 18):
+                    fzero_s = get_const_slot(T_F64, 0)
+                    if fzero_s is None:
+                        return False, None
+                    def _as_cplx(t, v, tag):
+                        if t == T_COMPLEX:
+                            return v[0], v[1]
+                        if t == T_F64:
+                            return v, fzero_s
+                        if t == T_I64:
+                            cv = get_temp_slot((tag, depth, len(stack)), stack)
+                            if cv is None:
+                                return None, None
+                            emit(ST_I64_TO_F64, sa=v, sd=cv)
+                            return cv, fzero_s
+                        return None, None
+                    a_re, a_im = _as_cplx(lt, ls, "clx_l")
+                    b_re, b_im = _as_cplx(rt, rs, "clx_r")
+                    if a_re is None or b_re is None:
+                        return False, None
+                    live_c = stack + [(T_F64, a_re), (T_F64, a_im), (T_F64, b_re), (T_F64, b_im)]
+                    d_re = get_temp_slot(("cre", depth, len(stack)), live_c)
+                    d_im = get_temp_slot(("cim", depth, len(stack)), live_c + [(T_F64, d_re)])
+                    if d_re is None or d_im is None:
+                        return False, None
+                    if bop in (0, 13):  # +
+                        emit(ST_FADD, sa=a_re, sb=b_re, sd=d_re)
+                        emit(ST_FADD, sa=a_im, sb=b_im, sd=d_im)
+                    elif bop in (10, 23):  # -
+                        emit(ST_FSUB, sa=a_re, sb=b_re, sd=d_re)
+                        emit(ST_FSUB, sa=a_im, sb=b_im, sd=d_im)
+                    else:  # *
+                        live_m = live_c + [(T_F64, d_re), (T_F64, d_im)]
+                        t1 = get_temp_slot(("cm1", depth, len(stack)), live_m)
+                        t2 = get_temp_slot(("cm2", depth, len(stack)), live_m + [(T_F64, t1)])
+                        if t1 is None or t2 is None:
+                            return False, None
+                        emit(ST_FMUL, sa=a_re, sb=b_re, sd=t1)
+                        emit(ST_FMUL, sa=a_im, sb=b_im, sd=t2)
+                        emit(ST_FSUB, sa=t1, sb=t2, sd=d_re)
+                        emit(ST_FMUL, sa=a_re, sb=b_im, sd=t1)
+                        emit(ST_FMUL, sa=a_im, sb=b_re, sd=t2)
+                        emit(ST_FADD, sa=t1, sb=t2, sd=d_im)
+                    stack.append((T_COMPLEX, (d_re, d_im)))
                     continue
 
                 if lt not in (T_I64, T_F64) or rt not in (T_I64, T_F64):
@@ -2117,6 +2530,15 @@ def _compile_stencil_impl(fn, frame=None, arg_kinds=None, *, require_loop=False,
                     emit(ST_CALL_HELPER, sa=rs, sb=ls, sd=dst, imm=hid)
                     if fb_dict is not None:
                         fb_dict[off] = "CONTAINS_OP_DICT"
+                elif (lt == T_CONST_VSTR and rt == T_VSTR) or (lt == T_CONST_VBYTES and rt == T_VBYTES):
+                    lit_s = get_vlit_slot(ls)
+                    zero_s = get_const_slot(T_I64, 0)
+                    if lit_s is None or zero_s is None:
+                        return False, None
+                    emit(ST_CALL_HELPER, sa=rs, sb=lit_s, sd=dst, imm=ST_HELPER_VSTR_FIND)
+                    cmp_op = "<" if argval == 1 else ">="
+                    stack.append((T_CMP, (cmp_op, dst, zero_s, T_I64)))
+                    continue
                 else:
                     return False, None
                 if argval == 1:
@@ -2131,9 +2553,21 @@ def _compile_stencil_impl(fn, frame=None, arg_kinds=None, *, require_loop=False,
                     return False, None
                 rt, rs = stack.pop()
                 lt, ls = stack.pop()
+                cmp_str = argval
+                if cmp_str in ("==", "!="):
+                    if ((lt == T_VSTR and rt == T_CONST_VSTR) or (lt == T_VBYTES and rt == T_CONST_VBYTES)
+                            or (rt == T_VSTR and lt == T_CONST_VSTR) or (rt == T_VBYTES and lt == T_CONST_VBYTES)):
+                        v_s, lit_obj = (ls, rs) if lt in (T_VSTR, T_VBYTES) else (rs, ls)
+                        lit_s = get_vlit_slot(lit_obj)
+                        one_s = get_const_slot(T_I64, 1)
+                        dst = get_temp_slot(("veq", depth, len(stack)), stack)
+                        if lit_s is None or one_s is None or dst is None:
+                            return False, None
+                        emit(ST_CALL_HELPER, sa=v_s, sb=lit_s, sd=dst, imm=ST_HELPER_VSTR_EQ)
+                        stack.append((T_CMP, (cmp_str, dst, one_s, T_I64)))
+                        continue
                 if lt not in (T_I64, T_F64) or rt not in (T_I64, T_F64):
                     return False, None
-                cmp_str = argval
                 if cmp_str not in _I_CMP:
                     return False, None
                 if lt == T_I64 and rt == T_I64:
@@ -2205,6 +2639,41 @@ def _compile_stencil_impl(fn, frame=None, arg_kinds=None, *, require_loop=False,
                         return False, None
                 stack = None
 
+            elif op == "BINARY_SLICE":
+                if len(stack) < 3:
+                    return False, None
+                et, es = stack.pop()
+                st, ss = stack.pop()
+                ct, cs = stack.pop()
+                if ct not in _ALL_ARRS or st not in (T_I64, T_NONE) or et not in (T_I64, T_NONE):
+                    return False, None
+                len_s = cs + 1
+                zero_s = get_const_slot(T_I64, 0)
+                lo_s = alloc_slot(1)
+                hi_s = alloc_slot(1)
+                if zero_s is None or lo_s is None or hi_s is None:
+                    return False, None
+                def _emit_dyn_bound(bt, bs, default_s, dst_s):
+                    if bt == T_NONE:
+                        emit(ST_MOV, sa=default_s, sd=dst_s)
+                        return
+                    emit(ST_MOV, sa=bs, sd=dst_s)
+                    j_nonneg = emit(ST_BR_IGE, sa=dst_s, sb=zero_s)
+                    emit(ST_IADD, sa=dst_s, sb=len_s, sd=dst_s)
+                    j_ge0 = emit(ST_BR_IGE, sa=dst_s, sb=zero_s)
+                    emit(ST_MOV, sa=zero_s, sd=dst_s)
+                    body_ir[j_ge0][5] = len(body_ir)
+                    body_ir[j_nonneg][5] = len(body_ir)
+                    j_le = emit(ST_BR_ILE, sa=dst_s, sb=len_s)
+                    emit(ST_MOV, sa=len_s, sd=dst_s)
+                    body_ir[j_le][5] = len(body_ir)
+                _emit_dyn_bound(st, ss, zero_s, lo_s)
+                _emit_dyn_bound(et, es, len_s, hi_s)
+                j_ok = emit(ST_BR_IGE, sa=hi_s, sb=lo_s)
+                emit(ST_MOV, sa=lo_s, sd=hi_s)
+                body_ir[j_ok][5] = len(body_ir)
+                stack.append((T_SEQ_SLICE, (ct, cs, lo_s, hi_s)))
+
             elif op == "CALL":
                 argc = argval
                 # CPython 3.14 generator expression invocation: [T_GEN_FN, iter] with CALL 0
@@ -2275,6 +2744,37 @@ def _compile_stencil_impl(fn, frame=None, arg_kinds=None, *, require_loop=False,
                         emit(ST_CALL_HELPER, sa=recv_s, sb=kv, sd=dst, imm=hid)
                         stack.append((T_I64, dst))
                         continue
+                    if recv_t in (T_PYOBJ, T_VSTR, T_VBYTES) and mname == "strip" and argc == 0:
+                        is_b = (recv_t == T_VBYTES) or (
+                            recv_t == T_PYOBJ and any(_op == "LOAD_CONST" and type(_av) is bytes for _, _op, _, _av in c_ops)
+                        )
+                        dst_v = alloc_slot(2)
+                        if dst_v is None:
+                            return False, None
+                        if recv_t == T_PYOBJ:
+                            emit(ST_CALL_HELPER, sa=recv_s, sd=dst_v,
+                                 imm=ST_HELPER_VSTR_FROM_BYTES if is_b else ST_HELPER_VSTR_FROM_STR)
+                            emit(ST_CALL_HELPER, sa=dst_v, sd=dst_v,
+                                 imm=ST_HELPER_VSTR_STRIP_BYTES if is_b else ST_HELPER_VSTR_STRIP_STR)
+                        else:
+                            emit(ST_CALL_HELPER, sa=recv_s, sd=dst_v,
+                                 imm=ST_HELPER_VSTR_STRIP_BYTES if is_b else ST_HELPER_VSTR_STRIP_STR)
+                        stack.append((T_VBYTES if is_b else T_VSTR, dst_v))
+                        continue
+                    if recv_t in (T_VSTR, T_VBYTES) and mname in ("startswith", "endswith", "find") and argc == 1:
+                        lt_a, lv_a = call_args[0]
+                        if (recv_t == T_VSTR and lt_a != T_CONST_VSTR) or (recv_t == T_VBYTES and lt_a != T_CONST_VBYTES):
+                            return False, None
+                        lit_s = get_vlit_slot(lv_a)
+                        dst = get_temp_slot(("vs", depth, len(stack)), stack)
+                        if lit_s is None or dst is None:
+                            return False, None
+                        hid = (ST_HELPER_VSTR_STARTSWITH if mname == "startswith"
+                               else ST_HELPER_VSTR_ENDSWITH if mname == "endswith"
+                               else ST_HELPER_VSTR_FIND)
+                        emit(ST_CALL_HELPER, sa=recv_s, sb=lit_s, sd=dst, imm=hid)
+                        stack.append((T_I64 if mname == "find" else T_BOOL, dst))
+                        continue
                     return False, None
 
                 if callee_t == T_SELF_FN:
@@ -2289,6 +2789,16 @@ def _compile_stencil_impl(fn, frame=None, arg_kinds=None, *, require_loop=False,
                         emit(ST_CALL_HELPER, sa=call_args[0][1], sb=call_args[1][1], sd=dst, imm=ST_HELPER_SELF_CALL_I64_2)
                     stack.append((T_I64, dst))
                     continue
+
+                if callee_t == T_EXACT_TYPE:
+                    vfields = _inspect_vobj_class_stencil(callee_v)
+                    if (vfields is not None and argc == len(vfields)
+                            and all(t in (T_I64, T_F64, T_BOOL) for t, _ in call_args)):
+                        if not add_mguard(callee_v, "__init__", callee_v.__init__):
+                            return False, None
+                        stack.append((T_VOBJ, (callee_v, vfields, tuple(call_args))))
+                        continue
+                    return False, None
 
                 if callee_t in (T_USER_FN, T_PARAM_FN):
                     if callee_t == T_USER_FN:
@@ -2326,14 +2836,39 @@ def _compile_stencil_impl(fn, frame=None, arg_kinds=None, *, require_loop=False,
                         in_ops, in_o2i, in_lslot, in_ltype,
                         depth=depth + 1, fb_dict=callee_fb, record_be=False, inline_ret_slot=ret_slot,
                     )
-                    if not ok or rtype not in (T_I64, T_F64, T_BOOL):
+                    if not ok or rtype is None:
                         return False, None
-                    stack.append((rtype, ret_slot))
+                    if isinstance(rtype, tuple) and rtype[0] in (T_VTUP, T_I64_PAIR, T_COMPLEX, T_VOBJ):
+                        stack.append(rtype)
+                    elif rtype in (T_I64, T_F64, T_BOOL):
+                        stack.append((rtype, ret_slot))
+                    else:
+                        return False, None
                     continue
 
                 if callee_t != T_GLOBAL:
                     return False, None
                 callee_nm = callee_v
+                if callee_nm == "complex" and argc in (0, 1, 2):
+                    if any(t not in (T_I64, T_F64) for t, _ in call_args):
+                        return False, None
+                    fzero_s = get_const_slot(T_F64, 0)
+                    if fzero_s is None:
+                        return False, None
+                    def _to_f64_s(at, av, tag):
+                        if at == T_F64:
+                            return av
+                        cv = get_temp_slot((tag, depth, len(stack)), stack)
+                        if cv is None:
+                            return None
+                        emit(ST_I64_TO_F64, sa=av, sd=cv)
+                        return cv
+                    re_s = fzero_s if argc == 0 else _to_f64_s(call_args[0][0], call_args[0][1], "cx_r")
+                    im_s = fzero_s if argc < 2 else _to_f64_s(call_args[1][0], call_args[1][1], "cx_i")
+                    if re_s is None or im_s is None:
+                        return False, None
+                    stack.append((T_COMPLEX, (re_s, im_s)))
+                    continue
                 if callee_nm == "range" and argc in (1, 2, 3):
                     if any(t != T_I64 for t, _ in call_args):
                         return False, None
@@ -2581,7 +3116,7 @@ def _compile_stencil_impl(fn, frame=None, arg_kinds=None, *, require_loop=False,
                         if not emit_iterable_reduce((at, av), _on_len_elem):
                             return False, None
                         stack.append((T_I64, cnt_s))
-                    elif at in _ALL_ARRS or at in (T_OBJ_LIST, T_PYOBJ_LIST):
+                    elif at in _ALL_ARRS or at in (T_OBJ_LIST, T_PYOBJ_LIST, T_VSTR, T_VBYTES):
                         dst = get_temp_slot(("ln", depth, len(stack)), stack)
                         if dst is None:
                             return False, None
@@ -2717,6 +3252,16 @@ def _compile_stencil_impl(fn, frame=None, arg_kinds=None, *, require_loop=False,
                         stack.append((T_PYOBJ_ITER, (it_v, cur_s)))
                     else:
                         stack.append((T_SEQ_ITER, (it_t, it_v, cur_s)))
+                elif it_t == T_SEQ_SLICE:
+                    arr_t, arr_s, lo_s, hi_s = it_v
+                    cur_s = iter_alloc.get(idx)
+                    if cur_s is None:
+                        cur_s = alloc_slot(1)
+                        if cur_s is None:
+                            return False, None
+                        iter_alloc[idx] = cur_s
+                    emit(ST_MOV, sa=lo_s, sd=cur_s)
+                    stack.append((T_SEQ_SLICE_ITER, (arr_t, arr_s, cur_s, hi_s)))
                 elif it_t == T_OBJ_LIST:
                     cur_s = iter_alloc.get(idx)
                     if cur_s is None:
@@ -2866,6 +3411,17 @@ def _compile_stencil_impl(fn, frame=None, arg_kinds=None, *, require_loop=False,
                         fb_dict[off] = "FOR_ITER_LIST"
                     emit(ST_SEQ_NEXT, sa=arr_s, sb=cur_s, sd=item_s, target_op=target_idx)
                     stack.append((T_PYOBJ, item_s))
+                elif it_t == T_SEQ_SLICE_ITER:
+                    arr_t, arr_s, cur_s, hi_s = it_v
+                    idx_s = for_idx_slot.get(idx)
+                    if idx_s is None:
+                        idx_s = alloc_slot(1)
+                        if idx_s is None:
+                            return False, None
+                        for_idx_slot[idx] = idx_s
+                    emit(ST_RANGE_NEXT, sa=cur_s, sb=hi_s, sd=idx_s, target_op=target_idx)
+                    emit(ST_ARR_LOAD, sa=arr_s, sb=idx_s, sd=item_s)
+                    stack.append((T_F64 if arr_t in _F64_ARRS else T_I64, item_s))
                 elif it_t == T_OBJ_ITER:
                     list_s, cur_s = it_v
                     idx_s = for_idx_slot.get(idx)
@@ -2881,7 +3437,7 @@ def _compile_stencil_impl(fn, frame=None, arg_kinds=None, *, require_loop=False,
                     return False, None
 
             elif op == "POP_ITER":
-                if not stack or stack[-1][0] not in ((T_RANGE, T_RANGE_STEP, T_STR_ITER, T_SEQ_ITER, T_PYOBJ_ITER, T_OBJ_ITER, T_NONE) + _STREAM_TYPES):
+                if not stack or stack[-1][0] not in ((T_RANGE, T_RANGE_STEP, T_STR_ITER, T_SEQ_ITER, T_SEQ_SLICE_ITER, T_PYOBJ_ITER, T_OBJ_ITER, T_NONE) + _STREAM_TYPES):
                     return False, None
                 stack.pop()
                 if has_caller_mut and depth == 0 and idx + 1 < idx_end:
@@ -2915,18 +3471,23 @@ def _compile_stencil_impl(fn, frame=None, arg_kinds=None, *, require_loop=False,
                         return False, None
                     inline_ret_type = (rt, rv)
                 elif inline_ret_slot is not None:
-                    if rt not in (T_I64, T_F64, T_BOOL):
+                    if rt in (T_VTUP, T_I64_PAIR, T_COMPLEX, T_VOBJ):
+                        if inline_ret_type is not None or idx < idx_end - 1:
+                            return False, None
+                        inline_ret_type = (rt, rv)
+                    elif rt in (T_I64, T_F64, T_BOOL):
+                        if inline_ret_type is None:
+                            inline_ret_type = rt
+                        elif inline_ret_type != rt:
+                            return False, None
+                        if rv != inline_ret_slot:
+                            emit(ST_MOV, sa=rv, sd=inline_ret_slot)
+                        if idx < idx_end - 1:
+                            j_idx = len(body_ir)
+                            body_ir.append([ST_JMP, 0, 0, 0, 0, -1])
+                            inline_ret_jumps.append(j_idx)
+                    else:
                         return False, None
-                    if inline_ret_type is None:
-                        inline_ret_type = rt
-                    elif inline_ret_type != rt:
-                        return False, None
-                    if rv != inline_ret_slot:
-                        emit(ST_MOV, sa=rv, sd=inline_ret_slot)
-                    if idx < idx_end - 1:
-                        j_idx = len(body_ir)
-                        body_ir.append([ST_JMP, 0, 0, 0, 0, -1])
-                        inline_ret_jumps.append(j_idx)
                 else:
                     if rt == T_I64:
                         emit(ST_RET_I64, sa=rv)
@@ -2940,6 +3501,24 @@ def _compile_stencil_impl(fn, frame=None, arg_kinds=None, *, require_loop=False,
                         emit(ST_RET_I64_PAIR, sa=rv[0], sb=rv[1])
                     elif rt in (T_PY_LIST, T_PY_DICT, T_PY_SET, T_PYOBJ):
                         emit(ST_RET_PYOBJ, sa=rv)
+                    elif rt == T_VOBJ:
+                        vcls, _vflds, velems = rv
+                        nv = len(velems)
+                        base = alloc_slot(nv + 1)
+                        out_s = alloc_slot(1)
+                        cls_cs = get_const_slot(T_I64, _i64_bits(id(vcls)))
+                        desc_val = nv << 8
+                        for fi, (ft, _fs) in enumerate(velems):
+                            ftag = 0 if ft == T_I64 else (1 if ft == T_F64 else 2)
+                            desc_val |= (ftag << (2 * fi))
+                        desc_cs = get_const_slot(T_I64, _i64_bits(desc_val))
+                        if base is None or out_s is None or cls_cs is None or desc_cs is None:
+                            return False, None
+                        emit(ST_MOV, sa=cls_cs, sd=base)
+                        for fi, (_ft, fs) in enumerate(velems):
+                            emit(ST_MOV, sa=fs, sd=base + 1 + fi)
+                        emit(ST_CALL_HELPER, sa=base, sb=desc_cs, sd=out_s, imm=ST_HELPER_VOBJ_NEW)
+                        emit(ST_RET_PYOBJ, sa=out_s)
                     else:
                         return False, None
                 stack = None
@@ -3009,12 +3588,30 @@ def _compile_stencil_impl(fn, frame=None, arg_kinds=None, *, require_loop=False,
     return spec, tuple(synth_fb.items()), tuple(backedges), extra_fb_items, obs_buf, tuple(seq_subscrs), synth_calls
 
 
+def _compile_stencil_auto(fn, frame=None, arg_kinds=None, *, require_loop=False, arg0=None):
+    res = _compile_stencil_impl(fn, frame=frame, arg_kinds=arg_kinds, require_loop=require_loop, arg0=arg0)
+    if res is not None or arg_kinds is not None or frame is not None:
+        return res
+    code = getattr(fn, "__code__", None)
+    if code is None:
+        return None
+    ops, _, _ = _expand_bytecode(code)
+    if not ops:
+        return None
+    static_kinds, _, _ = _infer_arg_types_static(code, ops, arg0=arg0)
+    if not static_kinds or not any(k in (ST_ARG_F64_SEQ_RO, ST_ARG_F64_SEQ_RW) for k in static_kinds):
+        return None
+    alt = [ST_ARG_I64_SEQ_RO if k == ST_ARG_F64_SEQ_RO else (ST_ARG_I64_SEQ_RW if k == ST_ARG_F64_SEQ_RW else k)
+           for k in static_kinds]
+    return _compile_stencil_impl(fn, frame=None, arg_kinds=alt, require_loop=require_loop, arg0=arg0)
+
+
 def compile_stencil(fn, frame=None, arg_kinds=None, *, require_loop=False, arg0=None):
     """Compile a Python function to a Tier-0 stencil specification."""
-    res = _compile_stencil_impl(fn, frame=frame, arg_kinds=arg_kinds, require_loop=require_loop, arg0=arg0)
+    res = _compile_stencil_auto(fn, frame=frame, arg_kinds=arg_kinds, require_loop=require_loop, arg0=arg0)
     return None if res is None else res[0]
 
 
 def compile_stencil_with_feedback(fn, frame=None, arg_kinds=None, *, require_loop=False, arg0=None):
     """Compile to a Tier-0 stencil spec plus synthesized Tier-2 type feedback."""
-    return _compile_stencil_impl(fn, frame=frame, arg_kinds=arg_kinds, require_loop=require_loop, arg0=arg0)
+    return _compile_stencil_auto(fn, frame=frame, arg_kinds=arg_kinds, require_loop=require_loop, arg0=arg0)

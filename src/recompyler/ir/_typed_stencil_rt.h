@@ -80,7 +80,18 @@ enum {
     ST_HELPER_SELF_CALL_I64_1  = 15,
     ST_HELPER_SELF_CALL_I64_2  = 16,
     ST_HELPER_CALL_PY_OBJ_1    = 17,
-    ST_HELPER_COUNT            = 18,
+    ST_HELPER_VOBJ_NEW         = 18,
+    ST_HELPER_VSTR_FROM_STR    = 19,
+    ST_HELPER_VSTR_FROM_BYTES  = 20,
+    ST_HELPER_VSTR_STRIP_STR   = 21,
+    ST_HELPER_VSTR_STRIP_BYTES = 22,
+    ST_HELPER_VSTR_STARTSWITH  = 23,
+    ST_HELPER_VSTR_ENDSWITH    = 24,
+    ST_HELPER_VSTR_FIND        = 25,
+    ST_HELPER_VSTR_EQ          = 26,
+    ST_HELPER_TO_BOOL_PYOBJ    = 27,
+    ST_HELPER_DICT_GETITEM_I64 = 28,
+    ST_HELPER_COUNT            = 29,
 };
 
 enum {
@@ -345,11 +356,19 @@ static int stencil_guards_ok(StencilOwner *self, _PyInterpreterFrame *frame) {
         if (PyDict_GetItemWithError(b, self->str_dict) != (PyObject *)&PyDict_Type) return 0;
     }
     for (int i = 0; i < self->n_gguards; i++) {
-        if (PyDict_GetItemWithError(g, self->gguard_names[i]) != self->gguard_objs[i])
+        PyObject *found = PyDict_GetItemWithError(g, self->gguard_names[i]);
+        if (!found) {
+            if (PyErr_Occurred()) return 0;
+            found = PyDict_GetItemWithError(b, self->gguard_names[i]);
+        }
+        if (found != self->gguard_objs[i])
             return 0;
     }
     for (int i = 0; i < self->n_mguards; i++) {
-        PyObject *md = PyModule_GetDict(self->mguard_mods[i]);
+        PyObject *owner = self->mguard_mods[i];
+        PyObject *md = PyModule_Check(owner)
+            ? PyModule_GetDict(owner)
+            : (PyType_Check(owner) ? ((PyTypeObject *)owner)->tp_dict : NULL);
         if (!md || PyDict_GetItemWithError(md, self->mguard_names[i]) != self->mguard_objs[i])
             return 0;
     }
@@ -722,6 +741,199 @@ static int64_t rc_st_call_py_obj_1(int64_t *slots, int64_t off_a, int64_t off_b,
     return 0;
 }
 
+static int64_t rc_st_vobj_new(int64_t *slots, int64_t off_a, int64_t off_b, int64_t off_d) {
+    int base = (int)(off_a >> 3);
+    int64_t desc = slots[off_b >> 3];
+    int nargs = (int)((desc >> 8) & 0xF);
+    if (nargs < 1 || nargs > 4) return -1;
+    PyObject *cls = (PyObject *)(uintptr_t)slots[base];
+    PyObject *args[4] = {NULL, NULL, NULL, NULL};
+    for (int i = 0; i < nargs; i++) {
+        int tag = (int)((desc >> (2 * i)) & 3);
+        int64_t raw = slots[base + 1 + i];
+        if (tag == 0) {
+            args[i] = PyLong_FromLongLong((long long)raw);
+        } else if (tag == 1) {
+            double dv;
+            memcpy(&dv, &raw, sizeof(double));
+            args[i] = PyFloat_FromDouble(dv);
+        } else {
+            args[i] = Py_NewRef(raw ? Py_True : Py_False);
+        }
+        if (!args[i]) {
+            for (int j = 0; j < i; j++) Py_DECREF(args[j]);
+            PyErr_Clear();
+            return -1;
+        }
+    }
+    PyObject *res = PyObject_Vectorcall(cls, args, (size_t)nargs, NULL);
+    for (int i = 0; i < nargs; i++) Py_DECREF(args[i]);
+    if (!res) { PyErr_Clear(); return -1; }
+    rc_st_store_owned(slots, (int)(off_d >> 3), res);
+    return 0;
+}
+
+static int64_t rc_st_vstr_from_str(int64_t *slots, int64_t off_a, int64_t off_b, int64_t off_d) {
+    (void)off_b;
+    PyObject *obj = (PyObject *)(uintptr_t)slots[off_a >> 3];
+    if (!PyUnicode_CheckExact(obj) || !PyUnicode_IS_COMPACT_ASCII(obj)) return -1;
+    int d = (int)(off_d >> 3);
+    slots[d]     = (int64_t)(uintptr_t)PyUnicode_1BYTE_DATA(obj);
+    slots[d + 1] = (int64_t)PyUnicode_GET_LENGTH(obj);
+    return 0;
+}
+
+static int64_t rc_st_vstr_from_bytes(int64_t *slots, int64_t off_a, int64_t off_b, int64_t off_d) {
+    (void)off_b;
+    PyObject *obj = (PyObject *)(uintptr_t)slots[off_a >> 3];
+    if (!PyBytes_CheckExact(obj)) return -1;
+    int d = (int)(off_d >> 3);
+    slots[d]     = (int64_t)(uintptr_t)PyBytes_AS_STRING(obj);
+    slots[d + 1] = (int64_t)PyBytes_GET_SIZE(obj);
+    return 0;
+}
+
+static inline int rc_st_is_str_ws(uint8_t c) {
+    return (c == 0x20 || (c >= 0x09 && c <= 0x0D) || (c >= 0x1C && c <= 0x1F));
+}
+
+static inline int rc_st_is_bytes_ws(uint8_t c) {
+    return (c == 0x20 || (c >= 0x09 && c <= 0x0D));
+}
+
+static int64_t rc_st_vstr_strip_str(int64_t *slots, int64_t off_a, int64_t off_b, int64_t off_d) {
+    (void)off_b;
+    int a = (int)(off_a >> 3);
+    int d = (int)(off_d >> 3);
+    const uint8_t *p = (const uint8_t *)(uintptr_t)slots[a];
+    int64_t n = slots[a + 1];
+    int64_t lo = 0, hi = n;
+    while (lo < hi && rc_st_is_str_ws(p[lo])) lo++;
+    while (hi > lo && rc_st_is_str_ws(p[hi - 1])) hi--;
+    slots[d]     = (int64_t)(uintptr_t)(p + lo);
+    slots[d + 1] = hi - lo;
+    return 0;
+}
+
+static int64_t rc_st_vstr_strip_bytes(int64_t *slots, int64_t off_a, int64_t off_b, int64_t off_d) {
+    (void)off_b;
+    int a = (int)(off_a >> 3);
+    int d = (int)(off_d >> 3);
+    const uint8_t *p = (const uint8_t *)(uintptr_t)slots[a];
+    int64_t n = slots[a + 1];
+    int64_t lo = 0, hi = n;
+    while (lo < hi && rc_st_is_bytes_ws(p[lo])) lo++;
+    while (hi > lo && rc_st_is_bytes_ws(p[hi - 1])) hi--;
+    slots[d]     = (int64_t)(uintptr_t)(p + lo);
+    slots[d + 1] = hi - lo;
+    return 0;
+}
+
+static int64_t rc_st_vstr_startswith(int64_t *slots, int64_t off_a, int64_t off_b, int64_t off_d) {
+    int a = (int)(off_a >> 3);
+    int b = (int)(off_b >> 3);
+    const uint8_t *p = (const uint8_t *)(uintptr_t)slots[a];
+    int64_t n = slots[a + 1];
+    const uint8_t *q = (const uint8_t *)(uintptr_t)slots[b];
+    int64_t m = slots[b + 1];
+    slots[off_d >> 3] = (n >= m && (m == 0 || memcmp(p, q, (size_t)m) == 0)) ? 1 : 0;
+    return 0;
+}
+
+static int64_t rc_st_vstr_endswith(int64_t *slots, int64_t off_a, int64_t off_b, int64_t off_d) {
+    int a = (int)(off_a >> 3);
+    int b = (int)(off_b >> 3);
+    const uint8_t *p = (const uint8_t *)(uintptr_t)slots[a];
+    int64_t n = slots[a + 1];
+    const uint8_t *q = (const uint8_t *)(uintptr_t)slots[b];
+    int64_t m = slots[b + 1];
+    slots[off_d >> 3] = (n >= m && (m == 0 || memcmp(p + n - m, q, (size_t)m) == 0)) ? 1 : 0;
+    return 0;
+}
+
+static int64_t rc_st_vstr_find(int64_t *slots, int64_t off_a, int64_t off_b, int64_t off_d) {
+    int a = (int)(off_a >> 3);
+    int b = (int)(off_b >> 3);
+    const uint8_t *p = (const uint8_t *)(uintptr_t)slots[a];
+    int64_t n = slots[a + 1];
+    const uint8_t *q = (const uint8_t *)(uintptr_t)slots[b];
+    int64_t m = slots[b + 1];
+    if (m == 0) { slots[off_d >> 3] = 0; return 0; }
+    if (m > n) { slots[off_d >> 3] = -1; return 0; }
+    if (m == 1) {
+        const uint8_t *hit = (const uint8_t *)memchr(p, q[0], (size_t)n);
+        slots[off_d >> 3] = hit ? (int64_t)(hit - p) : -1;
+        return 0;
+    }
+    const uint8_t *cur = p;
+    const uint8_t *end = p + (n - m + 1);
+    while (cur < end) {
+        const uint8_t *hit = (const uint8_t *)memchr(cur, q[0], (size_t)(end - cur));
+        if (!hit) break;
+        if (memcmp(hit + 1, q + 1, (size_t)(m - 1)) == 0) {
+            slots[off_d >> 3] = (int64_t)(hit - p);
+            return 0;
+        }
+        cur = hit + 1;
+    }
+    slots[off_d >> 3] = -1;
+    return 0;
+}
+
+static int64_t rc_st_vstr_eq(int64_t *slots, int64_t off_a, int64_t off_b, int64_t off_d) {
+    int a = (int)(off_a >> 3);
+    int b = (int)(off_b >> 3);
+    const uint8_t *p = (const uint8_t *)(uintptr_t)slots[a];
+    int64_t n = slots[a + 1];
+    const uint8_t *q = (const uint8_t *)(uintptr_t)slots[b];
+    int64_t m = slots[b + 1];
+    slots[off_d >> 3] = (n == m && (n == 0 || memcmp(p, q, (size_t)n) == 0)) ? 1 : 0;
+    return 0;
+}
+
+static int64_t rc_st_to_bool_pyobj(int64_t *slots, int64_t off_a, int64_t off_b, int64_t off_d) {
+    (void)off_b;
+    PyObject *obj = (PyObject *)(uintptr_t)slots[off_a >> 3];
+    int res;
+    if (obj == Py_True) {
+        res = 1;
+    } else if (obj == Py_False || obj == Py_None) {
+        res = 0;
+    } else if (PyLong_CheckExact(obj)) {
+        res = PyUnstable_Long_IsCompact((PyLongObject *)obj)
+            ? (PyUnstable_Long_CompactValue((PyLongObject *)obj) != 0)
+            : 1;
+    } else if (PyFloat_CheckExact(obj)) {
+        res = (PyFloat_AS_DOUBLE(obj) != 0.0);
+    } else if (PyUnicode_CheckExact(obj)) {
+        res = (PyUnicode_GET_LENGTH(obj) != 0);
+    } else if (PyList_CheckExact(obj) || PyTuple_CheckExact(obj) || PyBytes_CheckExact(obj)) {
+        res = (Py_SIZE(obj) != 0);
+    } else if (PyDict_CheckExact(obj)) {
+        res = (((PyDictObject *)obj)->ma_used != 0);
+    } else if (PyAnySet_CheckExact(obj)) {
+        res = (PySet_GET_SIZE(obj) != 0);
+    } else {
+        return -1;
+    }
+    slots[off_d >> 3] = res;
+    return 0;
+}
+
+static int64_t rc_st_dict_getitem_i64_i64(int64_t *slots, int64_t off_a, int64_t off_b, int64_t off_d) {
+    PyObject *d = (PyObject *)(uintptr_t)slots[off_a >> 3];
+    PyObject *k = PyLong_FromLongLong((long long)slots[off_b >> 3]);
+    if (!k) { PyErr_Clear(); return -1; }
+    PyObject *v = PyDict_GetItemWithError(d, k);
+    Py_DECREF(k);
+    if (!v || !PyLong_CheckExact(v)) { PyErr_Clear(); return -1; }
+    int ovf = 0;
+    long long lv = PyLong_AsLongLongAndOverflow(v, &ovf);
+    if (ovf) return -1;
+    slots[off_d >> 3] = (int64_t)lv;
+    return 0;
+}
+
 static const StencilHelperFn STENCIL_HELPERS[ST_HELPER_COUNT] = {
     rc_st_list_new,
     rc_st_dict_new,
@@ -741,6 +953,17 @@ static const StencilHelperFn STENCIL_HELPERS[ST_HELPER_COUNT] = {
     rc_st_self_call_i64_1,
     rc_st_self_call_i64_2,
     rc_st_call_py_obj_1,
+    rc_st_vobj_new,
+    rc_st_vstr_from_str,
+    rc_st_vstr_from_bytes,
+    rc_st_vstr_strip_str,
+    rc_st_vstr_strip_bytes,
+    rc_st_vstr_startswith,
+    rc_st_vstr_endswith,
+    rc_st_vstr_find,
+    rc_st_vstr_eq,
+    rc_st_to_bool_pyobj,
+    rc_st_dict_getitem_i64_i64,
 };
 
 static int stencil_osr_materialize(StencilOwner *self, _PyInterpreterFrame *frame, PyCodeObject *code,
@@ -939,19 +1162,21 @@ static int stencil_dispatch(PyThreadState *thread, _PyInterpreterFrame *frame, i
                     astate[i].data_ptr = astate[i].view.buf;
                 }
             }
-            else if (PyList_CheckExact(obj)) {
-                n = PyList_GET_SIZE(obj);
-                astate[i].is_list = 1;
+            else if (PyList_CheckExact(obj) || (!want_rw && PyTuple_CheckExact(obj))) {
+                int is_lst = PyList_CheckExact(obj);
+                n = is_lst ? PyList_GET_SIZE(obj) : PyTuple_GET_SIZE(obj);
+                astate[i].is_list = is_lst;
                 astate[i].len = n;
                 size_t bytes = (size_t)(n > 0 ? n : 1) * 8;
                 void *sh = PyMem_Malloc(bytes);
                 if (!sh) goto cleanup;
                 astate[i].shadow = sh;
                 astate[i].data_ptr = sh;
+                PyObject **items = is_lst ? ((PyListObject *)obj)->ob_item : ((PyTupleObject *)obj)->ob_item;
                 if (want_i64) {
                     int64_t *dst = (int64_t *)sh;
                     for (Py_ssize_t k = 0; k < n; k++) {
-                        PyObject *it = PyList_GET_ITEM(obj, k);
+                        PyObject *it = items[k];
                         if (!PyLong_CheckExact(it)) goto cleanup;
                         int ovf = 0;
                         long long v = PyLong_AsLongLongAndOverflow(it, &ovf);
@@ -961,7 +1186,7 @@ static int stencil_dispatch(PyThreadState *thread, _PyInterpreterFrame *frame, i
                 } else {
                     double *dst = (double *)sh;
                     for (Py_ssize_t k = 0; k < n; k++) {
-                        PyObject *it = PyList_GET_ITEM(obj, k);
+                        PyObject *it = items[k];
                         if (!PyFloat_CheckExact(it)) goto cleanup;
                         dst[k] = PyFloat_AS_DOUBLE(it);
                     }
@@ -1631,7 +1856,7 @@ static PyObject *install_stencil(PyObject *module, PyObject *args) {
         for (Py_ssize_t i = 0; i < nm; i++) {
             PyObject *mmod, *mname, *mobj;
             if (!PyArg_ParseTuple(PySequence_Fast_GET_ITEM(seq, i), "OUO", &mmod, &mname, &mobj) ||
-                !PyModule_Check(mmod)) {
+                (!PyModule_Check(mmod) && !PyType_Check(mmod))) {
                 Py_DECREF(seq); Py_DECREF(self);
                 if (!PyErr_Occurred()) PyErr_SetString(PyExc_TypeError, "invalid module attr guard");
                 return NULL;
