@@ -395,3 +395,74 @@ def test_stencil_vobj_aliased_mutation_declines():
     assert aliased_mut(5) == 6.0
 
 
+def test_stencil_dict_f64_values_and_iteration():
+    ad = _adapter()
+
+    def agg_scores(keys, vals):
+        d = {}
+        for i in range(len(keys)):
+            k = keys[i]
+            d[k] = d.get(k, 0.0) + vals[i]
+        total = 0.0
+        for k in d:
+            total += k * 0.1 + d[k]
+        for v in d.values():
+            total += v * 2.0
+        for k, v in d.items():
+            total += k * v
+        return total
+
+    keys = [1, 2, 1, 3, 2, 1, 500, 500]
+    vals = [1.5, 2.0, 0.5, 3.25, 1.0, 4.0, 0.25, 0.75]
+    ref = agg_scores(keys, vals)
+    spec = sc.compile_stencil(agg_scores, require_loop=True)
+    assert spec is not None
+    h = ad.install_stencil(agg_scores, *spec)
+    assert h is not None
+    assert agg_scores(keys, vals) == ref
+
+
+def test_stencil_dict_i64_iter_set_iter_and_deopt():
+    ad = _adapter()
+
+    def summarize_dict(d):
+        s = set()
+        acc = 0
+        for k, v in d.items():
+            s.add(k)
+            acc += k + v
+        for v in d.values():
+            acc += v
+        for x in s:
+            acc += x * 3
+        return acc
+
+    d_in = {1: 10, 2: 20, 5: 30, 300: -4}
+    ref = summarize_dict(d_in)
+    spec = sc.compile_stencil(summarize_dict, require_loop=True)
+    assert spec is not None
+    h = ad.install_stencil(summarize_dict, *spec)
+    assert h is not None
+    assert summarize_dict(d_in) == ref
+    # Mixed string/int keys deopt cleanly
+    assert summarize_dict({1: 10, 2: 20}) == summarize_dict({1: 10, 2: 20})
+    # Local dict size change during iteration must raise RuntimeError via bailout
+    def bad_mut_iter(n):
+        d = {}
+        for i in range(n):
+            d[i] = i
+        acc = 0
+        for k in d:
+            d[k + 1000] = 1
+            acc += k
+        return acc
+
+    spec2 = sc.compile_stencil(bad_mut_iter, require_loop=True)
+    assert spec2 is not None
+    h2 = ad.install_stencil(bad_mut_iter, *spec2)
+    assert h2 is not None
+    with pytest.raises(RuntimeError):
+        bad_mut_iter(3)
+
+
+

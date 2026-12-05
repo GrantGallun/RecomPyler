@@ -592,7 +592,8 @@ def arm(adapter, script, cache_dir, paths, *, jit="auto", stats=False):
                         stencil_names.append(code.co_name)
                         # Object-bound stencils (dict/list/set C-API helpers) already run at C-API
                         # speed; Tier-2 cannot beat them, so keep them out of the warm pack.
-                        if any(ins[0] == 68 and ins[4] in (0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 17, 27, 28, 29)
+                        if any(ins[0] == 68 and (ins[4] in (0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 17, 27, 28, 29)
+                                                  or 45 <= ins[4] <= 56)
                                for ins in sspec[2]):
                             object_bound.add(key)
                         if seq_subscrs:

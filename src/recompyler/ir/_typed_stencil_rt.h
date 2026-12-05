@@ -15,6 +15,7 @@
 #endif
 #include "internal/pycore_list.h"
 #include "internal/pycore_dict.h"
+#include "internal/pycore_setobject.h"
 #include "_typed_stencils_gen.h"
 
 typedef char _rc_assert_dict_ma_used[offsetof(PyDictObject, ma_used) == 16 ? 1 : -1];
@@ -112,7 +113,19 @@ enum {
     ST_HELPER_VSTR_PARSE_INT_BYTES = 42,
     ST_HELPER_VSTR_PARSE_FLOAT_STR = 43,
     ST_HELPER_VSTR_PARSE_FLOAT_BYTES = 44,
-    ST_HELPER_COUNT               = 45,
+    ST_HELPER_DICT_GET_I64_F64     = 45,
+    ST_HELPER_DICT_SET_I64_F64     = 46,
+    ST_HELPER_DICT_INC_I64_F64     = 47,
+    ST_HELPER_DICT_GETITEM_I64_F64 = 48,
+    ST_HELPER_DICT_ITER_INIT       = 49,
+    ST_HELPER_DICT_NEXT_KEY_I64    = 50,
+    ST_HELPER_DICT_NEXT_VAL_I64    = 51,
+    ST_HELPER_DICT_NEXT_VAL_F64    = 52,
+    ST_HELPER_DICT_NEXT_ITEM_I64   = 53,
+    ST_HELPER_DICT_NEXT_ITEM_F64   = 54,
+    ST_HELPER_SET_ITER_INIT        = 55,
+    ST_HELPER_SET_NEXT_I64         = 56,
+    ST_HELPER_COUNT                = 57,
 };
 
 enum {
@@ -477,7 +490,7 @@ static int rc_st_dict_arg_ok(PyObject *dict) {
     PyObject *key, *value;
     while (PyDict_Next(dict, &pos, &key, &value)) {
         if ((!PyLong_CheckExact(key) && !PyUnicode_CheckExact(key)) ||
-            !PyLong_CheckExact(value))
+            (!PyLong_CheckExact(value) && !PyFloat_CheckExact(value)))
             return 0;
     }
     return 1;
@@ -1422,6 +1435,242 @@ static int64_t rc_st_dict_inc_i64(int64_t *slots, int64_t off_a, int64_t off_b, 
     return 0;
 }
 
+static inline int rc_st_unbox_i64(PyObject *obj, int64_t *out) {
+    if (!PyLong_CheckExact(obj)) return 0;
+    if (PyUnstable_Long_IsCompact((PyLongObject *)obj)) {
+        *out = (int64_t)PyUnstable_Long_CompactValue((PyLongObject *)obj);
+        return 1;
+    }
+    int ovf = 0;
+    long long lv = PyLong_AsLongLongAndOverflow(obj, &ovf);
+    if (ovf) return 0;
+    *out = (int64_t)lv;
+    return 1;
+}
+
+static int64_t rc_st_dict_get_i64_f64(int64_t *slots, int64_t off_a, int64_t off_b, int64_t off_d) {
+    PyObject *d = (PyObject *)(uintptr_t)slots[off_a >> 3];
+    int64_t kv = slots[off_b >> 3];
+    int is_small = ((uint64_t)kv < 256ULL);
+    int fast_h = is_small || (kv >= 0 && kv < ((1LL << 61) - 1));
+    PyObject *k = is_small ? rc_st_get_small_int(kv) : PyLong_FromLongLong((long long)kv);
+    if (!k) { PyErr_Clear(); return -1; }
+    PyObject *v = fast_h ? _PyDict_GetItem_KnownHash(d, k, (Py_hash_t)kv) : PyDict_GetItemWithError(d, k);
+    if (!is_small) Py_DECREF(k);
+    if (!v) {
+        if (PyErr_Occurred()) { PyErr_Clear(); return -1; }
+        return 0; /* default already in slots[off_d >> 3] */
+    }
+    if (!PyFloat_CheckExact(v)) return -1;
+    double dv = PyFloat_AS_DOUBLE(v);
+    memcpy(&slots[off_d >> 3], &dv, 8);
+    return 0;
+}
+
+static int64_t rc_st_dict_set_i64_f64(int64_t *slots, int64_t off_a, int64_t off_b, int64_t off_d) {
+    PyObject *d = (PyObject *)(uintptr_t)slots[off_a >> 3];
+    int64_t kv = slots[off_b >> 3];
+    double dv;
+    memcpy(&dv, &slots[off_d >> 3], 8);
+    int is_small = ((uint64_t)kv < 256ULL);
+    int fast_h = is_small || (kv >= 0 && kv < ((1LL << 61) - 1));
+    PyObject *k = is_small ? rc_st_get_small_int(kv) : PyLong_FromLongLong((long long)kv);
+    if (!k) { PyErr_Clear(); return -1; }
+    PyObject *fv = PyFloat_FromDouble(dv);
+    if (!fv) { if (!is_small) Py_DECREF(k); PyErr_Clear(); return -1; }
+    int rc = fast_h ? _PyDict_SetItem_KnownHash(d, k, fv, (Py_hash_t)kv) : PyDict_SetItem(d, k, fv);
+    if (!is_small) Py_DECREF(k);
+    Py_DECREF(fv);
+    if (rc < 0) { PyErr_Clear(); return -1; }
+    return 0;
+}
+
+static int64_t rc_st_dict_inc_i64_f64(int64_t *slots, int64_t off_a, int64_t off_b, int64_t off_d) {
+    PyObject *d = (PyObject *)(uintptr_t)slots[off_a >> 3];
+    int64_t kv = slots[off_b >> 3];
+    double delta;
+    memcpy(&delta, &slots[off_d >> 3], 8);
+    int is_small = ((uint64_t)kv < 256ULL);
+    int fast_h = is_small || (kv >= 0 && kv < ((1LL << 61) - 1));
+    PyObject *k = is_small ? rc_st_get_small_int(kv) : PyLong_FromLongLong((long long)kv);
+    if (!k) { PyErr_Clear(); return -1; }
+    PyObject *cur = fast_h ? _PyDict_GetItem_KnownHash(d, k, (Py_hash_t)kv) : PyDict_GetItemWithError(d, k);
+    if (!cur && PyErr_Occurred()) { if (!is_small) Py_DECREF(k); PyErr_Clear(); return -1; }
+    double next_v = delta;
+    if (cur != NULL) {
+        if (!PyFloat_CheckExact(cur)) { if (!is_small) Py_DECREF(k); return -1; }
+        next_v = PyFloat_AS_DOUBLE(cur) + delta;
+    }
+    PyObject *fv = PyFloat_FromDouble(next_v);
+    if (!fv) { if (!is_small) Py_DECREF(k); PyErr_Clear(); return -1; }
+    int rc = fast_h ? _PyDict_SetItem_KnownHash(d, k, fv, (Py_hash_t)kv) : PyDict_SetItem(d, k, fv);
+    if (!is_small) Py_DECREF(k);
+    Py_DECREF(fv);
+    if (rc < 0) { PyErr_Clear(); return -1; }
+    return 0;
+}
+
+static int64_t rc_st_dict_getitem_i64_f64(int64_t *slots, int64_t off_a, int64_t off_b, int64_t off_d) {
+    PyObject *d = (PyObject *)(uintptr_t)slots[off_a >> 3];
+    int64_t kv = slots[off_b >> 3];
+    PyObject *v;
+    if ((uint64_t)kv < 256ULL) {
+        PyObject *k = rc_st_get_small_int(kv);
+        v = _PyDict_GetItem_KnownHash(d, k, (Py_hash_t)kv);
+    } else {
+        PyObject *k = PyLong_FromLongLong((long long)kv);
+        if (!k) { PyErr_Clear(); return -1; }
+        v = (kv >= 0 && kv < ((1LL << 61) - 1))
+            ? _PyDict_GetItem_KnownHash(d, k, (Py_hash_t)kv)
+            : PyDict_GetItemWithError(d, k);
+        Py_DECREF(k);
+    }
+    if (!v || !PyFloat_CheckExact(v)) { PyErr_Clear(); return -1; }
+    double dv = PyFloat_AS_DOUBLE(v);
+    memcpy(&slots[off_d >> 3], &dv, 8);
+    return 0;
+}
+
+static int64_t rc_st_dict_iter_init(int64_t *slots, int64_t off_a, int64_t off_b, int64_t off_d) {
+    (void)off_b;
+    PyObject *d = (PyObject *)(uintptr_t)slots[off_a >> 3];
+    if (!PyDict_CheckExact(d)) return -1;
+    int st = (int)(off_d >> 3);
+    slots[st]     = (int64_t)(uintptr_t)d;
+    slots[st + 1] = 0;
+    slots[st + 2] = (int64_t)((PyDictObject *)d)->ma_used;
+    slots[st + 3] = 0;
+    return 0;
+}
+
+static int64_t rc_st_dict_next_key_i64(int64_t *slots, int64_t off_a, int64_t off_b, int64_t off_d) {
+    (void)off_b;
+    int st = (int)(off_a >> 3);
+    PyObject *d = (PyObject *)(uintptr_t)slots[st];
+    if (((PyDictObject *)d)->ma_used != (Py_ssize_t)slots[st + 2]) return -1;
+    Py_ssize_t pos = (Py_ssize_t)slots[st + 1];
+    PyObject *k = NULL, *v = NULL;
+    if (!PyDict_Next(d, &pos, &k, &v)) {
+        slots[st + 3] = 1;
+        return 0;
+    }
+    slots[st + 1] = (int64_t)pos;
+    int64_t kv;
+    if (!rc_st_unbox_i64(k, &kv)) return -1;
+    slots[off_d >> 3] = kv;
+    slots[st + 3] = 0;
+    return 0;
+}
+
+static int64_t rc_st_dict_next_val_i64(int64_t *slots, int64_t off_a, int64_t off_b, int64_t off_d) {
+    (void)off_b;
+    int st = (int)(off_a >> 3);
+    PyObject *d = (PyObject *)(uintptr_t)slots[st];
+    if (((PyDictObject *)d)->ma_used != (Py_ssize_t)slots[st + 2]) return -1;
+    Py_ssize_t pos = (Py_ssize_t)slots[st + 1];
+    PyObject *k = NULL, *v = NULL;
+    if (!PyDict_Next(d, &pos, &k, &v)) {
+        slots[st + 3] = 1;
+        return 0;
+    }
+    slots[st + 1] = (int64_t)pos;
+    int64_t vv;
+    if (!rc_st_unbox_i64(v, &vv)) return -1;
+    slots[off_d >> 3] = vv;
+    slots[st + 3] = 0;
+    return 0;
+}
+
+static int64_t rc_st_dict_next_val_f64(int64_t *slots, int64_t off_a, int64_t off_b, int64_t off_d) {
+    (void)off_b;
+    int st = (int)(off_a >> 3);
+    PyObject *d = (PyObject *)(uintptr_t)slots[st];
+    if (((PyDictObject *)d)->ma_used != (Py_ssize_t)slots[st + 2]) return -1;
+    Py_ssize_t pos = (Py_ssize_t)slots[st + 1];
+    PyObject *k = NULL, *v = NULL;
+    if (!PyDict_Next(d, &pos, &k, &v)) {
+        slots[st + 3] = 1;
+        return 0;
+    }
+    slots[st + 1] = (int64_t)pos;
+    if (!PyFloat_CheckExact(v)) return -1;
+    double dv = PyFloat_AS_DOUBLE(v);
+    memcpy(&slots[off_d >> 3], &dv, 8);
+    slots[st + 3] = 0;
+    return 0;
+}
+
+static int64_t rc_st_dict_next_item_i64(int64_t *slots, int64_t off_a, int64_t off_b, int64_t off_d) {
+    int st = (int)(off_a >> 3);
+    PyObject *d = (PyObject *)(uintptr_t)slots[st];
+    if (((PyDictObject *)d)->ma_used != (Py_ssize_t)slots[st + 2]) return -1;
+    Py_ssize_t pos = (Py_ssize_t)slots[st + 1];
+    PyObject *k = NULL, *v = NULL;
+    if (!PyDict_Next(d, &pos, &k, &v)) {
+        slots[st + 3] = 1;
+        return 0;
+    }
+    slots[st + 1] = (int64_t)pos;
+    int64_t kv, vv;
+    if (!rc_st_unbox_i64(k, &kv) || !rc_st_unbox_i64(v, &vv)) return -1;
+    slots[off_d >> 3] = kv;
+    slots[off_b >> 3] = vv;
+    slots[st + 3] = 0;
+    return 0;
+}
+
+static int64_t rc_st_dict_next_item_f64(int64_t *slots, int64_t off_a, int64_t off_b, int64_t off_d) {
+    int st = (int)(off_a >> 3);
+    PyObject *d = (PyObject *)(uintptr_t)slots[st];
+    if (((PyDictObject *)d)->ma_used != (Py_ssize_t)slots[st + 2]) return -1;
+    Py_ssize_t pos = (Py_ssize_t)slots[st + 1];
+    PyObject *k = NULL, *v = NULL;
+    if (!PyDict_Next(d, &pos, &k, &v)) {
+        slots[st + 3] = 1;
+        return 0;
+    }
+    slots[st + 1] = (int64_t)pos;
+    int64_t kv;
+    if (!rc_st_unbox_i64(k, &kv) || !PyFloat_CheckExact(v)) return -1;
+    double dv = PyFloat_AS_DOUBLE(v);
+    slots[off_d >> 3] = kv;
+    memcpy(&slots[off_b >> 3], &dv, 8);
+    slots[st + 3] = 0;
+    return 0;
+}
+
+static int64_t rc_st_set_iter_init(int64_t *slots, int64_t off_a, int64_t off_b, int64_t off_d) {
+    (void)off_b;
+    PyObject *s = (PyObject *)(uintptr_t)slots[off_a >> 3];
+    if (!PyAnySet_CheckExact(s)) return -1;
+    int st = (int)(off_d >> 3);
+    slots[st]     = (int64_t)(uintptr_t)s;
+    slots[st + 1] = 0;
+    slots[st + 2] = (int64_t)PySet_GET_SIZE(s);
+    slots[st + 3] = 0;
+    return 0;
+}
+
+static int64_t rc_st_set_next_i64(int64_t *slots, int64_t off_a, int64_t off_b, int64_t off_d) {
+    (void)off_b;
+    int st = (int)(off_a >> 3);
+    PyObject *s = (PyObject *)(uintptr_t)slots[st];
+    if (PySet_GET_SIZE(s) != (Py_ssize_t)slots[st + 2]) return -1;
+    Py_ssize_t pos = (Py_ssize_t)slots[st + 1];
+    PyObject *k = NULL;
+    Py_hash_t h = 0;
+    if (!_PySet_NextEntry(s, &pos, &k, &h)) {
+        slots[st + 3] = 1;
+        return 0;
+    }
+    slots[st + 1] = (int64_t)pos;
+    int64_t kv;
+    if (!rc_st_unbox_i64(k, &kv)) return -1;
+    slots[off_d >> 3] = kv;
+    slots[st + 3] = 0;
+    return 0;
+}
+
 static const StencilHelperFn STENCIL_HELPERS[ST_HELPER_COUNT] = {
     rc_st_list_new,
     rc_st_dict_new,
@@ -1468,6 +1717,18 @@ static const StencilHelperFn STENCIL_HELPERS[ST_HELPER_COUNT] = {
     rc_st_vstr_parse_int_bytes,
     rc_st_vstr_parse_float_str,
     rc_st_vstr_parse_float_bytes,
+    rc_st_dict_get_i64_f64,
+    rc_st_dict_set_i64_f64,
+    rc_st_dict_inc_i64_f64,
+    rc_st_dict_getitem_i64_f64,
+    rc_st_dict_iter_init,
+    rc_st_dict_next_key_i64,
+    rc_st_dict_next_val_i64,
+    rc_st_dict_next_val_f64,
+    rc_st_dict_next_item_i64,
+    rc_st_dict_next_item_f64,
+    rc_st_set_iter_init,
+    rc_st_set_next_i64,
 };
 
 static int stencil_osr_materialize(StencilOwner *self, _PyInterpreterFrame *frame, PyCodeObject *code,
