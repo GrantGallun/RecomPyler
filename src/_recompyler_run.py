@@ -277,11 +277,29 @@ def _snapshot(counts, limit, script, synth_feedback=None, call_targets=None):
                         bindings[global_name] = 2, (value.__module__, value.__name__)
                     elif type(value) is ModuleType and getattr(value, "__name__", None) == "math":
                         bindings[global_name] = 4, "math"
+                    elif (isinstance(value, type) and getattr(value, "__module__", None) == name
+                          and getattr(value, "__dictoffset__", 1) == 0
+                          and getattr(value, "__weakrefoffset__", 1) == 0
+                          and "__new__" not in value.__dict__
+                          and type(value.__dict__.get("__init__")) is FunctionType
+                          and len(value.__dict__["__init__"].__code__.co_code) <= _MAX_CODE):
+                        init_fn = value.__dict__["__init__"]
+                        pending.append(init_fn)
+                        slots = tuple(k for k, v in value.__dict__.items()
+                                      if type(v).__name__ == "member_descriptor")
+                        bindings[global_name] = 5, ({"__init__": id(init_fn)}, slots)
                     else:
                         # Preserve shadowing without persisting application data.
                         bindings[global_name] = False, None
         for cls_name, methods_map in class_methods.items():
-            bindings[cls_name] = 3, methods_map
+            cls_obj = namespace.get(cls_name)
+            if (isinstance(cls_obj, type) and getattr(cls_obj, "__dictoffset__", 1) == 0
+                    and getattr(cls_obj, "__weakrefoffset__", 1) == 0):
+                slots = tuple(k for k, v in cls_obj.__dict__.items()
+                              if type(v).__name__ == "member_descriptor")
+                bindings[cls_name] = 5, (methods_map, slots)
+            else:
+                bindings[cls_name] = 3, methods_map
 
         try:
             source = os.path.abspath(source)

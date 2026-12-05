@@ -90,6 +90,13 @@ def compile_module(task, name):
             namespace[key] = cls
         elif reference == 4:
             namespace[key] = __import__(value)
+        elif reference == 5:
+            methods_map, slots = value
+            ns = {mname: entries[fid] for mname, fid in methods_map.items() if fid in entries}
+            ns["__slots__"] = slots
+            cls = type(key, (), ns)
+            cls.__module__ = name
+            namespace[key] = cls
         else:
             namespace[key] = value
     directory = os.path.dirname(task)
