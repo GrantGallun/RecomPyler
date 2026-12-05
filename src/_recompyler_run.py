@@ -479,6 +479,9 @@ def arm(adapter, script, cache_dir, paths, *, jit="auto", stats=False):
     np_checked = set()
     tier0_handles = []
     object_bound = set()
+    bg_spawn_started = False
+    bg_spawn_done = False
+    bg_spawn_lock = allocate_lock()
     tier0_names = []
     stencil_names = []
     np_fused_names = []
@@ -587,9 +590,10 @@ def arm(adapter, script, cache_dir, paths, *, jit="auto", stats=False):
                     handle = adapter.install_stencil(fn, *sspec)
                     if handle is not None:
                         stencil_names.append(code.co_name)
-                        # Object-bound stencils (dict/list/set helpers) already run at the speed of the
-                        # C API; Tier-2 cannot beat them, so keep them out of the warm pack.
-                        if any(ins[0] == 68 and ins[4] not in (15, 16) for ins in sspec[2]):
+                        # Object-bound stencils (dict/list/set C-API helpers) already run at C-API
+                        # speed; Tier-2 cannot beat them, so keep them out of the warm pack.
+                        if any(ins[0] == 68 and ins[4] in (0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 17, 27, 28, 29)
+                               for ins in sspec[2]):
                             object_bound.add(key)
                         if seq_subscrs:
                             tier0_obs.append((key, obs_buf, seq_subscrs))
@@ -603,17 +607,20 @@ def arm(adapter, script, cache_dir, paths, *, jit="auto", stats=False):
                 for cid, cfb in extra_fbs.items():
                     if cid not in tier0_feedback:
                         tier0_feedback[cid] = cfb
-                # Ensure Tier-2 exit trainer publishes an -O3 warm entry for Run #2.
-                titem = counts.get(key)
-                if titem is None or titem[0]() is not code:
-                    counts[key] = titem = ref(code), {}
-                if titem[1].get((1, None), 0) < limit:
-                    titem[1][(1, None)] = limit
-                has_training_candidates = True
-                if backedges:
-                    outer_boff = max(backedges)
-                    if titem[1].get((4, outer_boff), 0) < limit:
-                        titem[1][(4, outer_boff)] = limit
+                if key not in object_bound:
+                    # Ensure Tier-2 exit trainer publishes an -O3 warm entry for Run #2.
+                    titem = counts.get(key)
+                    if titem is None or titem[0]() is not code:
+                        counts[key] = titem = ref(code), {}
+                    if titem[1].get((1, None), 0) < limit:
+                        titem[1][(1, None)] = limit
+                    has_training_candidates = True
+                    if backedges:
+                        outer_boff = max(backedges)
+                        if titem[1].get((4, outer_boff), 0) < limit:
+                            titem[1][(4, outer_boff)] = limit
+                    if not tier0_only and not bg_spawn_started and not seq_subscrs:
+                        _kick_bg_spawn()
                 monitor.set_events(tool, 0)
                 if caller_code is not None and caller_code is not code and not _skip_code(caller_code):
                     _watch_code_for_rearm(caller_code)
@@ -933,6 +940,48 @@ def arm(adapter, script, cache_dir, paths, *, jit="auto", stats=False):
     task = os.path.join(staging, "feedback")
     pending = task + ".tmp"
 
+    def _run_bg_spawn():
+        nonlocal bg_spawn_done
+        try:
+            if adapter.run_cache_build() is None or file_stamp(script) != source_stamp:
+                return
+            job = _snapshot(counts, limit, script, tier0_feedback, call_targets)
+            if not job:
+                return
+            if _build_in_progress(directory) or _ready(directory, source_stamp) is not None:
+                return
+            os.makedirs(staging, exist_ok=True)
+            if tier0_names or stencil_names or np_fused_names:
+                try:
+                    open(os.path.join(directory, "use-tier0"), "wb").close()
+                except OSError:
+                    pass
+            with open(pending, "wb") as stream:
+                marshal.dump((source_stamp, paths, job), stream)
+            os.replace(pending, task)
+            if not adapter.spawn_run_compiler(_WORKER, task):
+                os.unlink(task)
+            bg_spawn_done = True
+        except Exception:
+            pass
+        finally:
+            try:
+                bg_spawn_lock.release()
+            except RuntimeError:
+                pass
+
+    def _kick_bg_spawn():
+        nonlocal bg_spawn_started
+        if bg_spawn_started or tier0_only or _build_in_progress(directory):
+            return
+        bg_spawn_started = True
+        bg_spawn_lock.acquire()
+        try:
+            start_new_thread(_run_bg_spawn, ())
+        except Exception:
+            bg_spawn_started = False
+            bg_spawn_lock.release()
+
     def finish():
         nonlocal finished
         finished = True
@@ -990,7 +1039,10 @@ def arm(adapter, script, cache_dir, paths, *, jit="auto", stats=False):
                     pass
             parts.append(f"wall={ms:.1f}ms")
             print("[recompyler] " + " ".join(parts), file=sys.stderr)
-        if tier0_only or not has_training_candidates:
+        if bg_spawn_started:
+            bg_spawn_lock.acquire()
+            bg_spawn_lock.release()
+        if tier0_only or not has_training_candidates or bg_spawn_done:
             return
         if _build_in_progress(directory):
             return

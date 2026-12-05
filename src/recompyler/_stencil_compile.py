@@ -191,6 +191,7 @@ ST_HELPER_VSTR_FIND = 25
 ST_HELPER_VSTR_EQ = 26
 ST_HELPER_TO_BOOL_PYOBJ = 27
 ST_HELPER_DICT_GETITEM_I64 = 28
+ST_HELPER_DICT_INC_I64 = 29
 
 # OSR value kinds (sync with _typed_stencil_rt.h)
 ST_OSR_I64 = 0
@@ -2192,13 +2193,16 @@ def _compile_stencil_impl(fn, frame=None, arg_kinds=None, *, require_loop=False,
                         i_mov, i_get, i_add = body_ir[-3], body_ir[-2], body_ir[-1]
                         x8 = i_get[3]
                         if (i_add[0] == ST_IADD and i_add[3] == vslot * 8
-                                and i_get[0] == ST_CALL_HELPER and i_get[4] == ST_HELPER_DICT_GET_OBJ_I64
+                                and i_get[0] == ST_CALL_HELPER
+                                and i_get[4] in (ST_HELPER_DICT_GET_OBJ_I64, ST_HELPER_DICT_GET_I64_I64)
                                 and i_get[1] == cslot * 8 and i_get[2] == islot * 8
                                 and i_mov[0] == ST_MOV and i_mov[3] == x8 and i_mov[1] == zero_c * 8
                                 and (i_add[1] == x8) != (i_add[2] == x8)):
                             delta8 = i_add[2] if i_add[1] == x8 else i_add[1]
+                            inc_hid = (ST_HELPER_DICT_INC_OBJ if i_get[4] == ST_HELPER_DICT_GET_OBJ_I64
+                                       else ST_HELPER_DICT_INC_I64)
                             del body_ir[-3:]
-                            emit(ST_CALL_HELPER, sa=cslot, sb=islot, sd=delta8 // 8, imm=ST_HELPER_DICT_INC_OBJ)
+                            emit(ST_CALL_HELPER, sa=cslot, sb=islot, sd=delta8 // 8, imm=inc_hid)
                             fused = True
                     if not fused:
                         emit(ST_CALL_HELPER, sa=cslot, sb=islot, sd=vslot, imm=hid)

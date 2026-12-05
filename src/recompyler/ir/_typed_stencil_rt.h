@@ -91,7 +91,8 @@ enum {
     ST_HELPER_VSTR_EQ          = 26,
     ST_HELPER_TO_BOOL_PYOBJ    = 27,
     ST_HELPER_DICT_GETITEM_I64 = 28,
-    ST_HELPER_COUNT            = 29,
+    ST_HELPER_DICT_INC_I64     = 29,
+    ST_HELPER_COUNT            = 30,
 };
 
 enum {
@@ -922,15 +923,58 @@ static int64_t rc_st_to_bool_pyobj(int64_t *slots, int64_t off_a, int64_t off_b,
 
 static int64_t rc_st_dict_getitem_i64_i64(int64_t *slots, int64_t off_a, int64_t off_b, int64_t off_d) {
     PyObject *d = (PyObject *)(uintptr_t)slots[off_a >> 3];
-    PyObject *k = PyLong_FromLongLong((long long)slots[off_b >> 3]);
+    int64_t kv = slots[off_b >> 3];
+    PyObject *k = PyLong_FromLongLong((long long)kv);
     if (!k) { PyErr_Clear(); return -1; }
-    PyObject *v = PyDict_GetItemWithError(d, k);
+    PyObject *v = (kv >= 0 && kv < ((1LL << 61) - 1))
+        ? _PyDict_GetItem_KnownHash(d, k, (Py_hash_t)kv)
+        : PyDict_GetItemWithError(d, k);
     Py_DECREF(k);
     if (!v || !PyLong_CheckExact(v)) { PyErr_Clear(); return -1; }
+    if (PyUnstable_Long_IsCompact((PyLongObject *)v)) {
+        slots[off_d >> 3] = (int64_t)PyUnstable_Long_CompactValue((PyLongObject *)v);
+        return 0;
+    }
     int ovf = 0;
     long long lv = PyLong_AsLongLongAndOverflow(v, &ovf);
     if (ovf) return -1;
     slots[off_d >> 3] = (int64_t)lv;
+    return 0;
+}
+
+static int64_t rc_st_dict_inc_i64(int64_t *slots, int64_t off_a, int64_t off_b, int64_t off_d) {
+    PyObject *d = (PyObject *)(uintptr_t)slots[off_a >> 3];
+    int64_t kv = slots[off_b >> 3];
+    int64_t delta = slots[off_d >> 3];
+    PyObject *k = PyLong_FromLongLong((long long)kv);
+    if (!k) { PyErr_Clear(); return -1; }
+    int fast_h = (kv >= 0 && kv < ((1LL << 61) - 1));
+    PyObject *cur = fast_h ? _PyDict_GetItem_KnownHash(d, k, (Py_hash_t)kv) : PyDict_GetItemWithError(d, k);
+    if (!cur && PyErr_Occurred()) { Py_DECREF(k); PyErr_Clear(); return -1; }
+    int64_t next_v = delta;
+    if (cur != NULL) {
+        if (!PyLong_CheckExact(cur)) { Py_DECREF(k); return -1; }
+        int64_t cv;
+        if (PyUnstable_Long_IsCompact((PyLongObject *)cur)) {
+            cv = (int64_t)PyUnstable_Long_CompactValue((PyLongObject *)cur);
+        } else {
+            int ovf = 0;
+            long long clv = PyLong_AsLongLongAndOverflow(cur, &ovf);
+            if (ovf) { Py_DECREF(k); return -1; }
+            cv = (int64_t)clv;
+        }
+        if ((delta > 0 && cv > INT64_MAX - delta) || (delta < 0 && cv < INT64_MIN - delta)) {
+            Py_DECREF(k);
+            return -1;
+        }
+        next_v = cv + delta;
+    }
+    PyObject *nv = PyLong_FromLongLong((long long)next_v);
+    if (!nv) { Py_DECREF(k); PyErr_Clear(); return -1; }
+    int rc = fast_h ? _PyDict_SetItem_KnownHash(d, k, nv, (Py_hash_t)kv) : PyDict_SetItem(d, k, nv);
+    Py_DECREF(k);
+    Py_DECREF(nv);
+    if (rc < 0) { PyErr_Clear(); return -1; }
     return 0;
 }
 
@@ -964,6 +1008,7 @@ static const StencilHelperFn STENCIL_HELPERS[ST_HELPER_COUNT] = {
     rc_st_vstr_eq,
     rc_st_to_bool_pyobj,
     rc_st_dict_getitem_i64_i64,
+    rc_st_dict_inc_i64,
 };
 
 static int stencil_osr_materialize(StencilOwner *self, _PyInterpreterFrame *frame, PyCodeObject *code,
