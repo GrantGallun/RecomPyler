@@ -38,6 +38,7 @@ VCHAR = 'vchar'      # unboxed compact-ASCII 1-char str codepoint (i64 0..127; b
 VSTR = 'vstr'        # virtual compact-ASCII str view: (ptr: i8*, len: i64, case_mode: i8)
 VCOMPLEX = 'vcomplex'  # unboxed complex number: (real: f64, imag: f64)
 VNTUP = 'vntup'        # generalized virtual N-tuple: tuple of (elem_kind, elem_val)
+VOBJ = 'vobj'          # virtual slotted object: (cls, tuple of (field_kind, field_val))
 MAYBE = 'maybe'      # owned object or NULL (LOAD_FAST_AND_CLEAR of a possibly unbound local)   # VCOPY: list[:] about to be stored to a local   # virtual slice object; virtual list[slice] awaiting its consumer
 ARITH = {0: '+', 13: '+', 10: '-', 23: '-', 5: '*', 18: '*', 11: '/', 24: '/',
          8: '**', 21: '**', 2: '//', 15: '//', 6: '%', 19: '%',
@@ -238,6 +239,65 @@ def _resolve_global(function, name):
     return function.__builtins__.get(name, None)
 
 
+def _inspect_vobj_class(cls, nargs):
+    """Return positional slot names if `cls` is a pure slotted class with simple __init__."""
+    if not isinstance(cls, type) or not (1 <= nargs <= 4):
+        return None
+    if (cls.__new__ is not object.__new__
+            or '__new__' in cls.__dict__
+            or cls.__getattribute__ is not object.__getattribute__
+            or hasattr(cls, '__del__')
+            or getattr(cls, '__dictoffset__', 1) != 0
+            or getattr(cls, '__weakrefoffset__', 1) != 0):
+        return None
+    init = cls.__dict__.get('__init__')
+    if type(init) is not types.FunctionType:
+        return None
+    code = init.__code__
+    if (code.co_argcount != 1 + nargs
+            or (code.co_flags & (inspect.CO_VARARGS | inspect.CO_VARKEYWORDS))
+            or code.co_kwonlyargcount or code.co_cellvars or code.co_freevars):
+        return None
+    ins = [i for i in dis.get_instructions(init) if i.opname != 'RESUME']
+    pos_to_attr = {}
+    idx = 0
+    n = len(ins)
+    while idx < n:
+        op = ins[idx]
+        if op.opname == 'RETURN_CONST' and op.argval is None and idx == n - 1:
+            break
+        if (op.opname == 'LOAD_CONST' and op.argval is None
+                and idx + 1 == n - 1 and ins[idx + 1].opname == 'RETURN_VALUE'):
+            break
+        if op.opname in ('LOAD_FAST_BORROW_LOAD_FAST_BORROW', 'LOAD_FAST_LOAD_FAST'):
+            val_slot, self_slot = op.arg >> 4, op.arg & 0xF
+            if self_slot != 0 or not (1 <= val_slot <= nargs):
+                return None
+            if idx + 1 >= n or ins[idx + 1].opname != 'STORE_ATTR':
+                return None
+            attr = ins[idx + 1].argval
+            idx += 2
+        elif op.opname in ('LOAD_FAST', 'LOAD_FAST_BORROW'):
+            val_slot = op.arg
+            if not (1 <= val_slot <= nargs):
+                return None
+            if (idx + 2 >= n or ins[idx + 1].opname not in ('LOAD_FAST', 'LOAD_FAST_BORROW')
+                    or ins[idx + 1].arg != 0 or ins[idx + 2].opname != 'STORE_ATTR'):
+                return None
+            attr = ins[idx + 2].argval
+            idx += 3
+        else:
+            return None
+        if val_slot in pos_to_attr or attr in pos_to_attr.values():
+            return None
+        if type(getattr(cls, attr, None)).__name__ != 'member_descriptor':
+            return None
+        pos_to_attr[val_slot] = attr
+    if len(pos_to_attr) != nargs:
+        return None
+    return tuple(pos_to_attr[k] for k in range(1, nargs + 1))
+
+
 class Plan:
     """Kinds for every SSA value, block parameter and local slot."""
 
@@ -302,6 +362,12 @@ class Plan:
         self.vntup_subscr_idx = {}     # binary SUBSCR offset -> normalized constant index for VNTUP
         self.vntup_return_shape = None # common VNTUP return shape across return ops
         self.vstr_const_slices = {}    # binary SUBSCR offset -> (start, stop) for constant slice on VSTR
+        self.seq_const_slices = {}     # binary SUBSCR offset -> (start, stop) for constant slice on list/tuple
+        self.vobj_shapes = {}          # value id -> (cls, field_names, elem_kinds) for VOBJ
+        self.vobj_slot_shapes = {}     # local slot -> (cls, field_names, elem_kinds) for VOBJ locals
+        self.vobj_attr_idx = {}        # load_attr offset -> field index for VOBJ
+        self.vobj_return_shape = None  # common VOBJ return shape across return ops
+        self.vobj_classes = {}         # cls -> cls.__init__ for VOBJ entry guard
         self._const_ints = {}
         for _blk in self.graph.blocks.values():
             for _op in _blk.operations:
@@ -544,7 +610,29 @@ class Plan:
                         self.locals[slot] = VNTUP
                         self.vntup_slot_shapes[slot] = _sh
                         continue
-            if VSTR in kinds or VCOMPLEX in kinds or VNTUP in kinds:
+            if kinds == {VOBJ} and not self.generator and not self.depth:
+                shapes = set()
+                for _blk in self.graph.blocks.values():
+                    for _op in _blk.operations:
+                        if _op.name == 'frame.store' and _op.attributes.get('oparg') == slot:
+                            _s = self.vobj_shapes.get(self.alias.get(_op.arguments[0].id, _op.arguments[0].id))
+                            if _s is not None:
+                                shapes.add(_s)
+                        elif _op.name == 'frame.store_store':
+                            _s1, _s2 = _op.attributes['slots']
+                            if _s1 == slot:
+                                _s = self.vobj_shapes.get(self.alias.get(_op.arguments[1].id, _op.arguments[1].id))
+                                if _s is not None: shapes.add(_s)
+                            if _s2 == slot:
+                                _s = self.vobj_shapes.get(self.alias.get(_op.arguments[0].id, _op.arguments[0].id))
+                                if _s is not None: shapes.add(_s)
+                if len(shapes) == 1:
+                    _sh = next(iter(shapes))
+                    if all(k in (I64, F64, BOOL, VCHAR) for k in _sh[2]):
+                        self.locals[slot] = VOBJ
+                        self.vobj_slot_shapes[slot] = _sh
+                        continue
+            if VSTR in kinds or VCOMPLEX in kinds or VNTUP in kinds or VOBJ in kinds:
                 self.locals[slot] = OWN
                 continue
             numeric = kinds & {F64, I64, NUM}
@@ -700,6 +788,8 @@ class Plan:
                 v[result.id] = kind
                 if kind == VNTUP and slot in self.vntup_slot_shapes:
                     self.vntup_shapes[result.id] = self.vntup_slot_shapes[slot]
+                if kind == VOBJ and slot in self.vobj_slot_shapes:
+                    self.vobj_shapes[result.id] = self.vobj_slot_shapes[slot]
                 if slot in self.local_method:
                     self.method_of[result.id] = self.local_method[slot]
         elif name == 'frame.take':
@@ -847,6 +937,14 @@ class Plan:
                         self.vntup_return_shape = shape
                     elif self.vntup_return_shape != shape:
                         raise UnsupportedBytecode('typed tier: mixed vntup return shape')
+                elif kind == VOBJ:
+                    shape = self.vobj_shapes.get(self.alias.get(op.arguments[0].id, op.arguments[0].id))
+                    if shape is None:
+                        raise UnsupportedBytecode('typed tier: vobj return without shape')
+                    if self.vobj_return_shape is None:
+                        self.vobj_return_shape = shape
+                    elif self.vobj_return_shape != shape:
+                        raise UnsupportedBytecode('typed tier: mixed vobj return shape')
         elif name == 'null':
             v[r[0].id] = NULLK
         elif name == 'load_attr':
@@ -870,6 +968,14 @@ class Plan:
             if not (arg & 1) and len(r) == 1 and attribute in ('real', 'imag') and self.kind(op.arguments[0]) == VCOMPLEX:
                 v[r[0].id] = F64
                 return
+            if not (arg & 1) and len(r) == 1 and self.kind(op.arguments[0]) == VOBJ:
+                shape = self.vobj_shapes.get(self.alias.get(op.arguments[0].id, op.arguments[0].id))
+                if shape is not None and attribute in shape[1]:
+                    idx = shape[1].index(attribute)
+                    self.vobj_attr_idx[op.offset] = idx
+                    v[r[0].id] = shape[2][idx]
+                    return
+                raise UnsupportedBytecode('typed tier: vobj attribute ' + str(attribute))
             owner_global = self.globals.get(self.alias.get(op.arguments[0].id, op.arguments[0].id))
             cdo = provider.layout()['code_data_offset'] if self._feedback is None else 0
             ic_spec, resolved_target = _attr_ic.classify_load_attr(
@@ -1574,6 +1680,9 @@ class Plan:
             self.values[r[0].id] = rk
             if rk == VNTUP:
                 self.vntup_shapes[r[0].id] = sub.vntup_return_shape
+            elif rk == VOBJ:
+                self.vobj_shapes[r[0].id] = sub.vobj_return_shape
+            self.vobj_classes.update(sub.vobj_classes)
             return
         c_method = self.c_method_loads.get(self.alias.get(callee_id, callee_id))
         if c_method is not None:
@@ -1681,6 +1790,17 @@ class Plan:
               and all(self.kind(a) in (F64, I64, BOOL, VCHAR, OBJ, OWN) for a in args)):
             self.calls[op.offset] = ('safe_builtin', r[0].id, callee, _SAFE_BUILTINS[callee][2])
             self.values[r[0].id] = BOOL if callee is bool else OWN
+        elif (isinstance(callee, type) and not self.generator and 1 <= len(args) <= 4
+              and all(self.kind(a) in (I64, F64, BOOL, VCHAR, OBJ) for a in args)):
+            vobj_fields = _inspect_vobj_class(callee, len(args))
+            ekinds = tuple(self.kind(a) for a in args)
+            if vobj_fields is not None and self._vobj_uses_ok(r[0].id, vobj_fields, ekinds):
+                self.calls[op.offset] = ('vobj_new', r[0].id, callee, vobj_fields, ekinds)
+                self.values[r[0].id] = VOBJ
+                self.vobj_shapes[r[0].id] = (callee, vobj_fields, ekinds)
+                self.vobj_classes[callee] = callee.__init__
+            else:
+                raise UnsupportedBytecode('typed tier: call to %r' % (callee,))
         elif not self.depth and any(self.kind(a) == OWN for a in args):
             raise UnsupportedBytecode('typed tier: owned argument to a typed call')
         elif (callee is self.function and self.depth == 0 and not self.generator
@@ -1718,6 +1838,9 @@ class Plan:
             self.values[r[0].id] = rk
             if rk == VNTUP:
                 self.vntup_shapes[r[0].id] = sub.vntup_return_shape
+            elif rk == VOBJ:
+                self.vobj_shapes[r[0].id] = sub.vobj_return_shape
+            self.vobj_classes.update(sub.vobj_classes)
         else:
             raise UnsupportedBytecode('typed tier: call to %r' % (callee,))
 
@@ -1784,6 +1907,70 @@ class Plan:
                         cidx = self._const_ints.get(self.alias.get(op.arguments[1].id, op.arguments[1].id))
                         if cidx is not None and -arity <= cidx < arity:
                             continue
+                return False
+        return True
+
+    def _vobj_uses_ok(self, rid, fields, elem_kinds):
+        """True iff every use of a slotted-class construction can stay unboxed as VOBJ."""
+        for blk in self.graph.blocks.values():
+            for edge in blk.edges:
+                if any(self.alias.get(a.id, a.id) == rid for a in edge.arguments):
+                    return False
+        used = False
+        for blk in self.graph.blocks.values():
+            for op in blk.operations:
+                if not any(self.alias.get(a.id, a.id) == rid for a in op.arguments):
+                    continue
+                used = True
+                if op.name == 'return':
+                    continue
+                elif op.name == 'load_attr':
+                    if (op.attributes.get('oparg', 0) & 1) or len(op.results) != 1:
+                        return False
+                    if op.attributes.get('argval') not in fields:
+                        return False
+                elif op.name == 'frame.store' and not self.generator and not self.depth:
+                    slot = op.attributes.get('oparg')
+                    if slot < self.bound_args or not all(k in (I64, F64, BOOL, VCHAR) for k in elem_kinds):
+                        return False
+                    if not self._vobj_slot_uses_ok(slot, fields):
+                        return False
+                else:
+                    return False
+        return used
+
+    def _vobj_slot_uses_ok(self, slot, fields, _visited=None):
+        """True iff every load of local `slot` only reads slotted fields, copies to a vobj local, or returns."""
+        visited = set() if _visited is None else set(_visited)
+        visited.add(slot)
+        load_ids = set()
+        for blk in self.graph.blocks.values():
+            for op in blk.operations:
+                if op.name == 'frame.take' and op.attributes.get('oparg') == slot:
+                    return False
+                if op.name in LOAD_OPS:
+                    for s, res in zip(op.attributes.get('slots', (op.attributes.get('oparg'),)), op.results):
+                        if s == slot:
+                            load_ids.add(res.id)
+                elif op.name == 'frame.store_load' and op.attributes['slots'][1] == slot:
+                    return False
+        for blk in self.graph.blocks.values():
+            for edge in blk.edges:
+                if any(self.alias.get(a.id, a.id) in load_ids for a in edge.arguments):
+                    return False
+            for op in blk.operations:
+                if not any(self.alias.get(a.id, a.id) in load_ids for a in op.arguments):
+                    continue
+                if op.name == 'return':
+                    continue
+                if op.name == 'frame.store':
+                    dst = op.attributes.get('oparg')
+                    if dst >= self.bound_args and (dst in visited or self._vobj_slot_uses_ok(dst, fields, visited)):
+                        continue
+                if op.name == 'load_attr':
+                    if (not (op.attributes.get('oparg', 0) & 1) and len(op.results) == 1
+                            and op.attributes.get('argval') in fields):
+                        continue
                 return False
         return True
 
@@ -2011,6 +2198,19 @@ class Plan:
         if arg == SUBSCR and self._copy_into_local(op):
             v[r[0].id] = VCOPY
             return
+        if arg == SUBSCR and not self.depth and left in (OBJ, OWN):
+            sl_id = self.alias.get(op.arguments[1].id, op.arguments[1].id)
+            const_sl = next((o.attributes['argval'] for blk in self.graph.blocks.values()
+                             for o in blk.operations
+                             if o.name == 'constant' and o.results and o.results[0].id == sl_id
+                             and type(o.attributes['argval']) is slice
+                             and o.attributes['argval'].step is None
+                             and (o.attributes['argval'].start is None or type(o.attributes['argval'].start) is int)
+                             and (o.attributes['argval'].stop is None or type(o.attributes['argval'].stop) is int)), None)
+            if const_sl is not None:
+                self.seq_const_slices[op.offset] = (const_sl.start, const_sl.stop)
+                v[r[0].id] = OWN
+                return
         if arg == SUBSCR and not self.depth and right not in (VSLICE,) and fb not in (
                 'BINARY_OP_SUBSCR_LIST_INT', 'BINARY_OP_SUBSCR_TUPLE_INT', 'BINARY_OP_SUBSCR_LIST_SLICE',
                 'BINARY_OP_SUBSCR_DICT', 'BINARY_OP_SUBSCR_STR_INT'):
@@ -2479,10 +2679,12 @@ class _Body:
                     storage = (b.alloca(root.dbl), b.alloca(root.dbl))
                 elif kind == VNTUP:
                     storage = tuple(b.alloca(root.ltype(ek)) for ek in plan.vntup_slot_shapes[slot])
+                elif kind == VOBJ:
+                    storage = tuple(b.alloca(root.ltype(ek)) for ek in plan.vobj_slot_shapes[slot][2])
                 else:
                     storage = b.alloca(root.ltype(kind), name='local_%d' % slot)
                 self.slots[slot] = (kind, storage, flag)
-                if frame_backed and kind in (F64, I64, NUM, VCHAR, VSTR, VCOMPLEX, VNTUP):
+                if frame_backed and kind in (F64, I64, NUM, VCHAR, VSTR, VCOMPLEX, VNTUP, VOBJ):
                     self.dirty[slot] = None if slot < 64 else b.alloca(ir.IntType(1), name='dirty_%d' % slot)
         if not frame_backed:
             # Inlined callee: locals start unbound where the call happens.
@@ -2540,6 +2742,14 @@ class _Body:
         """Read the frame's locals into the region. Every check happens before any change,
         so a failed check simply resumes the interpreter at fail_pc with nothing touched."""
         root, b = self.root, self.root.b
+        for cls, init_fn in self.plan.vobj_classes.items():
+            tp_dict = root.load(root.addr(cls), 264, root.p)
+            cur_init = root.call('PyDict_GetItemWithError', root.p, [tp_dict, root.addr('__init__')])
+            cur_new = root.call('PyDict_GetItemWithError', root.p, [tp_dict, root.addr('__new__')])
+            ok_cls = b.and_(b.icmp_unsigned('==', cur_init, root.addr(init_fn)),
+                            b.icmp_unsigned('==', cur_new, ir.Constant(root.p, None)))
+            with b.if_then(b.not_(ok_cls), likely=False):
+                on_fail()
         b.store(root.const(0), self.bound_mask)
         b.store(root.const(0), self.dirty_mask)
         takes = []
@@ -2621,6 +2831,48 @@ class _Body:
                         with b.if_then(b.not_(ok_c), likely=False):
                             on_fail()
                         values.append(b.zext(root.load(eobj, _vstr.ASCII_DATA_OFFSET, ir.IntType(8)), root.word))
+            elif kind == VOBJ:
+                cls, fields, ekinds = self.plan.vobj_slot_shapes[slot]
+                with b.if_then(b.not_(root.type_is(obj, cls)), likely=False):
+                    on_fail()
+                values = []
+                for fname, ek in zip(fields, ekinds):
+                    eobj = root.call('PyObject_GetAttr', root.p, [obj, root.addr(fname)])
+                    with b.if_then(b.icmp_unsigned('==', eobj, ir.Constant(root.p, None)), likely=False):
+                        root.call('PyErr_Clear', ir.VoidType(), [])
+                        on_fail()
+                    if ek == I64:
+                        ev, eok = root.unbox_int(eobj)
+                        root.decref(eobj)
+                        with b.if_then(b.not_(eok), likely=False):
+                            on_fail()
+                        values.append(ev)
+                    elif ek == F64:
+                        eok = root.type_is(eobj, float)
+                        ev = root.load(eobj, FLOAT_VALUE, root.dbl)
+                        root.decref(eobj)
+                        with b.if_then(b.not_(eok), likely=False):
+                            on_fail()
+                        values.append(ev)
+                    elif ek == BOOL:
+                        eok = root.type_is(eobj, bool)
+                        ev = b.icmp_unsigned('==', eobj, root.addr(True))
+                        root.decref(eobj)
+                        with b.if_then(b.not_(eok), likely=False):
+                            on_fail()
+                        values.append(ev)
+                    elif ek == VCHAR:
+                        is_s = root.type_is(eobj, str)
+                        st = root.load(eobj, _vstr.ASCII_STATE_OFFSET, root.i32)
+                        ok_c = b.and_(is_s, b.and_(
+                            b.icmp_unsigned('==', root.load(eobj, _vstr.ASCII_LENGTH_OFFSET), root.const(1)),
+                            b.icmp_unsigned('==', b.and_(st, ir.Constant(root.i32, _vstr.ASCII_COMPACT_MASK)),
+                                            ir.Constant(root.i32, _vstr.ASCII_COMPACT_MASK))))
+                        ev = b.zext(root.load(eobj, _vstr.ASCII_DATA_OFFSET, ir.IntType(8)), root.word)
+                        root.decref(eobj)
+                        with b.if_then(b.not_(ok_c), likely=False):
+                            on_fail()
+                        values.append(ev)
             else:   # NUM
                 is_float = root.type_is(obj, float)
                 ival, iok = root.unbox_int(obj)
@@ -2630,7 +2882,7 @@ class _Body:
             check_end = b.block
             b.branch(done)
             b.position_at_end(done)
-            stores = storage if kind in (NUM, VSTR, VCOMPLEX, VNTUP) else (storage,)
+            stores = storage if kind in (NUM, VSTR, VCOMPLEX, VNTUP, VOBJ) else (storage,)
             phis = []
             for value in values:
                 phi = b.phi(value.type)
@@ -2886,8 +3138,9 @@ class _Body:
                                 continue
                             self.virtual_range_calls.add(o.offset)
                             self.virtual_range_iters |= group
-                    elif (o.name == 'binary_slice'
-                          and plan.values.get(o.arguments[0].id) != VSTR
+                    elif (((o.name == 'binary_slice' and plan.values.get(o.arguments[0].id) != VSTR)
+                           or (o.name == 'binary' and o.attributes.get('oparg') == SUBSCR
+                               and o.offset in plan.seq_const_slices))
                           and idx + 1 == len(ops) - 1):
                         rid = o.results[0].id
                         nxt_op = ops[idx + 1]
@@ -3026,6 +3279,9 @@ class _Body:
                 elif kind == VNTUP:
                     shape = self.plan.vntup_slot_shapes[slot]
                     out.append((VNTUP, tuple((ek, b.load(s)) for ek, s in zip(shape, storage))))
+                elif kind == VOBJ:
+                    cls, _flds, ekinds = self.plan.vobj_slot_shapes[slot]
+                    out.append((VOBJ, (cls, tuple((ek, b.load(s)) for ek, s in zip(ekinds, storage)))))
                 elif kind == OWN and name in ('frame.load', 'frame.load_load', 'frame.load_check'):
                     value = b.load(storage)
                     root.incref(value)                     # LOAD_FAST: a reference of its own
@@ -3357,6 +3613,8 @@ class _Body:
         elif name == 'load_attr' and self.get(args[0])[0] == VCOMPLEX and op.attributes['argval'] in ('real', 'imag'):
             zv = self.get(args[0])[1]
             out = [(F64, zv[0] if op.attributes['argval'] == 'real' else zv[1])]
+        elif name == 'load_attr' and self.get(args[0])[0] == VOBJ and pc in plan.vobj_attr_idx:
+            out = [self.get(args[0])[1][1][plan.vobj_attr_idx[pc]]]
         elif name == 'load_attr' and pc in plan.math_attr_loads:
             attr_name, target_fn = plan.math_attr_loads[pc]
             owner = self.as_obj(args[0])
@@ -3586,7 +3844,7 @@ class _Body:
             self.exit_to(pc, before)
             return None
         prefix_kinds = {self.get(i)[0] for i in prefix}
-        virtual = prefix_kinds.intersection((VSLICE, VSUB, VCOPY, VTUP, VNTUP))
+        virtual = prefix_kinds.intersection((VSLICE, VSUB, VCOPY, VTUP, VNTUP, VOBJ))
         if not plan.generator and not virtual and self.guarded_builtin(op, before, args, prefix, prefix_kinds):
             if last:
                 self.branch_edges(block)
@@ -4618,7 +4876,15 @@ class _Body:
                 self.set_dirty(slot, True)
             for s, (_ek, ex) in zip(storage, v):
                 b.store(ex, s)
-        elif kind == OWN and self.frame_backed and self.get(value_id)[0] in (OBJ, NULLK, F64, I64, NUM, BOOL, VCHAR, VSTR, VCOMPLEX, VNTUP):
+        elif kind == VOBJ:
+            vkind, v = self.get(value_id)
+            if vkind != VOBJ:
+                raise UnsupportedBytecode('typed tier: non-vobj stored to vobj local')
+            if slot in self.dirty:
+                self.set_dirty(slot, True)
+            for s, (_ek, ex) in zip(storage, v[1]):
+                b.store(ex, s)
+        elif kind == OWN and self.frame_backed and self.get(value_id)[0] in (OBJ, NULLK, F64, I64, NUM, BOOL, VCHAR, VSTR, VCOMPLEX, VNTUP, VOBJ):
             vkind, value = self.get(value_id)
             old = b.load(storage)
             was_set = self.is_bound(slot)
@@ -4997,6 +5263,10 @@ class _Body:
         if detail[0] == 'float':
             self.guard(b.icmp_unsigned('==', callee, root.addr(float)), pc, before)
             return (F64, self.as_f64(args[2], pc, before))
+        if detail[0] == 'vobj_new':
+            cls = detail[2]
+            self.guard(b.icmp_unsigned('==', callee, root.addr(cls)), pc, before)
+            return (VOBJ, (cls, tuple(self.get(a) for a in args[2:])))
         if detail[0] == 'int':
             self.guard(b.icmp_unsigned('==', callee, root.addr(int)), pc, before)
             akind, aval = self.get(args[2])
@@ -5175,6 +5445,17 @@ class _Body:
                 if self_kind == OWN:
                     root.decref(self_val)
                 return (VNTUP, tuple(out_elems))
+            if result_kind == VOBJ:
+                cls, _flds, ekinds = sub.vobj_return_shape
+                out_elems = []
+                for idx_e, ek in enumerate(ekinds):
+                    ephi = b.phi(root.ltype(ek))
+                    for value, blk in incoming:
+                        ephi.add_incoming(value[1][idx_e][1], blk)
+                    out_elems.append((ek, ephi))
+                if self_kind == OWN:
+                    root.decref(self_val)
+                return (VOBJ, (cls, tuple(out_elems)))
             phi = b.phi(root.ltype(result_kind))
             for value, block in incoming:
                 phi.add_incoming(value, block)
@@ -5262,6 +5543,17 @@ class _Body:
             if callee_kind == OWN:
                 root.decref(callee)
             return (VNTUP, tuple(out_elems))
+        if result_kind == VOBJ:
+            cls, _flds, ekinds = sub.vobj_return_shape
+            out_elems = []
+            for idx_e, ek in enumerate(ekinds):
+                ephi = b.phi(root.ltype(ek))
+                for value, blk in incoming:
+                    ephi.add_incoming(value[1][idx_e][1], blk)
+                out_elems.append((ek, ephi))
+            if callee_kind == OWN:
+                root.decref(callee)
+            return (VOBJ, (cls, tuple(out_elems)))
         phi = b.phi(root.ltype(result_kind))
         for value, block in incoming:
             phi.add_incoming(value, block)
@@ -5295,6 +5587,29 @@ class _Body:
             container = self.as_obj(args[0])
             self.guard(b.or_(root.type_is(container, list), root.type_is(container, _ShadowIntList)), pc, before)
             return (VCOPY, container)
+        if arg == SUBSCR and pc in self.plan.seq_const_slices and pc in self.virtual_slice_calls:
+            ckind, container = self.get(args[0])
+            is_list = root.type_is(container, list)
+            is_tuple = root.type_is(container, tuple)
+            self.guard(b.or_(is_list, is_tuple), pc, before)
+            size = root.load(container, 16)
+            zero = root.const(0)
+            c_start, c_stop = self.plan.seq_const_slices[pc]
+            def _const_bound(val, default):
+                if val is None:
+                    return default
+                if val < 0:
+                    v = b.add(root.const(val), size)
+                    v = b.select(b.icmp_signed('<', v, zero), zero, v)
+                else:
+                    v = root.const(val)
+                return b.select(b.icmp_signed('>', v, size), size, v)
+            lo = _const_bound(c_start, zero)
+            hi = _const_bound(c_stop, size)
+            hi = b.select(b.icmp_signed('<', hi, lo), lo, hi)
+            if ckind == OWN:
+                root.incref(container)
+            return (VSEQ_SLICE, (container, lo, hi, is_list, ckind == OWN))
         if arg == SUBSCR and kind in (OWN, VSUB):
             container = self.as_obj(args[0])
             ikind, piece = self.get(args[1])
@@ -5304,7 +5619,7 @@ class _Body:
                 any_list = b.or_(root.type_is(container, list), root.type_is(container, _ShadowIntList))
                 self.guard(any_list, pc, before)
                 return (VSUB, (container, piece))
-            self.guard(root.type_is(container, list), pc, before)
+            self.guard(b.or_(root.type_is(container, list), root.type_is(container, tuple)), pc, before)
             if ikind == VSLICE:
                 piece_obj = root.slice_object(piece)
             else:
@@ -5810,7 +6125,7 @@ class _Body:
         """FOR_ITER over any iterator: PyIter_Next at a sync point (generators may run)."""
         root, b, pc = self.root, self.root.b, op.offset
         before = list(stack)
-        if any(self.get(i)[0] in (OBJ, VSLICE, VSUB, VCOPY, VTUP, VNTUP) for i in before) or self.rewind is not None:
+        if any(self.get(i)[0] in (OBJ, VSLICE, VSUB, VCOPY, VTUP, VNTUP, VOBJ) for i in before) or self.rewind is not None:
             self.exit_to(pc, before)
             return
         it = self.get(op.arguments[0].id)[1]
@@ -7391,6 +7706,9 @@ class _Body:
                     if kind == VNTUP:
                         shape = self.plan.vntup_slot_shapes[slot]
                         value = tuple((ek, b.load(x)) for ek, x in zip(shape, storage))
+                    elif kind == VOBJ:
+                        cls, _flds, ekinds = self.plan.vobj_slot_shapes[slot]
+                        value = (cls, tuple((ek, b.load(x)) for ek, x in zip(ekinds, storage)))
                     else:
                         value = tuple(b.load(x) for x in storage) if kind in (NUM, VSTR, VCOMPLEX) else b.load(storage)
                     new = root.box(kind, value)
@@ -7406,6 +7724,9 @@ class _Body:
                 elif kind == VNTUP:
                     shape = self.plan.vntup_slot_shapes[slot]
                     obj = root.box(VNTUP, tuple((ek, b.load(s)) for ek, s in zip(shape, storage)))
+                elif kind == VOBJ:
+                    cls, _flds, ekinds = self.plan.vobj_slot_shapes[slot]
+                    obj = root.box(VOBJ, (cls, tuple((ek, b.load(s)) for ek, s in zip(ekinds, storage))))
                 elif kind == OBJ:
                     obj = b.load(storage)
                     root.incref(obj)
@@ -8736,6 +9057,26 @@ class _Root:
                 else:
                     eobj = self.box(ek, ev)
                 b.store(eobj, b.gep(items, [self.const(i_e)]))
+        elif kind == VOBJ:
+            cls, elems = v
+            n = len(elems)
+            arr = b.alloca(self.p, n)
+            boxed = []
+            for i_e, (ek, ev) in enumerate(elems):
+                if ek == OBJ:
+                    self.incref(ev)
+                    eobj = ev
+                elif ek == BOOL:
+                    eobj = b.select(ev, self.addr(True), self.addr(False))
+                    self.incref(eobj)
+                else:
+                    eobj = self.box(ek, ev)
+                boxed.append(eobj)
+                b.store(eobj, b.gep(arr, [self.const(i_e)]))
+            obj = self.call('PyObject_Vectorcall', self.p,
+                            [self.addr(cls), arr, self.const(n), ir.Constant(self.p, None)])
+            for eobj in boxed:
+                self.decref(eobj)
         elif kind == NUM:
             isf, i, f = v
             as_float = b.append_basic_block('box_f'); as_int = b.append_basic_block('box_i'); done = b.append_basic_block('box_done')

@@ -754,3 +754,95 @@ def test_virtual_ntuples_multi_return_and_indexing():
         assert run_steps(40) == expected
     finally:
         _close_fn(run_steps)
+
+
+def test_const_slice_vseq_slice_iter():
+    _require_fork()
+
+    def sum_const_slice(seq):
+        total = 0
+        for x in seq[:50]:
+            total = total + x
+        return total
+
+    tup = tuple(range(100))
+    lst = list(range(100))
+    for _ in range(20):
+        sum_const_slice(tup)
+        sum_const_slice(lst)
+
+    plan = typed.Plan(sum_const_slice)
+    assert plan.seq_const_slices
+    assert not plan.generic
+
+    expected = sum(range(50))
+    handle = typed.compile_typed(sum_const_slice, install=True)
+    assert handle is not None
+    try:
+        assert sum_const_slice(tup) == expected
+        assert sum_const_slice(lst) == expected
+        assert sum_const_slice(()) == 0
+        assert sum_const_slice([1, 2, 3, 4, 5]) == 15
+    finally:
+        _close_fn(sum_const_slice)
+
+
+@dataclass(slots=True)
+class _VObjVec2:
+    x: float
+    y: float
+
+
+class _VObjPt:
+    __slots__ = ('a', 'b')
+    def __init__(self, a, b):
+        self.a = a
+        self.b = b
+
+
+def _vobj_make_pt(i):
+    return _VObjPt(i + 1, i * 2)
+
+
+def test_virtual_slotted_objects_scalar_replacement():
+    _require_fork()
+
+    def sim_vec(n):
+        p = _VObjVec2(0.0, 1.0)
+        acc = 0.0
+        for i in range(n):
+            q = _VObjVec2(p.x + 0.5, p.y * 1.01)
+            pt = _vobj_make_pt(i)
+            acc = acc + q.x + q.y + pt.a + pt.b
+            p = q
+        return _VObjVec2(p.x, acc)
+
+    for _ in range(20):
+        sim_vec(5)
+
+    plan = typed.Plan(sim_vec)
+    assert any(k == typed.VOBJ for k in plan.values.values())
+    assert any(k == typed.VOBJ for k in plan.locals.values())
+    assert not plan.generic
+
+    expected = sim_vec(50)
+    handle = typed.compile_typed(sim_vec, install=True)
+    assert handle is not None
+    try:
+        res = sim_vec(50)
+        assert type(res) is _VObjVec2
+        assert res == expected
+
+        # Monkey-patching __init__ must deopt cleanly and run the new __init__.
+        orig_init = _VObjVec2.__init__
+        try:
+            def _patched_init(self, x, y):
+                self.x = x + 100.0
+                self.y = y
+            _VObjVec2.__init__ = _patched_init
+            patched = sim_vec(3)
+            assert patched.x > 100.0
+        finally:
+            _VObjVec2.__init__ = orig_init
+    finally:
+        _close_fn(sim_vec)
