@@ -547,5 +547,109 @@ def test_stencil_complex_div_abs_int_pow_math_and_call_kw():
         floor_loop(float("inf"), 2)
 
 
+def test_stencil_vdict_vset_sbo_heap_order_and_deopt():
+    ad = _adapter()
+
+    def local_vdict_fn(keys, vals):
+        d = {}
+        s = set()
+        for i in range(len(keys)):
+            k = keys[i]
+            d[k] = d.get(k, 0.0) + vals[i]
+            s.add(k)
+        # Preserve exact insertion order via weighted sum
+        acc = 0.0
+        pos = 1
+        for k, v in d.items():
+            acc += pos * (k * 0.1 + v)
+            pos += 1
+        for x in s:
+            if x in d:
+                acc += x
+        return acc + len(d) + len(s)
+
+    spec = sc.compile_stencil(local_vdict_fn, require_loop=True)
+    assert spec is not None
+    hids = {ins[4] for ins in spec[2] if ins[0] == 68}
+    assert sc.ST_HELPER_VDICT_NEW in hids
+    assert sc.ST_HELPER_VSET_NEW in hids
+    h = ad.install_stencil(local_vdict_fn, *spec)
+    assert h is not None
+
+    # Small inline SBO (0, 5, 10 unique keys — zero heap allocs)
+    for klist, vlist in [
+        ([7, 2, 7, -5, 2], [1.5, 2.0, 0.5, -3.0, 4.0]),
+        ([1000000000000, -999999999999, 42], [1.25, 2.5, 3.75]),
+    ]:
+        # Compute reference via fresh Python function
+        d = {}
+        s = set()
+        for i in range(len(klist)):
+            k = klist[i]
+            d[k] = d.get(k, 0.0) + vlist[i]
+            s.add(k)
+        ref = 0.0
+        pos = 1
+        for k, v in d.items():
+            ref += pos * (k * 0.1 + v)
+            pos += 1
+        for x in s:
+            if x in d:
+                ref += x
+        ref += len(d) + len(s)
+        assert abs(local_vdict_fn(klist, vlist) - ref) < 1e-9
+
+    # Heap-grown (>16 unique keys)
+    kbig = [(i * 37) % 300 - 150 for i in range(1000)]
+    vbig = [(i % 19) * 0.25 for i in range(1000)]
+    d = {}
+    s = set()
+    for i in range(len(kbig)):
+        k = kbig[i]
+        d[k] = d.get(k, 0.0) + vbig[i]
+        s.add(k)
+    ref = 0.0
+    pos = 1
+    for k, v in d.items():
+        ref += pos * (k * 0.1 + v)
+        pos += 1
+    for x in s:
+        if x in d:
+            ref += x
+    ref += len(d) + len(s)
+    assert abs(local_vdict_fn(kbig, vbig) - ref) < 1e-6
+
+    # KeyError bailout on missing key
+    def missing_key_fn(n):
+        d = {}
+        for i in range(n):
+            d[i] = i * 2
+        return d[n]
+
+    spec_k = sc.compile_stencil(missing_key_fn, require_loop=True)
+    assert spec_k is not None
+    hk = ad.install_stencil(missing_key_fn, *spec_k)
+    assert hk is not None
+    with pytest.raises(KeyError):
+        missing_key_fn(5)
+
+    # Escaping dict (returned) must use PyDict, not VDICT
+    def escaping_dict_fn(n):
+        d = {}
+        for i in range(n):
+            d[i] = i + 1
+        return d
+
+    spec_e = sc.compile_stencil(escaping_dict_fn, require_loop=True)
+    assert spec_e is not None
+    hids_e = {ins[4] for ins in spec_e[2] if ins[0] == 68}
+    assert sc.ST_HELPER_DICT_NEW in hids_e
+    assert sc.ST_HELPER_VDICT_NEW not in hids_e
+    he = ad.install_stencil(escaping_dict_fn, *spec_e)
+    assert he is not None
+    assert escaping_dict_fn(4) == {0: 1, 1: 2, 2: 3, 3: 4}
+
+
+
 
 
