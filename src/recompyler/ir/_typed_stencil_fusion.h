@@ -311,9 +311,14 @@ static int rc_f_group(RcStInst *v, int count, int fp, size_t offset, RcFusionSta
             else {
                 *p++ = 0x49; *p++ = 0x8b; *p++ = (unsigned char)(0xc8 | right);
             }
-            /* x86 masks cl. Decline negative or oversized Python counts. */
+            /* Match the scalar stencil. For a signed word all counts >= 63
+               replicate the sign. A negative count must replay in Python.
+               x86 uses only the low six bits of cl, so clamp before sar. */
             *p++ = 0x48; *p++ = 0x83; *p++ = 0xf9; *p++ = 63;
-            p = rc_f_branch(p, ins->bytes, offset + size, 0x87);
+            *p++ = 0x76; *p++ = 11;  /* jbe shift (unsigned) */
+            *p++ = 0x48; *p++ = 0x85; *p++ = 0xc9;  /* test rcx, rcx */
+            p = rc_f_branch(p, ins->bytes, offset + size, 0x88);  /* js decline */
+            *p++ = 0xb1; *p++ = 63;  /* mov cl, 63 */
             *p++ = 0x49; *p++ = 0xd3; *p++ = (unsigned char)(0xf8 | dst);
         } else if (binary)
             p = rc_f_emit(p, fp, form.opcode, dst, right, b);
@@ -473,11 +478,14 @@ static int rc_f_loop(RcStInst *v, int i, size_t *offsets, size_t *offset,
     return 1;
 }
 
+static int rc_f_enabled(int allow) {
+    wchar_t flag[2];
+    return allow && !(GetEnvironmentVariableW(L"RECOMPYLER_STENCIL_FUSION", flag, 2) == 1
+                      && flag[0] == L'0');
+}
+
 static size_t rc_f_layout(RcStInst *v, int n, size_t *offsets, int allow,
                           RcFusionStats *stats) {
-    wchar_t flag[2];
-    if (allow && GetEnvironmentVariableW(L"RECOMPYLER_STENCIL_FUSION", flag, 2) == 1
-            && flag[0] == L'0') allow = 0;
     for (int i = 0; i < n; ++i) v[i].entry = 0;
     for (int i = 0; i < n; ++i)
         if (STENCIL_DESCS[v[i].st_id].rel_branch >= 0) v[v[i].target].entry = 1;

@@ -42,11 +42,12 @@ def _marshal_version(value):
     return version
 
 
-def _code_digest(code):
-    # Marshal includes CPython's private locals-plus layout. Version 2 omits
-    # refcount-dependent reference flags. Slices require version 5, where a
-    # change in reference flags can conservatively cause a miss.
-    return sha256(marshal.dumps(code, _marshal_version(code))).hexdigest()
+try:
+    from ._fork_entry_native import executable_digest as _code_digest
+except ImportError:
+    # Older adapters match the entire marshalled code object.
+    def _code_digest(code):
+        return sha256(marshal.dumps(code, _marshal_version(code))).hexdigest()
 
 
 def _resolve_qualified(module, name, kind):

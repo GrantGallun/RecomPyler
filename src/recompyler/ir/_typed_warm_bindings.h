@@ -47,19 +47,93 @@ static int warm_marshal_version(PyObject *object, int *version) {
     return valid;
 }
 
-static int warm_code_matches(PyObject *code, PyObject *expected) {
-    if (!PyCode_Check(code) || !PyUnicode_CheckExact(expected)) return 0;
+/* One identity for stencils, LLVM objects and warm bindings. Retain the
+   fork's private slot kinds, including hidden comprehension locals. Source
+   locations belong to the executing frame, not the generated instructions. */
+static PyObject *warm_body(PyCodeObject *code, PyObject *label) {
+    if (Py_EnterRecursiveCall(" while fingerprinting native code")) return NULL;
+    PyObject *body = NULL, *instructions = NULL;
+    PyObject *constants = PyTuple_New(PyTuple_GET_SIZE(code->co_consts));
+    if (!constants) goto done;
+    for (Py_ssize_t i = 0; i < PyTuple_GET_SIZE(constants); i++) {
+        PyObject *c = PyTuple_GET_ITEM(code->co_consts, i);
+        int nested = PyCode_Check(c);
+        PyObject *value = nested ? warm_body((PyCodeObject *)c, ((PyCodeObject *)c)->co_name) : Py_NewRef(c);
+        if (!value) goto done;
+        /* An ordinary tuple must never impersonate a nested body. */
+        PyObject *entry = Py_BuildValue("(iN)", nested, value);
+        if (!entry) goto done;
+        PyTuple_SET_ITEM(constants, i, entry);
+    }
+    instructions = PyCode_GetCode(code);
+    if (instructions) {
+        body = Py_BuildValue("(iiiiiiOOOOOOO)", code->co_argcount, code->co_posonlyargcount,
+            code->co_kwonlyargcount, code->co_nlocals, code->co_stacksize, code->co_flags,
+            label, code->co_names, code->co_localsplusnames, code->co_localspluskinds,
+            code->co_exceptiontable, instructions, constants);
+    }
+done:
+    Py_XDECREF(instructions);
+    Py_XDECREF(constants);
+    Py_LeaveRecursiveCall();
+    return body;
+}
+
+/* An ordinary root label can change without changing a lowering. Keep
+   special names and any name used as an operand (including recursion).
+   Nested bodies, binding checks and the live loader keep exact names. */
+static PyObject *warm_lowering_label(PyCodeObject *code) {
+    PyObject *name = code->co_name;
+    if (!PyUnicode_CheckExact(name) || !PyUnicode_GET_LENGTH(name) ||
+        PyUnicode_READ_CHAR(name, 0) == '<' ||
+        (PyUnicode_GET_LENGTH(name) >= 2 && PyUnicode_READ_CHAR(name, 0) == '_' &&
+         PyUnicode_READ_CHAR(name, 1) == '_')) return name;
+    for (Py_ssize_t i = 0; i < PyTuple_GET_SIZE(code->co_names); i++) {
+        PyObject *operand = PyTuple_GET_ITEM(code->co_names, i);
+        if (!PyUnicode_CheckExact(operand) || PyUnicode_Compare(operand, name) == 0) return name;
+    }
+    return Py_None;
+}
+
+static PyObject *warm_digest(PyObject *code, int lowering) {
     int version = 2;
-    if (!warm_marshal_version(code, &version)) return 0;
-    PyObject *data = PyMarshal_WriteObjectToString(code, version);
-    if (!data) return 0;
+    if (!PyCode_Check(code) || !warm_marshal_version(code, &version)) {
+        if (!PyErr_Occurred()) PyErr_SetString(PyExc_ValueError, "unsupported code constant");
+        return NULL;
+    }
+    PyCodeObject *root = (PyCodeObject *)code;
+    PyObject *body = warm_body(root, lowering ? warm_lowering_label(root) : root->co_name);
+    if (!body) return NULL;
+    PyObject *data = PyMarshal_WriteObjectToString(body, version);
+    Py_DECREF(body);
+    if (!data) return NULL;
     unsigned char digest[WARM_HASH_SIZE];
     char hex[2*WARM_HASH_SIZE + 1] = {0};
     int hashed = warm_sha256(PyBytes_AS_STRING(data), PyBytes_GET_SIZE(data), digest);
     Py_DECREF(data);
-    if (!hashed) return 0;
+    if (!hashed) {
+        PyErr_SetString(PyExc_ValueError, "executable digest unavailable");
+        return NULL;
+    }
     warm_hex(digest, sizeof(digest), hex);
-    return warm_is(expected, hex);
+    return PyUnicode_FromString(hex);
+}
+
+static PyObject *warm_executable_digest(PyObject *module, PyObject *code) {
+    return warm_digest(code, 0);
+}
+
+static PyObject *warm_lowering_digest(PyObject *module, PyObject *code) {
+    return warm_digest(code, 1);
+}
+
+static int warm_code_matches(PyObject *code, PyObject *expected) {
+    if (!PyCode_Check(code) || !PyUnicode_CheckExact(expected)) return 0;
+    PyObject *actual = warm_executable_digest(NULL, code);
+    if (!actual) return 0;
+    int matches = PyUnicode_Compare(actual, expected) == 0;
+    Py_DECREF(actual);
+    return matches;
 }
 
 typedef struct {
@@ -270,6 +344,10 @@ static PyObject *warm_by_value(WarmRuntime *runtime, PyObject *value) {
 static PyObject *warm_resolve(WarmBindings *bindings, PyObject *descriptor, int *keep);
 
 static PyObject *warm_dependency(WarmBindings *bindings, PyObject *descriptor) {
+    if (!bindings->dependencies) {
+        bindings->dependencies = PyDict_New();
+        if (!bindings->dependencies) return NULL;
+    }
     PyObject *role = PyList_GET_ITEM(descriptor, 0);
     int function_code = warm_is(role, "function-code");
     PyObject *key = NULL;
@@ -398,29 +476,65 @@ static int warm_static_anchors(WarmBindings *bindings, PyObject *anchors) {
     return 1;
 }
 
-static int warm_relocations(WarmBindings *bindings, PyObject *objects, PyObject *resolved, PyObject *keepalive) {
-    Py_ssize_t position = 0;
-    PyObject *name, *aliases, *seen = PySet_New(NULL);
-    if (!seen) return 0;
+/* Each warm_load unmarshals a private descriptor table. Replace values in
+   that table only after all aliases agree. Its keys never change, so the
+   existing hash index remains valid for PyDict_Next and symbol lookup. */
+static int warm_relocations(WarmBindings *bindings, PyObject *objects, PyObject *keepalive) {
+    uintptr_t local[8];
+    Py_ssize_t position = 0, count = 0;
+    PyObject *name, *aliases, *seen = NULL;
+    if (PyDict_GET_SIZE(objects) > Py_ARRAY_LENGTH(local)) {
+        seen = PySet_New(NULL);
+        if (!seen) return 0;
+    }
     int valid = 1;
     while (valid && PyDict_Next(objects, &position, &name, &aliases)) {
-        if (!PyUnicode_CheckExact(name) || !PyList_CheckExact(aliases) || !PyList_GET_SIZE(aliases)) {
+        if ((!seen && count >= Py_ARRAY_LENGTH(local)) || !PyUnicode_CheckExact(name) ||
+            !PyList_CheckExact(aliases) || !PyList_GET_SIZE(aliases)) {
             valid = 0;
             break;
         }
         int keep;
         PyObject *object = warm_resolve(bindings, PyList_GET_ITEM(aliases, 0), &keep);
         uintptr_t pointer = (uintptr_t)object;
-        PyObject *address = object ? PyLong_FromVoidPtr(object) : NULL;
-        valid = address && (pointer < bindings->runtime->image_low || pointer >= bindings->runtime->image_high) &&
-                warm_aliases(bindings, aliases, 1, pointer) && PySet_Contains(seen, address) == 0 &&
-                PySet_Add(seen, address) == 0 && PyDict_SetItem(resolved, name, address) == 0 &&
+        valid = object && (pointer < bindings->runtime->image_low || pointer >= bindings->runtime->image_high) &&
+                warm_aliases(bindings, aliases, 1, pointer);
+        if (valid && !seen) {
+            for (Py_ssize_t i = 0; i < count; ++i)
+                if (local[i] == pointer) valid = 0;
+            local[count] = pointer;
+        }
+        PyObject *address = valid ? PyLong_FromVoidPtr(object) : NULL;
+        valid = address && (!seen || (PySet_Add(seen, address) == 0 && PySet_GET_SIZE(seen) == count + 1)) &&
+                PyDict_SetItem(objects, name, address) == 0 &&
                 (!keep || PyList_Append(keepalive, object) == 0);
+        ++count;
         Py_XDECREF(address);
         Py_XDECREF(object);
     }
-    Py_DECREF(seen);
+    Py_XDECREF(seen);
     return valid;
+}
+
+/* Use the frame provider's native key space. Only symbols actually linked
+   need a fully qualified entry in the session's export cache. */
+static PyObject *warm_export(WarmRuntime *runtime, PyObject *name) {
+    static const char prefix[] = "rc_ir_frame_";
+    Py_ssize_t length = PyUnicode_GET_LENGTH(name);
+    if (PyUnicode_IS_ASCII(name) && length > (Py_ssize_t)sizeof(prefix) - 1 &&
+        !memcmp(PyUnicode_1BYTE_DATA(name), prefix, sizeof(prefix) - 1)) {
+        PyObject *key = PyUnicode_Substring(name, sizeof(prefix) - 1, length);
+        if (!key) return NULL;
+        PyObject *helper = NULL;
+        int found = PyDict_GetItemRef(runtime->helpers, key, &helper);
+        Py_DECREF(key);
+        if (found != 0) return helper;
+    }
+    PyObject *base = PyDict_GetItemString(runtime->addresses, "rpdll_base");
+    PyObject *args = PyTuple_Pack(2, base, name);
+    PyObject *address = args ? cache_export(NULL, args) : NULL;
+    Py_XDECREF(args);
+    return address;
 }
 
 static PyObject *warm_addresses(WarmRuntime *runtime, PyObject *names, PyObject *resolved) {
@@ -435,10 +549,7 @@ static PyObject *warm_addresses(WarmRuntime *runtime, PyObject *names, PyObject 
             Py_INCREF(address);
         }
         else {
-            PyObject *base = PyDict_GetItemString(runtime->addresses, "rpdll_base");
-            PyObject *args = PyTuple_Pack(2, base, name);
-            address = args ? cache_export(NULL, args) : NULL;
-            Py_XDECREF(args);
+            address = warm_export(runtime, name);
             if (address && PyDict_SetItem(runtime->addresses, name, address) < 0) Py_CLEAR(address);
         }
         if (!address) goto invalid;
@@ -455,19 +566,19 @@ static PyObject *warm_link(WarmRuntime *runtime, PyObject *function, PyCodeObjec
     PyObject *const *items = &PyTuple_GET_ITEM(payload, 0);
     PyObject *body = items[0], *text_size = items[1], *image = items[2], *local = items[3], *external = items[4];
     PyObject *names = items[5], *objects = items[6], *anchors = items[7], *builtins = items[8];
-    if (!PyLong_CheckExact(body) || !PyLong_CheckExact(text_size) || !PyBytes_CheckExact(image) ||
+    if (!PyLong_CheckExact(body) || !PyLong_CheckExact(text_size) ||
+        !(PyBytes_CheckExact(image) || warm_tuple(image, 2)) ||
         !PyBytes_CheckExact(local) || !PyBytes_CheckExact(external) || !PyTuple_CheckExact(names) ||
         !PyDict_CheckExact(objects) || !PyDict_CheckExact(anchors) || !PyDict_CheckExact(builtins))
         return warm_miss();
 
     PyTime_t start = warm_now();
-    WarmBindings bindings = {runtime, (PyFunctionObject *)function, code, builtins, PyDict_New()};
-    PyObject *resolved = PyDict_New(), *keepalive = PyList_New(0), *addresses = NULL;
-    if (bindings.dependencies && resolved && keepalive && warm_static_anchors(&bindings, anchors) &&
-        warm_relocations(&bindings, objects, resolved, keepalive))
-        addresses = warm_addresses(runtime, names, resolved);
+    WarmBindings bindings = {runtime, (PyFunctionObject *)function, code, builtins, NULL};
+    PyObject *keepalive = PyList_New(0), *addresses = NULL;
+    if (keepalive && warm_static_anchors(&bindings, anchors) &&
+        warm_relocations(&bindings, objects, keepalive))
+        addresses = warm_addresses(runtime, names, objects);
     Py_XDECREF(bindings.dependencies);
-    Py_XDECREF(resolved);
     runtime->resolve_ns += warm_now() - start;
 
     PyObject *result = NULL;

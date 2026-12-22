@@ -21,18 +21,12 @@ THE SOFTWARE.
 """
 from dataclasses import dataclass
 
+from ._ranges import _extrema, arithmetic_range
+
 
 def _minimum(left,right):return left if left<right else right
 
 def _maximum(left,right):return left if left>right else right
-
-def _extrema(values):
-    low=high=values[0]
-    for value in values[1:]:
-        if value<low:low=value
-        if value>high:high=value
-    return low,high
-
 
 def _limits(width):
     if type(width) is not int or not 2 <= width <= 64:
@@ -190,23 +184,7 @@ class IntBound:
         return IntBound(_maximum(self.lower,other.lower),_minimum(self.upper,other.upper),bits,self.width)
 
     def _arithmetic_range(self,name,other):
-        a,b,c,d=self.lower,self.upper,other.lower,other.upper
-        if name=='add':return a+c,b+d
-        if name=='sub':return a-d,b-c
-        if name=='mul':
-            products=(a*c,a*d,b*c,b*d)
-            return _extrema(products)
-        if name=='floordiv':
-            divisors=tuple(v for v in (c,d,-1,1) if v and c<=v<=d)
-            outputs=tuple(x//y for x in (a,b) for y in divisors)
-            return _extrema(outputs)
-        if name=='mod':
-            if a==b and c==d:return a%c,a%c
-            return (c+1 if c<0 else 0),(d-1 if d>0 else 0)
-        if name=='lshift':
-            outputs=(a<<c,a<<d,b<<c,b<<d)
-            return _extrema(outputs)
-        raise ValueError('not arithmetic')
+        return arithmetic_range(name, self.lower, self.upper, other.lower, other.upper)
 
     def cannot_overflow(self,name,other):
         """Mathematical word result; machine sdiv/srem still need MIN/-1 handling."""

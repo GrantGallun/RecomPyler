@@ -309,6 +309,16 @@ def install_module(module, directory, *, trained_only=False):
         # retraining. Keep an immutable snapshot and close the file promptly.
         with open(_module_path(directory, name), 'rb') as file:
             snapshot = file.read()
+    except _REJECT:
+        return session
+    return _install_snapshot(module, snapshot, trained_only=trained_only)
+
+
+def _install_snapshot(module, snapshot, *, trained_only=True, target=None):
+    # Disk packs and live compiler replies use identical validation and linking.
+    session = ModuleCache()
+    name = module.__name__
+    try:
         runtime = _runtime()
         if runtime is None:
             return session
@@ -325,6 +335,8 @@ def install_module(module, directory, *, trained_only=False):
 
     for function in _functions(module):
         root = function.__code__
+        if target is not None and (function is not target[0] or root is not target[1]):
+            continue
         record = index.get(_selector(root))
         if record is None:
             continue

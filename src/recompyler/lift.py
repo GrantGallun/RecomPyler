@@ -356,6 +356,10 @@ class _Records:
         fields = _record_fields(cls)
         if fields is None:
             raise Unsupported(f"the attributes of '{cls.__name__}' are not known")
+        # Both single records and row columns expand into a tuple of fields.
+        # Bound that expansion before creating type tokens or lifting methods.
+        if len(fields) > MAX_SEQUENCE:
+            raise Unsupported(f"'{cls.__name__}' exceeds the {MAX_SEQUENCE}-field record limit")
         info = self.infos[cls] = _RecordInfo(cls, fields, f"{cls.__qualname__}#{id(self)}#{len(self.infos)}")
         _RECORD_TOKENS[info.token] = info
         return info
@@ -1413,6 +1417,14 @@ class _Rewriter:
     def fill_key(self, info):
         return f"{info.token}|{''.join(info.kinds)}"
 
+    def hold(self, statements, value):
+        """Evaluate once at this point. Names and constants already have stable bindings."""
+        if isinstance(value, (ast.Name, ast.Constant)):
+            return value
+        name = self.unit.fresh("held")
+        statements.append(ast.Assign(targets=[ast.Name(id=name, ctx=ast.Store())], value=value))
+        return ast.Name(id=name, ctx=ast.Load())
+
     def visit_Assign(self, node):
         if len(node.targets) == 1 and isinstance(node.targets[0], ast.Name) and node.targets[0].id in self.fills:
             name = node.targets[0].id
@@ -1457,11 +1469,18 @@ class _Rewriter:
                                value=ast.Constant(value=float(node.value.value))),
                     ast.Assign(targets=[self.pending(name, ast.Store())], value=ast.Constant(value=True))]
         value = self.visit(node.value)
+        before = []
+        if len(node.targets) == 1 and isinstance(node.targets[0], (ast.Attribute, ast.Subscript)):
+            # Store helpers take the destination first. Python evaluates the RHS
+            # first, before an index or owner expression can mutate its inputs.
+            target = node.targets[0]
+            if (not isinstance(target.value, ast.Name) or
+                    isinstance(target, ast.Subscript) and not isinstance(target.slice, (ast.Name, ast.Constant, ast.Slice))):
+                value = self.hold(before, value)
         if len(node.targets) == 1 and isinstance(node.targets[0], ast.Attribute):
             target = node.targets[0]
-            self.plain_base(target)
             self.unit.written.add(target.attr)
-            return ast.Expr(value=_call(self.unit.named("setattr", target.attr), self.visit(target.value), value))
+            return [*before, ast.Expr(value=_call(self.unit.named("setattr", target.attr), self.visit(target.value), value))]
         if len(node.targets) == 1 and isinstance(node.targets[0], ast.Subscript):
             target = node.targets[0]
             self.unit.writes = True
@@ -1479,10 +1498,11 @@ class _Rewriter:
                              for item in (source.slice, target.slice) for part in (item.lower, item.upper, item.step)]
                     return ast.Expr(value=_call("_rc_moveslice", self.visit(target.value), *parts))
                 # Numba would convert the elements of a list of another type.
-                store = ast.Subscript(value=self.visit(target.value), slice=self.visit(target.slice), ctx=ast.Store())
-                return ast.Assign(targets=[store], value=_call("_rc_samelist", self.visit(target.value), value))
+                owner = self.hold(before, self.visit(target.value))
+                store = ast.Subscript(value=owner, slice=self.visit(target.slice), ctx=ast.Store())
+                return [*before, ast.Assign(targets=[store], value=_call("_rc_samelist", owner, value))]
             helper = "_rc_proven_setitem" if self.proof is not None and id(target) in self.proof.index_sites else "_rc_setitem"
-            return ast.Expr(value=_call(helper, self.visit(target.value), self.visit(target.slice), value))
+            return [*before, ast.Expr(value=_call(helper, self.visit(target.value), self.visit(target.slice), value))]
         if len(node.targets) == 1:
             return self.unpack(node.targets[0], value)
         return ast.Assign(targets=[self.store(target) for target in node.targets], value=value)
@@ -1491,32 +1511,31 @@ class _Rewriter:
         target = node.target
         if isinstance(target, ast.Subscript) and isinstance(target.slice, ast.Slice):
             raise Unsupported(f"in-place operator on a slice at line {node.lineno}")
+        # Augmented assignment evaluates the destination once, before the RHS.
+        # Keep the very same owner and index for both the read and the write.
+        before = []
         if isinstance(target, ast.Attribute):
-            self.plain_base(target)
             self.unit.written.add(target.attr)
-            current = self.visit(ast.copy_location(ast.Attribute(value=target.value, attr=target.attr, ctx=ast.Load()),
-                                                   target))
+            owner = self.hold(before, self.visit(target.value))
+            current = _call(self.unit.named("getattr", target.attr), owner)
             value = self.operation(node, type(node.op), IN_PLACE, current, node.value)
-            return ast.Expr(value=_call(self.unit.named("setattr", target.attr), self.visit(target.value), value))
+            return [*before, ast.Expr(value=_call(self.unit.named("setattr", target.attr), owner, value))]
+        if isinstance(target, ast.Subscript):
+            self.unit.writes = True
+            owner = self.hold(before, self.visit(target.value))
+            index = self.hold(before, self.visit(target.slice))
+            current = self.read_index(target, owner, index)
+            value = self.operation(node, type(node.op), IN_PLACE, current, node.value)
+            helper = "_rc_proven_setitem" if self.proof is not None and id(target) in self.proof.index_sites else "_rc_setitem"
+            return [*before, ast.Expr(value=_call(helper, owner, index, value))]
         if isinstance(target, ast.Name) and target.id in self.promoted:
             current = ast.Name(id=self.local(target.id), ctx=ast.Load())
             value = _call(IN_PLACE[type(node.op)], current, _call("_rc_floatonly", self.visit(node.value)))
             return [ast.Assign(targets=[self.store(target)], value=value),
                     ast.Assign(targets=[self.pending(target.id, ast.Store())], value=ast.Constant(value=False))]
-        current = self.visit(ast.copy_location(ast.Name(id=target.id, ctx=ast.Load()), target)
-                             if isinstance(target, ast.Name) else target)
+        current = self.visit(ast.copy_location(ast.Name(id=target.id, ctx=ast.Load()), target))
         value = self.operation(node, type(node.op), IN_PLACE, current, node.value)
-        if isinstance(target, ast.Subscript):
-            self.unit.writes = True
-            helper = "_rc_proven_setitem" if self.proof is not None and id(target) in self.proof.index_sites else "_rc_setitem"
-            return ast.Expr(value=_call(helper, self.visit(target.value), self.visit(target.slice), value))
         return ast.Assign(targets=[self.store(target)], value=value)
-
-    def plain_base(self, target):
-        """The object of an attribute store is evaluated before the value here, after it in
-        Python, so it may not contain calls whose order would show."""
-        if any(isinstance(item, ast.Call) for item in ast.walk(target.value)):
-            raise Unsupported(f"assignment to an attribute of a call result at line {target.lineno}")
 
     def visit_Expr(self, node):
         call = node.value
@@ -1721,8 +1740,6 @@ class _Rewriter:
 
     def visit_Subscript(self, node):
         value, index = self.visit(node.value), self.visit(node.slice)
-        if self.proof is not None and id(node) in self.proof.index_sites:
-            return _call("_rc_proven_getitem", value, index)
         # A slice of a list is a new list. Slices of array arguments, which would be
         # views, are rejected after type inference.
         if isinstance(index, ast.Slice):
@@ -1733,6 +1750,11 @@ class _Rewriter:
                 text = ":".join("" if part is None else str(part.value) for part in parts)
                 return _call(self.unit.named("slice", text), value)
             return ast.Subscript(value=value, slice=index, ctx=ast.Load())
+        return self.read_index(node, value, index)
+
+    def read_index(self, node, value, index):
+        if self.proof is not None and id(node) in self.proof.index_sites:
+            return _call("_rc_proven_getitem", value, index)
         if isinstance(index, ast.Constant) and type(index.value) is int:
             return _call("_rc_index", value, index)
         return _call("_rc_getitem", value, index)

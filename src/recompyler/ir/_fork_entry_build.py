@@ -5,15 +5,23 @@ import sys
 import sysconfig
 
 
+_REGION_HEADERS = (
+    '_data_dependencies.h', '_indexed_dependencies.h', '_indexed_reduction.h', '_projection_fold.h', '_pair_stream.h', '_return_demand.h', '_pair_count.h', '_indexed_gather.h', '_indexed_scan.h', '_indexed_view.h',
+    '_view_consumers.h', '_view_reuse.h', '_call_fold.h', '_view_flow.h', '_sequence_entry.h', '_method_fold.h',
+    '_record_access.h', '_stateful_region.h', '_indexed_effects.h', '_indexed_init.h', '_indexed_filter.h', '_window_tail.h', '_field_transfer.h', '_predicate_walk.h', '_split_entry.h',
+    '_recurrence.h', '_numeric_leaf.h',
+)
 _COMPILER_FILES = (
+    '_adaptive.py', '_typed_config.py',
     'typed.py', 'attr_ic.py', 'vstr.py', 'vcomplex.py', 'typed_cache.py', '_typed_cache_bindings.py', '_typed_image.py',
     'typed_loader.py', 'lower_llvm.py', 'llvm_semantics.py', 'builder.py',
     'bytecode.py', 'semantics.py', 'symbols.py', '_fork_entry_build.py',
     '_fork_entry_native.c', '_typed_warm.h', '_typed_warm_inputs.h',
-    '_typed_warm_bindings.h', '_typed_run.h', '_typed_tier0.h',
-    '_indexed_reduction.h', '_indexed_gather.h', '_indexed_scan.h', '_indexed_view.h', '_view_consumers.h', '_view_flow.h', '_typed_stencils_gen.h', '_typed_stencil_rt.h', '_typed_stencil_core.h', '_typed_stencil_lists.h',
-    '_typed_stencil_maps.h', '_typed_stencil_fusion.h', '_typed_array_simd.h', '_typed_stencil_vector.h',
-    '../_stencil_compile.py', '../_stencil_dependencies.py', '../_stencil_graph.py',
+    '_typed_warm_bindings.h', '_typed_run.h', '_source_watch.h', '_typed_tier0.h',
+    *_REGION_HEADERS, '_typed_stencils_gen.h', '_typed_stencil_rt.h', '_typed_stencil_core.h', '_typed_stencil_lists.h',
+    '_typed_stencil_recipe.h', '_typed_stencil_maps.h', '_typed_stencil_fusion.h', '_typed_array_simd.h', '_typed_stencil_vector.h',
+    '../_stencil_compile.py', '../_stencil_cache.py', '../_stencil_ops.py', '../_stencil_analysis.py', '../_stencil_ranges.py',
+    '../_scalar_region.py', '../_stateful.py', '../_numeric_leaf.py', '../_stencil_dependencies.py', '../_stencil_graph.py',
     '../_stencil_ir.py', '../_element_graph.py', '../_storage.py',
     '../_stencil_batch.py', '../_stencil_interchange.py', '../_instruction_stream.py',
 )
@@ -93,8 +101,8 @@ def fork_extension():
         depends=[base + 'ir/' + name for name in
                  ('_typed_warm.h', '_typed_warm_inputs.h', '_typed_warm_bindings.h', '_typed_run.h',
                   '_typed_tier0.h', '_typed_stencils_gen.h', '_typed_stencil_rt.h',
-                  '_indexed_reduction.h', '_indexed_gather.h', '_indexed_scan.h', '_indexed_view.h', '_view_consumers.h', '_view_flow.h', '_typed_stencil_core.h', '_typed_stencil_lists.h',
-                  '_typed_stencil_maps.h', '_typed_stencil_fusion.h', '_typed_array_simd.h', '_typed_stencil_vector.h', 'generator_ops.h')],
+                  *_REGION_HEADERS, '_typed_stencil_core.h', '_typed_stencil_lists.h',
+                  '_typed_stencil_recipe.h', '_typed_stencil_maps.h', '_typed_stencil_fusion.h', '_typed_array_simd.h', '_typed_stencil_vector.h', 'generator_ops.h')],
         define_macros=[('RECOMPYLER_WARM_FRAMES', None)] if windows else [],
         libraries=['bcrypt'] if windows else [],
         optional=True,

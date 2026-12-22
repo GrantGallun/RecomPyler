@@ -44,6 +44,13 @@ class argparse_free:
 
 
 def _session_error(args):
+    if args.library_package:
+        if not args.native:
+            return "--library-package requires --native"
+        for name in args.library_package:
+            if (not all(part.isidentifier() for part in name.split("."))
+                    or name.partition(".")[0] in ("recompyler", "__main__")):
+                return f"invalid library package: {name!r}"
     if args.native and (args.no_jit or args.state == "process"):
         return "--native needs a persistent interpreter with compilation enabled"
     if args.preload_numpy and args.state == "process":
@@ -60,7 +67,7 @@ def quick_session(argv):
     """
     args = argparse_free(version=False, command="session", repeat=None, jobs=None,
                          state="shared", preload_numpy=False, native=False,
-                         arrays=False, no_jit=False, stats=False)
+                         arrays=False, no_jit=False, stats=False, library_package=[])
     at = 1
     while at < len(argv) and argv[at].startswith("-"):
         flag = argv[at]
@@ -68,7 +75,7 @@ def quick_session(argv):
         if flag in ("--native", "--stats", "--arrays", "--no-jit", "--preload-numpy"):
             setattr(args, flag[2:].replace("-", "_"), True)
             continue
-        if flag not in ("--repeat", "--jobs", "--state") or at == len(argv):
+        if flag not in ("--repeat", "--jobs", "--state", "--library-package") or at == len(argv):
             return None
         value = argv[at]
         at += 1
@@ -80,6 +87,8 @@ def quick_session(argv):
             args.repeat = int(value)
         elif flag == "--jobs":
             args.jobs = value
+        elif flag == "--library-package":
+            args.library_package.append(value)
         elif value in ("shared", "local", "auto", "process"):
             args.state = value
         else:
@@ -283,11 +292,13 @@ def main(argv=None):
         show_stats = False
         script_idx = 1
         while script_idx < len(arguments) and arguments[script_idx] in (
-            "--jit", "--no-jit", "--fast", "--strict-np-reduce", "--stats"
+            "--jit", "--async-jit", "--no-jit", "--fast", "--strict-np-reduce", "--stats"
         ):
             fl = arguments[script_idx]
             if fl == "--jit":
                 jit_mode = "eager"
+            elif fl == "--async-jit":
+                jit_mode = "async"
             elif fl == "--no-jit":
                 jit_mode = "off"
             elif fl == "--fast":
@@ -345,7 +356,9 @@ def main(argv=None):
     session.add_argument("--preload-numpy", action="store_true",
                          help="load NumPy before accepting jobs in a persistent interpreter")
     mode = session.add_mutually_exclusive_group()
-    session.add_argument("--native", action="store_true", help="compile eligible script functions inside the session (included in auto)")
+    session.add_argument("--native", action="store_true", help="compile eligible script and imported Python functions (included in auto)")
+    session.add_argument("--library-package", action="append", default=[], metavar="NAME",
+                         help="limit library entry discovery to this package and its submodules, including dynamic imports (repeatable, requires --native)")
     mode.add_argument("--arrays", action="store_true", help="enable experimental NumPy loop compilation")
     mode.add_argument("--no-jit", action="store_true", help="disable session compilation and import pack")
     session.add_argument("--stats", action="store_true", help="print per-job timing and loop hits on stderr")
@@ -389,6 +402,8 @@ def main(argv=None):
     run.add_argument("--json", type=Path, help="also save the call counts as JSON")
     run.add_argument("--force", action="store_true",
                      help="use the recommended functions even if loading the compiler costs more than they save")
+    run.add_argument("--async-jit", action="store_true",
+                     help="experimentally compile sampled hot code in a private background process")
     run.add_argument("--jit", action="store_true",
                      help="compile hot loops eagerly mid-run on cold executions")
     run.add_argument("--no-jit", action="store_true",
@@ -460,7 +475,7 @@ def main(argv=None):
                     os.environ["RECOMPYLER_FAST"] = "1"
                 if args.strict_np_reduce:
                     os.environ["RECOMPYLER_STRICT_NP_REDUCE"] = "1"
-                jit_mode = "eager" if args.jit else "off" if args.no_jit else "auto"
+                jit_mode = "async" if args.async_jit else "eager" if args.jit else "off" if args.no_jit else "auto"
                 status = fork_run(str(args.script), args.script_args, args.cache_dir,
                                   jit=jit_mode, stats=args.stats)
                 if status is not None:

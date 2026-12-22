@@ -11,8 +11,10 @@
 #define STENCIL_LOCAL_ARR_CAP  1024
 #define ST_SLOT_EXEC_CTX       131
 enum {
+    ST_HELPER_INT_POW = 59,
     ST_HELPER_LOCAL_FILL = 81, ST_HELPER_LOCAL_APPEND = 82, ST_HELPER_LOCAL_RANGE = 84,
-    ST_HELPER_LOCAL_POP = 85, ST_HELPER_LOCAL_CLEAR = 86, ST_HELPER_LOCAL_REVERSE = 87
+    ST_HELPER_LOCAL_POP = 85, ST_HELPER_LOCAL_CLEAR = 86, ST_HELPER_LOCAL_REVERSE = 87,
+    ST_HELPER_LOCAL_INSERT = 92, ST_HELPER_LOCAL_COPY = 93, ST_HELPER_LOCAL_REVERSE_PREFIX = 94
 };
 typedef int64_t (*StencilHelperFn)(int64_t *slots, int64_t off_a, int64_t off_b, int64_t off_d);
 typedef int64_t (*StencilTrampolineFn)(void *entry_pc, int64_t *slots, uintptr_t *breaker);
@@ -24,6 +26,48 @@ enum {
     ST_MATH_LOG = 3,
     ST_MATH_COUNT = 4,
 };
+
+static inline int rc_st_mul_i64_checked(int64_t a, int64_t b, int64_t *out) {
+    if (a == 0 || b == 0) { *out = 0; return 1; }
+    if (a == INT64_MIN || b == INT64_MIN) {
+        if (a == 1) { *out = b; return 1; }
+        if (b == 1) { *out = a; return 1; }
+        return 0;
+    }
+    uint64_t ua = (a < 0) ? (uint64_t)(-a) : (uint64_t)a;
+    uint64_t ub = (b < 0) ? (uint64_t)(-b) : (uint64_t)b;
+    int neg = (a < 0) != (b < 0);
+    uint64_t lim = neg ? ((uint64_t)INT64_MAX + 1ULL) : (uint64_t)INT64_MAX;
+    if (ua > lim / ub) return 0;
+    uint64_t prod = ua * ub;
+    *out = neg ? (prod == ((uint64_t)INT64_MAX + 1ULL) ? INT64_MIN : -(int64_t)prod) : (int64_t)prod;
+    return 1;
+}
+
+static int64_t rc_st_int_pow(int64_t *slots, int64_t off_a, int64_t off_b, int64_t off_d) {
+    int64_t base = slots[off_a >> 3];
+    int64_t exp = slots[off_b >> 3];
+    if (exp < 0) return -1;
+    if (exp == 0) { slots[off_d >> 3] = 1; return 0; }
+    if (base == 0) { slots[off_d >> 3] = 0; return 0; }
+    if (base == 1) { slots[off_d >> 3] = 1; return 0; }
+    if (base == -1) { slots[off_d >> 3] = (exp & 1) ? -1 : 1; return 0; }
+    if (exp > 63) return -1;
+    int64_t res = 1;
+    int64_t b = base;
+    uint64_t e = (uint64_t)exp;
+    while (e > 0) {
+        if (e & 1ULL) {
+            if (!rc_st_mul_i64_checked(res, b, &res)) return -1;
+        }
+        e >>= 1;
+        if (e > 0) {
+            if (!rc_st_mul_i64_checked(b, b, &b)) return -1;
+        }
+    }
+    slots[off_d >> 3] = res;
+    return 0;
+}
 
 static double rc_st_exp(double x) { return exp(x); }
 static double rc_st_sin(double x) { return sin(x); }

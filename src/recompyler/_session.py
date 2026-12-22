@@ -4,11 +4,56 @@ import gc
 import os
 import sys
 from time import perf_counter_ns
-from types import ModuleType
+
+ModuleType = type(sys)
 
 
 class _InputError(Exception):
     pass
+
+
+class _PrivateBytecode:
+    """An isolated prefix for imports, usually empty after guarded loading."""
+
+    def __init__(self, prefix):
+        self.fallback = None
+        # Use the normal allocator when already loaded (including custom
+        # tempfile.tempdir) or when choosing a writable root needs probing.
+        if "tempfile" not in sys.modules:
+            root = os.getenv("TMPDIR") or os.getenv("TEMP") or os.getenv("TMP")
+            if root and os.path.isabs(root):
+                path = os.path.join(root, prefix + os.urandom(12).hex())
+                sys.audit("tempfile.mkdtemp", path)
+                try:
+                    os.mkdir(path, 0o700)
+                except OSError:
+                    pass
+                else:
+                    self.name = path
+                    self.identity = os.stat(path, follow_symlinks=False)
+                    return
+        from tempfile import TemporaryDirectory
+        self.fallback = TemporaryDirectory(prefix=prefix)
+        self.name = self.fallback.name
+
+    def cleanup(self):
+        if self.fallback is not None:
+            self.fallback.cleanup()
+            return
+        try:
+            os.rmdir(self.name)
+        except FileNotFoundError:
+            pass
+        except OSError as exc:
+            import errno
+            if exc.errno not in (errno.ENOTEMPTY, errno.EEXIST):
+                raise
+            # Only fallback loaders that wrote actual bytecode need this.
+            # Never follow a replacement into a different directory tree.
+            from shutil import rmtree
+            if not os.path.samestat(self.identity, os.stat(self.name, follow_symlinks=False)):
+                raise
+            rmtree(self.name)
 
 
 def _jobs(args):
@@ -80,6 +125,23 @@ def _drop_local_modules(before, directory):
         sys.modules.pop(name, None)
 
 
+def _restore_environment(environ, saved, encoded):
+    # CPython stores native strings on Windows and bytes on POSIX. Compare
+    # the backing dictionaries directly, but always mutate the public mapping
+    # so that putenv/unsetenv and the environment inherited by children agree.
+    current = environ._data if encoded else environ
+    if encoded and current == saved:
+        return
+    for key in current.keys() - saved.keys():
+        del environ[environ.decodekey(key) if encoded else key]
+    for key, value in saved.items():
+        if current.get(key) != value:
+            if encoded:
+                environ[environ.decodekey(key)] = environ.decodevalue(value)
+            else:
+                environ[key] = value
+
+
 def _run_one(code, script, arguments, pipe, local):
     # Replace the module too, so import __main__ and pickling see this job.
     main = ModuleType("__main__")
@@ -90,7 +152,8 @@ def _run_one(code, script, arguments, pipe, local):
     streams = sys.stdin, sys.stdout, sys.stderr
     cwd = os.getcwd()
     environ = os.environ
-    saved = environ.copy()
+    encoded = type(environ) is getattr(os, "_Environ", None) and type(environ._data) is dict
+    saved = (environ._data if encoded else environ).copy()
     null = open(os.devnull, "r") if pipe else None
     if local:
         before = set(sys.modules)
@@ -115,11 +178,7 @@ def _run_one(code, script, arguments, pipe, local):
         if null is not None:
             null.close()
         os.environ = environ
-        for key in environ.keys() - saved.keys():
-            del environ[key]
-        for key, value in saved.items():
-            if environ.get(key) != value:
-                environ[key] = value
+        _restore_environment(environ, saved, encoded)
         os.chdir(cwd)
         if local:
             _drop_local_modules(before, os.path.dirname(code.co_filename))
@@ -134,7 +193,7 @@ def _run_one(code, script, arguments, pipe, local):
                     raise
 
 
-def _process(args, arguments, arrays):
+def _process(args, arguments, arrays, *, fresh_imports=False):
     """Let the ordinary runner own the whole lifecycle, including atexit."""
     import subprocess
 
@@ -152,7 +211,18 @@ def _process(args, arguments, arrays):
     command.extend([os.path.abspath(args.script) if args.script.startswith("-") else args.script, *arguments])
     env = dict(os.environ, RECOMPYLER_ARRAY_LOOPS="1" if arrays else "0")
     try:
-        child = subprocess.run(command, env=env, stdin=subprocess.DEVNULL if args.jobs == "-" else None)
+        stdin = subprocess.DEVNULL if args.jobs == "-" else None
+        if fresh_imports:
+            # A restored timestamp can fool CPython's ordinary .pyc lookup
+            # even in a brand new interpreter. Never overwrite user caches.
+            cache = _PrivateBytecode("recompyler-refresh-")
+            try:
+                env.update(PYTHONPYCACHEPREFIX=cache.name, PYTHONDONTWRITEBYTECODE="1")
+                child = subprocess.run(command, env=env, stdin=stdin)
+            finally:
+                cache.cleanup()
+        else:
+            child = subprocess.run(command, env=env, stdin=stdin)
     except OSError as exc:
         raise _InputError(f"cannot start job: {exc}") from exc
     return child.returncode if child.returncode >= 0 else 128 - child.returncode
@@ -190,12 +260,22 @@ def run_session(args):
             return 2
     else:
         try:
-            with open(filename, "rb") as source:
-                raw = source.read()
-            code = compile(raw, filename, "exec", dont_inherit=True)
+            native_enabled = not args.no_jit and os.environ.get("RECOMPYLER_JIT") != "0"
             if args.state == "auto":
                 from ._session_policy import SessionPolicy
-                policy = SessionPolicy(raw, filename, learn=not args.no_jit, persist=True, arrays=arrays)
+                raw, guard = SessionPolicy.read_source(filename, native=native_enabled)
+            else:
+                with open(filename, "rb") as source:
+                    raw = source.read()
+            code = None
+            if native_enabled:
+                from . import _script_code
+                code = _script_code(filename, len(raw), raw=raw, stats=args.stats)
+            if code is None:
+                code = compile(raw, filename, "exec", dont_inherit=True)
+            if args.state == "auto":
+                policy = SessionPolicy(raw, filename, learn=not args.no_jit, persist=True,
+                                       arrays=arrays, guard=guard)
             del raw
         except OSError as exc:
             print(f"recompyler session: {exc}", file=sys.stderr)
@@ -209,11 +289,12 @@ def run_session(args):
         hits = arm_script(filename, args.stats, compiled=code, repeats=args.repeat or 1)
 
     jobs = _jobs(args)
+    local_cache = imports = None
     try:
         if ((args.native or args.state == "auto") and not args.no_jit
                 and os.environ.get("RECOMPYLER_JIT") != "0"):
             from ._session_native import start_session
-            native = start_session(code)
+            native = start_session(code, packages=getattr(args, "library_package", ()))
         if args.preload_numpy:
             _preload(filename)
         if args.stats:
@@ -227,7 +308,8 @@ def run_session(args):
             route = f" reason={reason}" if policy is not None else ""
             if state == "process":
                 start = perf_counter_ns()
-                status = _process(args, arguments, arrays)
+                status = _process(args, arguments, arrays,
+                                  fresh_imports=reason in ("changed-helper", "changed-script"))
                 elapsed = (perf_counter_ns() - start) / 1e6
                 if automatic and not status and reason in ("timing-trial", "measured-faster", "cached-faster"):
                     policy.observe(arguments, state, elapsed)
@@ -242,14 +324,35 @@ def run_session(args):
             start = perf_counter_ns()
             if native:
                 native.begin(arguments)
+            guarded_imports = automatic and state == "local"
+            if guarded_imports:
+                # The policy analyzed current helper sources. A preexisting
+                # timestamp-based .pyc could contain different code. Reuse
+                # only bytecode created during this validated session.
+                if local_cache is None:
+                    local_cache = _PrivateBytecode("recompyler-session-")
+                    if policy.analysis.sources:
+                        from ._session_imports import SessionImports
+                        imports = SessionImports(policy)
+                previous_prefix = sys.pycache_prefix
+                sys.pycache_prefix = local_cache.name
             try:
-                copy_context().run(_run_one, code, args.script, arguments, args.jobs == "-", state == "local")
+                if guarded_imports and imports is not None:
+                    with imports:
+                        copy_context().run(_run_one, code, args.script, arguments, args.jobs == "-", True)
+                    if args.stats:
+                        route += f" import_code_hits={imports.hits} import_compiles={imports.compiled}"
+                else:
+                    copy_context().run(_run_one, code, args.script, arguments, args.jobs == "-", state == "local")
             finally:
+                if guarded_imports:
+                    sys.pycache_prefix = previous_prefix
                 if native:
-                    native.end()
+                    native.end(final=index == args.repeat)
             # A script-defined function can hold its globals, including large
             # arrays, in a cycle. Reclaim young cycles between requests.
-            gc.collect(0)
+            if index != args.repeat:
+                gc.collect(0)
             elapsed = (perf_counter_ns() - start) / 1e6
             if automatic:
                 policy.observe(arguments, state, elapsed)
@@ -268,6 +371,8 @@ def run_session(args):
             native.close()
         if hits is not None:
             disarm_script()
+        if local_cache is not None:
+            local_cache.cleanup()
     if policy is not None:
         policy.save()
     if args.stats and report:

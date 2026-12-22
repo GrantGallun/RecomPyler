@@ -92,20 +92,38 @@ def assume(builder,condition):
     return builder.call(function,[condition])
 
 
-def optimize_module(module,target,*,speed_level=3):
-    """One full new-PM pipeline, shared by JIT and AOT; strict FP stays on."""
+def _frame_passes():
+    """Promote local slots and simplify the guards around opaque callbacks."""
+    manager = binding.create_new_module_pass_manager()
+    manager.add_simplify_cfg_pass()
+    manager.add_sroa_pass()
+    manager.add_instruction_combine_pass()
+    manager.add_simplify_cfg_pass()
+    manager.add_dead_store_elimination_pass()
+    manager.add_instruction_combine_pass()
+    manager.add_simplify_cfg_pass()
+    manager.add_global_dead_code_eliminate_pass()
+    return manager
+
+
+def optimize_module(module,target,*,speed_level=3,shared_frame=False):
+    """Share validation and strict FP rules across JIT and offline emission."""
     module.verify()
     # llvmlite 0.50's IR attribute table lacks willreturn and strictfp, although
     # its bundled LLVM supports it through the public binding API.
+    # Constrained operations require a declaration. Avoid printing every
+    # definition just to search for uses when no such intrinsic exists.
+    constrained = any(f.is_declaration and f.name.startswith('llvm.experimental.constrained.')
+                      for f in module.functions)
     for function in module.functions:
         if function.is_declaration and function.name in API_ATTRIBUTES:
             function.add_function_attribute('willreturn')
-        if not function.is_declaration and 'llvm.experimental.constrained.' in str(function):
+        if constrained and not function.is_declaration and 'llvm.experimental.constrained.' in str(function):
             function.add_function_attribute('strictfp')
     if speed_level > 0:
         with binding.create_pipeline_tuning_options(speed_level=speed_level) as tuning:
             with binding.create_pass_builder(target,tuning) as passes:
-                with passes.getModulePassManager() as manager:
+                with (_frame_passes() if shared_frame else passes.getModulePassManager()) as manager:
                     manager.run(module,passes)
         module.verify()
     return module

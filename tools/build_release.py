@@ -13,6 +13,7 @@ Usage:
 """
 import argparse
 from hashlib import sha256
+from importlib.util import source_from_cache
 import os
 from pathlib import Path
 import shutil
@@ -37,6 +38,7 @@ LAUNCHER_C = r"""
 #include <stdio.h>
 #include <stdlib.h>
 #include "native_run.h"
+#include "native_engine.h"
 
 typedef int (*PyMainFn)(int, wchar_t **);
 
@@ -45,6 +47,7 @@ int wmain(int argc, wchar_t **argv) {
     wchar_t exe_path[MAX_PATH * 4];
     DWORD n = GetModuleFileNameW(NULL, exe_path, MAX_PATH * 4);
     if (n == 0 || n >= MAX_PATH * 4) return 2;
+    if (argc == 2 && !wcscmp(argv[1], L"engine")) return rc_engine_main(exe_path);
     wchar_t *slash = wcsrchr(exe_path, L'\\');
     if (!slash) return 2;
     *slash = L'\0';
@@ -85,12 +88,21 @@ int wmain(int argc, wchar_t **argv) {
         *frozen = startup_modules;
     }
 
-    int new_argc = argc + 1;
+    /* Preserve ordinary script startup when the environment opts out
+       of the native launcher, including custom import paths. */
+    int direct = argc >= 4 && !wcscmp(argv[1], L"run") &&
+                 !wcscmp(argv[2], L"--engine-fallback") && rc_absolute(argv[3]) &&
+                 !rc_native_allowed();
+    int new_argc = direct ? argc - 2 : argc + 1;
     wchar_t **new_argv = (wchar_t **)malloc((size_t)(new_argc + 1) * sizeof(wchar_t *));
     if (!new_argv) return 2;
     new_argv[0] = py_exe;
-    new_argv[1] = entry_py;
-    for (int i = 1; i < argc; i++) new_argv[i + 1] = argv[i];
+    if (direct) {
+        for (int i = 3; i < argc; i++) new_argv[i - 2] = argv[i];
+    } else {
+        new_argv[1] = entry_py;
+        for (int i = 1; i < argc; i++) new_argv[i + 1] = argv[i];
+    }
     new_argv[new_argc] = NULL;
 
     int rc = py_main(new_argc, new_argv);
@@ -105,12 +117,12 @@ import os
 import sys
 
 _SUBCOMMANDS = frozenset(("run", "session", "tune", "profile", "compile", "map", "benchmark", "doctor", "cache"))
-_FAST_FLAGS = frozenset(("--jit", "--no-jit", "--fast", "--strict-np-reduce", "--stats", "--native"))
+_FAST_FLAGS = frozenset(("--jit", "--async-jit", "--no-jit", "--fast", "--strict-np-reduce", "--stats", "--native"))
 
 
 def _fast_main():
     args = sys.argv[1:]
-    if args and not args[0].startswith("-") and args[0] not in _SUBCOMMANDS and os.path.isfile(args[0]):
+    if args and not args[0].startswith("-") and args[0] not in _SUBCOMMANDS:
         args = ["run", *args]
     if len(args) >= 2 and args[0] == "run":
         jit_mode = "auto"
@@ -119,10 +131,18 @@ def _fast_main():
         native = os.environ.get("RECOMPYLER_NATIVE_RUN") == "1"
         strict_np = False
         idx = 1
+        # Private worker children have an isolated lifetime. Skip detached
+        # feedback compilation, and never repeat a failed native guard.
+        child = args[1:3] == ["--native", "--engine-child"] or args[1] == "--engine-fallback"
+        if child:
+            native = args[1] == "--native"
+            idx = 3 if native else 2
         while idx < len(args) and args[idx] in _FAST_FLAGS:
             fl = args[idx]
             if fl == "--jit":
                 jit_mode = "eager"
+            elif fl == "--async-jit":
+                jit_mode = "async"
             elif fl == "--no-jit":
                 jit_mode = "off"
             elif fl == "--fast":
@@ -134,26 +154,48 @@ def _fast_main():
             elif fl == "--native":
                 native = True
             idx += 1
-        if idx < len(args) and not args[idx].startswith("-") and os.path.isfile(args[idx]):
+        size = None
+        if idx < len(args) and not args[idx].startswith("-"):
+            from stat import S_ISREG
+            try:
+                info = os.stat(args[idx])
+                if S_ISREG(info.st_mode):
+                    size = info.st_size
+            except (OSError, ValueError):
+                pass
+        if size is not None:
             if fast_mode:
                 os.environ["RECOMPYLER_FAST"] = "1"
             if strict_np:
                 os.environ["RECOMPYLER_STRICT_NP_REDUCE"] = "1"
             from _recompyler_adapter import adapter
-            from _recompyler_run import run
-            if (native and jit_mode == "auto" and not fast_mode and not strict_np
+            fallback = [] if child and native else None
+            if (native and 0 < size <= 262144 and jit_mode == "auto" and not fast_mode and not strict_np
                     and not os.environ.get("PYTHONPATH")
                     and os.environ.get("RECOMPYLER_STENCIL_CACHE") != "0"
                     and adapter.plan_pending()):
+                handles = []
                 try:
-                    from _native_run import prepare
-                    prepared = prepare(adapter, args[idx], bytes.fromhex("@NATIVE_ABI@"))
-                except Exception:
-                    prepared = False
-                if show_stats:
-                    print("[recompyler] native_plan=" + ("saved" if prepared else "unavailable"), file=sys.stderr)
-                if prepared and adapter.launch_prepared():
-                    return 0
+                    try:
+                        import _imp
+                        if _imp.is_frozen("_recompyler_native_run"):
+                            from _recompyler_native_run import prepare
+                        else:
+                            from _native_run import prepare
+                        prepared = prepare(adapter, args[idx], bytes.fromhex("@NATIVE_ABI@"), handles,
+                                           fallback=fallback)
+                    except Exception:
+                        prepared = False
+                    if show_stats:
+                        print("[recompyler] native_plan=" + ("saved" if prepared else "unavailable"), file=sys.stderr)
+                    if prepared and adapter.launch_prepared(handles):
+                        return 0
+                finally:
+                    if handles:
+                        import _winapi
+                        for handle in handles:
+                            _winapi.CloseHandle(handle)
+            from _recompyler_run import run
             report = None
             if (jit_mode != "off" and os.environ.get("RECOMPYLER_ARRAY_LOOPS") == "1"
                     and os.environ.get("RECOMPYLER_IMPORT_PACK") != "0"):
@@ -161,7 +203,11 @@ def _fast_main():
                 if _imp.is_frozen("_recompyler_imports"):
                     from _recompyler_imports import install, report
                     install()
-            result = run(adapter, args[idx], args[idx + 1:], None, jit=jit_mode, stats=show_stats)
+            if child:
+                return run(adapter, args[idx], args[idx + 1:], None, script_size=size, background=False,
+                           fallback=fallback)
+            result = run(adapter, args[idx], args[idx + 1:], None, jit=jit_mode,
+                         stats=show_stats, script_size=size)
             if show_stats and report is not None:
                 report()
             return result
@@ -192,17 +238,61 @@ def _find_vcvars():
     return None
 
 
-def _native_abi():
+def _native_abi(lib):
+    import ast
     digest = sha256(b"recompyler-native-run-v2")
+    # Private iteration plans can contain the target runtime's exact order
+    # for a literal integer set. Rebuild them if its implementation changes.
+    digest.update(sha256((lib.parent / "python314.dll").read_bytes()).digest())
     sources = [ROOT / "tools" / name for name in
-               ("build_release.py", "_native_run.py", "native_run.h", "native_simd.h", "native_float.cpp")]
+               ("build_release.py", "freeze_launcher.py", "_native_run.py", "native_run.h", "native_source.h", "native_dependencies.h",
+                "native_simd.h", "native_reductions.h", "native_decimal.h", "native_wide.h",
+                "native_sequences.h", "native_float.cpp")]
+    sources.extend((lib / "decimal.py", lib / "numbers.py"))
+    # Use the same declaration dependency list as the runtime. Reading
+    # just the data avoids importing the compiler into the build process.
+    declarations = ast.parse((ROOT / 'src/recompyler/_native_declarations.py').read_bytes())
+    providers, = (ast.literal_eval(node.value) for node in declarations.body
+                  if isinstance(node, ast.Assign) and isinstance(node.targets[0], ast.Name)
+                  and node.targets[0].id == 'PROVIDER_FILES')
+    sources.extend(lib / (name + '.py') for name in providers)
+    digest.update(sha256((lib.parent / "DLLs/_decimal.pyd").read_bytes()).digest())
+    sources.append(lib / "ast.py")  # private planner helpers in freeze_launcher
+    sources.append(lib / "__future__.py")
+    sources.append(lib / "hashlib.py")  # imports checked by the guarded buffer sink
+    sources.extend((lib / "collections" / "__init__.py", lib / "keyword.py", lib / "operator.py", lib / "reprlib.py"))
+    # Source spelling and operator numbers come from the target interpreter.
+    sources.extend(lib / name for name in ("dis.py", "opcode.py", "_opcode_metadata.py"))
+    sources.append(lib / "bisect.py")
+    provider = lib.parent / "DLLs" / "_hashlib.pyd"
+    if provider.is_file():
+        digest.update(sha256(provider.read_bytes()).digest())
     sources.extend(ROOT / "src/recompyler" / name for name in
                    ("_instruction_stream.py", "_storage.py", "_element_graph.py"))
+    sources.extend(sorted((ROOT / "src/recompyler").glob("_native_*.py")))
     sources.extend(sorted((ROOT / "src/recompyler").glob("_stencil*.py")))
     sources.extend(sorted((ROOT / "src/recompyler/ir").glob("_typed_stencil*.h")))
     for path in sources:
         digest.update(sha256(path.read_bytes().replace(b"\r\n", b"\n")).digest())
     return digest.digest()
+
+
+def _decimal_library(fork_dir, vcvars, tmp, bundle):
+    """Build the same x64 arithmetic provider as CPython, without Python objects."""
+    provider = fork_dir / "externals/mpdecimal-4.0.0"
+    lib = provider / "libmpdec"
+    headers = fork_dir / "Modules/_decimal/windows"
+    units = ("basearith constants context convolute crt difradix2 fnt fourstep io mpalloc "
+             "mpdecimal numbertheory sixstep transpose").split()
+    sources = " ".join(f'"{lib / (unit + ".c")}"' for unit in units)
+    cmd = (f'call "{vcvars}" >nul && ml64 /nologo /c "{lib / "vcdiv64.asm"}" && '
+           f'cl /nologo /O2 /MT /c /DCONFIG_64 /DMASM /D_CRT_SECURE_NO_WARNINGS '
+           f'/I"{headers}" /I"{lib}" {sources} && '
+           f'lib.exe /nologo /out:decimal.lib vcdiv64.obj {" ".join(unit + ".obj" for unit in units)}')
+    subprocess.run(f'cmd.exe /d /s /c "{cmd}"', shell=True, cwd=tmp, check=True)
+    shutil.copy2(provider / "COPYRIGHT.txt", bundle / "LICENSE-libmpdec.txt")
+    # Keep the library's private io.h off the launcher's include path.
+    shutil.copy2(lib / "mpdecimal64vc.h", tmp)
 
 
 def _compile_launcher(out_exe: Path, fork_dir: Path):
@@ -219,7 +309,7 @@ def _compile_launcher(out_exe: Path, fork_dir: Path):
         src = Path(tmp) / "recompyler_launcher.c"
         (Path(tmp) / "native_abi.h").write_text(
             "static const unsigned char rc_native_abi[32] = {" +
-            ",".join(map(str, _native_abi())) + "};\n", encoding="ascii")
+            ",".join(map(str, _native_abi(out_exe.parent / "runtime/Lib"))) + "};\n", encoding="ascii")
         src.write_text(LAUNCHER_C, encoding="utf-8")
         manifest = Path(tmp) / "launcher.manifest"
         manifest.write_text(
@@ -228,16 +318,18 @@ def _compile_launcher(out_exe: Path, fork_dir: Path):
             '<longPathAware xmlns="http://schemas.microsoft.com/SMI/2016/WindowsSettings">true</longPathAware>'
             '</windowsSettings></application></assembly>', encoding="utf-8",
         )
+        _decimal_library(fork_dir, vcvars, tmp, out_exe.parent)
         cmd = (f'call "{vcvars}" >nul && cl.exe /nologo /O2 /MT /std:c++17 '
                f'"{ROOT / "tools/native_float.cpp"}" '
                f'/I"{fork_dir / "Include"}" /I"{fork_dir / "PC"}" "{src}" /Fe:"{out_exe}" '
                f'/I"{ROOT / "tools"}" /I"{ROOT / "src/recompyler/ir"}" /I"{tmp}" '
-               f'/link bcrypt.lib /SUBSYSTEM:CONSOLE /MANIFEST:EMBED /MANIFESTINPUT:"{manifest}"')
+               f'/link bcrypt.lib decimal.lib /SUBSYSTEM:CONSOLE /MANIFEST:EMBED /MANIFESTINPUT:"{manifest}"')
         res = subprocess.run(f'cmd.exe /d /s /c "{cmd}"', shell=True, cwd=tmp, capture_output=True, text=True)
         if res.returncode != 0:
-            print(f"  [warn] cl.exe failed ({res.returncode}): {res.stdout}\n{res.stderr}")
-            return False
-    return out_exe.is_file()
+            raise RuntimeError(f"cl.exe failed ({res.returncode}): {res.stdout}\n{res.stderr}")
+    if not out_exe.is_file():
+        raise RuntimeError(f"Missing native launcher after compilation: {out_exe}")
+    return True
 
 
 def _copy_pkg_from_site(pkg_name: str, dest_site: Path, py_exe: Path):
@@ -274,6 +366,41 @@ def _check_warm_cache(runtime_dir, env):
                     "if typed_loader._runtime() is None:\n"
                     "    raise SystemExit('portable warm cache unavailable')"],
                    cwd=runtime_dir, env={**env, "PYTHON_JIT": "0"}, check=True, timeout=30)
+
+
+def _compile_runtime(py_exe, lib):
+    """Precompile the bundled stdlib and compiler before optional packages.
+
+    Every fresh Python child otherwise parses uncached imports again on
+    read-only installs. Use CPython's checked hashes so extracted timestamps
+    do not matter and edits still invalidate bytecode after relocation.
+    """
+    subprocess.run(
+        [str(py_exe), "-I", "-B", "-m", "compileall", "-q", "-f",
+         "--invalidation-mode", "checked-hash", "-s", str(lib), str(lib)],
+        check=True,
+    )
+
+
+def _relocatable_bytecode(runtime_dir):
+    """Rebuild caches created by bundle verification with checked source hashes.
+
+    The smoke runs discover the transitive imports for the bundled runtime,
+    including optional packages. ZIP extraction can change every timestamp.
+    """
+    lib = runtime_dir / "Lib"
+    sources = []
+    for cache in lib.rglob("*.pyc"):
+        with cache.open("rb") as stream:
+            flags = int.from_bytes(stream.read(8)[4:], "little")
+        if flags != 3:  # PEP 552 checked hash
+            sources.append(source_from_cache(str(cache)))
+    if sources:
+        subprocess.run(
+            [str(runtime_dir / "python.exe"), "-I", "-B", "-X", "utf8", "-m", "compileall",
+             "-q", "-f", "--invalidation-mode", "checked-hash", "-s", str(lib), "-i", "-"],
+            input="\n".join(sources).encode("utf-8"), check=True,
+        )
 
 
 def build_release(fork_dir: Path, out_dir: Path, *, minimal=False, make_zip=True):
@@ -337,26 +464,12 @@ def build_release(fork_dir: Path, out_dir: Path, *, minimal=False, make_zip=True
     shutil.copy2(ROOT / "src" / "_recompyler_run.py", site_dir / "_recompyler_run.py")
     shutil.copy2(ROOT / "tools/_native_run.py", site_dir / "_native_run.py")
     (site_dir / "_recompyler_entry.py").write_text(
-        ENTRY_PY.replace("@NATIVE_ABI@", _native_abi().hex()), encoding="utf-8")
+        ENTRY_PY.replace("@NATIVE_ABI@", _native_abi(runtime_dir / "Lib").hex()), encoding="utf-8")
     shutil.copy2(pyd_src, site_dir / pyd_src.name)
     if stamp_src.is_file():
         shutil.copy2(stamp_src, site_dir / stamp_src.name)
 
-    # ZIP timestamps have two-second precision. Some extractors replace
-    # them entirely. Validate the compiler and its cold dependencies by
-    # content so relocation does not cause a full recompile on first use.
-    lib = runtime_dir / "Lib"
-    subprocess.run(
-        [str(py_exe), "-I", "-m", "compileall", "-q", "-f",
-         "--invalidation-mode", "checked-hash", "-s", str(lib),
-         *(str(lib / f"{name}.py") for name in ("opcode", "_opcode_metadata", "struct", "types")),
-         str(site_dir / "_recompyler_entry.py"),
-         str(site_dir / "_recompyler_adapter.py"),
-         str(site_dir / "_recompyler_run.py"),
-         str(site_dir / "_native_run.py"),
-         str(site_dir / "recompyler")],
-        check=True,
-    )
+    _compile_runtime(py_exe, runtime_dir / "Lib")
 
     # copytree includes the developer's optional extensions. Override the
     # two tied to the interpreter signature without changing the checkout.
@@ -394,16 +507,19 @@ def build_release(fork_dir: Path, out_dir: Path, *, minimal=False, make_zip=True
     )
     shutil.copy2(ROOT / "README.md", bundle_dir / "README.md")
     (bundle_dir / "docs").mkdir(exist_ok=True)
-    for guide in ("NATIVE-RUN-2026-12-14.md", "STANDALONE-2026-12-14.md"):
+    for guide in ("NATIVE-RUN-2026-12-14.md", "STANDALONE-2026-12-14.md", "NATIVE-ENGINE.md"):
         shutil.copy2(ROOT / "docs" / guide, bundle_dir / "docs" / guide)
     ex_dir = bundle_dir / "examples"
     ex_dir.mkdir(exist_ok=True)
     for ex_name in ("workload.py", "sum.py", "prime_sieve.py", "linked_checksum.py",
                     "integral.py", "sparse_counts.py", "graph_walk.py", "particle.py", "particle_cloud.py",
-                    "particle_batch.py", "squared_error.py", "deviations.py", "text_scan.py"):
+                    "particle_batch.py", "squared_error.py", "deviations.py", "text_scan.py", "calibrate.py"):
         src_ex = ROOT / "examples" / ex_name
         if src_ex.is_file():
             shutil.copy2(src_ex, ex_dir / ex_name)
+    (ex_dir / "rp_signals").mkdir(exist_ok=True)
+    for helper in ("__init__.py", "transform.py", "baseline.py"):
+        shutil.copy2(ROOT / "examples" / "rp_signals" / helper, ex_dir / "rp_signals" / helper)
     if (ROOT / "tools" / "bench_suite.py").is_file():
         shutil.copy2(ROOT / "tools" / "bench_suite.py", ex_dir / "bench_suite.py")
 
@@ -412,7 +528,8 @@ def build_release(fork_dir: Path, out_dir: Path, *, minimal=False, make_zip=True
     launcher = bundle_dir / ("recompyler.exe" if has_exe else "recompyler.cmd")
     clean_env = {
         k: v for k, v in os.environ.items()
-        if k.upper() not in ("PYTHONPATH", "PYTHONHOME", "PYTHONOPTIMIZE",
+        if k.upper() not in ("PYTHONPATH", "PYTHONHOME", "PYTHONOPTIMIZE", "PYTHONDONTWRITEBYTECODE",
+                             "PYTHONPYCACHEPREFIX",
                              "RECOMPYLER_LIBRARY_CACHE", "RECOMPYLER_CACHE", "RECOMPYLER_NATIVE_RUN",
                              "RECOMPYLER_STENCIL_CACHE")
     }
@@ -477,7 +594,30 @@ def build_release(fork_dir: Path, out_dir: Path, *, minimal=False, make_zip=True
                                       capture_output=True, text=True, timeout=30)
                 assert proc.returncode == 0 and proc.stdout == expected, proc.stderr
                 assert ("simd_loops=0 " if simd == "0" else "simd_loops=4 ") in proc.stderr, proc.stderr
-            print("      native-run: isolated launcher passed, including SIMD and ordered sum")
+            for program, reading, expected in ((launcher, "135", "21"), (isolated, "112", "-48")):
+                proc = subprocess.run([program, "run", "--native", "--stats",
+                                       ex_dir / "calibrate.py", reading, "3"],
+                                      env=clean_env, capture_output=True, text=True, timeout=30)
+                assert proc.returncode == 0 and proc.stdout.strip() == expected, proc.stderr
+                if program == isolated:
+                    assert "mode=native-run" in proc.stderr, proc.stderr
+            print("      native-run: isolated launcher passed, including SIMD, ordered sum and local packages")
+            # Reopen a verified plan in a worker without Python beside it.
+            # Also check fallback and recovery in the full installation.
+            subprocess.run([str(runtime_dir / "python.exe"), "-I", "-B", "-c",
+                            "import sys\nfrom recompyler.engine import NativeEngine\n"
+                            "for path in sys.argv[1:3]:\n"
+                            "    with NativeEngine(path) as engine:\n"
+                            "        def check(value, route):\n"
+                            "            r = engine.run(sys.argv[3], [value])\n"
+                            "            assert r.route == route and not r.returncode and "
+                            "r.stdout.strip() == b'17', r\n"
+                            "        check('10', 'native')\n"
+                            "        if path == sys.argv[1]: check('1_0', 'child')\n"
+                            "        check('10', 'reused')\n",
+                            str(launcher), str(isolated), str(numeric)],
+                           env=clean_env, check=True, timeout=30)
+            print("      engine: isolated native reuse and child fallback passed")
         # A background python.exe can publish a pack beyond MAX_PATH. The
         # foreground launcher must see it on hosts that support long paths.
         if has_exe:
@@ -489,11 +629,14 @@ def build_release(fork_dir: Path, out_dir: Path, *, minimal=False, make_zip=True
                 "assert os.path.isfile(encodings.__file__)\n"
                 "assert os.path.dirname(encodings.__file__) in encodings.__path__\n"
                 "from recompyler._instruction_stream import opcode as decoder\n"
+                "from recompyler import _stencil_cache, _library_plan, _run_training\n"
                 "import opcode\n"
                 "assert (decoder is opcode) == (sys.argv[1] == 'disk')\n"
                 "for key, value in vars(decoder).items():\n"
                 "    if not key.startswith('__'): assert value == getattr(opcode, key), key\n"
-                "for mod in (runner, encodings, encodings.utf_8, encodings.utf_8_sig):\n"
+                "for mod in (runner, encodings, encodings.utf_8, encodings.utf_8_sig,\n"
+                "            _stencil_cache, _library_plan, _run_training):\n"
+                "    assert os.path.isfile(mod.__file__), mod\n"
                 "    assert (mod.__spec__.origin == 'frozen') == (sys.argv[1] == 'embedded')\n",
                 encoding="utf-8",
             )
@@ -539,6 +682,8 @@ def build_release(fork_dir: Path, out_dir: Path, *, minimal=False, make_zip=True
             if time.monotonic() >= deadline:
                 raise TimeoutError("smoke-test cache worker did not finish")
             time.sleep(0.05)
+
+    _relocatable_bytecode(runtime_dir)
 
     # 6. Optional zip archive
     zip_path = None

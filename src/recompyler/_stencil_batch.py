@@ -153,7 +153,7 @@ def can_share_update(fn, helper, ops, actual, kinds):
     and overlapping storage. Only guarded range/len calls can occur inside.
     """
     if (not st._supports_reordering() or helper.__builtins__ is not fn.__builtins__
-            or helper.__defaults__ or helper.__kwdefaults__
+            or st.has_defaults(helper)
             or any(t not in (st.T_I64, st.T_F64, st.T_BOOL, st.T_I64_ARR_RO,
                              st.T_F64_ARR_RO, st.T_I64_ARR_RW, st.T_F64_ARR_RW)
                    for t, _ in actual)

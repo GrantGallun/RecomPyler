@@ -83,3 +83,28 @@ extern "C" int rc_format_double(int64_t bits, char *output, int precision) {
     *out = '\0';
     return 1;
 }
+
+extern "C" int rc_hex_double(int64_t bits, char *output) {
+    // Binary64 stores exactly 13 hexadecimal fraction digits. CPython
+    // keeps every digit, even for subnormals, except for signed zeros.
+    uint64_t raw = static_cast<uint64_t>(bits);
+    int biased = static_cast<int>((raw >> 52) & 0x7ff);
+    if (biased == 0x7ff) return rc_format_double(bits, output, -1);
+    char *out = output;
+    if (raw >> 63) *out++ = '-';
+    if (!(raw << 1)) {
+        std::memcpy(out, "0x0.0p+0", sizeof("0x0.0p+0"));
+        return 1;
+    }
+    std::memcpy(out, biased ? "0x1." : "0x0.", 4);
+    out += 4;
+    for (int shift = 48; shift >= 0; shift -= 4)
+        *out++ = "0123456789abcdef"[(raw >> shift) & 15];
+    *out++ = 'p';
+    int power = biased ? biased - 1023 : -1022;
+    if (power >= 0) *out++ = '+';
+    auto exponent = std::to_chars(out, output + 31, power);
+    if (exponent.ec != std::errc{}) return 0;
+    *exponent.ptr = '\0';
+    return 1;
+}

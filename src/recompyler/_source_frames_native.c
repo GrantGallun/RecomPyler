@@ -490,6 +490,37 @@ static void record_inline_insert(PyObject *owner, PyObject **slot) {
     _PyDictValues_AddToInsertionOrder(values, slot - values->values);
 }
 
+/* A subtype may inherit either protocol independently. Re-read the
+   effective slot each time, even if the class itself is unchanged.
+   PyObject_Size dispatches to sq_length before the mapping protocol. */
+static int inherited_sequence_slot(PyObject *obj, int iteration) {
+    PyTypeObject *type = Py_TYPE(obj);
+    PyTypeObject *base;
+    if (PyList_Check(obj)) base = &PyList_Type;
+    else if (PyTuple_Check(obj)) base = &PyTuple_Type;
+    else return 0;
+    if (iteration) return type->tp_iter == base->tp_iter;
+    return type->tp_as_sequence &&
+           type->tp_as_sequence->sq_length == base->tp_as_sequence->sq_length;
+}
+
+/* Exact integers and inherited object equality always produce a bool.
+   Check both directions, including the case where a strict subtype gets
+   the reflected call first. None uses the base object's wrapper. */
+static int base_equality(PyObject *obj) {
+    return obj == Py_None || Py_TYPE(obj)->tp_richcompare == PyBaseObject_Type.tp_richcompare;
+}
+
+static int simple_equality(PyObject *left, PyObject *right, int owned) {
+    if (PyLong_CheckExact(left) && PyLong_CheckExact(right)) return 1;
+    if (!base_equality(left) || !base_equality(right)) return 0;
+    /* The same reference can occupy both owned operand slots. Never
+       release the last reference outside a synchronized Python frame. */
+    int a = owned & 1, b = (owned >> 1) & 1;
+    if (left == right) return Py_REFCNT(left) > a + b;
+    return Py_REFCNT(left) > a && Py_REFCNT(right) > b;
+}
+
 static int list_append_take_ref(PyObject *list, PyObject *value) {
     return _PyList_AppendTakeRef((PyListObject *)list,value);
 }
@@ -997,6 +1028,24 @@ static int observers_active(_PyInterpreterFrame *frame) {
 static PyObject *addresses(PyObject *self, PyObject *unused) {
     PyObject *result=PyDict_New();
     if (!result)return NULL;
+    /* Resolved per runtime, only for guarded exact integer operands. */
+    PyNumberMethods *numbers = PyLong_Type.tp_as_number;
+    const struct { const char *name; binaryfunc fn; } slots[] = {
+        {"long_add", numbers->nb_add},
+        {"long_subtract", numbers->nb_subtract},
+        {"long_multiply", numbers->nb_multiply},
+        {"long_floor_divide", numbers->nb_floor_divide},
+        {"long_remainder", numbers->nb_remainder},
+    };
+    for (size_t i = 0; i < sizeof(slots) / sizeof(slots[0]); ++i) {
+        PyObject *address = PyLong_FromVoidPtr((void *)(uintptr_t)slots[i].fn);
+        if (!address || PyDict_SetItemString(result, slots[i].name, address) < 0) {
+            Py_XDECREF(address);
+            Py_DECREF(result);
+            return NULL;
+        }
+        Py_DECREF(address);
+    }
     {PyObject *address=PyLong_FromVoidPtr((void *)(uintptr_t)enter);
      if (!address || PyDict_SetItemString(result,"enter",address)<0) {Py_XDECREF(address);Py_DECREF(result);return NULL;}
      Py_DECREF(address);}
@@ -1065,6 +1114,12 @@ static PyObject *addresses(PyObject *self, PyObject *unused) {
      Py_DECREF(address);}
     {PyObject *address=PyLong_FromVoidPtr((void *)(uintptr_t)record_inline_insert);
      if (!address || PyDict_SetItemString(result,"record_inline_insert",address)<0) {Py_XDECREF(address);Py_DECREF(result);return NULL;}
+     Py_DECREF(address);}
+    {PyObject *address=PyLong_FromVoidPtr((void *)(uintptr_t)inherited_sequence_slot);
+     if (!address || PyDict_SetItemString(result,"inherited_sequence_slot",address)<0) {Py_XDECREF(address);Py_DECREF(result);return NULL;}
+     Py_DECREF(address);}
+    {PyObject *address=PyLong_FromVoidPtr((void *)(uintptr_t)simple_equality);
+     if (!address || PyDict_SetItemString(result,"simple_equality",address)<0) {Py_XDECREF(address);Py_DECREF(result);return NULL;}
      Py_DECREF(address);}
     {PyObject *address=PyLong_FromVoidPtr((void *)(uintptr_t)list_append_take_ref);
      if (!address || PyDict_SetItemString(result,"list_append_take_ref",address)<0) {Py_XDECREF(address);Py_DECREF(result);return NULL;}

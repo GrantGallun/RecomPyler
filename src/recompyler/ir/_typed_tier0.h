@@ -37,12 +37,22 @@ static void tier0_dealloc(Tier0Owner *self) {
     Py_TYPE(self)->tp_free((PyObject *)self);
 }
 
+static PyObject *tier0_hit_count(Tier0Owner *self, void *closure) {
+    return PyLong_FromUnsignedLongLong(self->hits);
+}
+
+static PyGetSetDef tier0_getset[] = {
+    {"hits", (getter)tier0_hit_count, NULL, NULL, NULL},
+    {NULL}
+};
+
 static PyTypeObject Tier0Owner_Type = {
     PyVarObject_HEAD_INIT(NULL, 0)
     .tp_name = "recompyler.ir.Tier0KernelOwner",
     .tp_basicsize = sizeof(Tier0Owner),
     .tp_flags = Py_TPFLAGS_DEFAULT,
     .tp_dealloc = (destructor)tier0_dealloc,
+    .tp_getset = tier0_getset,
 };
 
 static int tier0_unobserved(PyThreadState *thread, PyCodeObject *code) {

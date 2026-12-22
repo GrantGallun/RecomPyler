@@ -18,15 +18,21 @@ has no effects, so the interpreter simply makes the call itself.
 """
 import ctypes
 import inspect
-import itertools as _itertools
 import types
 from llvmlite import ir, binding
 from . import bytecode as dis
+from ._adaptive import GENERIC_ENTRY_MIN_OPS, uses_adaptive_type as _uses_adaptive_type
 from .builder import build, build_code, UnsupportedBytecode
 from .semantics import contract
 from .symbols import CPythonSymbols
 from .lower_llvm import provider, _finish
 from ._typed_cache_bindings import _ShadowFloatList, _ShadowIntList
+from ._typed_config import (
+    LOOP_ENTRIES, START_MIN_OPS, ENTRY_BUDGET, SHADOW_MAX_LISTS, SHADOW_MAX_ITEMS,
+    SHADOW_ARENA, _ARRAY_TYPE, _COUNT_TYPE, _DEFAULTDICT_TYPE, _EMPTY_RANGE,
+    _BYTES_ITER_TYPE, _BYTEARRAY_ITER_TYPE, _STR_ASCII_ITER_TYPE, _NONE_TYPE,
+    _SAFE_BUILTINS, _on_fork, _runtime_objects,
+)
 
 # Value kinds. OBJ = borrowed object, OWN = owned object, NUM = int-or-float
 # local (flag, i64, f64), VTUP = virtual (index, item) pair from enumerate.
@@ -45,6 +51,9 @@ ARITH = {0: '+', 13: '+', 10: '-', 23: '-', 5: '*', 18: '*', 11: '/', 24: '/',
          1: '&', 14: '&', 7: '|', 20: '|', 12: '^', 25: '^',
          3: '<<', 16: '<<', 9: '>>', 22: '>>'}
 BITWISE_SYMBOLS = {'&', '|', '^', '<<', '>>'}
+_LONG_SLOTS = {'+': 'long_add', '-': 'long_subtract', '*': 'long_multiply',
+               '//': 'long_floor_divide', '%': 'long_remainder'}
+_DIVISION_SLOTS = ('//', '%')
 SUBSCR = 26
 LIST_METHODS = {'insert': 2, 'pop': 1, 'append': 1}   # name -> positional arity we accept
 EXACT53 = 1 << 53
@@ -90,13 +99,9 @@ GENERIC_OPS = {'call', 'call_kw', 'load_attr', 'store_attr', 'binary', 'compare'
 RELEASES_INPUTS = {'binary', 'compare', 'to_bool', 'unary', 'contains', 'is', 'store_subscr', 'build_tuple', 'build_list'}
 _BINARY_API = {0: 'Add', 1: 'And', 2: 'FloorDivide', 3: 'Lshift', 4: 'MatrixMultiply', 5: 'Multiply',
                6: 'Remainder', 7: 'Or', 8: 'Power', 9: 'Rshift', 10: 'Subtract', 11: 'TrueDivide', 12: 'Xor'}
-import array as _array
 import ctypes as _ct
 import math as _math
 import opcode as _opcode
-_ARRAY_TYPE = _array.array
-_COUNT_TYPE = _itertools.count
-_DEFAULTDICT_TYPE = _collections.defaultdict
 from . import attr_ic as _attr_ic
 from . import vstr as _vstr
 from . import vcomplex as _vcomplex
@@ -105,43 +110,24 @@ _OP_STORE_ATTR_INSTANCE_VALUE = _attr_ic.OP_STORE_ATTR_INSTANCE_VALUE
 _OP_LOAD_ATTR_METHOD_WITH_VALUES = _attr_ic.OP_LOAD_ATTR_METHOD_WITH_VALUES
 _OP_LOAD_ATTR_METHOD_NO_DICT = _attr_ic.OP_LOAD_ATTR_METHOD_NO_DICT
 _HT_CACHED_KEYS_OFFSET = _attr_ic.HT_CACHED_KEYS_OFFSET
-_EMPTY_RANGE = range(0)
-_BYTES_ITER_TYPE = type(iter(b''))
-_BYTEARRAY_ITER_TYPE = type(iter(bytearray()))
-_STR_ASCII_ITER_TYPE = type(iter('a'))
-_NONE_TYPE = type(None)
 _SCALARS = (int, float, str, bool, _NONE_TYPE, bytes)
-# Builtins that run no Python code when every argument has one of the given exact types.
-_SAFE_BUILTINS = {
-    len: (1, 1, (str, bytes, list, tuple, dict, set, frozenset)),
-    abs: (1, 1, (int, float, bool)),
-    min: (2, 4, (int, float, bool)), max: (2, 4, (int, float, bool)),
-    int: (1, 1, (int, float, bool, str)), float: (1, 1, (int, float, bool, str)),
-    str: (1, 1, (int, float, bool, str, _NONE_TYPE)), bool: (1, 1, (int, float, bool, str, _NONE_TYPE, list, tuple, dict)),
-    ord: (1, 1, (str,)), chr: (1, 1, (int,)), round: (1, 2, (int, float)),
-    _math.sqrt: (1, 1, (int, float)), _math.floor: (1, 1, (int, float)), _math.ceil: (1, 1, (int, float)),
-    _math.trunc: (1, 1, (int, float)), _math.fabs: (1, 1, (int, float)),
-    _math.exp: (1, 1, (int, float)), _math.log: (1, 2, (int, float)), _math.sin: (1, 1, (int, float)),
-    _math.cos: (1, 1, (int, float)), _math.atan2: (2, 2, (int, float)), _math.hypot: (2, 3, (int, float)),
-    _math.isqrt: (1, 1, (int,)),
-}
 _MATH_ATTRS = frozenset((
     'sqrt', 'floor', 'ceil', 'trunc', 'fabs', 'exp', 'log', 'sin', 'cos', 'atan2', 'hypot', 'isqrt',
 ))
-# Bound methods of exact builtin receivers that run no Python code and release nothing,
-# given exact scalar/list/tuple arguments.
+# Exact containers may still hold arbitrary objects. Searches that compare
+# their elements, set lookups and bytes operations that request buffers from
+# tuple or list elements must expose the frame before the call.
 _SAFE_METHODS = {
     str: ('join', 'split', 'rsplit', 'strip', 'lstrip', 'rstrip', 'startswith', 'endswith', 'find', 'rfind',
           'replace', 'lower', 'upper', 'isdigit', 'isalpha', 'isspace', 'isalnum', 'partition', 'rpartition',
           'expandtabs', 'splitlines', 'count', 'center', 'ljust', 'rjust', 'zfill', 'translate'),
-    list: ('append', 'copy', 'reverse', 'extend', 'insert', 'index', 'count'),
-    tuple: ('index', 'count'),
+    list: ('append', 'copy', 'reverse', 'extend', 'insert'),
     dict: ('get', 'keys', 'values', 'items', 'copy', 'setdefault', '__contains__'),
-    set: ('add', 'copy', 'issubset', 'issuperset', 'isdisjoint'),
-    frozenset: ('copy', 'issubset', 'issuperset', 'isdisjoint'),
+    set: ('copy',),
+    frozenset: ('copy',),
     float: ('as_integer_ratio', 'is_integer', 'hex'),
     int: ('as_integer_ratio', 'bit_length', 'bit_count'),
-    bytes: ('startswith', 'endswith', 'find', 'rfind', 'count', 'strip', 'split', 'join'),
+    bytes: ('find', 'rfind', 'count', 'strip', 'split'),
 }
 
 
@@ -163,7 +149,6 @@ _LIST_DESCRIPTOR_DEFS = {
 }
 _DICT_GET_DEF = _ct.c_void_p.from_address(id(dict.get) + 40).value
 _GENERIC_GETATTR = _ct.cast(_ct.pythonapi.PyObject_GenericGetAttr, _ct.c_void_p).value
-LOOP_ENTRIES = True
 RELOCATABLE_ADDRESSES = False  # True: object addresses become linker symbols (cacheable code, ~3-7% slower)
 
 
@@ -186,10 +171,6 @@ def _python_image():
 
 
 _PYTHON_IMAGE = _python_image()
-# A function-start entry costs a fixed toll per call (dispatch plus entry checks, ~15 ns on
-# the fork). A start region without a loop must run at least this many native ops to repay it.
-START_MIN_OPS = 0           # off: 12 measured no better on the everyday set
-ENTRY_BUDGET = 32          # exits without native progress before an entry stops entering        # native entry at loop back-jumps (fork only)
 _DEOPT_TRACE = None          # set by trace_deopts(): a Counter of exit pcs (debugging only)
 _DEOPT_TRACE_ADDRESS = 0
 
@@ -224,9 +205,6 @@ def trace_deopts():
     return _DEOPT_TRACE
 
 
-SHADOW_MAX_LISTS = 32
-SHADOW_MAX_ITEMS = 32
-SHADOW_ARENA = SHADOW_MAX_LISTS * (SHADOW_MAX_ITEMS + 2)
 import weakref
 _HANDLES = weakref.WeakKeyDictionary()
 _GENERATOR_HANDLES = weakref.WeakKeyDictionary()
@@ -301,9 +279,16 @@ def _inspect_vobj_class(cls, nargs):
 class Plan:
     """Kinds for every SSA value, block parameter and local slot."""
 
-    def __init__(self, function, graph=None, *, depth=0, feedback=None, _call_chain=()):
+    def __init__(self, function, graph=None, *, depth=0, feedback=None, _call_chain=(), _graphs=None):
         self.function = function
-        self.graph = graph = graph or build(function)
+        # The builder verifies a function's original bytecode. Type evidence,
+        # call chains and forced exits belong to each individual solve.
+        self._graphs = {} if _graphs is None else _graphs
+        if graph is None:
+            graph = self._graphs.get(function)
+            if graph is None or graph.code is not function.__code__:
+                graph = self._graphs[function] = build(function)
+        self.graph = graph
         self.code = graph.code
         self.depth = depth
         self._call_chain = frozenset(_call_chain) | {function}
@@ -357,6 +342,7 @@ class Plan:
         self.bigint_lists = set()      # local list slots fed by unbounded additive/multiplicative recurrence
         self.bigint_slots = set()      # local scalar slots participating in unbounded bigint recurrence
         self.bigint_vals = set()       # SSA value ids carrying potential bigints
+        self.wide_sources = set()      # observed width closure, before speculative widening
         self.vntup_shapes = {}         # value id -> tuple of element kinds for VNTUP
         self.vntup_slot_shapes = {}    # local slot -> tuple of element kinds for VNTUP locals
         self.vntup_subscr_idx = {}     # binary SUBSCR offset -> normalized constant index for VNTUP
@@ -382,8 +368,57 @@ class Plan:
                            + bool(code.co_flags & inspect.CO_VARARGS) + bool(code.co_flags & inspect.CO_VARKEYWORDS))
         self.solve()
 
+    def _callee(self, function):
+        return Plan(function, depth=self.depth + 1, feedback=self._feedback,
+                    _call_chain=self._call_chain, _graphs=self._graphs)
+
     def kind(self, value):
         return self.values.get(self.alias.get(value.id, value.id))
+
+    def _value_sources(self, *, arithmetic=False):
+        """Frame transfers shared by identity and integer width analysis."""
+        # SSA IDs are nonnegative. Use their own namespace for frame slots.
+        sources = {vid: [~slot] for vid, slot in self.loads.items()}
+        outputs = []
+        for block in self.graph.blocks.values():
+            for edge in block.edges:
+                if edge.kind != 'exception':
+                    for param, arg in zip(self.graph.blocks[edge.target].parameters, edge.arguments):
+                        sources.setdefault(param.id, []).append(arg.id)
+            for op in block.operations:
+                args = op.arguments
+                # Floor division and remainder have no specialized integer
+                # opcode. Follow them only from an observed wide result.
+                symbol = ARITH.get(op.attributes['oparg']) if arithmetic and op.name == 'binary' else None
+                if op.name == 'return':
+                    outputs.append(args[0].id)
+                elif (op.name == 'copy'
+                      or (not arithmetic and op.name in ('build_tuple', 'build_list'))
+                      or (symbol in _LONG_SLOTS and (symbol in _DIVISION_SLOTS
+                          or self.feedback.get(op.offset, '').endswith('_INT')))):
+                    sources[op.results[0].id] = [arg.id for arg in args]
+                elif op.name == 'frame.store':
+                    sources.setdefault(~op.attributes['oparg'], []).append(args[0].id)
+                elif op.name == 'frame.store_load':
+                    stored, loaded = op.attributes['slots']
+                    sources.setdefault(~stored, []).append(args[0].id)
+                    sources[op.results[0].id] = [~loaded]
+                elif op.name == 'frame.store_store':
+                    for slot, arg in zip(op.attributes['slots'], reversed(args)):
+                        sources.setdefault(~slot, []).append(arg.id)
+        return outputs, sources
+
+    def _selection_slots(self, selections):
+        """Keep the objects feeding returned selections despite numeric feedback."""
+        from .._stencil_analysis import _source_closure
+
+        outputs, sources = self._value_sources()
+        returned = _source_closure(outputs, sources)
+        if returned.isdisjoint(selections):
+            return ()
+        sources.update(selections)
+        inputs = _source_closure(returned.intersection(selections), sources)
+        return {~vid for vid in inputs if vid < 0}
 
     def solve(self):
         code, graph = self.code, self.graph
@@ -426,6 +461,7 @@ class Plan:
         _float_math = (_math.sqrt, _math.fabs, _math.sin, _math.cos, _math.exp, _math.log,
                        _math.atan2, _math.floor, _math.ceil, _math.trunc)
         demand = {}
+        selections = {}
         for block in graph.blocks.values():
             for op in block.operations:
                 fb = self.feedback.get(op.offset, '')
@@ -440,7 +476,9 @@ class Plan:
                     gfn = global_res.get(op.arguments[0].id)
                     if gfn is None and self._feedback is not None:
                         gfn = self._feedback.get(('call', id(self.code), op.offset))
-                    if gfn in _float_math:
+                    if (gfn is min or gfn is max) and len(op.arguments) >= 4:
+                        selections[op.results[0].id] = [a.id for a in op.arguments[2:]]
+                    elif gfn in _float_math:
                         for arg in op.arguments[2:]:
                             if arg.id in loads:
                                 demand.setdefault(loads[arg.id], set()).add(F64)
@@ -474,6 +512,8 @@ class Plan:
                         copy_edges.append((loads[op.arguments[1].id], first))
                     if op.arguments[0].id in loads:
                         copy_edges.append((loads[op.arguments[0].id], second))
+        if selections:
+            obj_only.update(self._selection_slots(selections))
         for _ in range(4):
             changed = False
             for src, dst in copy_edges:
@@ -728,9 +768,10 @@ class Plan:
                         or any(self.locals.get(slot) is None for slot in slots)):
                     self.unsupported.add(op.offset)
 
-    def region(self, start, *, stop_at_generic_call=False):
+    def region(self, start, *, stop_at=None, iterating=()):
         """Blocks natively reachable from start: stop at blocks holding an unsupported op
-        (the region exits there) and never enter bad blocks."""
+        (the region exits there) and never enter bad blocks. For cost estimates,
+        iterating headers follow the next item instead of exhaustion."""
         if start in self.bad_blocks:
             return set()
         seen, pending = set(), [start]
@@ -740,10 +781,11 @@ class Plan:
                 continue
             seen.add(offset)
             block = self.graph.blocks[offset]
-            if any(op.offset in self.unsupported or (
-                    stop_at_generic_call and self._generic_call(op)) for op in block.operations):
+            if any(op.offset in self.unsupported or (stop_at and stop_at(op)) for op in block.operations):
                 continue
             for edge in block.edges:
+                if edge.kind == 'exhausted' and offset in iterating:
+                    continue
                 if edge.kind not in ('exception', 'resume') and edge.target in self.graph.blocks:
                     pending.append(edge.target)
         return seen
@@ -1061,6 +1103,7 @@ class Plan:
         adopted (unboxed) list directly and produce F64 instead of a boxed object."""
         self.float_sites = set()
         self.int_sites = set()
+        self.remainder_reads = set()
         if self.depth and not self.inst_attr_loads:
             return
         uses = {}
@@ -1124,15 +1167,19 @@ class Plan:
                 if detail and detail[0] == 'inline_method' and index >= 2 and detail[2].locals.get(index - 1) == I64:
                     return True
             return False
-        self.int_sites = set()
         for block in self.graph.blocks.values():
-            for op in block.operations:
+            for position, op in enumerate(block.operations):
                 if (op.name == 'binary' and op.attributes.get('oparg') == SUBSCR
                         and self.values.get(op.results[0].id) in (OBJ, OWN)
                         and (self.values.get(op.results[0].id) == OBJ or self.feedback.get(op.offset) == 'BINARY_OP_SUBSCR_DICT')
                         and wants_i64(op.results[0].id)):
                     self.int_sites.add(op.offset)
                     self.values[op.results[0].id] = I64
+                    consumer, index = uses[op.results[0].id][0]
+                    if (index == 0 and consumer.name == 'binary'
+                            and ARITH.get(consumer.attributes.get('oparg')) == '%'
+                            and self._can_borrow_dividend(block, position, consumer)):
+                        self.remainder_reads.add(op.results[0].id)
                 elif (op.name == 'call' and op.offset in self.calls
                       and ((self.calls[op.offset][0] == 'method' and self.calls[op.offset][2] == 'pop')
                            or self.calls[op.offset][0] == 'c_method')
@@ -1299,6 +1346,26 @@ class Plan:
                                     self.values[op.results[0].id] = F64
             self.return_kinds = {self.kind(op.arguments[0]) for blk in self.graph.blocks.values()
                                  for op in blk.operations if op.name == 'return' and self.kind(op.arguments[0]) is not None}
+
+    def _can_borrow_dividend(self, block, position, consumer):
+        """Keep a single-use exact sequence read live until its remainder."""
+        if self.depth or self.generator or consumer.offset in self.generic:
+            return False
+        # No intervening call, store, edge or owned temporary can invalidate
+        # the borrowed item. Allow another checked read for the divisor.
+        for op in block.operations[position:]:
+            if op is consumer:
+                return True
+            if op.offset in self.generic or op.offset in self.unsupported:
+                return False
+            if op.name in LOAD_OPS or op.name in ('small_int', 'constant'):
+                continue
+            if (op.name != 'binary' or op.attributes.get('oparg') != SUBSCR
+                    or op.arguments[0].id not in self.loads
+                    or self.feedback.get(op.offset) not in (
+                        'BINARY_OP_SUBSCR_LIST_INT', 'BINARY_OP_SUBSCR_TUPLE_INT')):
+                return False
+        return False
 
     def _compute_nonneg(self):
         """Sound analysis of SSA values and range iterators guaranteed to be int >= 0.
@@ -1599,10 +1666,10 @@ class Plan:
             return False
         code = func_obj.__code__
         nargs = 1 + len(call_op.arguments[2:])
-        if code.co_argcount != nargs or (func_obj.__defaults__ and code.co_argcount != nargs):
+        if code.co_argcount != nargs:
             return False
         try:
-            sub = Plan(func_obj, depth=self.depth + 1, feedback=self._feedback, _call_chain=self._call_chain)
+            sub = self._callee(func_obj)
         except UnsupportedBytecode:
             return False
         if len(sub.return_kinds) != 1:
@@ -1671,8 +1738,7 @@ class Plan:
         if py_method is not None:
             load_pc, load_fb, func_obj = py_method
             existing = self.calls.get(op.offset)
-            sub = existing[2] if existing else Plan(func_obj, depth=self.depth + 1, feedback=self._feedback,
-                                                    _call_chain=self._call_chain)
+            sub = existing[2] if existing else self._callee(func_obj)
             if len(sub.return_kinds) != 1:
                 raise UnsupportedBytecode('typed tier: method return kind')
             self.calls[op.offset] = ('inline_method', r[0].id, sub, func_obj, load_pc, load_fb)
@@ -1826,11 +1892,10 @@ class Plan:
         elif (type(callee) is types.FunctionType and self.depth < 3 and not self.generator
               and callee not in self._call_chain):
             code = callee.__code__
-            if code.co_argcount != len(args) or callee.__defaults__ and code.co_argcount != len(args):
+            if code.co_argcount != len(args):
                 raise UnsupportedBytecode('typed tier: callee arity')
             existing = self.calls.get(op.offset)
-            sub = existing[2] if existing else Plan(callee, depth=self.depth + 1, feedback=self._feedback,
-                                                    _call_chain=self._call_chain)
+            sub = existing[2] if existing else self._callee(callee)
             if len(sub.return_kinds) != 1:
                 raise UnsupportedBytecode('typed tier: callee return kind')
             self.calls[op.offset] = ('inline', r[0].id, sub, callee)
@@ -2019,6 +2084,35 @@ class Plan:
         while loop indices/counters stay unboxed I64."""
         if self.depth or self.generator:
             return
+        # A specialized integer opcode does not bound the operands. Follow
+        # the inputs of wide stores, then reuse the existing PyLong lowering
+        # for downstream arithmetic. Never propagate through indexing.
+        wide = [slot for slot in self.feedback if slot < 0 and self.feedback[slot] == 'WIDE_INT']
+        if wide:
+            from .._stencil_analysis import _source_closure
+
+            _, sources = self._value_sources(arithmetic=True)
+            # A wide result involving a range index need not widen the
+            # index's other uses. Range iteration already checks its integer
+            # representation. Follow single-source transfers, never arithmetic
+            # or ambiguous joins. Direct observations take precedence.
+            indices = {op.results[0].id for block in self.graph.blocks.values()
+                       for op in block.operations if op.name == 'for_iter'
+                       and self.feedback.get(op.offset) == 'FOR_ITER_RANGE'}
+            if indices:
+                while True:
+                    before = len(indices)
+                    indices.update(key for key, values in sources.items()
+                                   if len(values) == 1 and values[0] in indices and key not in wide)
+                    if len(indices) == before:
+                        break
+            self.wide_sources = _source_closure(wide, sources) - indices
+            for value in self.wide_sources:
+                if value < 0:
+                    self.bigint_slots.add(~value)
+                else:
+                    self.bigint_vals.add(value)
+            self.wide_sources.update(vid for vid, slot in loads.items() if slot in self.bigint_slots)
         # Find local slots holding lists constructed via build_list.
         list_slots = set()
         val_prod = {}
@@ -2231,8 +2325,14 @@ class Plan:
         symbol = ARITH.get(arg)
         if symbol is None:
             raise UnsupportedBytecode('typed tier: binary op %d' % arg)
-        if (symbol in ('+', '-', '*') and (self.bigint_slots or self.bigint_vals)
-                and (op.arguments[0].id in self.bigint_vals or op.arguments[1].id in self.bigint_vals
+        # A speculative wide intermediate (for example an integer power)
+        # can feed a bounded reduction. Keep that reduction unboxed unless
+        # actual width feedback reaches this operation.
+        if (symbol in _LONG_SLOTS and (self.bigint_slots or self.bigint_vals)
+                and (symbol not in _DIVISION_SLOTS or r[0].id in self.wide_sources
+                     or any(a.id in self.wide_sources for a in op.arguments))
+                and (r[0].id in self.bigint_vals
+                     or op.arguments[0].id in self.bigint_vals or op.arguments[1].id in self.bigint_vals
                      or self.loads.get(op.arguments[0].id) in self.bigint_slots
                      or self.loads.get(op.arguments[1].id) in self.bigint_slots)):
             self.bigint_vals.add(r[0].id)
@@ -2286,46 +2386,18 @@ class Plan:
             raise UnsupportedBytecode('typed tier: untyped arithmetic at %d' % op.offset)
 
 
-def _on_fork():
-    import sys
-    return bool(getattr(ctypes.pythonapi, 'PyUnstable_RPCode_SetNative', None)) and not sys._jit.is_enabled()
-
-
-def _runtime_objects():
-    objects = {'shadow-float-list': _ShadowFloatList, 'shadow-int-list': _ShadowIntList,
-               'array.array': _ARRAY_TYPE, 'itertools.count': _COUNT_TYPE, 'empty-range': _EMPTY_RANGE,
-               'collections.defaultdict': _DEFAULTDICT_TYPE,
-               'module-type': types.ModuleType, 'function-type': types.FunctionType,
-               'builtins.isinstance': isinstance,
-               'bytes-iter': _BYTES_ITER_TYPE, 'bytearray-iter': _BYTEARRAY_ITER_TYPE,
-               'str-ascii-iter': _STR_ASCII_ITER_TYPE}
-    objects.update((f'{obj.__module__}.{obj.__qualname__}', obj) for obj in _SAFE_BUILTINS)
-    return objects
-
-
 def _cache_for(directory, function, code, generators):
     if directory is None or not _on_fork() or not _PYTHON_IMAGE[0] or _DEOPT_TRACE is not None or _SYNC_TRACE is not None:
         return None
-    from .typed_cache import CACHE_STATS, NativeCache, UNCACHEABLE, UncacheableConstant
+    from .typed_cache import _native_cache
 
-    options = (LOOP_ENTRIES, START_MIN_OPS, ENTRY_BUDGET, generators,
-               SHADOW_MAX_LISTS, SHADOW_MAX_ITEMS, SHADOW_ARENA, binding.get_host_cpu_name())
     externals = {'rc_ir_frame_' + name: address for name, address in provider.addresses().items()}
     externals.update(rpdll_base=_PYTHON_IMAGE[0], **_MATH_C_ADDRS)
-    try:
-        return NativeCache(directory, function, code, options, _PYTHON_IMAGE, _runtime_objects(), externals)
-    except UncacheableConstant as error:
-        UNCACHEABLE['code constant: ' + str(error)] += 1
-        CACHE_STATS['unavailable'] += 1
-        return None
-    except (OSError, TypeError, ValueError) as error:
-        UNCACHEABLE['cache identity: ' + type(error).__name__] += 1
-        CACHE_STATS['unavailable'] += 1
-        return None
+    return _native_cache(directory, function, code, generators, globals(), _PYTHON_IMAGE, externals)
 
 
 def compile_typed(function, *, install=True, seed=None, generators=False, cache=None, cache_only=False,
-                  opt_level=3, _observed=None, _feedback=None):
+                  opt_level=3, _observed=None, _feedback=None, _objects_only=False):
     """Compile the native entries of a function and (by default) install them.
 
     Partial compilation: any op the tier cannot run natively is left to the interpreter.
@@ -2348,9 +2420,12 @@ def compile_typed(function, *, install=True, seed=None, generators=False, cache=
         raise UnsupportedBytecode('typed tier: generator installation is opt-in')
     if cache_only and cache is None:
         raise ValueError('cache_only requires a cache directory')
+    if _objects_only and (install or cache is None or _observed is None or cache_only):
+        raise ValueError('object emission requires offline training')
     code = function.__code__
     nested = (_compile_nested_codes(function, install, cache, cache_only, _observed, _feedback,
-                                    include_generators=generators, opt_level=opt_level)
+                                    include_generators=generators, opt_level=opt_level,
+                                    objects_only=_objects_only)
               if fork else [])
     selected = None if _observed is None else _observed.get(id(code), ())
     if selected is not None and not selected:
@@ -2358,6 +2433,12 @@ def compile_typed(function, *, install=True, seed=None, generators=False, cache=
             return nested
         raise UnsupportedBytecode('typed tier: no trained native entry')
     native_cache = _cache_for(cache, function, code, generators)
+    if _objects_only:
+        if native_cache is None:
+            if nested:
+                return nested
+            raise UnsupportedBytecode('typed tier: cannot publish native object')
+        native_cache.object_only = True
     cached = native_cache.read() if native_cache is not None and _observed is None else None
     if cached is not None:
         if function.__code__ is not code:
@@ -2373,7 +2454,11 @@ def compile_typed(function, *, install=True, seed=None, generators=False, cache=
             return nested
         raise UnsupportedBytecode('typed tier: no cached native region')
     try:
-        plan = Plan(function) if _feedback is None else Plan(function, feedback=_feedback)
+        graphs = native_cache.training.graphs if _objects_only and native_cache.training else None
+        if graphs is None and _feedback is None:
+            plan = Plan(function)
+        else:
+            plan = Plan(function, feedback=_feedback, _graphs=graphs)
     except UnsupportedBytecode:
         if nested:
             return nested
@@ -2405,6 +2490,93 @@ def compile_typed(function, *, install=True, seed=None, generators=False, cache=
     return entries
 
 
+def _short_call_paths(plan, region):
+    """Prove every path returns after a generic call below the entry floor."""
+    graph = plan.graph
+    if graph.exceptions:
+        return False
+    # Keep separate maxima before and after the first Python call. At a
+    # join a shorter prefix may have already paid for frame synchronization.
+    # A negative length means no path of that kind reaches the block.
+    longest = {graph.entry: (0, -1)}
+    for pc in sorted(region):
+        if pc not in longest:
+            return False
+        block = graph.blocks[pc]
+        before, after = longest[pc]
+        for op in block.operations:
+            if op.offset in plan.unsupported:
+                return False
+            if op.name in ('resume', 'nop'):
+                continue
+            # Local writes in the prefix can require materialization for
+            # the callback. Don't credit them as saved work. A fused load
+            # still counts, as does work following the callback.
+            if before >= 0 and op.name not in ('frame.store', 'frame.store_store'):
+                before += 1
+            if after >= 0:
+                after += 1
+            if before >= GENERIC_ENTRY_MIN_OPS or after >= GENERIC_ENTRY_MIN_OPS:
+                return False
+            if plan._generic_call(op):
+                before, after = -1, max(before, after)
+        if not block.edges:
+            if before >= 0 or not block.operations or block.operations[-1].name != 'return':
+                return False
+        for edge in block.edges:
+            target = edge.target
+            if edge.kind in ('exception', 'resume') or target not in region or target <= pc:
+                return False
+            prev_before, prev_after = longest.get(target, (-1, -1))
+            longest[target] = max(prev_before, before), max(prev_after, after)
+    return graph.entry in region
+
+
+def _native_arithmetic(plan, op):
+    return (op.name == 'binary' and op.attributes.get('oparg') != SUBSCR
+            and op.offset not in plan.generic and op.offset not in plan.unsupported
+            and plan.values.get(op.results[0].id) in (I64, F64))
+
+
+def _short_loop_prefix(plan, entry, hot_loops, event):
+    """Estimate work before a trained loop first has to leave native code."""
+    if not hot_loops or not (plan.generic or plan.unsupported):
+        return False
+    region = plan.region(entry)
+    if event == 4:
+        # A single loop has its own body test. Only extend it to include
+        # inner iterations inside the range of this observed backedge.
+        end = hot_loops[entry]
+        headers = {h for h in hot_loops if entry <= h <= end and h in region}
+        if len(headers) < 2:
+            return False
+    else:
+        headers = region.intersection(hot_loops)
+    if not headers:
+        return False
+    blocks = plan.graph.blocks
+    # Preserve independently useful scalar work, including after a callback.
+    if any(_native_arithmetic(plan, op) for pc in region for op in blocks[pc].operations):
+        return False
+    # An empty inner iterator is a possible shortcut to the outer latch,
+    # but does not demonstrate a native trip through the observed inner loop.
+    prefix = plan.region(entry, iterating=headers, stop_at=lambda op: op.offset in plan.generic)
+    steps = 0
+    stopped = False
+    for pc in prefix:
+        for op in blocks[pc].operations:
+            if op.offset in plan.generic or op.offset in plan.unsupported:
+                stopped = True
+                break
+            if op.name == 'jump' and op.instruction.opname == 'JUMP_BACKWARD':
+                return False
+            if op.name not in ('resume', 'nop', 'exception_state'):
+                steps += 1
+                if steps >= GENERIC_ENTRY_MIN_OPS:
+                    return False
+    return stopped
+
+
 def _compile_ordinary_entries(plan, native_cache, selected, fork, *, opt_level=3):
     graph = plan.graph
     entries = []
@@ -2431,15 +2603,42 @@ def _compile_ordinary_entries(plan, native_cache, selected, fork, *, opt_level=3
     )
     start_ops = sum(1 for o in start_region for op in graph.blocks[o].operations
                     if op.offset not in plan.unsupported and op.name not in ('resume', 'nop'))
-    small_generic_start = selected is not None and start_has_generic and start_ops < 48
+
+    # Explicit compilation and diagnostic probes can still force a loop.
+    auto_cache = selected is not None and native_cache is not None
+    hot_loops = {}
+    if auto_cache:
+        for pc, target, _ in loops:
+            if (4, pc) in selected:
+                hot_loops[target] = max(pc, hot_loops.get(target, pc))
+
+    # Shared bodies and individual entries must make the same decision.
+    # Feedback only adds forced exits, so recheck after each new one.
+    prefix_costs = {}
+
+    def short_prefix(current, entry, event):
+        key = current, entry, event, len(current.unsupported)
+        if key not in prefix_costs:
+            prefix_costs[key] = _short_loop_prefix(current, entry, hot_loops, event)
+        return prefix_costs[key]
+
+    def has_local_path(target, src, boundary=plan._generic_call):
+        # Include the latch itself: region() contains a stopping block, but
+        # none of its successors. An optional callback can still be bypassed.
+        return (src in plan.region(target, stop_at=boundary)
+                and not any(boundary(op) or op.offset in plan.unsupported
+                            for op in graph.blocks[src].operations))
+
+    small_generic_start = selected is not None and start_has_generic and start_ops < GENERIC_ENTRY_MIN_OPS
+    if auto_cache and start_has_generic and not start_has_loop and not small_generic_start:
+        # Mutually exclusive arms cannot jointly repay a frame boundary.
+        small_generic_start = _short_call_paths(plan, start_region)
     if small_generic_start and start_has_loop:
         # A loop can repay entry overhead by continuing natively. A generic
         # call on every trip pays the frame boundary inside the loop too and
         # should not exempt a short start from the generic entry size check.
         small_generic_start = not any(
-            target in start_region and src in plan.region(target, stop_at_generic_call=True)
-            and not any(plan._generic_call(op) or op.offset in plan.unsupported
-                        for op in graph.blocks[src].operations)
+            target in start_region and has_local_path(target, src)
             for _, target, src in loops
         )
     def _region_sync_heavy(region):
@@ -2453,15 +2652,53 @@ def _compile_ordinary_entries(plan, native_cache, selected, fork, *, opt_level=3
                       if op.offset not in plan.unsupported and op.name not in ('resume', 'nop'))
         return gen_ops * 3 > eff_ops
 
+    def short_loop_with_boundary(target, src, jump_pc):
+        # Measure work on the way back to this header. The region also
+        # includes the epilogue and later loops, which cannot repay a
+        # boundary crossed on every trip through the current loop.
+        body = [op for o in plan.region(target) if target <= o <= src
+                for op in graph.blocks[o].operations
+                if op.name not in ('exception_state', 'nop') and op.offset <= jump_pc]
+        if len(body) >= GENERIC_ENTRY_MIN_OPS:
+            return False
+        if not has_local_path(target, src):
+            return True
+        # A generic next() synchronizes the frame. A projection-only list
+        # comprehension still has to allocate and append each Python object.
+        # Retain either when the loop does unboxed arithmetic.
+        if any(_native_arithmetic(plan, op) for op in body):
+            return False
+        if any(op.name == 'list_append' or
+               (op.name == 'for_iter' and op.offset in plan.generic) for op in body):
+            return True
+        # A short object loop may reach its latch without a CALL yet still
+        # require a generic operation on every path (e.g. a descriptor).
+        return any(op.offset in plan.generic for op in body) and not has_local_path(
+            target, src, lambda op: op.offset in plan.generic)
+
+    if auto_cache and start_region and not start_has_loop and start_ops < GENERIC_ENTRY_MIN_OPS:
+        # A tiny prefix that cannot reach a return always hands the
+        # function straight back to Python.
+        if not any(op.name == 'return' and op.offset not in plan.unsupported
+                   for o in start_region for op in graph.blocks[o].operations):
+            DECLINES['short start has no complete path'] += 1
+            start_region = None
     if start_region and (_region_sync_heavy(start_region)
                          or small_generic_start
                          or (not start_has_loop and start_ops < START_MIN_OPS)):
         DECLINES['start entry too small or generic to repay its toll'] += 1
         start_region = None
-    if start_region and (selected is None or (1, None) in selected):
-        # The thrash guard bounds the cost of rare exits.
-        lowered = _emit_with_feedback(plan, graph.entry, 1, cache=native_cache,
-                                      trained=selected is not None, opt_level=opt_level)
+    def emit_start(initial, *, dispatch_budget=False):
+        return _emit_with_feedback(initial, initial.graph.entry, 1, cache=native_cache,
+                                   trained=selected is not None, opt_level=opt_level,
+                                   dispatch_budget=dispatch_budget,
+                                   short_prefix=short_prefix if hot_loops else None)
+
+    want_start = start_region and (selected is None or (1, None) in selected)
+    defer_start = (want_start and auto_cache and start_has_loop
+                   and 'WIDE_INT' in plan.feedback.values())
+    if want_start and not defer_start:
+        lowered = emit_start(plan)
         if lowered is not None:
             entries.append((1, None, lowered))
     if fork and LOOP_ENTRIES:
@@ -2469,21 +2706,43 @@ def _compile_ordinary_entries(plan, native_cache, selected, fork, *, opt_level=3
             return (source in plan.region(target) and
                     all(op.offset not in plan.unsupported for op in graph.blocks[source].operations))
 
-        # Several continue paths can enter the same header. Lowering is a
-        # function of the target and plan, while dispatch is per jump PC.
-        loop_bodies = {}
-        for jump_pc, target, src in loops:
+        def admitted(jump_pc, target, src, *, count=True):
             if selected is not None and (4, jump_pc) not in selected:
-                continue
+                return False
             if not reaches_backedge(target, src):
-                continue
+                return False
+            if auto_cache and short_loop_with_boundary(target, src, jump_pc):
+                if count:
+                    DECLINES['short loop dominated by Python operations'] += 1
+                return False
             if _region_sync_heavy(plan.region(target)):
-                DECLINES['loop entry generic sync ratio too high'] += 1
+                if count:
+                    DECLINES['loop entry generic sync ratio too high'] += 1
+                return False
+            return True
+
+        # A lazy entry gets its own mapping and budget even when its bytes
+        # are shared. Only combine headers already in the first region.
+        loop_bodies = {}
+        nested = len(hot_loops) > 1
+        share = nested and native_cache.object_only and native_cache.training is not None
+        for jump_pc, target, src in loops:
+            if not admitted(jump_pc, target, src):
                 continue
             key = target, len(plan.unsupported)
+            if share and key not in loop_bodies:
+                region = plan.region(target)
+                candidates = {pc: t for pc, t, s in loops if t in region
+                              and (t, key[1]) not in loop_bodies and admitted(pc, t, s, count=False)
+                              and not short_prefix(plan, t, 4)}
+                if target in candidates.values():
+                    for header, body in _shared_loop_entries(plan, target, candidates, native_cache,
+                                                            opt_level).items():
+                        loop_bodies[header, key[1]] = body
             if key not in loop_bodies:
                 lowered = _emit_with_feedback(plan, target, 4, cache=native_cache,
-                                              trained=selected is not None, opt_level=opt_level)
+                                              trained=selected is not None, opt_level=opt_level,
+                                              short_prefix=short_prefix if nested else None)
                 # Feedback only adds unsupported operations. A newly forced
                 # exit invalidates earlier lowerings for subsequent jumps.
                 key = target, len(plan.unsupported)
@@ -2492,6 +2751,35 @@ def _compile_ordinary_entries(plan, native_cache, selected, fork, *, opt_level=3
             # Lowering can discover a forced exit and cut the path to the latch.
             if lowered is not None and reaches_backedge(target, src):
                 entries.append((4, jump_pc, lowered))
+    if defer_start:
+        # A later launch can have much smaller inputs. Keep a checked narrow
+        # start if every loop reachable from it has a trained wide re-entry.
+        # On overflow Python continues at the failing op, never at the start.
+        # Several latches can reach one header. A cold continue path may
+        # never have been observed, even in a frequently executed loop.
+        headers = {target for _, target, src in loops
+                   if target in start_region and src in start_region}
+        emitted = {pc for _, pc, _ in entries}
+        lowered = None
+        if headers <= {target for pc, target, _ in loops if pc in emitted}:
+            feedback = plan._feedback.copy()
+            feedback[id(plan.code)] = {pc: kind for pc, kind in plan.feedback.items()
+                                       if kind != 'WIDE_INT'}
+            try:
+                initial = Plan(plan.function, feedback=feedback, _graphs=plan._graphs)
+            except UnsupportedBytecode:
+                pass
+            else:
+                if (plan.generic.difference(initial.generic)
+                        and start_region <= initial.region(initial.graph.entry)):
+                    # A recoverable warm start is governed by the fork's
+                    # retirement window. A second lifetime budget would
+                    # exhaust after two wide phases, even across successes.
+                    lowered = emit_start(initial, dispatch_budget=native_cache.object_only)
+        if lowered is None:
+            lowered = emit_start(plan)
+        if lowered is not None:
+            entries.insert(0, (1, None, lowered))
     return entries
 
 
@@ -2504,7 +2792,7 @@ def _nested_codes(code):
 
 
 def _compile_nested_codes(function, install, directory, cache_only, observed=None, feedback=None,
-                          *, include_generators=False, opt_level=3):
+                          *, include_generators=False, opt_level=3, objects_only=False):
     entries = []
     for code in _nested_codes(function.__code__):
         is_gen = bool(code.co_flags & inspect.CO_GENERATOR)
@@ -2517,12 +2805,17 @@ def _compile_nested_codes(function, install, directory, cache_only, observed=Non
         if install and cached is not None and cached[0]() is code and cached[1].active:
             continue
         native_cache = _cache_for(directory, function, code, is_gen)
+        if objects_only:
+            if native_cache is None:
+                continue
+            native_cache.object_only = True
         lowered = native_cache.read() if native_cache is not None and observed is None else None
         if lowered is None:
             if cache_only:
                 continue
             try:
-                plan = Plan(function, build_code(code), feedback=feedback)
+                graphs = native_cache.training.graphs if objects_only and native_cache.training else None
+                plan = Plan(function, build_code(code), feedback=feedback, _graphs=graphs)
                 if is_gen:
                     lowered = _compile_generator_entries(plan, native_cache, selected)
                 else:
@@ -2583,24 +2876,61 @@ def _compile_generator_entries(plan, cache, selected=None):
     return entries
 
 
-def _uses_adaptive_type(opname):
-    return (opname in ('COMPARE_OP_INT', 'COMPARE_OP_FLOAT', 'TO_BOOL_INT',
-                       'TO_BOOL_STR', 'TO_BOOL_LIST', 'TO_BOOL_NONE', 'TO_BOOL_BOOL',
-                       'BINARY_OP_ADD_UNICODE',
-                       'FOR_ITER_RANGE', 'FOR_ITER_LIST', 'FOR_ITER_TUPLE',
-                       'STORE_SUBSCR_LIST_INT', 'BINARY_OP_SUBSCR_LIST_SLICE',
-                       'BINARY_OP_SUBSCR_STR_INT',
-                       'BINARY_OP_SUBSCR_DICT', 'STORE_SUBSCR_DICT', 'CONTAINS_OP_DICT')
-            or opname in _attr_ic.ADAPTIVE_ATTR_OPS
-            or opname.startswith('BINARY_OP_') and opname.endswith(('_INT', '_FLOAT')))
+def _has_region_feedback(plan, entry):
+    for offset in plan.region(entry):
+        for op in plan.graph.blocks[offset].operations:
+            if op.offset in plan.unsupported:
+                break
+            if _uses_adaptive_type(plan.feedback.get(op.offset, '')):
+                return True
+    return False
 
 
-def _emit_with_feedback(plan, entry, event, attempts=12, *, cache=None, trained=False, opt_level=3):
+def _shared_loop_entries(plan, entry, jumps, cache, opt_level):
+    """Compile overlapping loop regions once, preserving each entry contract."""
+    headers = set(jumps.values())
+    if len(headers) < 2 or not _has_region_feedback(plan, entry):
+        return {}
+    params = plan.graph.blocks
+    kinds = _Body.iterator_kinds(plan, (p.id for h in headers for p in params[h].parameters))
+
+    def signature(h):
+        return tuple((plan.values.get(p.id), kinds.get(p.id)) for p in params[h].parameters)
+
+    signatures = {h: signature(h) for h in dict.fromkeys(jumps.values())
+                  if _has_region_feedback(plan, h)}
+    # Iterator state is loaded according to the selected header. Other
+    # stack words still require identical ownership and shape throughout.
+    def iterators(sig):
+        return all(value == OWN and kind is not None for value, kind in sig)
+
+    shape = signatures[entry]
+    headers = {h for h, sig in signatures.items()
+               if sig == shape or (iterators(shape) and iterators(sig))}
+    if len(headers) < 2:
+        return {}
+    routes = {pc: h for pc, h in jumps.items() if h in headers}
+    try:
+        body = _Root(plan, entry, 4, cache=cache, opt_level=opt_level, routes=routes).emit()
+    except UnsupportedBytecode:
+        # Grouping must never introduce a forced exit into the original plan.
+        # Let individual emission rediscover any real unsupported operation.
+        return {}
+    return {h: cache.loop_entry(body, h) for h in headers}
+
+
+def _emit_with_feedback(plan, entry, event, attempts=12, *, cache=None, trained=False,
+                        opt_level=3, dispatch_budget=False, short_prefix=None):
     """Emit one entry. An op the emitter declines becomes an unsupported op in the plan
     (the region exits there) and the entry is regenerated: planner and emitter can't drift."""
     for _ in range(attempts):
+        # Lowering can discover a forced exit that cuts off a hot latch.
+        if short_prefix and short_prefix(plan, entry, event):
+            DECLINES['short prefix before loop boundary'] += 1
+            return None
         try:
-            lowered = _Root(plan, entry, event, cache=cache, opt_level=opt_level).emit()
+            lowered = _Root(plan, entry, event, cache=cache, opt_level=opt_level,
+                            dispatch_budget=dispatch_budget).emit()
         except UnsupportedBytecode as error:
             pc = getattr(error, 'pc', None)
             if pc is None or pc in plan.unsupported:
@@ -2611,13 +2941,7 @@ def _emit_with_feedback(plan, entry, event, attempts=12, *, cache=None, trained=
             if not plan.region(entry):
                 return None
             continue
-        if trained and 'typed_leaf_entry' not in lowered.module.globals:
-            for offset in plan.region(entry):
-                for op in plan.graph.blocks[offset].operations:
-                    if op.offset in plan.unsupported:
-                        break
-                    if _uses_adaptive_type(plan.feedback.get(op.offset, '')):
-                        return lowered
+        if trained and 'typed_leaf_entry' not in lowered.module.globals and not _has_region_feedback(plan, entry):
             return None
         return lowered
     return None
@@ -2679,6 +3003,7 @@ class _Body:
         self.frame_backed = frame_backed
         self.vals = {}
         self.slots = {}
+        self.fast_borrows = set()
         self.dirty = {}
         self.global_cache = {}
         self.list_descriptors = {}
@@ -2759,10 +3084,12 @@ class _Body:
         else:
             b.store(b.and_(cur, root.const(((1 << 64) - 1) ^ bit)), self.dirty_mask)
 
-    def load_frame(self, on_fail):
+    def load_frame(self, on_fail, *, reload=False, locals_pointer=None):
         """Read the frame's locals into the region. Every check happens before any change,
         so a failed check simply resumes the interpreter at fail_pc with nothing touched."""
         root, b = self.root, self.root.b
+        if locals_pointer is None:
+            locals_pointer = root.locals_pointer
         for cls, init_fn in self.plan.vobj_classes.items():
             tp_dict = root.load(root.addr(cls), 264, root.p)
             cur_init = root.call('PyDict_GetItemWithError', root.p, [tp_dict, root.addr('__init__')])
@@ -2773,9 +3100,12 @@ class _Body:
                 on_fail()
         b.store(root.const(0), self.bound_mask)
         b.store(root.const(0), self.dirty_mask)
+        # Repeated callbacks each reload the same kinds. Keep the initial
+        # entry inline, and share the checks at subsequent sync points.
+        unbox_int = root.reload_int if reload else root.unbox_int
         takes = []
         for slot, (kind, storage, flag) in self.slots.items():
-            word = b.load(b.gep(root.locals_pointer, [root.const(slot)]))
+            word = b.load(b.gep(locals_pointer, [root.const(slot)]))
             bound = b.icmp_unsigned('!=', word, root.const(root.layout['null_bits']))
             obj = root.raw(word)
             if kind == OWN:
@@ -2792,7 +3122,7 @@ class _Body:
                     on_fail()
                 values = [root.load(obj, FLOAT_VALUE, root.dbl)]
             elif kind == I64:
-                value, ok = root.unbox_int(obj)
+                value, ok = unbox_int(obj)
                 with b.if_then(b.not_(ok), likely=False):
                     on_fail()
                 values = [value]
@@ -2830,7 +3160,7 @@ class _Body:
                 for idx_e, ek in enumerate(shape):
                     eobj = b.load(b.gep(items, [root.const(idx_e)]))
                     if ek == I64:
-                        ev, eok = root.unbox_int(eobj)
+                        ev, eok = unbox_int(eobj)
                         with b.if_then(b.not_(eok), likely=False):
                             on_fail()
                         values.append(ev)
@@ -2863,7 +3193,7 @@ class _Body:
                         root.call('PyErr_Clear', ir.VoidType(), [])
                         on_fail()
                     if ek == I64:
-                        ev, eok = root.unbox_int(eobj)
+                        ev, eok = unbox_int(eobj)
                         root.decref(eobj)
                         with b.if_then(b.not_(eok), likely=False):
                             on_fail()
@@ -2896,7 +3226,7 @@ class _Body:
                         values.append(ev)
             else:   # NUM
                 is_float = root.type_is(obj, float)
-                ival, iok = root.unbox_int(obj)
+                ival, iok = unbox_int(obj)
                 with b.if_then(b.not_(b.or_(is_float, iok)), likely=False):
                     on_fail()
                 values = [is_float, ival, root.load(obj, FLOAT_VALUE, root.dbl)]
@@ -2917,12 +3247,66 @@ class _Body:
                 b.store(ir.Constant(ir.IntType(1), 0), self.dirty[slot])
         # All checks passed: take ownership of object locals (frame slots cleared).
         for slot, storage, flag, word, bound, obj in takes:
-            with b.if_then(bound):
-                with b.if_then(b.icmp_unsigned('!=', b.and_(word, root.const(1)), root.const(0))):
-                    root.incref(obj)               # a deferred/borrowed word: own a reference
-                b.store(root.const(root.layout['null_bits']), b.gep(root.locals_pointer, [root.const(slot)]))
+            root.take_local(b.gep(locals_pointer, [root.const(slot)]), word, shared=reload)
             b.store(obj, storage)
             self.set_bound(slot, bound)
+
+    def _frame_fields(self):
+        """One order for the caller and the helper's private local slots."""
+        yield self.bound_mask
+        yield self.dirty_mask
+        for _, storage, _ in self.slots.values():
+            if isinstance(storage, tuple):
+                yield from storage
+            else:
+                yield storage
+
+    def _shared_frame_fields(self):
+        # Keep a bounded private calling convention. Wide frames with
+        # separate flags outside the two masks retain their inline code.
+        if (self.frame_backed and self.plan is self.root.plan and self.slots
+                and max(self.slots) < 64):
+            fields = tuple(self._frame_fields())
+            if len(fields) <= 64:
+                return fields
+        return ()
+
+    def reload_frame(self, failed):
+        """Recheck and take ownership only after the callback returned."""
+        root, b = self.root, self.b
+        fields = self._shared_frame_fields()
+        if not fields:
+            with b.if_then(b.not_(root.quiet(root.frame, root.thread)), likely=False):
+                b.branch(failed)
+            self.load_frame(lambda: b.branch(failed), reload=True)
+            return
+        ok = ir.IntType(1)
+        result_type = ir.LiteralStructType([ok, *(p.type.pointee for p in fields)])
+
+        def emit(builder, args):
+            temp = _Body(root, self.plan, args={}, frame_backed=True)
+            reject = builder.append_basic_block('reject')
+            # Test the current observer state on every callback return,
+            # before inspecting or taking ownership of any frame local.
+            frame, thread = args
+            with builder.if_then(builder.not_(root.quiet(frame, thread)), likely=False):
+                builder.branch(reject)
+            temp.load_frame(lambda: builder.branch(reject), reload=True, locals_pointer=root.frame_locals(frame))
+            result = builder.insert_value(ir.Constant(result_type, ir.Undefined), ir.Constant(ok, 1), 0)
+            for index, field in enumerate(temp._frame_fields(), 1):
+                result = builder.insert_value(result, builder.load(field), index)
+            builder.ret(result)
+            builder.position_at_end(reject)
+            builder.ret(ir.Constant(result_type, None))
+
+        # sync_out cleared the caller's ownership and dirty flags. Keep
+        # them clear on rejection so the exit cannot overwrite frame edits.
+        result = root._frame_helper('typed_reload_frame', result_type,
+                                    (root.frame, root.thread), emit, inline_once=True)
+        with b.if_then(b.not_(b.extract_value(result, 0)), likely=False):
+            b.branch(failed)
+        for index, field in enumerate(fields, 1):
+            b.store(b.extract_value(result, index), field)
 
     # shorthand
     @property
@@ -3032,6 +3416,11 @@ class _Body:
         self.guard(root.type_is(obj, int), pc, stack)
         tag = root.load(obj, 16)
         self.guard(b.icmp_unsigned('<', tag, root.const(3 << 3)), pc, stack)
+        return self.compact_int(obj, tag, pc)
+
+    def compact_int(self, obj, tag, pc):
+        """Unpack an already checked exact integer of at most two digits."""
+        root, b = self.root, self.root.b
         d0 = b.zext(root.load(obj, 24, root.i32), root.word)
         one_digit = b.icmp_unsigned('<', tag, root.const(2 << 3))
         origin = b.block
@@ -3066,12 +3455,20 @@ class _Body:
         resolved = self.plan.alias.get(value_id, value_id)
         return resolved in getattr(self, 'nonneg_vals', ())
 
-    def emit_blocks(self, on_return, entry=None, region=None, entry_values=None, entry_states=None):
+    def emit_blocks(self, on_return, entry=None, region=None, entry_values=None, entry_states=None,
+                    dispatch=None):
         root, b, graph = self.root, self.root.b, self.graph
         self.on_return = on_return
         entry = graph.entry if entry is None else entry
+        headers = tuple(dict.fromkeys(root.routes.values())) if dispatch is not None else (entry,)
         region = set(graph.blocks) if region is None else region
         plan = self.plan
+        # The fork's LOAD_FAST_BORROW proof covers the consuming instruction.
+        # Writes through f_locals retain the old fast local on the frame.
+        # Do not extend that guarantee to inlined, suspended or cell storage.
+        self.borrow_locals = (self.frame_backed and not plan.generator
+                              and plan.code.co_flags & inspect.CO_OPTIMIZED
+                              and not plan.code.co_cellvars and _on_fork())
         self.use_float_shadows = (
             self.rewind is None and any(
                 op.name == 'store_subscr'
@@ -3127,7 +3524,7 @@ class _Body:
                 for e in blk.edges:
                     for a in e.arguments:
                         uses.setdefault(plan.alias.get(a.id, a.id), []).append(None)
-            entry_params = {p.id for p in graph.blocks[entry].parameters}
+            entry_params = {p.id for h in headers for p in graph.blocks[h].parameters}
             param_edges = {}
             for o_off in region:
                 blk = graph.blocks[o_off]
@@ -3201,11 +3598,18 @@ class _Body:
                         self.iter_phis[param.id] = phis
                         self.iter_state[param.id] = list(phis)
         origin = b.block
-        for param in graph.blocks[entry].parameters:
-            self.vals[param.id][1].add_incoming(entry_values[param.id], origin)
-            for phi, value in zip(self.iter_phis.get(param.id, ()), (entry_states or {}).get(param.id, ())):
-                phi.add_incoming(value, origin)
-        b.branch(self.llvm_blocks[entry])
+        for h in headers:
+            for param in graph.blocks[h].parameters:
+                self.vals[param.id][1].add_incoming(entry_values[param.id], origin)
+                for phi, value in zip(self.iter_phis.get(param.id, ()), (entry_states or {}).get(param.id, ()), strict=True):
+                    phi.add_incoming(value, origin)
+        if dispatch is None:
+            b.branch(self.llvm_blocks[entry])
+        else:
+            switch = b.switch(dispatch, self.llvm_blocks[entry])
+            for h in headers:
+                if h != entry:
+                    switch.add_case(root.const(h), self.llvm_blocks[h])
         for offset, block in graph.blocks.items():
             if offset not in region:
                 continue
@@ -3308,6 +3712,8 @@ class _Body:
                     root.incref(value)                     # LOAD_FAST: a reference of its own
                     out.append((OWN, value))
                 elif kind == OWN:
+                    if self.borrow_locals and name in ('frame.borrow', 'frame.borrow_borrow'):
+                        self.fast_borrows.add(res_id)
                     out.append((OBJ, b.load(storage)))     # the local keeps ownership
                 else:
                     out.append((kind, b.load(storage)))
@@ -3403,7 +3809,10 @@ class _Body:
                     ok = b.or_(ok, root.type_is(obj, str))
                 elif self.iter_kind.get(res[0]) is None:
                     ok = b.or_(ok, b.or_(root.type_is(obj, type({}.items())), root.type_is(obj, _COUNT_TYPE)))
-                self.guard(ok, pc, before)
+                if self.iter_kind.get(res[0]) == 'seq':
+                    self.guard_sequence(obj, ok, pc, before, iteration=True)
+                else:
+                    self.guard(ok, pc, before)
                 if plan.values.get(args[0]) == OWN and plan.iter_source.get(res[0]) == 'enumerate':
                     it = obj      # iter(enumerate) is the object itself; ownership moves
                 elif plan.values.get(args[0]) == OWN and self.iter_kind.get(res[0]) is None:
@@ -3824,7 +4233,8 @@ class _Body:
                 root.decref(it)
         elif name == 'jump':
             if op.instruction.opname == 'JUMP_BACKWARD' and self.rewind is None:
-                b.store(root.const(1), root.progress)
+                if root.progress is not None:
+                    b.store(root.const(1), root.progress)
                 exit_block = b.append_basic_block('events_%d' % pc)
                 cont = b.append_basic_block('loop_%d' % pc)
                 b.cbranch(root.events_pending(), exit_block, cont).set_weights([1, 10000])
@@ -3860,10 +4270,19 @@ class _Body:
         consumed = contract(op.instruction)[0]
         prefix = before[:-consumed] if consumed else before
         last = op is block.operations[-1]
-        # Python code may run: values left on the stack must not be borrowed or virtual.
+        # Only frame-backed fast borrows have a lifetime across Python calls.
         if self.rewind is not None:
             self.exit_to(pc, before)
             return None
+        if name == 'call_ex':
+            # PyObject_Call requires a tuple. CPython's CALL_FUNCTION_EX
+            # converts every other iterable, including tuple subclasses.
+            # Exit before consuming any operands or invoking user code.
+            kind, positional = self.get(args[2])
+            if kind not in (OBJ, OWN):
+                self.exit_to(pc, before)
+                return None
+            self.guard(root.type_is(positional, tuple), pc, before)
         prefix_kinds = {self.get(i)[0] for i in prefix}
         virtual = prefix_kinds.intersection((VSLICE, VSUB, VCOPY, VTUP, VNTUP, VOBJ))
         if not plan.generator and not virtual and self.guarded_builtin(op, before, args, prefix, prefix_kinds):
@@ -3871,16 +4290,20 @@ class _Body:
                 self.branch_edges(block)
                 return None
             return prefix + res
-        if virtual or OBJ in prefix_kinds:
+        if virtual or (OBJ in prefix_kinds and any(
+                self.get(i)[0] == OBJ and plan.alias.get(i, i) not in self.fast_borrows
+                for i in prefix)):
             raise UnsupportedBytecode('typed tier: generic op cannot sync live stack values')
         self._block_nonneg_slots.clear()
         self._block_shadows.clear()
-        # Every operand becomes a strong reference for the duration of the op.
+        # The frame keeps fast borrows alive. Other borrows need a new owner.
         operands = []      # (object pointer, release after?)
         for value_id in args:
             kind, value = self.get(value_id)
             if kind == OWN:
                 operands.append((value, True))
+            elif kind == OBJ and value_id in self.fast_borrows:
+                operands.append((value, False))
             elif kind == OBJ:
                 root.incref(value)
                 operands.append((value, True))
@@ -3894,80 +4317,82 @@ class _Body:
                 operands.append((root.box(kind, value), True))
         after = prefix + res
         safe = self.sync_free(op, operands, args)
-        fast_block = b.append_basic_block('nosync_%d' % pc)
-        slow_block = b.append_basic_block('sync_%d' % pc)
-        joined = b.append_basic_block('generic_done_%d' % pc)
+        # The guard decides when Python needs the frame. Both paths own
+        # exactly the same operands and perform exactly one C API operation.
         if safe is None:
-            b.branch(slow_block)
+            self.sync_out(pc, prefix)
         else:
-            b.cbranch(safe, fast_block, slow_block).set_weights([100, 1])
-        merges = []
-        saved_state = dict(self.iter_state)
-        for path in ('fast', 'slow'):
-            b.position_at_end(fast_block if path == 'fast' else slow_block)
-            if path == 'fast' and safe is None:
-                b.unreachable()
-                continue
-            self.iter_state = dict(saved_state)
-            if path == 'slow':
+            with b.if_then(b.not_(safe), likely=False):
                 self.sync_out(pc, prefix)
-            result, failed, kind, keep = self.c_api(op, operands)
-            for (value, release), kept in zip(operands, keep):
-                if release == 'maybe' and not kept:
-                    with b.if_then(b.icmp_unsigned('!=', value, ir.Constant(root.p, None))):
-                        root.decref(value)
-                elif release and not kept:
-                    root.decref(value)             # CPython's op consumed its inputs (fast: provably safe)
-            failure = b.append_basic_block('generic_error_%s_%d' % (path, pc))
-            success = b.append_basic_block('generic_ok_%s_%d' % (path, pc))
-            b.cbranch(failed, failure, success)
-            b.position_at_end(failure)
-            if path == 'fast':
-                self.sync_out(pc, prefix)          # no Python ran: our state is current; sync, then raise
+
+        result, failed, kind, keep = self.c_api(op, operands)
+        for (value, release), kept in zip(operands, keep):
+            if release == 'maybe' and not kept:
+                with b.if_then(b.icmp_unsigned('!=', value, ir.Constant(root.p, None))):
+                    root.decref(value)
+            elif release and not kept:
+                root.decref(value)
+        with b.if_then(failed, likely=False):
+            if safe is not None:
+                with b.if_then(safe):
+                    # The fast path has not published its locals yet.
+                    self.sync_out(pc, prefix)
             self.error_exit(pc, prefix)
-            b.position_at_end(success)
-            method_self = None
-            if kind is not None:
-                self.vals[res[0]] = (kind, result)
-                if name == 'load_attr' and len(res) == 2:
-                    method_self = self._method_self
-                    self.vals[res[1]] = (MAYBE, method_self)
-            if path == 'slow':
-                self.sync_in(root.next_pc[pc], after)
-            merges.append((result if kind is not None else None, b.block, dict(self.iter_state), method_self))
-            b.branch(joined)
-        b.position_at_end(joined)
+
         if kind is not None:
-            phi = b.phi(root.ltype(kind))
-            for value, block_end, _, _ in merges:
-                phi.add_incoming(value, block_end)
-            self.vals[res[0]] = (kind, phi)
+            self.vals[res[0]] = (kind, result)
             if name == 'load_attr' and len(res) == 2:
-                self_phi = b.phi(root.p)
-                for _, block_end, _, method_self in merges:
-                    self_phi.add_incoming(method_self, block_end)
-                self.vals[res[1]] = (MAYBE, self_phi)
-        # Iterator positions may differ per path (the slow path reloads them).
-        if len(merges) == 2:
-            for value_id in list(self.iter_state):
-                first, second = merges[0][2].get(value_id), merges[1][2].get(value_id)
-                if first is None or second is None:
-                    continue
-                if any(x is not y for x, y in zip(first, second)):
-                    phis = []
-                    for x, y in zip(first, second):
-                        phi = b.phi(x.type)
-                        phi.add_incoming(x, merges[0][1]); phi.add_incoming(y, merges[1][1])
-                        phis.append(phi)
-                    self.iter_state[value_id] = phis
-                else:
-                    self.iter_state[value_id] = list(first)
+                self.vals[res[1]] = (MAYBE, self._method_self)
+        if safe is None:
+            self.sync_in(root.next_pc[pc], after)
         else:
-            self.iter_state = merges[-1][2]
+            # Only the synchronized path can have changed iterator positions.
+            fast_end = b.block
+            saved = dict(self.iter_state)
+            with b.if_then(b.not_(safe), likely=False):
+                self.sync_in(root.next_pc[pc], after)
+                slow_end = b.block
+            for value_id, first in saved.items():
+                second = self.iter_state[value_id]
+                if first is second:
+                    continue
+                merged = []
+                for x, y in zip(first, second):
+                    if x is y:
+                        merged.append(x)
+                    else:
+                        phi = b.phi(x.type)
+                        phi.add_incoming(x, fast_end)
+                        phi.add_incoming(y, slow_end)
+                        merged.append(phi)
+                self.iter_state[value_id] = merged
         if last:
             self.branch_edges(block)
             return None
         return after
+
+    def guard_sequence(self, obj, exact, pc, before, *, iteration=False):
+        """A length slot proves no facts about iteration, indexing or methods."""
+        root, b = self.root, self.root.b
+        with b.if_then(b.not_(exact), likely=False):
+            inherited = root.call('rc_ir_frame_inherited_sequence_slot', root.i32,
+                                  [obj, ir.Constant(root.i32, int(iteration))])
+            self.guard(b.icmp_signed('!=', inherited, ir.Constant(root.i32, 0)), pc, before)
+
+    def sequence_size(self, obj, kind, pc, before):
+        """Checked len for both boxed and unboxed callers. Caller owns the release."""
+        root, b = self.root, self.root.b
+        if kind == OWN:
+            self.guard(root.safe_release(obj), pc, before)
+        is_set = b.or_(root.type_is(obj, set), root.type_is(obj, frozenset))
+        exact = root.exact_type_in(obj, (list, tuple, str, bytes, bytearray, _ARRAY_TYPE, dict))
+        if self.use_float_shadows:
+            exact = b.or_(exact, root.type_is(obj, _ShadowFloatList))
+        if self.use_int_shadows:
+            exact = b.or_(exact, root.type_is(obj, _ShadowIntList))
+        self.guard_sequence(obj, b.or_(exact, is_set), pc, before)
+        offset = b.select(is_set, root.const(24), root.const(16))
+        return b.load(b.bitcast(b.gep(obj, [offset]), root.word.as_pointer()))
 
     def guarded_builtin(self, op, before, args, prefix, prefix_kinds):
         """Lower callback-free builtin operations, resuming CPython on a guard miss."""
@@ -3975,82 +4400,67 @@ class _Body:
         name, pc = op.name, op.offset
         feedback = plan.feedback.get(pc)
         res = [value.id for value in op.results]
-        # Cover negative list indexing in expressions such as len(items[-1]),
-        # where the live borrowed callee makes a generic frame sync impossible.
-        if name == 'binary' and op.attributes['oparg'] in (0, 5, 10, 13, 18, 23):
-            # Sync-free exact-PyLong +, -, *, +=, -=, *= (works for arbitrary-precision bigints
-            # even when borrowed OBJ values like `s` in `s += sign * p[idx]` live on the stack!).
-            oparg = op.attributes['oparg']
+        symbol = ARITH.get(op.attributes['oparg']) if name == 'binary' else None
+        if symbol in _LONG_SLOTS and (symbol not in _DIVISION_SLOTS or res[0] in plan.bigint_vals):
+            # Arbitrary precision, including augmented assignments. Exact
+            # integers have no separate in-place behavior. Let the runtime
+            # choose the result object even for multiplication by one.
             k0, v0 = self.get(args[0])
             k1, v1 = self.get(args[1])
             if k0 in (I64, OBJ, OWN) and k1 in (I64, OBJ, OWN):
-                if k0 in (OBJ, OWN):
+                if k0 != I64:
                     self.guard(root.type_is(v0, int), pc, before)
-                if k1 in (OBJ, OWN):
+                if k1 != I64:
                     self.guard(root.type_is(v1, int), pc, before)
+                if symbol in _DIVISION_SLOTS:
+                    # A nonzero single digit takes the callback-free path.
+                    # Multi-digit division may check signals or call _pylong.
+                    # Miss before boxing so the original operator can resume.
+                    if k1 == I64:
+                        self.digit_divisor(v1, pc, before)
+                    else:
+                        digits = b.lshr(root.load(v1, 16), root.const(3))
+                        self.guard(b.icmp_unsigned('==', digits, root.const(1)), pc, before)
+
+                def check_result(value, release=None):
+                    with b.if_then(b.icmp_unsigned('==', value, ir.Constant(root.p, None)), likely=False):
+                        if release is not None:
+                            root.decref(release)
+                        self.sync_out(pc, prefix)
+                        self.error_exit(pc, prefix)
+
                 o0 = root.box_int(v0) if k0 == I64 else v0
-                o1 = root.box_int(v1) if k1 == I64 else v1
                 if k0 == I64:
-                    self.guard(b.icmp_unsigned('!=', o0, ir.Constant(root.p, None)), pc, before)
+                    check_result(o0, v1 if k1 == OWN else None)
+                o1 = root.box_int(v1) if k1 == I64 else v1
                 if k1 == I64:
-                    with b.if_then(b.icmp_unsigned('==', o1, ir.Constant(root.p, None)), likely=False):
-                        if k0 == I64:
-                            root.decref(o0)
-                        self.exit_to(pc, before)
-                if oparg in (0, 13):
-                    fn_name = 'PyNumber_Add'
-                elif oparg in (10, 23):
-                    fn_name = 'PyNumber_Subtract'
-                else:
-                    fn_name = 'PyNumber_Multiply'
-                # Fast-path multiply by +1 / -1 (common in alternating sign recurrences!)
-                if fn_name == 'PyNumber_Multiply' and k0 == I64:
-                    is_p1 = b.icmp_signed('==', v0, root.const(1))
-                    p1_bb = b.append_basic_block('bmul_p1_%d' % pc)
-                    non_p1_bb = b.append_basic_block('bmul_np1_%d' % pc)
-                    m1_bb = b.append_basic_block('bmul_m1_%d' % pc)
-                    gen_bb = b.append_basic_block('bmul_gen_%d' % pc)
-                    done_bb = b.append_basic_block('bmul_done_%d' % pc)
-                    b.cbranch(is_p1, p1_bb, non_p1_bb)
-                    b.position_at_end(p1_bb)
-                    root.incref(o1)
-                    p1_end = b.block
-                    b.branch(done_bb)
-                    b.position_at_end(non_p1_bb)
-                    b.cbranch(b.icmp_signed('==', v0, root.const(-1)), m1_bb, gen_bb)
-                    b.position_at_end(m1_bb)
-                    r_neg = root.call('PyNumber_Negative', root.p, [o1])
-                    m1_end = b.block
-                    b.branch(done_bb)
-                    b.position_at_end(gen_bb)
-                    r_mul = root.call('PyNumber_Multiply', root.p, [o0, o1])
-                    gen_end = b.block
-                    b.branch(done_bb)
-                    b.position_at_end(done_bb)
-                    result = b.phi(root.p)
-                    result.add_incoming(o1, p1_end)
-                    result.add_incoming(r_neg, m1_end)
-                    result.add_incoming(r_mul, gen_end)
-                else:
-                    result = root.call(fn_name, root.p, [o0, o1])
-                if k0 in (I64, OWN):
+                    check_result(o1, o0 if k0 != OBJ else None)
+                result = root.call('rc_ir_frame_' + _LONG_SLOTS[symbol], root.p, [o0, o1])
+                if k0 != OBJ:
                     root.decref(o0)
-                if k1 in (I64, OWN):
+                if k1 != OBJ:
                     root.decref(o1)
-                root.check_alloc(result)
+                check_result(result)
                 self.vals[res[0]] = (OWN, result)
                 return True
         if name == 'compare':
-            # Sync-free exact-PyLong comparison (< <= == != > >=) for bigints.
+            # Exact integers support all six comparisons. Two object
+            # operands can also inherit equality without invoking Python.
             oparg = op.attributes['oparg']
             which = oparg >> 5
             k0, v0 = self.get(args[0])
             k1, v1 = self.get(args[1])
             if 0 <= which <= 5 and k0 in (I64, OBJ, OWN) and k1 in (I64, OBJ, OWN):
-                if k0 in (OBJ, OWN):
-                    self.guard(root.type_is(v0, int), pc, before)
-                if k1 in (OBJ, OWN):
-                    self.guard(root.type_is(v1, int), pc, before)
+                if which in (2, 3) and k0 != I64 and k1 != I64:
+                    owned = int(k0 == OWN) + 2 * int(k1 == OWN)
+                    ok = root.call('rc_ir_frame_simple_equality', root.i32,
+                                   [v0, v1, ir.Constant(root.i32, owned)])
+                    self.guard(b.icmp_signed('!=', ok, ir.Constant(root.i32, 0)), pc, before)
+                else:
+                    if k0 in (OBJ, OWN):
+                        self.guard(root.type_is(v0, int), pc, before)
+                    if k1 in (OBJ, OWN):
+                        self.guard(root.type_is(v1, int), pc, before)
                 o0 = root.box_int(v0) if k0 == I64 else v0
                 o1 = root.box_int(v1) if k1 == I64 else v1
                 if k0 == I64:
@@ -4062,6 +4472,10 @@ class _Body:
                     root.decref(o0)
                 if k1 in (I64, OWN):
                     root.decref(o1)
+                # Even callback-free comparisons can fail the recursion check.
+                with b.if_then(b.icmp_signed('<', cmp, ir.Constant(root.i32, 0)), likely=False):
+                    self.sync_out(pc, prefix)
+                    self.error_exit(pc, prefix)
                 is_true = b.icmp_signed('>', cmp, ir.Constant(root.i32, 0))
                 if oparg & 16:
                     self.vals[res[0]] = (BOOL, is_true)
@@ -4124,17 +4538,7 @@ class _Body:
                 return False
             actual = self.get(args[0])[1]
             self.guard(b.icmp_unsigned('==', actual, root.addr(len)), pc, before)
-            scalar = b.or_(root.type_is(value, str), root.type_is(value, bytes))
-            is_set = b.or_(root.type_is(value, set), root.type_is(value, frozenset))
-            sequence = b.or_(b.or_(root.type_is(value, list), root.type_is(value, tuple)),
-                             b.or_(root.type_is(value, dict), is_set))
-            if kind == OWN:
-                # Releasing the last reference to a container can destroy its items.
-                shared = b.icmp_signed('!=', root.load(value, 0, root.i32), ir.Constant(root.i32, 1))
-                sequence = b.and_(shared, sequence)
-            self.guard(b.or_(scalar, sequence), pc, before)
-            size_off = b.select(is_set, root.const(24), root.const(16))
-            size_val = b.load(b.bitcast(b.gep(value, [size_off]), root.word.as_pointer()))
+            size_val = self.sequence_size(value, kind, pc, before)
             result = root.box_int(size_val)
             if kind == OWN:
                 root.decref(value)
@@ -4393,26 +4797,17 @@ class _Body:
         objs = [value for value, _ in operands]
         true = ir.Constant(ir.IntType(1), 1)
 
-        def exact(obj, types):
-            result = ir.Constant(ir.IntType(1), 0)
-            for t in types:
-                result = b.or_(result, root.type_is(obj, t))
-            return result
-
-        def all_exact(values, types):
-            result = true
-            for v in values:
-                result = b.and_(result, exact(v, types))
-            return result
-        # owned inputs are released by the op: each must be provably finalizer-free
+        exact, all_exact = root.exact_type_in, root.all_exact
+        # Include the callable. Even if its receiver survives, dropping the
+        # last bound method reference can invoke a weakref callback.
         owned_ok = true
-        for index, (value_id, (value, release)) in enumerate(zip(arg_ids, operands)):
+        for value_id, (value, _) in zip(arg_ids, operands):
             if self.get(value_id)[0] == MAYBE:
                 null = ir.Constant(root.p, None)
                 is_null = b.icmp_unsigned('==', value, null)
                 owned_ok = b.and_(owned_ok, b.or_(is_null, root.safe_release(b.select(is_null, root.addr(None), value))))
                 continue
-            if self.get(value_id)[0] != OWN or (name == 'call' and index == 0):
+            if self.get(value_id)[0] != OWN:
                 continue
             owned_ok = b.and_(owned_ok, root.safe_release(value))   # finalizer-free release only
         def scalar_or_pair(obj):
@@ -4443,30 +4838,19 @@ class _Body:
             return true
         if name in ('binary', 'compare'):
             if name == 'binary' and arg == SUBSCR:
-                key_ok = scalar_or_pair(objs[1])
-                container = b.or_(exact(objs[0], (dict,)), b.and_(exact(objs[0], (str, tuple, bytes, list)), exact(objs[1], (int,))))
-                # a defaultdict runs its factory only for a missing key
-                dd = b.and_(root.is_defaultdict(objs[0]), key_ok)
-                check = b.append_basic_block('dd_key_check')
-                done = b.append_basic_block('dd_key_done')
-                origin = b.block
-                b.cbranch(dd, check, done)
-                b.position_at_end(check)
-                found = root.call('PyDict_GetItemWithError', root.p, [objs[0], objs[1]])
-                present = b.icmp_unsigned('!=', found, ir.Constant(root.p, None))
-                check_end = b.block
-                b.branch(done)
-                b.position_at_end(done)
-                dd_ok = b.phi(ir.IntType(1))
-                dd_ok.add_incoming(ir.Constant(ir.IntType(1), 0), origin); dd_ok.add_incoming(present, check_end)
-                return b.and_(owned_ok, b.or_(b.and_(container, key_ok), dd_ok))
+                # Never probe a defaultdict to decide whether its factory
+                # can run. Even a successful probe can call a key's __eq__.
+                sequence = b.and_(exact(objs[0], (str, tuple, bytes, list)), root.type_is(objs[1], int))
+                safe = root.generic_lookup_safe(objs[0], scalar_or_pair(objs[1]), sequence)
+                return b.and_(owned_ok, safe)
             return b.and_(owned_ok, all_exact(objs[:2], (int, float, str, bool, bytes)))
         if name == 'to_bool':
             return b.and_(owned_ok, exact(objs[0], _SCALARS + (list, tuple, dict, set, frozenset)))
         if name == 'contains':
-            item_ok = scalar_or_pair(objs[0])
-            container = b.or_(exact(objs[1], (dict, set, frozenset)), b.and_(exact(objs[1], (str,)), exact(objs[0], (str,))))
-            return b.and_(owned_ok, b.and_(item_ok, container))
+            # Generic set lookup may compare arbitrary resident objects.
+            text = b.and_(root.type_is(objs[1], str), root.type_is(objs[0], str))
+            safe = root.generic_lookup_safe(objs[1], scalar_or_pair(objs[0]), text)
+            return b.and_(owned_ok, safe)
         if name in ('format_simple', 'convert'):
             return b.and_(owned_ok, exact(objs[0], (int, float, str, bool)))
         if name == 'build_string':
@@ -4521,7 +4905,12 @@ class _Body:
             result.add_incoming(ir.Constant(ir.IntType(1), 0), checked)
             result.add_incoming(replace_ok, check_end)
             return b.and_(owned_ok, result)
-        if name == 'call':
+        if name != 'call':
+            return None
+
+        # All arguments are strong references here. Only the arity affects
+        # this helper's signature. Keep site-specific release proofs above.
+        def emit(b, objs):
             callee, self_or_null = objs[0], objs[1]
             rest = objs[2:]
 
@@ -4529,22 +4918,8 @@ class _Body:
                 result = all_exact(rest, _SCALARS + (list, tuple))
                 if not rest:
                     return result
-                # Hashing the argument and comparing resident keys must both be callback-free.
-                is_dict = root.type_is(receiver, dict)
-                check = b.append_basic_block('dict_method_keys')
-                done = b.append_basic_block('dict_method_args')
-                origin = b.block
-                b.cbranch(b.and_(result, is_dict), check, done)
-                b.position_at_end(check)
-                safe_key = exact(rest[0], _SCALARS)
-                safe_lookup = b.and_(safe_key, root.dict_lookup_safe(receiver))
-                checked = b.block
-                b.branch(done)
-                b.position_at_end(done)
-                ok = b.phi(ir.IntType(1))
-                ok.add_incoming(result, origin)
-                ok.add_incoming(safe_lookup, checked)
-                return ok
+                key_ok = b.and_(result, exact(rest[0], _SCALARS))
+                return root.generic_lookup_safe(receiver, key_ok, result)
             # Dispatch on the callee's type, then a switch on its identity: a few compares per call.
             i1 = ir.IntType(1)
             false = ir.Constant(i1, 0)
@@ -4592,40 +4967,44 @@ class _Body:
                 b.position_at_end(block)
                 incoming.append((b.and_(no_self, all_exact(rest, accepted)), b.block))
                 b.branch(done)
+            # Decode the two object layouts separately. Only calls with a
+            # real receiver may enter the common method and argument checks.
+            check_method = b.append_basic_block('call_method')
             b.position_at_end(method_block)
-            known_block = b.append_basic_block('call_bound_known')
-            ml_switch = b.switch(root.switch_address(root.load(callee, 16)), done)
-            incoming.append((false, b.block))
-            for address in _SAFE_METHOD_DEFS:
-                ml_switch.add_case(root.switch_offset(address), known_block)
-            b.position_at_end(known_block)
-            receiver = root.load(callee, 24, root.p)
-            known = b.and_(no_self, exact(receiver, tuple(_SAFE_METHODS)))
-            if self.get(arg_ids[0])[0] == OWN:
-                # releasing the bound method releases its receiver: keep that finalizer-free too
-                shared = b.icmp_signed('!=', root.load(receiver, 0, root.i32), ir.Constant(root.i32, 1))
-                known = b.and_(known, b.or_(shared, root.type_is(receiver, str)))
-            incoming.append((b.and_(known, method_args_ok(receiver)), b.block))
-            b.branch(done)
-            # LOAD_ATTR method form: a C method descriptor with an exact-builtin receiver
+            bound_def = root.load(callee, 16, root.p)
+            bound_self = root.load(callee, 24, root.p)
+            present = b.icmp_unsigned('!=', bound_self, ir.Constant(root.p, None))
+            b.cbranch(b.and_(no_self, present), check_method, done)
+            incoming.append((false, method_block))
             b.position_at_end(descr_block)
-            dknown_block = b.append_basic_block('call_descr_known')
-            dl_switch = b.switch(root.switch_address(root.load(callee, 40)), done)          # PyMethodDescrObject.d_method
-            incoming.append((false, b.block))
+            descr_def = root.load(callee, 40, root.p)
+            b.cbranch(no_self, done, check_method)
+            incoming.append((false, descr_block))
+            b.position_at_end(check_method)
+            receiver = b.phi(root.p)
+            receiver.add_incoming(bound_self, method_block)
+            receiver.add_incoming(self_or_null, descr_block)
+            definition = b.phi(root.p)
+            definition.add_incoming(bound_def, method_block)
+            definition.add_incoming(descr_def, descr_block)
+            known_block = b.append_basic_block('call_method_known')
+            dispatch = b.switch(root.switch_address(b.ptrtoint(definition, root.word)), done)
+            incoming.append((false, check_method))
             for address in _SAFE_METHOD_DEFS:
-                dl_switch.add_case(root.switch_offset(address), dknown_block)
-            b.position_at_end(dknown_block)
-            # Calling an unbound descriptor explicitly leaves the self slot NULL.
-            receiver = b.select(no_self, root.addr(None), self_or_null)
-            dknown = b.and_(b.not_(no_self), exact(receiver, tuple(_SAFE_METHODS)))
-            incoming.append((b.and_(dknown, method_args_ok(receiver)), b.block))
+                dispatch.add_case(root.switch_offset(address), known_block)
+            b.position_at_end(known_block)
+            known = exact(receiver, tuple(_SAFE_METHODS))
+            incoming.append((b.and_(known, method_args_ok(receiver)), b.block))
             b.branch(done)
             b.position_at_end(done)
             safe = b.phi(i1)
             for value, block in incoming:
                 safe.add_incoming(value, block)
-            return b.and_(owned_ok, safe)
-        return None
+            b.ret(safe)
+
+        safe = root._frame_helper('typed_callable_%d' % (len(objs) - 2),
+                                  ir.IntType(1), objs, emit, inline_once=True)
+        return b.and_(owned_ok, safe)
 
     def c_api(self, op, operands):
         """Emit the op through the C API. Returns (result, failed i1, result kind,
@@ -4832,7 +5211,7 @@ class _Body:
         for value_id in live:
             if value_id in self.iter_state and self.get(value_id)[0] == OWN:
                 self.write_state(self.iter_kind[value_id], self.get(value_id)[1], self.iter_state[value_id])
-        self.materialize_locals()
+        self.publish_frame()
         own_mask = 0
         for slot, (kind, storage, flag) in self.slots.items():
             if kind == OWN:
@@ -4854,17 +5233,17 @@ class _Body:
         """Python code may have changed anything: observers, locals (via f_locals), globals,
         iterator positions. Re-check and reload; anything unexpected leaves at next_pc."""
         root, b = self.root, self.root.b
-        with b.if_then(b.not_(root.quiet()), likely=False):
+        # Until load_frame finishes its checks the frame owns the locals.
+        # All failures resume at the same PC with the same operand stack.
+        failed = b.append_basic_block('reload_exit_%d' % next_pc)
+        self.reload_frame(failed)
+        with b.goto_block(failed):
             self.exit_to(next_pc, after)
-        self.load_frame(lambda: self._exit_and_seal(next_pc, after))
         for value_id in after:
             if value_id in self.iter_state and self.get(value_id)[0] == OWN:
                 self.iter_state[value_id] = self.load_state(self.iter_kind[value_id], self.get(value_id)[1])
         for cache in self.global_cache.values():
             b.store(ir.Constant(root.p, None), cache)
-
-    def _exit_and_seal(self, pc, stack_ids):
-        self.exit_to(pc, stack_ids)
 
     def error_exit(self, pc, prefix):
         """The op raised: publish the stack below its inputs and let the interpreter unwind."""
@@ -5205,20 +5584,7 @@ class _Body:
             akind, obj = self.get(args[2])
             if akind == VSTR:
                 return (I64, obj[1])
-            if akind == OWN:
-                self.guard(root.safe_release(obj), pc, before)
-            ok = b.or_(b.or_(root.type_is(obj, list), root.type_is(obj, tuple)),
-                       b.or_(root.type_is(obj, str), root.type_is(obj, bytes)))
-            ok = b.or_(ok, b.or_(b.or_(root.type_is(obj, bytearray), root.type_is(obj, _ARRAY_TYPE)),
-                                 b.or_(root.type_is(obj, dict), b.or_(root.type_is(obj, set), root.type_is(obj, frozenset)))))
-            if self.use_float_shadows:
-                ok = b.or_(ok, root.type_is(obj, _ShadowFloatList))
-            if self.use_int_shadows:
-                ok = b.or_(ok, root.type_is(obj, _ShadowIntList))
-            self.guard(ok, pc, before)
-            is_set = b.or_(root.type_is(obj, set), root.type_is(obj, frozenset))
-            size_off = b.select(is_set, root.const(24), root.const(16))
-            size = b.load(b.bitcast(b.gep(obj, [size_off]), root.word.as_pointer()))
+            size = self.sequence_size(obj, akind, pc, before)
             if akind == OWN:
                 root.decref(obj)
             return (I64, size)
@@ -5527,7 +5893,7 @@ class _Body:
         _, _, sub, function = detail
         callee_kind = self.get(args[0])[0]
         is_anon = ('<locals>' in function.__qualname__ or '<lambda>' in function.__qualname__)
-        if is_anon and not root.relocatable and not function.__closure__ and not function.__defaults__:
+        if is_anon and not root.relocatable and not function.__closure__ and function.__defaults__ is None:
             # Anonymous lambda/local pure helper: match by code/globals identity so repeated
             # freshly-instantiated closures of the same lambda all hit natively.
             self.guard(root.type_is(callee, types.FunctionType), pc, before)
@@ -5687,6 +6053,13 @@ class _Body:
             self.guard(b.icmp_unsigned('<', at, size), pc, before)
             return (VCHAR, b.zext(b.load(b.gep(container, [b.add(at, root.const(40))])), root.word))
         if arg == SUBSCR and kind == I64:
+            # Leave checked starts and adopted lists on the ordinary fast
+            # path. A loop entry can retain the exact item for its sole use.
+            if (root.event == 4 and op.results[0].id in self.plan.remainder_reads
+                    and not self.use_int_shadows and not self.use_float_shadows
+                    and self.get(args[0])[0] == OBJ):
+                index = self.as_i64(args[1], pc, before)
+                return (OBJ, self._plain_seq_item(self.as_obj(args[0]), index, args[1], pc, before))
             return (I64, self.read_int_item(args[0], self.as_obj(args[0]), self.as_i64(args[1], pc, before), args[1], pc, before))
         if arg == SUBSCR and kind == F64:
             return (F64, self.read_float_item(args[0], self.as_obj(args[0]), self.as_i64(args[1], pc, before), args[1], pc, before))
@@ -5760,6 +6133,13 @@ class _Body:
                 return (F64, result)
             raise UnsupportedBytecode('typed tier: float op ' + symbol)
         if kind == I64:
+            if (symbol == '%' and args[0] in self.plan.remainder_reads
+                    and self.get(args[0])[0] == OBJ):
+                obj = self.as_obj(args[0])
+                self.guard(root.type_is(obj, int), pc, before)
+                y = self.as_i64(args[1], pc, before)
+                rem = self.indexed_remainder(obj, y, pc, before)
+                return (I64, self.floor_adjust(rem, y))
             x = self.as_i64(args[0], pc, before)
             y = self.as_i64(args[1], pc, before)
             if symbol == '&':
@@ -5791,13 +6171,9 @@ class _Body:
                 # Python floors: adjust C's truncation when signs differ.
                 if not (isinstance(y, ir.Constant) and y.constant != -1):
                     self.guard(b.icmp_signed('!=', x, root.const(-(1 << 63))), pc, before)
-                q = b.sdiv(x, y)
                 rem = b.srem(x, y)
-                adjust = b.and_(b.icmp_signed('!=', rem, root.const(0)),
-                                b.icmp_signed('<', b.xor(rem, y), root.const(0)))
-                if symbol == '//':
-                    return (I64, b.select(adjust, b.sub(q, root.const(1)), q))
-                return (I64, b.select(adjust, b.add(rem, y), rem))
+                q = b.sdiv(x, y) if symbol == '//' else None
+                return (I64, self.floor_adjust(rem, y, q))
             intrinsic = {'+': 'sadd', '-': 'ssub', '*': 'smul'}.get(symbol)
             if intrinsic is None:
                 raise UnsupportedBytecode('typed tier: int op ' + symbol)
@@ -5805,6 +6181,71 @@ class _Body:
             self.guard(b.not_(b.extract_value(pair, 1)), pc, before)
             return (I64, b.extract_value(pair, 0))
         raise UnsupportedBytecode('typed tier: binary kind %s' % kind)
+
+    def floor_adjust(self, rem, divisor, quotient=None):
+        """Convert truncating remainder or quotient to Python floor semantics."""
+        b, zero = self.b, self.root.const(0)
+        adjust = b.and_(b.icmp_signed('!=', rem, zero),
+                        b.icmp_signed('<', b.xor(rem, divisor), zero))
+        if quotient is not None:
+            return b.select(adjust, b.sub(quotient, self.root.const(1)), quotient)
+        return b.select(adjust, b.add(rem, divisor), rem)
+
+    def digit_divisor(self, y, pc, before):
+        """Guard the callback-free single-digit case and return its magnitude."""
+        b, c = self.b, self.root.const
+        magnitude = b.select(b.icmp_signed('<', y, c(0)), b.sub(c(0), y), y)
+        # Unsigned subtraction also rejects zero and a wrapped INT64_MIN.
+        self.guard(b.icmp_unsigned('<', b.sub(magnitude, c(1)), c((1 << 30) - 1)), pc, before)
+        return magnitude
+
+    def indexed_remainder(self, obj, y, pc, before):
+        """Truncating remainder of an exact integer, including wide inputs."""
+        root, b = self.root, self.b
+        c = root.const
+        tag = root.load(obj, 16)
+        if (isinstance(y, ir.Constant) and 0 < abs(y.constant) < 1 << 30
+                and not abs(y.constant) & (abs(y.constant) - 1)):
+            # For a power of two only the low digit affects the remainder.
+            low = b.zext(root.load(obj, 24, root.i32), root.word)
+            rem = b.and_(low, c(abs(y.constant) - 1))
+            negative = b.icmp_unsigned('!=', b.and_(tag, c(2)), c(0))
+            return b.select(negative, b.sub(c(0), rem), rem)
+        compact = b.append_basic_block('compact_dividend')
+        wide = b.append_basic_block('wide_dividend')
+        step = b.append_basic_block('remainder_digit')
+        done = b.append_basic_block('remainder_done')
+        b.cbranch(b.icmp_unsigned('<', tag, c(3 << 3)), compact, wide).set_weights([100, 1])
+        b.position_at_end(compact)
+        self.guard(b.icmp_signed('!=', y, c(0)), pc, before)
+        small = b.srem(self.compact_int(obj, tag, pc), y)
+        small_end = b.block
+        b.branch(done)
+
+        b.position_at_end(wide)
+        magnitude = self.digit_divisor(y, pc, before)
+        digits = b.lshr(tag, c(3))
+        data = root.field(obj, 24, root.i32)
+        start = b.block
+        b.branch(step)
+        b.position_at_end(step)
+        left, rem = b.phi(root.word), b.phi(root.word)
+        left.add_incoming(digits, start)
+        rem.add_incoming(c(0), start)
+        i = b.sub(left, c(1))
+        digit = b.zext(b.load(b.gep(data, [i])), root.word)
+        # rem < magnitude < 2**30, so the next dividend fits in 60 bits.
+        value = b.urem(b.or_(b.shl(rem, c(30)), digit), magnitude)
+        left.add_incoming(i, step)
+        rem.add_incoming(value, step)
+        negative = b.icmp_unsigned('!=', b.and_(tag, c(2)), c(0))
+        signed = b.select(negative, b.sub(c(0), value), value)
+        b.cbranch(b.icmp_unsigned('==', i, c(0)), done, step)
+        b.position_at_end(done)
+        result = b.phi(root.word)
+        result.add_incoming(small, small_end)
+        result.add_incoming(signed, step)
+        return result
 
     def compare(self, op, before, args):
         root, b, pc = self.root, self.root.b, op.offset
@@ -6015,16 +6456,20 @@ class _Body:
         root.decref(old)
 
     def classify_iterators(self):
+        self.iter_kind = self.iterator_kinds(self.plan, getattr(self, 'entry_iterators', ()))
+
+    @staticmethod
+    def iterator_kinds(plan, entry_iterators):
         """Iterator values (get_iter results and the block parameters carrying them) with
         the kind their FOR_ITER needs: 'range', 'seq' (list/tuple) or 'enum'."""
-        plan, graph = self.plan, self.graph
+        graph = plan.graph
         parent = {}
 
         def find(x):
             while parent.get(x, x) != x:
                 x = parent[x]
             return x
-        made = set(getattr(self, 'entry_iterators', ()))
+        made = set(entry_iterators)
         for block in graph.blocks.values():
             for op in block.operations:
                 if op.name == 'get_iter':
@@ -6052,13 +6497,14 @@ class _Body:
         members = {}
         for x in made | params:
             members.setdefault(find(x), set()).add(x)
-        self.iter_kind = {}
+        result = {}
         for rootid, group in members.items():
             kind = kinds.get(rootid)
             if kind is None or not (group & made):
                 continue
             for x in group:
-                self.iter_kind[x] = kind
+                result[x] = kind
+        return result
 
     def state_types(self, kind):
         root = self.root
@@ -6527,7 +6973,8 @@ class _Body:
                 self.set_bound(i_slot, True)
                 if i_slot in self.dirty:
                     self.set_dirty(i_slot, True)
-                b.store(root.const(1), root.progress)
+                if root.progress is not None:
+                    b.store(root.const(1), root.progress)
             return [done_val, b.sub(length, done_val), step]
 
         # ---- Pattern 1: s += buf[i] (I64 contiguous buffer sum) ----
@@ -7689,7 +8136,7 @@ class _Body:
 
     # ---- deopt -----------------------------------------------------------------
     def materialize(self, value_id):
-        """Owned stack word for a value (cold path)."""
+        """Interpreter stack word for a value (cold path)."""
         root, b = self.root, self.root.b
         kind, v = self.get(value_id)
         resolved = self.plan.alias.get(value_id, value_id)
@@ -7711,6 +8158,8 @@ class _Body:
         if kind == NULLK:
             return root.const(root.layout['null_bits'])
         if kind == OBJ:
+            if resolved in self.fast_borrows:
+                return b.or_(b.ptrtoint(v, root.word), root.const(root.layout['tag_refcnt']))
             root.incref(v)
             return root.stack_ref(v)
         if kind == BOOL:
@@ -7735,13 +8184,34 @@ class _Body:
             root.check_alloc(pair)
             root.decref(boxed)
             return root.stack_ref(pair)
-        return root.stack_ref(root.box(kind, v))
+        return root.frame_word(kind, v)
 
-    def materialize_locals(self):
+    def publish_frame(self):
+        """Share local writes while leaving the stack and PC at the call site."""
+        root, b = self.root, self.b
+        fields = self._shared_frame_fields()
+        if not fields:
+            self.materialize_locals()
+            return
+
+        def emit(builder, args):
+            temp = _Body(root, self.plan, args={}, frame_backed=True)
+            for value, field in zip(args[1:], temp._frame_fields(), strict=True):
+                builder.store(value, field)
+            temp.materialize_locals(args[0])
+            builder.ret_void()
+
+        root._frame_helper('typed_publish_frame', ir.VoidType(),
+                           (root.locals_pointer, *(b.load(p) for p in fields)),
+                           emit, inline_once=True)
+
+    def materialize_locals(self, locals_pointer=None):
         root, b = self.root, self.root.b
+        if locals_pointer is None:
+            locals_pointer = root.locals_pointer
         if self.frame_backed:
             for slot, (kind, storage, flag) in self.slots.items():
-                place = b.gep(root.locals_pointer, [root.const(slot)])
+                place = b.gep(locals_pointer, [root.const(slot)])
                 if kind == OWN:
                     with b.if_then(self.is_bound(slot)):
                         b.store(root.stack_ref(b.load(storage)), place)   # slot was cleared at entry
@@ -7755,11 +8225,7 @@ class _Body:
                         value = (cls, tuple((ek, b.load(x)) for ek, x in zip(ekinds, storage)))
                     else:
                         value = tuple(b.load(x) for x in storage) if kind in (NUM, VSTR, VCOMPLEX) else b.load(storage)
-                    new = root.box(kind, value)
-                    old = b.load(place)
-                    b.store(root.stack_ref(new), place)
-                    with b.if_then(b.icmp_unsigned('!=', old, root.const(root.layout['null_bits']))):
-                        root.decref(root.raw(old))         # the entry check proved an exact number
+                    root.replace_local(place, root.frame_word(kind, value))
             return
         for slot, (kind, storage, flag) in self.slots.items():
             with b.if_then(self.is_bound(slot)):
@@ -7778,7 +8244,7 @@ class _Body:
                     obj = b.load(storage)               # ownership moves to the frame
                 else:
                     obj = root.box(kind, b.load(storage))
-                b.store(root.stack_ref(obj), b.gep(root.locals_pointer, [root.const(slot)]))
+                b.store(root.stack_ref(obj), b.gep(locals_pointer, [root.const(slot)]))
 
     def hand_owned_locals_to_frame(self):
         """At RETURN_VALUE: CPython clears frame locals in order, so it releases them exactly."""
@@ -7903,8 +8369,11 @@ class _GeneratorBody(_Body):
 
 
 class _Root:
-    def __init__(self, plan, entry=None, event=1, *, cache=None, opt_level=3):
+    def __init__(self, plan, entry=None, event=1, *, cache=None, opt_level=3, routes=None,
+                 dispatch_budget=False):
         self.plan = plan
+        self.dispatch_budget = dispatch_budget
+        self.routes = routes
         self.opt_level = opt_level
         self.cache = cache
         self.relocatable = RELOCATABLE_ADDRESSES or cache is not None
@@ -7986,6 +8455,18 @@ class _Root:
 
     def type_is(self, obj, typ):
         return self.b.icmp_unsigned('==', self.load(obj, 8, self.p), self.addr(typ))
+
+    def exact_type_in(self, obj, types):
+        result = ir.Constant(ir.IntType(1), 0)
+        for typ in types:
+            result = self.b.or_(result, self.type_is(obj, typ))
+        return result
+
+    def all_exact(self, values, types):
+        result = ir.Constant(ir.IntType(1), 1)
+        for value in values:
+            result = self.b.and_(result, self.exact_type_in(value, types))
+        return result
 
     def is_defaultdict(self, obj):
         if self.relocations is None:
@@ -8077,7 +8558,26 @@ class _Root:
         ok = b.phi(ir.IntType(1)); ok.add_incoming(ir.Constant(ir.IntType(1), 0), origin); ok.add_incoming(compact, finish_end)
         return value, ok
 
+    def _reference_op(self, obj, name, operation):
+        # Share the checked operation across trained frame sites. Keep
+        # the ownership transfer and any finalizer at the original point.
+        # Operations inside other helpers are already shared.
+        if (self.cache is None or not self.cache.object_only
+                or self.cache.training is None or self.opt_level != 3
+                or self.b.function.name != 'body'):
+            operation(obj)
+            return
+
+        def emit(builder, args):
+            operation(args[0])
+            builder.ret_void()
+
+        self._frame_helper(name, ir.VoidType(), (obj,), emit, inline_once=True)
+
     def incref(self, obj):
+        self._reference_op(obj, 'typed_incref', self._incref)
+
+    def _incref(self, obj):
         b = self.b
         rc_ptr = self.field(obj, 0, self.i32)
         rc = b.load(rc_ptr)
@@ -8085,6 +8585,9 @@ class _Root:
             b.store(b.add(rc, ir.Constant(self.i32, 1)), rc_ptr)
 
     def decref(self, obj):
+        self._reference_op(obj, 'typed_decref', self._decref)
+
+    def _decref(self, obj):
         b = self.b
         rc_ptr = self.field(obj, 0, self.i32)
         rc = b.load(rc_ptr)
@@ -8113,7 +8616,6 @@ class _Root:
         b = self.b
         dptr = self.dbl.as_pointer() if kind == 'float' else self.word.as_pointer()
         marker = _ShadowFloatList if kind == 'float' else _ShadowIntList
-        adopt_fn = self.adopt_fn if kind == 'float' else self.adopt_int_fn
         adopted = b.icmp_unsigned('==', self.load(obj, 8, self.p), self.addr(marker))
         hit = b.append_basic_block('shadow_hit')
         try_adopt = b.append_basic_block('try_adopt')
@@ -8125,8 +8627,12 @@ class _Root:
         b.branch(done)
         b.position_at_end(try_adopt)
         if adopt:
-            self.shadows_used = True
-        made = b.call(adopt_fn, [obj, self.shadow_ctx]) if adopt else ir.Constant(dptr, None)
+            if self.shadow_ctx is None:
+                self.emit_shadow_support(self.module)
+            adopt_fn = self.adopt_fn if kind == 'float' else self.adopt_int_fn
+            made = b.call(adopt_fn, [obj, self.shadow_ctx])
+        else:
+            made = ir.Constant(dptr, None)
         adopt_end = b.block
         b.branch(done)
         b.position_at_end(done)
@@ -8136,21 +8642,18 @@ class _Root:
         return result
 
     def emit_shadow_support(self, module):
-        """Context (stack arena) plus the adopt / restore_all helper functions."""
         p, word, dbl = self.p, self.word, self.dbl
         dptr = dbl.as_pointer()
-        self.ctx_type = ir.LiteralStructType([word, ir.ArrayType(p, SHADOW_MAX_LISTS), word,
-                                              ir.ArrayType(word, SHADOW_ARENA)])
-        ctx_ptr = self.ctx_type.as_pointer()
+        context = ir.LiteralStructType([word, ir.ArrayType(p, SHADOW_MAX_LISTS), word,
+                                        ir.ArrayType(word, SHADOW_ARENA)])
+        with self.b.goto_entry_block():
+            self.shadow_ctx = self.b.alloca(context, name='shadow_ctx')
+        ctx_ptr = context.as_pointer()
         self.adopt_fn = ir.Function(module, ir.FunctionType(dptr, [p, ctx_ptr]), name='typed_adopt')
         self.restore_fn = ir.Function(module, ir.FunctionType(ir.VoidType(), [ctx_ptr]), name='typed_restore_all')
         iptr = word.as_pointer()
         self.adopt_int_fn = ir.Function(module, ir.FunctionType(iptr, [p, ctx_ptr]), name='typed_adopt_int')
-        # Exits call the thunk; its body (restore_all, or nothing) is emitted at the end, so a
-        # function that never adopts a list keeps no arena alive and pays no stack probe.
-        self.restore_thunk = ir.Function(module, ir.FunctionType(ir.VoidType(), [ctx_ptr]), name='typed_restore_maybe')
-        self.shadows_used = False
-        for fn in (self.adopt_fn, self.restore_fn, self.adopt_int_fn, self.restore_thunk):
+        for fn in (self.adopt_fn, self.restore_fn, self.adopt_int_fn):
             fn.linkage = 'internal'
         for fn in (self.adopt_fn, self.adopt_int_fn):
             fn.calling_convention = 'preserve_allcc'
@@ -8357,7 +8860,27 @@ class _Root:
         b.store(self.addr(list), self.field(L, 8, p))
 
     def restore_shadows(self):
-        self.b.call(self.restore_thunk, [self.shadow_ctx])
+        if self.shadow_ctx is None:
+            # A later block can adopt a list and loop back to this site.
+            # Save the insertion point without emitting a speculative call.
+            block = self.b.block
+            self.pending_restores.append((block, block.instructions[-1] if block.instructions else None))
+        else:
+            self.b.call(self.restore_fn, [self.shadow_ctx])
+
+    def finish_shadows(self):
+        if self.shadow_ctx is None:
+            return
+        for block, previous in self.pending_restores:
+            site = ir.IRBuilder(block)
+            if previous is None:
+                site.position_at_start(block)
+            else:
+                site.position_after(previous)
+            site.call(self.restore_fn, [self.shadow_ctx])
+        zero = ir.Constant(ir.IntType(32), 0)
+        for index in (0, 2):
+            self.b.store(self.const(0), self.b.gep(self.shadow_ctx, [zero, self.const(index, self.i32)]))
 
     def safe_release(self, obj, *, allow_small_int_dict=False):
         """i1: dropping one reference to obj cannot run Python code.
@@ -8645,43 +9168,103 @@ class _Root:
         self.b = saved
         return fn
 
+    def _frame_helper(self, name, result, args, emit, *, cold=False, inline_once=False):
+        """Emit one module-private frame operation per fixed signature."""
+        caller = self.b
+        fn = caller.module.globals.get(name)
+        if fn is None:
+            signature = ir.FunctionType(result, [arg.type for arg in args])
+            fn = ir.Function(caller.module, signature, name=name)
+            fn.linkage = 'internal'
+            if not inline_once:
+                fn.attributes.add('noinline')
+            if cold:
+                fn.attributes.add('cold')
+            self.b = ir.IRBuilder(fn.append_basic_block('entry'))
+            try:
+                emit(self.b, fn.args)
+            finally:
+                self.b = caller
+        elif inline_once:
+            # Once a second site shares the helper, keep one copy through
+            # optimization. LLVM may inline helpers with only one caller.
+            fn.attributes.add('noinline')
+        return caller.call(fn, args)
+
+    def reload_int(self, obj):
+        """Keep both the exact integer and its validity bit across the call."""
+        pair = ir.LiteralStructType([self.word, ir.IntType(1)])
+
+        def emit(b, args):
+            value, ok = self.unbox_int(args[0])
+            result = b.insert_value(ir.Constant(pair, ir.Undefined), value, 0)
+            b.ret(b.insert_value(result, ok, 1))
+
+        result = self._frame_helper('typed_reload_i64', pair, (obj,), emit)
+        return self.b.extract_value(result, 0), self.b.extract_value(result, 1)
+
+    def take_local(self, place, word, *, shared):
+        """Transfer a validated frame word, owning any borrowed reference."""
+        def take(b, args):
+            slot, ref = args
+            null = self.const(self.layout['null_bits'])
+            with b.if_then(b.icmp_unsigned('!=', ref, null)):
+                with b.if_then(b.icmp_unsigned('!=', b.and_(ref, self.const(1)), self.const(0))):
+                    self.incref(self.raw(ref))
+                b.store(null, slot)
+
+        def emit(b, args):
+            take(b, args)
+            b.ret_void()
+
+        if shared:
+            self._frame_helper('typed_take_local', ir.VoidType(), (place, word), emit)
+        else:
+            take(self.b, (place, word))
+
+    def frame_word(self, kind, value):
+        """Box an owned stack word for a local or operand stack slot."""
+        # Tuple layouts and virtual classes carry site-specific information.
+        if kind not in (I64, F64, VCHAR, NUM, VSTR, VCOMPLEX):
+            return self.stack_ref(self.box(kind, value))
+        packed = kind in (NUM, VSTR, VCOMPLEX)
+
+        def emit(b, args):
+            obj = self.box(kind, args if packed else args[0])
+            b.ret(self.stack_ref(obj))
+
+        return self._frame_helper('typed_frame_' + kind, self.word,
+                                  value if packed else (value,), emit)
+
+    def replace_local(self, place, word):
+        """Publish the new reference before releasing the previous one."""
+        def emit(b, args):
+            slot, new = args
+            old = b.load(slot)
+            b.store(new, slot)
+            with b.if_then(b.icmp_unsigned('!=', old, self.const(self.layout['null_bits']))):
+                self.decref(self.raw(old))
+            b.ret_void()
+
+        self._frame_helper('typed_replace_local', ir.VoidType(), (place, word), emit)
+
     def materialize_vrange(self, start, length, step, lt, off):
         """Cold outlined helper to materialize a virtual range_iterator stack word."""
-        module = self.b.module
-        name = 'typed_materialize_vrange'
-        fn = module.globals.get(name)
-        if fn is None:
-            fn = ir.Function(module, ir.FunctionType(self.word, [self.word, self.word, self.word]), name=name)
-            fn.linkage = 'internal'
-            fn.attributes.add('noinline')
-            fn.attributes.add('cold')
-            saved = self.b
-            b = self.b = ir.IRBuilder(fn.append_basic_block('entry'))
+        def emit(b, args):
             obj = self.call('PyObject_GetIter', self.p, [self.addr(_EMPTY_RANGE)])
             self.check_alloc(obj)
-            s0 = b.trunc(fn.args[0], lt) if lt.width < self.word.width else fn.args[0]
-            s1 = b.trunc(fn.args[1], lt) if lt.width < self.word.width else fn.args[1]
-            s2 = b.trunc(fn.args[2], lt) if lt.width < self.word.width else fn.args[2]
-            b.store(s0, self.field(obj, off['start'], lt))
-            b.store(s1, self.field(obj, off['len'], lt))
-            b.store(s2, self.field(obj, off['step'], lt))
+            for field, arg in zip(('start', 'len', 'step'), args):
+                value = b.trunc(arg, lt) if lt.width < self.word.width else arg
+                b.store(value, self.field(obj, off[field], lt))
             b.ret(self.stack_ref(obj))
-            self.b = saved
-        return self.b.call(fn, [start, length, step])
+
+        return self._frame_helper('typed_materialize_vrange', self.word,
+                                  (start, length, step), emit, cold=True)
 
     def materialize_vseq_slice(self, index, stop, seq, is_list):
         """Cold outlined helper to materialize a virtual sequence-slice iterator stack word."""
-        module = self.b.module
-        name = 'typed_materialize_vseq_slice'
-        fn = module.globals.get(name)
-        if fn is None:
-            fn = ir.Function(module, ir.FunctionType(self.word, [self.word, self.word, self.p, ir.IntType(1)]), name=name)
-            fn.linkage = 'internal'
-            fn.attributes.add('noinline')
-            fn.attributes.add('cold')
-            saved = self.b
-            b = self.b = ir.IRBuilder(fn.append_basic_block('entry'))
-            idx_a, stop_a, seq_a, is_l = fn.args
+        def emit(b, args):
+            idx_a, stop_a, seq_a, is_l = args
             lst_bb = b.append_basic_block('lst')
             tup_bb = b.append_basic_block('tup')
             dn_bb = b.append_basic_block('dn')
@@ -8704,8 +9287,9 @@ class _Root:
             self.decref(rem)
             self.decref(seq_a)
             b.ret(self.stack_ref(it))
-            self.b = saved
-        return self.b.call(fn, [index, stop, seq, is_list])
+
+        return self._frame_helper('typed_materialize_vseq_slice', self.word,
+                                  (index, stop, seq, is_list), emit, cold=True)
 
     def dict_find_unicode_slot(self, d, k):
         """Return &ep->me_value (i8*) if found in combined unicode dict, (i8*)-1 on definite miss,
@@ -8968,6 +9552,29 @@ class _Root:
         self.b = saved
         return fn
 
+    def generic_lookup_safe(self, obj, key_ok, other):
+        """For an exact dict, prove both hashing and resident comparisons safe.
+
+        Other receivers use the calling operation's independent proof.
+        """
+        def emit(b, args):
+            b.ret(self.dict_lookup_safe(args[0]))
+
+        b = self.b
+        origin = b.block
+        check = b.append_basic_block('dict_keys')
+        done = b.append_basic_block('lookup_checked')
+        b.cbranch(self.type_is(obj, dict), check, done)
+        b.position_at_end(check)
+        keys_ok = self._frame_helper('typed_dict_keys', ir.IntType(1), (obj,), emit, inline_once=True)
+        safe = b.and_(key_ok, keys_ok)
+        b.branch(done)
+        b.position_at_end(done)
+        result = b.phi(ir.IntType(1))
+        result.add_incoming(other, origin)
+        result.add_incoming(safe, check)
+        return result
+
     def dict_lookup_safe(self, obj):
         # Dict comparisons can invoke a resident key's __eq__. Unicode tables
         # contain exact str keys. Other tables need an explicit key proof.
@@ -9137,20 +9744,23 @@ class _Root:
     def clear_executor(self):
         self.b.store(ir.Constant(self.p, None), self.field(self.thread, self.layout['thread_executor_offset'], self.p))
 
-    def quiet(self):
+    def frame_locals(self, frame):
+        return self.field(frame, self.layout['locals_offset'], self.word)
+
+    def quiet(self, frame, thread):
         b, layout = self.b, self.layout
-        breaker = b.load_atomic(self.field(self.thread, layout['thread_eval_breaker_offset'], self.word), 'monotonic', 8)
+        breaker = b.load_atomic(self.field(thread, layout['thread_eval_breaker_offset'], self.word), 'monotonic', 8)
         code = self.addr(self.plan.code)
         code_version = b.load_atomic(self.field(code, layout['code_instrumentation_version_offset'], self.word), 'monotonic', 8)
         monitoring = self.load(code, layout['code_monitoring_offset'])
-        interp = self.load(self.thread, layout['thread_interp_offset'], self.p)
+        interp = self.load(thread, layout['thread_interp_offset'], self.p)
         hook = self.load(interp, layout['interp_eval_frame_offset'])
         zero = self.const(0)
         quiet = b.and_(b.icmp_unsigned('==', breaker, code_version),
                        b.and_(b.icmp_unsigned('==', monitoring, zero), b.icmp_unsigned('==', hook, zero)))
         fast = b.block
         with b.if_then(b.not_(quiet), likely=False):
-            quiet_slow = b.call(self.quiet_slow(), [self.frame, self.thread])
+            quiet_slow = b.call(self.quiet_slow(), [frame, thread])
             slow = b.block
         result = b.phi(ir.IntType(1))
         result.add_incoming(ir.Constant(ir.IntType(1), 1), fast)
@@ -9207,13 +9817,40 @@ class _Root:
         return starts.get(pc, pc)
 
     def leave(self, pc, words):
-        """Publish owned stack words, set the PC and return to the interpreter."""
-        self.publish_stack(words)
+        """Before stack adoption, None preserves the exact incoming frame stack."""
+        if words is not None:
+            self.publish_stack(words)
         b, layout = self.b, self.layout
-        destination = b.gep(self.addr(self.plan.code), [self.const(layout['code_data_offset'] + self.resume_pc(pc))])
+        offset = self.const(layout['code_data_offset'] + self.resume_pc(pc)) if isinstance(pc, int) else pc
+        destination = b.gep(self.addr(self.plan.code), [offset])
         b.store(destination, self.field(self.frame, layout['instrptr_offset'], self.p))
         self.clear_executor()
         b.ret(destination)
+
+    def entry_iterator(self, main, kind, slot_word, fail_pc, stack_words):
+        b = self.b
+        obj = self.raw(slot_word)
+        owned = b.icmp_unsigned('==', b.and_(slot_word, self.const(1)), self.const(0))
+        with b.if_then(b.not_(b.and_(owned, main.iter_type_ok(kind, obj))), likely=False):
+            self.leave(fail_pc, stack_words)
+        return obj, main.load_state(kind, obj)
+
+    def optional_iterator(self, main, kind, index, selected, fail_pc):
+        # Only read a slot for a header that has it and uses this kind.
+        # All other headers ignore these placeholder values.
+        b = self.b
+        absent = b.block
+        with b.if_then(selected):
+            word = b.load(b.gep(self.stack_base, [self.const(index)]))
+            obj, state = self.entry_iterator(main, kind, word, fail_pc, None)
+            present = b.block
+        merged = []
+        for value in (obj, *state):
+            phi = b.phi(value.type)
+            phi.add_incoming(ir.Constant(value.type, None), absent)
+            phi.add_incoming(value, present)
+            merged.append(phi)
+        return merged[0], merged[1:]
 
     def emit_leaf_entry(self, module):
         """Return a bound local or constant without changing any frame-owned reference."""
@@ -9495,7 +10132,8 @@ class _Root:
             from .typed_cache import Relocations
 
             objects = self.cache.runtime_objects if self.cache is not None else _runtime_objects()
-            self.relocations = Relocations(plan, objects)
+            self.relocations = Relocations(plan, objects, local_module=self.cache.local_module
+                                           if self.cache is not None else None)
         if plan.generator or self.relocations is not None:
             # Dispatch verifies the original code and scope. Those objects are
             # kept alive by the executing frame, so the handle can stay weak.
@@ -9519,12 +10157,11 @@ class _Root:
         self.frame, self.thread = frame, thread
         entry = body.append_basic_block('entry')
         start = body.append_basic_block('start')
-        self.emit_shadow_support(module)
+        self.pending_restores = []
+        self.shadow_ctx = None
         b = self.b = ir.IRBuilder(start)
-        with b.goto_block(entry):
-            self.shadow_ctx = b.alloca(self.ctx_type, name='shadow_ctx')
         nlocals = provider.localsplus_count(code)
-        self.locals_pointer = b.bitcast(b.gep(frame, [self.const(layout['locals_offset'])]), word.as_pointer())
+        self.locals_pointer = self.frame_locals(frame)
         self.stack_base = b.gep(self.locals_pointer, [self.const(nlocals)])
         b.store(incoming_stack, b.bitcast(b.gep(frame, [self.const(layout['stackpointer_offset'])]), word.as_pointer().as_pointer()))
         resume = next(i for i in dis.get_instructions(code) if i.opname == 'RESUME')
@@ -9535,41 +10172,98 @@ class _Root:
         executable = self.load(frame, layout['frame_executable_offset'])
         active = self.load(thread, layout['thread_frame_offset'], p)
         valid = b.and_(b.icmp_unsigned('==', self.raw(executable), self.addr(code)), b.icmp_unsigned('==', active, frame))
-        valid = b.and_(valid, b.icmp_unsigned('==', incoming_stack, b.gep(self.stack_base, [self.const(nparams)])))
+        depth = self.const(nparams)
+        minimum = nparams
+        dispatch = None
+        if self.routes:
+            # The fork checks this exact instruction pointer before calling
+            # the lazy body. A guard miss resumes at the selected header,
+            # including its EXTENDED_ARG prefix, before adopting any values.
+            ptr = self.load(frame, layout['instrptr_offset'], p)
+            dispatch = self.const(-1)
+            resume_offset = self.const(0)
+            stacks = {h: plan.graph.blocks[h].parameters for h in self.routes.values()}
+            minimum = min(map(len, stacks.values()))
+            for jump, header in self.routes.items():
+                expected = b.gep(self.addr(code), [self.const(layout['code_data_offset'] + jump)])
+                match = b.icmp_unsigned('==', ptr, expected)
+                dispatch = b.select(match, self.const(header), dispatch)
+                if len(stacks[header]) != nparams:
+                    depth = b.select(match, self.const(len(stacks[header])), depth)
+                offset = self.const(layout['code_data_offset'] + self.resume_pc(header))
+                resume_offset = b.select(match, offset, resume_offset)
+            valid = b.and_(valid, b.icmp_signed('>=', dispatch, self.const(0)))
+        valid = b.and_(valid, b.icmp_unsigned('==', incoming_stack, b.gep(self.stack_base, [depth])))
         with b.if_then(b.not_(valid), likely=False):
             self.call('PyErr_SetString', ir.VoidType(), [self.addr(SystemError), self.cstring(b'invalid typed frame')])
             self.clear_executor(); b.ret(ir.Constant(p, None))
         # A failed entry check continues in the interpreter with nothing changed: after
         # RESUME for a function start, at the loop header for a back-jump entry.
         fail_pc = self.next_pc[resume.offset] if self.event == 1 else self.entry
+        if self.routes:
+            fail_pc = resume_offset
         if self.event == 2:
             fail_pc = self.next_pc[self.entry]
-        stack_words = [b.load(b.gep(self.stack_base, [self.const(i)])) for i in range(nparams)]
-        with b.if_then(b.not_(self.quiet()), likely=False):
+        params = max(stacks.values(), key=len) if self.routes else entry_block.parameters
+        common = [b.load(b.gep(self.stack_base, [self.const(i)])) for i in range(minimum)]
+        stack_words = common if len(params) == minimum else None
+        with b.if_then(b.not_(self.quiet(self.frame, self.thread)), likely=False):
             self.leave(fail_pc, stack_words)
         # Thrash guard: entries whose runs keep exiting without completing a native loop
         # iteration spend a small budget; at zero the entry declines at once and the
         # interpreter keeps running (no restart, no repeated boxing round trips).
-        self.budget = ir.GlobalVariable(module, word, name='entry_budget')
-        self.budget.initializer = self.const(ENTRY_BUDGET)
-        with b.if_then(b.icmp_signed('<=', b.load(self.budget), self.const(0)), likely=False):
-            self.leave(fail_pc, stack_words)
-        with b.goto_entry_block():
-            self.progress = b.alloca(word, name='progress')
-        b.store(self.const(0), self.progress)
+        self.progress = None
+        if not self.dispatch_budget:
+            self.budget = ir.GlobalVariable(module, word, name='entry_budget')
+            self.budget.initializer = self.const(ENTRY_BUDGET)
+            with b.if_then(b.icmp_signed('<=', b.load(self.budget), self.const(0)), likely=False):
+                self.leave(fail_pc, stack_words)
+            with b.goto_entry_block():
+                self.progress = b.alloca(word, name='progress')
+            b.store(self.const(0), self.progress)
         body_type = _GeneratorBody if plan.generator else _Body
         main = body_type(self, plan, args={}, frame_backed=True)
         region = plan.region(self.entry)
         if not region:
             raise UnsupportedBytecode('typed tier: empty region')
         # Loop-header stack values: only iterators, owned by the frame stack.
-        main.entry_iterators = [param.id for param in entry_block.parameters]
+        headers = set(self.routes.values()) if self.routes else (self.entry,)
+        main.entry_iterators = [param.id for h in headers for param in plan.graph.blocks[h].parameters]
         main.classify_iterators()
         entry_values, entry_states = {}, {}
         deferred_owned = []
-        for param, slot_word in zip(entry_block.parameters, stack_words):
+        for index, param in enumerate(params):
             kind = main.iter_kind.get(param.id)
             pkind = plan.values.get(param.id)
+            if self.routes:
+                variants = {}
+                for h, stack in stacks.items():
+                    if index < len(stack):
+                        slot = stack[index]
+                        variants.setdefault(main.iter_kind.get(slot.id), []).append(h)
+                if len(variants) > 1:
+                    # The validated dispatch determines both depth and
+                    # representation. Never read one iterator as another.
+                    for variant, targets in variants.items():
+                        if variant is None or any(plan.values.get(stacks[h][index].id) != OWN
+                                                  for h in targets):
+                            raise UnsupportedBytecode('typed tier: incompatible entry stacks')
+                        matches = [b.icmp_unsigned('==', dispatch, self.const(h)) for h in targets]
+                        selected = matches[0]
+                        for match in matches[1:]:
+                            selected = b.or_(selected, match)
+                        obj, state = self.optional_iterator(main, variant, index, selected, fail_pc)
+                        for h in targets:
+                            slot = stacks[h][index].id
+                            entry_values[slot], entry_states[slot] = obj, state
+                    continue
+            if index >= minimum:
+                if pkind != OWN or kind is None:
+                    raise UnsupportedBytecode('typed tier: optional stack word is not an iterator')
+                entry_values[param.id], entry_states[param.id] = self.optional_iterator(
+                    main, kind, index, b.icmp_unsigned('>', depth, self.const(index)), fail_pc)
+                continue
+            slot_word = common[index]
             if plan.generator and pkind == NULLK:
                 # An interpreted LOAD_ATTR may leave a method receiver here.
                 null = b.icmp_unsigned('==', slot_word, self.const(layout['null_bits']))
@@ -9590,12 +10284,16 @@ class _Root:
                 continue
             if pkind != OWN or kind is None:
                 raise UnsupportedBytecode('typed tier: loop entry carries a non-iterator stack value')
-            obj = self.raw(slot_word)
-            owned = b.icmp_unsigned('==', b.and_(slot_word, self.const(1)), self.const(0))
-            with b.if_then(b.not_(b.and_(owned, main.iter_type_ok(kind, obj))), likely=False):
-                self.leave(fail_pc, stack_words)
-            entry_values[param.id] = obj
-            entry_states[param.id] = main.load_state(kind, obj)
+            entry_values[param.id], entry_states[param.id] = self.entry_iterator(
+                main, kind, slot_word, fail_pc, stack_words)
+        if self.routes:
+            # Identical slots use the single load from the longest stack.
+            for stack in stacks.values():
+                for slot, source in zip(stack, params):
+                    if slot.id not in entry_values:
+                        entry_values[slot.id] = entry_values[source.id]
+                        if source.id in entry_states:
+                            entry_states[slot.id] = entry_states[source.id]
         main.load_frame(lambda: self.leave(fail_pc, stack_words))
         for borrowed, obj in deferred_owned:
             with b.if_then(borrowed):
@@ -9613,7 +10311,7 @@ class _Root:
             self._emit_pure_self_rec_entry(module, main, fail_pc, stack_words)
         else:
             main.emit_blocks(on_return, entry=self.entry, region=region,
-                             entry_values=entry_values, entry_states=entry_states)
+                             entry_values=entry_values, entry_states=entry_states, dispatch=dispatch)
         # Every exit writes its own stack values, then shares one tail that writes the
         # locals back once (keeps code size linear in exits + locals).
         tail = body.append_basic_block('exit_tail')
@@ -9636,8 +10334,10 @@ class _Root:
             b.branch(tail)
         b.position_at_end(tail)
         if self.pending:
-            progressed = b.icmp_signed('>', b.load(self.progress), self.const(0))
-            b.store(b.select(progressed, self.const(ENTRY_BUDGET), b.sub(b.load(self.budget), self.const(1))), self.budget)
+            if self.progress is not None:
+                progressed = b.icmp_signed('>', b.load(self.progress), self.const(0))
+                b.store(b.select(progressed, self.const(ENTRY_BUDGET),
+                                 b.sub(b.load(self.budget), self.const(1))), self.budget)
             main.materialize_locals()
             b.store(b.gep(self.stack_base, [depth]),
                     b.bitcast(b.gep(frame, [self.const(layout['stackpointer_offset'])]), word.as_pointer().as_pointer()))
@@ -9649,23 +10349,28 @@ class _Root:
         b.position_at_end(entry)
         for cache in self.null_at_entry:
             b.store(ir.Constant(p, None), cache)
-        thunk = ir.IRBuilder(self.restore_thunk.append_basic_block('entry'))
-        if self.shadows_used:
-            thunk.call(self.restore_fn, [self.restore_thunk.args[0]])
-        thunk.ret_void()
-        if self.shadows_used:
-            zero32 = ir.Constant(ir.IntType(32), 0)
-            b.store(self.const(0), b.gep(self.shadow_ctx, [zero32, zero32]))
-            b.store(self.const(0), b.gep(self.shadow_ctx, [zero32, ir.Constant(ir.IntType(32), 2)]))
+        self.finish_shadows()
         b.branch(start)
         if self.event == 1 and not plan.generator:
             self.emit_trampoline(module, body, resume.offset)
+        # Shared reloads mean multiple callback boundaries survived
+        # lowering. Keep full target code generation, but limit repeated
+        # global optimization of these offline frame transitions.
+        reload = module.globals.get('typed_reload_frame')
+        shared_frame = (self.cache is not None and self.cache.object_only
+                        and self.cache.training is not None and self.opt_level == 3
+                        and reload is not None and 'noinline' in reload.attributes)
         objects = []
         lowered = _finish(plan.graph, module, None, self.symbols, frame_entry=True,
+                          _shared_frame=shared_frame,
                           entry_offset=resume.offset if self.event == 1 else self.entry,
                           abi='frame', execution_owners=tuple(self.address_owners.values()),
                           compile_options=(('typed_tier', 2),), opt_level=self.opt_level,
                           _object_callback=objects.append if self.cache is not None else None,
+                          _object_only=self.cache is not None and self.cache.object_only,
+                          _object_cache=(self.cache.training.llvm if self.cache is not None
+                                         and self.cache.training is not None
+                                         and not self.relocations.uncacheable else None),
                           _symbol_mappings=self.relocations.addresses if self.relocations is not None else None)
         if self.cache is not None:
             self.cache.capture(lowered, self.relocations, module, objects[0] if objects else b'')

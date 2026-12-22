@@ -26,6 +26,13 @@ ARRAY_KINDS = READONLY_ARRAYS | WRITABLE_ARRAYS
 INITIALIZERS = (st.ST_INIT_FILL, st.ST_INIT_RANGE)
 _LIST_INITIALIZERS = (*INITIALIZERS, st.ST_LOCAL_RANGE)
 _ARRAY_READS = (st.ST_ARR_LOAD, st.ST_SEQ_NEXT)
+_NATIVE_REDUCTIONS = st.ST_NATIVE_SCANS
+_NATIVE_SPANS = {**_NATIVE_REDUCTIONS, st.ST_NATIVE_ROTATE: (None, 2)}
+# These stencils carry state in a pair of adjacent scalar words at A.
+# Only FSUM_FIN has an explicit destination. The others update A in place.
+_ACCUMULATORS = frozenset((st.ST_IMIN_ACC, st.ST_IMAX_ACC, st.ST_FMIN_ACC,
+                          st.ST_FMAX_ACC, st.ST_FSUM_ACC))
+_REDUCTION_PAIRS = _ACCUMULATORS | {st.ST_FSUM_FIN}
 _LIST_MUTATORS = {
     st.ST_LOCAL_APPEND: st.ST_HELPER_LOCAL_APPEND,
     st.ST_LOCAL_POP: st.ST_HELPER_LOCAL_POP,
@@ -33,14 +40,20 @@ _LIST_MUTATORS = {
     st.ST_LOCAL_REVERSE: st.ST_HELPER_LOCAL_REVERSE,
     st.ST_LOCAL_INSERT: st.ST_HELPER_LOCAL_INSERT,
     st.ST_LOCAL_COPY: st.ST_HELPER_LOCAL_COPY,
+    st.ST_LOCAL_REPEAT: st.ST_NATIVE_REPEAT,
     st.ST_LOCAL_REVERSE_PREFIX: st.ST_HELPER_LOCAL_REVERSE_PREFIX,
 }
 _RETURNS = {op for op in _SCALAR_OPS if _NAMES[op].startswith('ST_RET_')}
 _BRANCHES = {op for op in _SCALAR_OPS if _NAMES[op].startswith('ST_BR_')}
-_NO_DESTINATION = _RETURNS | _BRANCHES
+_NO_DESTINATION = _RETURNS | _BRANCHES | _ACCUMULATORS
 _NO_DESTINATION.update((st.ST_POLL_BREAKER, st.ST_JMP, st.ST_DEOPT, st.ST_ARR_STORE,
                         st.ST_LOCAL_APPEND, st.ST_LOCAL_CLEAR, st.ST_LOCAL_REVERSE, st.ST_LOCAL_INSERT,
-                        st.ST_LOCAL_COPY, st.ST_LOCAL_REVERSE_PREFIX, *_LIST_INITIALIZERS))
+                        st.ST_LOCAL_COPY, st.ST_LOCAL_REPEAT, st.ST_LOCAL_REVERSE_PREFIX, *_LIST_INITIALIZERS))
+# List descriptors are pinned in pairs. For an edit without a scalar
+# result the third operand can be live input, e.g. the repetition count.
+_LIST_EFFECTS = {helper for op, helper in _LIST_MUTATORS.items() if op in _NO_DESTINATION}
+_LIST_EFFECTS.add(st.ST_HELPER_LOCAL_FILL)
+_LIST_EFFECTS.add(st.ST_NATIVE_ROTATE)
 
 
 def _initialized_on_all_paths(instructions, owned):
@@ -56,8 +69,13 @@ def _initialized_on_all_paths(instructions, owned):
             continue
         seen[pc].update(missing)
         op, a, b, _, imm, target = instructions[pc]
-        if op == st.ST_LOCAL_COPY and b in missing:
+        if op in (st.ST_LOCAL_COPY, st.ST_LOCAL_REPEAT) and b in missing:
             return False
+        if op == st.ST_CALL_HELPER:
+            if imm in _NATIVE_SPANS and a in missing:
+                return False
+            if imm in (st.ST_NATIVE_BIND, st.ST_NATIVE_SAME, st.ST_NATIVE_ROW_EDIT) and (a in missing or b in missing):
+                return False
         if op in _LIST_INITIALIZERS:
             missing.discard(a)
         elif op in (*_ARRAY_READS, st.ST_ARR_STORE, *_LIST_MUTATORS) and a in missing:
@@ -82,7 +100,7 @@ _MAP_HELPERS = frozenset((
 ))
 
 
-def runtime_dependencies(spec, *, linked=(), copy_patch=False, private_maps=False):
+def runtime_dependencies(spec, *, linked=(), copy_patch=False, private_maps=False, standalone=False):
     """Return blockers for a numeric executable using fixed builtins and checked exits.
 
     A DEOPT becomes a nonzero process exit. A poll of the Python eval breaker
@@ -96,8 +114,13 @@ def runtime_dependencies(spec, *, linked=(), copy_patch=False, private_maps=Fals
     owned = {}
     # Hosted scratch buffers have untyped integer metadata and cannot be
     # freed by the linker. Accept only typed, nonoverlapping owned pairs.
+    # Only closed programs can carry a runtime-tagged descriptor. It may
+    # borrow either word layout but never flow back into a fixed-type slot.
+    writable = WRITABLE_ARRAYS
+    if standalone and copy_patch:
+        writable = (*writable, st.T_NUMBERS)
     for item in extra[3]:
-        if not isinstance(item, tuple) or len(item) != 2 or item[1] not in WRITABLE_ARRAYS:
+        if not isinstance(item, tuple) or len(item) != 2 or item[1] not in writable:
             needs.add('local arrays')
             continue
         slot, kind = item
@@ -117,6 +140,10 @@ def runtime_dependencies(spec, *, linked=(), copy_patch=False, private_maps=Fals
         builtins |= st.ST_GUARD_LIST
     if private_maps:
         builtins |= st.ST_GUARD_DICT | st.ST_GUARD_SET
+    if standalone and copy_patch:
+        # The standalone planner rejects shadowed builtin names.
+        builtins |= (st.ST_GUARD_SUM | st.ST_GUARD_MIN | st.ST_GUARD_MAX |
+                     st.ST_GUARD_ANY | st.ST_GUARD_ALL)
     if flags & ~builtins:
         needs.add('runtime guards')
     if len(extra) != 8:
@@ -132,7 +159,7 @@ def runtime_dependencies(spec, *, linked=(), copy_patch=False, private_maps=Fals
         # No scalar operation may replace a borrowed pointer or length.
         # Range and sequence iteration also modify their cursors in place.
         if reserved and ((op not in _NO_DESTINATION and dst in reserved
-                          and not (op == st.ST_CALL_HELPER and imm == st.ST_HELPER_VSET_ADD))
+                          and not (op == st.ST_CALL_HELPER and imm in (st.ST_HELPER_VSET_ADD, st.ST_NATIVE_BIND)))
                          or (op in (st.ST_RANGE_NEXT, st.ST_RANGE_STEP_NEXT) and a in reserved)
                          or (op == st.ST_SEQ_NEXT and b in reserved)):
             needs.add('modified array descriptor')
@@ -146,14 +173,17 @@ def runtime_dependencies(spec, *, linked=(), copy_patch=False, private_maps=Fals
             if a not in arrays:
                 needs.add('unproven array source')
         elif op == st.ST_ARR_STORE:
-            if arrays.get(a) not in WRITABLE_ARRAYS:
+            if arrays.get(a) not in writable:
                 needs.add('unproven writable array')
         elif op in _LIST_MUTATORS:
             if op != st.ST_LOCAL_APPEND and not copy_patch:
                 needs.add('private list method')
             if a not in owned:
                 needs.add('resize of borrowed array')
-            if op == st.ST_LOCAL_COPY and (b not in owned or owned.get(a) != owned.get(b) or a == b):
+            if op == st.ST_LOCAL_REPEAT and (not standalone or dst in reserved):
+                needs.add('invalid private repetition')
+            if op in (st.ST_LOCAL_COPY, st.ST_LOCAL_REPEAT) and (
+                    b not in owned or owned.get(a) != owned.get(b) or a == b):
                 needs.add('invalid private copy')
         elif op in _LIST_INITIALIZERS:
             if op == st.ST_LOCAL_RANGE and not copy_patch:
@@ -181,7 +211,34 @@ def runtime_dependencies(spec, *, linked=(), copy_patch=False, private_maps=Fals
         elif (op == st.ST_CALL_F64_1 and copy_patch
               and imm in {value[0] for value in st._MATH_1_IDS.values()}):
             continue
-        elif op == st.ST_FSQRT and copy_patch:
+        elif (standalone and copy_patch and op == st.ST_CALL_HELPER
+              and imm in st.ST_NATIVE_SCALAR_HELPERS):
+            if any(slot in reserved or slot % 8 or not 0 <= slot < count * 8 for slot in (a, b, dst)):
+                needs.add('invalid scalar helper operand')
+        elif standalone and copy_patch and op == st.ST_CALL_HELPER and imm in (st.ST_NATIVE_BIND, st.ST_NATIVE_SAME):
+            if (a not in owned or b not in owned or
+                    (imm == st.ST_NATIVE_BIND and (owned[a] not in (owned[b], st.T_NUMBERS) or dst != 0)) or
+                    (imm == st.ST_NATIVE_SAME and (dst in reserved or not 0 <= dst < count * 8 or dst % 8))):
+                needs.add('invalid sequence alias')
+        elif standalone and copy_patch and op == st.ST_CALL_HELPER and imm == st.ST_NATIVE_ROW_EDIT:
+            if (a == b or owned.get(a) != st.ST_ARG_I64_SEQ_RW or b not in owned
+                    or dst < 0 or dst % 8 or dst + 32 > count * 8
+                    or any(dst + i * 8 in reserved for i in range(4))):
+                needs.add('invalid row edit')
+        elif standalone and copy_patch and op == st.ST_CALL_HELPER and imm in _NATIVE_SPANS:
+            kind, width = _NATIVE_SPANS[imm]
+            if (a not in owned or (kind is not None and owned[a] != kind)
+                    or b < 0 or b % 8 or b + width * 8 > count * 8
+                    or dst < 0 or dst % 8 or dst >= count * 8 or dst in reserved
+                    or any(b + i * 8 in reserved for i in range(width))):
+                needs.add('invalid slice exchange' if imm == st.ST_NATIVE_ROTATE else 'invalid numeric reduction')
+        elif standalone and copy_patch and op in _REDUCTION_PAIRS:
+            # A+8 holds the low part of the sum or the nonempty flag.
+            scalar = dst if op == st.ST_FSUM_FIN else b
+            if (a < 0 or a % 8 or a + 8 >= count * 8 or a in reserved or a + 8 in reserved
+                    or scalar < 0 or scalar % 8 or scalar >= count * 8 or scalar in reserved):
+                needs.add('invalid reduction accumulator')
+        elif op in (st.ST_FSQRT, st.ST_ISQRT) and copy_patch:
             # The native stencil checks the domain before taking the root.
             # The separate static linker still needs its own lowering.
             continue
@@ -211,7 +268,7 @@ def _may_rebox_original(args, instructions):
             edges.setdefault(a, set()).add(dst)
         elif op in (st.ST_INIT_FILL, st.ST_ARR_STORE, st.ST_LOCAL_INSERT):
             edges.setdefault(dst, set()).add(a)
-        elif op in (st.ST_LOCAL_APPEND, st.ST_LOCAL_COPY):
+        elif op in (st.ST_LOCAL_APPEND, st.ST_LOCAL_COPY, st.ST_LOCAL_REPEAT):
             edges.setdefault(b, set()).add(a)
     pending = list(origins)
     while pending:
@@ -225,7 +282,56 @@ def _may_rebox_original(args, instructions):
     return False
 
 
-def _pack_native_slots(args, rows, arrays, limit):
+def _delay_constants(rows, uses, kills, reserved, branches):
+    """Shorten scalar lifetimes inside straight-line blocks without moving edges."""
+    targets = {row[5] for row in rows if row[0] in branches or row[0] == st.ST_JMP}
+    pending = {}
+    waiting = 0
+    result = []
+    for pc, row in enumerate(rows):
+        op = row[0]
+        # Flush before a transfer and before entering its target. No opcode
+        # changes block and every target retains its original instruction index.
+        if pc in targets or op in branches or op == st.ST_JMP or op in _RETURNS or op == st.ST_DEOPT:
+            result.extend(pending.values())
+            pending.clear()
+            waiting = 0
+        # A later write also ends the delay. Implicit operands, descriptors
+        # and incoming arguments are pinned by the same proof as allocation.
+        touched = (uses[pc] | kills[pc]) & waiting
+        waiting ^= touched
+        while touched:
+            bit = touched & -touched
+            result.append(pending.pop(bit))
+            touched ^= bit
+        if op in (st.ST_CONST_I64, st.ST_CONST_F64) and not kills[pc] & reserved:
+            pending[kills[pc]] = row
+            waiting |= kills[pc]
+        else:
+            result.append(row)
+    result.extend(pending.values())
+    return result
+
+
+def _slot_intervals(live, kills, reserved):
+    """Visit each unpinned slot once in each direction, including dead writes."""
+    def endpoints(indices):
+        seen = reserved
+        result = {}
+        for pc in indices:
+            new = (live[pc] | kills[pc]) & ~seen
+            seen |= new
+            while new:
+                slot = new.bit_length() - 1
+                new ^= 1 << slot
+                result[slot] = pc
+        return result
+
+    order = range(len(live))
+    return endpoints(order), endpoints(reversed(order))
+
+
+def _pack_native_slots(args, rows, arrays, limit, *, retry=True):
     """Reuse scalar slots only after their last possible use, including loop edges."""
     # Arguments are initialized before entry. Descriptors must stay in adjacent
     # pairs and remain valid until cleanup, even on a failed native execution.
@@ -236,9 +342,13 @@ def _pack_native_slots(args, rows, arrays, limit):
             pinned.add(slot + 1)
     for base in arrays:
         pinned.update((base, base + 1))
-    for op, a, *_ in rows:
-        if op == st.ST_RANGE_STEP_NEXT:
+    for op, a, b, d, imm, _ in rows:
+        if op == st.ST_CALL_HELPER and imm == st.ST_NATIVE_ROW_EDIT:
+            pinned.update(d // 8 + i for i in range(4))
+        elif op == st.ST_RANGE_STEP_NEXT or op in _REDUCTION_PAIRS:
             pinned.update((a // 8, a // 8 + 1))
+        elif op == st.ST_CALL_HELPER and imm in _NATIVE_SPANS:
+            pinned.update(b // 8 + i for i in range(_NATIVE_SPANS[imm][1]))
     mapping = {slot: i for i, slot in enumerate(sorted(pinned))}
     count = len(mapping)
     if count > limit:
@@ -247,17 +357,21 @@ def _pack_native_slots(args, rows, arrays, limit):
     writes = st._PURE_UNARY | st._PURE_BINARY | {st.ST_CONST_I64, st.ST_CONST_F64, st.ST_ARR_LOAD, st.ST_CALL_F64_1}
     branches = _BRANCHES | {st.ST_RANGE_NEXT, st.ST_RANGE_STEP_NEXT, st.ST_SEQ_NEXT}
     terminal = _RETURNS | {st.ST_DEOPT}
-    effects = branches | terminal | {st.ST_POLL_BREAKER, st.ST_JMP, st.ST_ARR_STORE}
+    effects = branches | terminal | _ACCUMULATORS | {st.ST_POLL_BREAKER, st.ST_JMP, st.ST_ARR_STORE}
     uses, kills, edges = [], [], []
     for pc, (op, a, b, d, imm, target) in enumerate(rows):
         # Treat conditional destinations (NEXT) and in-place updates as
         # reads too. Reject any opcode with unmodeled implicit operands.
         read = (1 << (a // 8)) | (1 << (b // 8))
         written = 0
-        if op in writes:
+        if (op in writes or op == st.ST_FSUM_FIN
+                or (op == st.ST_CALL_HELPER and (imm in _NATIVE_REDUCTIONS
+                                                 or imm in st.ST_NATIVE_SCALAR_HELPERS
+                                                 or imm in (st.ST_NATIVE_SAME, st.ST_HELPER_LOCAL_POP)))):
             written = 1 << (d // 8)
-        elif op in effects or (op == st.ST_CALL_HELPER and imm in (
-                st.ST_HELPER_LOCAL_FILL, st.ST_HELPER_LOCAL_APPEND)):
+        elif op == st.ST_CALL_HELPER and imm in (st.ST_NATIVE_BIND, st.ST_NATIVE_ROW_EDIT):
+            pass  # Both descriptors and any request words are pinned.
+        elif op in effects or (op == st.ST_CALL_HELPER and imm in _LIST_EFFECTS):
             read |= 1 << (d // 8)
         else:
             return None
@@ -289,15 +403,8 @@ def _pack_native_slots(args, rows, arrays, limit):
 
     # Include each write in its interval. Even dead results need a destination
     # that cannot clobber a live value or alias an input on that instruction.
-    starts, ends = {}, {}
     reserved = sum(1 << slot for slot in pinned)
-    for pc, before in enumerate(live):
-        active = (before | kills[pc]) & ~reserved
-        while active:
-            slot = active.bit_length() - 1
-            active ^= 1 << slot
-            starts.setdefault(slot, pc)
-            ends[slot] = pc
+    starts, ends = _slot_intervals(live, kills, reserved)
     occupied = {}
     for slot, start in starts.items():
         for physical, end in occupied.items():
@@ -305,6 +412,12 @@ def _pack_native_slots(args, rows, arrays, limit):
                 break
         else:
             if count == limit:
+                # Keep every existing successful assignment. Only a failed
+                # packing pays for rescheduling and a second liveness proof.
+                if retry:
+                    delayed = _delay_constants(rows, uses, kills, reserved, branches)
+                    if delayed != rows:
+                        return _pack_native_slots(args, delayed, arrays, limit, retry=False)
                 return None
             physical = count
             count += 1
@@ -340,7 +453,7 @@ def hosted_list_spec(spec, code, inline_codes, *, standalone=False):
     # Only the inlined functions may depend on the live Python environment.
     # Every other instruction must be safe for the standalone backend too.
     closed = (*spec[:5], ((), *extra[1:]))
-    if (runtime_dependencies(closed, copy_patch=True, private_maps=standalone)
+    if (runtime_dependencies(closed, copy_patch=True, private_maps=standalone, standalone=standalone)
             or (not standalone and _may_rebox_original(args, instructions))):
         return None
     rows = []

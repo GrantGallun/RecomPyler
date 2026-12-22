@@ -1205,8 +1205,12 @@ def lower(graph,*,structure_calls=None,readonly_loops=False,frame_entry=False,en
     return lowered
 
 
-def _finish(graph,module,structure_calls,symbols,*,frame_entry=False,entry_offset=None,reference_plan=None,refcount_stats=None,numeric_ops=None,abi=None,execution_owners=(),compile_options=(),opt_level=3,_emit_only=False,_object_callback=None,_symbol_mappings=None):
-    target=binding.Target.from_default_triple().create_target_machine(cpu=binding.get_host_cpu_name(),features='-fma',opt=opt_level)
+def _finish(graph,module,structure_calls,symbols,*,frame_entry=False,entry_offset=None,reference_plan=None,refcount_stats=None,numeric_ops=None,abi=None,execution_owners=(),compile_options=(),opt_level=3,_emit_only=False,_object_callback=None,_symbol_mappings=None,_object_only=False,_object_cache=None,_shared_frame=False):
+    cpu,features=binding.get_host_cpu_name(),'-fma'
+    # Offline shared frames already use a dedicated IR pipeline. Keep its
+    # transformations and validation independent of machine code selection.
+    machine_level = 1 if _shared_frame and _object_only else opt_level
+    target=binding.Target.from_default_triple().create_target_machine(cpu=cpu,features=features,opt=machine_level)
     module.data_layout=str(target.target_data)
     providers=(provider,symbols)+execution_owners
     execution_providers=(provider,symbols.library)+execution_owners
@@ -1216,13 +1220,29 @@ def _finish(graph,module,structure_calls,symbols,*,frame_entry=False,entry_offse
     if numeric_ops is not None:
         resources=(numeric_ops,)+numeric_ops.keepalive
         providers+=resources;execution_providers+=resources
-    if _emit_only:
+    if not _emit_only:
+        source=str(module)
+        obj=None
+        if _object_only and _object_cache is not None:
+            pipeline = (opt_level, 'shared-frame', machine_level) if _shared_frame else opt_level
+            key=_object_cache.key(source,cpu,features,pipeline)
+            obj=_object_cache.lookup(key)
+        if obj is None:
+            parsed=binding.parse_assembly(source)
+            from .llvm_semantics import optimize_module
+            optimize_module(parsed,target,speed_level=opt_level,shared_frame=_shared_frame)
+            if _object_only:
+                obj=target.emit_object(parsed)
+                if _object_cache is not None:
+                    _object_cache.save(key,obj)
+        if _object_only:
+            # The training worker publishes relocations for a different
+            # process. No local symbol resolution or executable mapping.
+            _object_callback(obj)
+    if _emit_only or _object_only:
         return EmittedFunction(graph,module,providers,execution_providers,abi or ('frame' if frame_entry else 'vectorcall'),
             graph.entry if entry_offset is None else entry_offset,reference_plan,
             refcount_stats or {'active':False,'noop_closes':0,'noop_dups':0},compile_options)
-    parsed=binding.parse_assembly(str(module))
-    from .llvm_semantics import optimize_module
-    optimize_module(parsed,target,speed_level=opt_level)
     engine=binding.create_mcjit_compiler(binding.parse_assembly(''),target)
     engine.add_module(parsed)
     if _symbol_mappings:

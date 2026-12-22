@@ -12,8 +12,9 @@
    backedge remains available if the full projection declines. */
 typedef struct {
     IndexSource source;
+    ProjectionFold fold;
     int pool, expr, builtin, after, site;
-    int header, outer;
+    int header, outer, whole;
     uint64_t edges[16];
 } Projection;
 
@@ -39,6 +40,42 @@ static int projection_parse(IndexedCursor c, PyCodeObject *co, Projection *p) {
         indexed_take(&c, POP_ITER, -1) < 0 || indexed_take(&c, CALL_INTRINSIC_1, 6) < 0)
         return 0;
     p->after = c.pos;
+    return 1;
+}
+
+/* At START, MAKE_CELL has already wrapped the source argument. Only
+   bypass the tuple constructor when its fast branch returns immediately.
+   The ordinary backedge remains available for longer or unusual inputs. */
+static int projection_entry(IndexedCursor c, PyCodeObject *co, Projection *out) {
+    int args = co->co_argcount + co->co_kwonlyargcount;
+    if (co->co_flags & (CO_GENERATOR | CO_VARARGS | CO_VARKEYWORDS) ||
+        co->co_nlocals != args || co->co_ncellvars != 1 || co->co_nfreevars ||
+        PyBytes_GET_SIZE(co->co_exceptiontable)) return 0;
+    int cell = indexed_take(&c, MAKE_CELL, -1);
+    Projection p = {.header = -1, .whole = 1};
+    if (cell < 0 || cell >= args || indexed_take(&c, RESUME, 0) < 0 ||
+        !projection_parse(c, co, &p) || p.pool != cell) return 0;
+    c.pos = p.after;
+    if (indexed_take(&c, RETURN_VALUE, 0) < 0) return 0;
+    *out = p;
+    return 1;
+}
+
+static int projection_reduction(IndexedCursor c, PyCodeObject *co, Projection *out) {
+    Projection p = {.whole = 1};
+    int cell = indexed_take(&c, MAKE_CELL, -1);
+    if (cell < 0 || !projection_head(&c, co, cell, &p.fold) ||
+        !projection_parse(c, co, &p) || p.pool != cell) return 0;
+    int varying = cell == p.fold.item;
+    if (varying ? p.source.slot >= co->co_argcount + co->co_kwonlyargcount
+                : p.source.slot != p.fold.item) return 0;
+    c.pos = p.after;
+    int jump = indexed_take(&c, JUMP_FORWARD, -1);
+    if (jump < 0 || jump >= c.end - c.pos) return 0;
+    c.pos += jump;
+    if (!projection_tail(c, co, &p.fold, 0)) return 0;
+    p.header = -1;
+    *out = p;
     return 1;
 }
 
@@ -146,14 +183,44 @@ static int move_run(_PyInterpreterFrame *f, const IndexMoves *m) {
     return 1;
 }
 
+/* Link an initial projection to an existing scan when both lead to
+   the same loop head. Exhaustion must be a plain return of None. */
+typedef struct {
+    IndexedInit init;
+    Projection first;
+    IndexedSuspension initial;
+    int ret;
+} GatherInit;
+
+static int gather_init_plan(IndexedCursor c, PyCodeObject *co, IndexedScan *scan,
+                            IndexedSuspension *s, GatherInit *plan) {
+    if (!s->edge || scan->entry != s->edge || !init_decode(&c, co, &plan->init) ||
+        !projection_parse(c, co, &plan->first) || plan->first.pool != plan->init.cell) return 0;
+    plan->first.header = -1;
+    indexed_suspend_point(c, plan->first.after, &plan->initial);
+    if (!plan->initial.resume) return 0;
+    c.pos = plan->initial.resume+1;
+    if (indexed_take(&c, POP_TOP, 0) < 0 || c.pos != s->edge+2-c.s[2*s->edge+1]) return 0;
+    c.pos = scan->header;
+    int span = indexed_take(&c, FOR_ITER, -1);
+    if (span < 0) return 0;
+    c.pos += span;
+    if (indexed_take(&c, END_FOR, 0) < 0 || indexed_take(&c, POP_ITER, 0) < 0 ||
+        !scan_none(&c, co)) return 0;
+    plan->ret = c.pos;
+    return indexed_take(&c, RETURN_VALUE, 0) >= 0;
+}
+
 #define GATHER_SITES 16
 #define GATHER_LIMIT 256
 
 typedef struct {
     PyObject_HEAD
     uint64_t edges[16];
-    unsigned long long hits;
+    unsigned long long hits, whole_hits, steps;
+    GatherInit *setup;
     IndexedScan scan;
+    IndexedSuspension suspension;
     Projection projection;
     IndexMoves moves;
     unsigned long long views, projections;
@@ -163,12 +230,24 @@ typedef struct {
 
 /* Peek at the next order without advancing a user iterator. Commit only
    on success, so a declined projection executes its original FOR_ITER. */
-static int project_tuple(PyThreadState *ts, _PyInterpreterFrame *f, IndexedGather *p) {
-    Projection *q = &p->projection;
+static int project_tuple(PyThreadState *ts, _PyInterpreterFrame *f, IndexedGather *p,
+                         Projection *q, PyObject **returned) {
     PyCodeObject *co = _PyFrame_GetCode(f);
     PyObject *cell = indexed_local(f, q->pool);
-    if (!cell || !PyCell_Check(cell) || !scan_builtin(ts, f, q->builtin) ||
-        !tier0_unobserved(ts, (PyCodeObject *)PyTuple_GET_ITEM(co->co_consts, q->expr))) return 0;
+    if (returned && q->fold.ret) {
+        if (!cell || !PyCell_Check(cell) || !scan_builtin(ts, f, q->builtin) ||
+            !tier0_unobserved(ts, (PyCodeObject *)PyTuple_GET_ITEM(co->co_consts, q->expr))) return 0;
+        PyObject *pool = PyCell_GET(cell);
+        if ((q->pool == q->fold.item) != (pool == NULL)) return 0;
+        unsigned long long steps = 0;
+        if (!project_fold(ts, f, &q->fold, &q->source, pool, returned, &steps)) return 0;
+        Py_ssize_t n = Py_SIZE(indexed_local(f, q->fold.rows));
+        p->steps += steps;
+        p->entries[q->site] += steps + n;
+        p->projections += n;
+        if (q->source.sliced) p->views += n;
+        return 1;
+    }
     PyObject *order;
     Py_ssize_t *pos = NULL;
     if (q->header >= 0) {
@@ -191,6 +270,9 @@ static int project_tuple(PyThreadState *ts, _PyInterpreterFrame *f, IndexedGathe
     } else order = indexed_local(f, q->source.slot);
     IndexView view;
     if (!index_view(f, &q->source, order, GATHER_LIMIT, &view)) return 0;
+    /* Decline oversized orders before probing the builtin and generator. */
+    if (!cell || !PyCell_Check(cell) || !scan_builtin(ts, f, q->builtin) ||
+        !tier0_unobserved(ts, (PyCodeObject *)PyTuple_GET_ITEM(co->co_consts, q->expr))) return 0;
     PyObject *result = index_tuple(PyCell_GET(cell), &view);
     if (!result) {
         if (PyErr_Occurred()) PyErr_Clear();
@@ -202,7 +284,8 @@ static int project_tuple(PyThreadState *ts, _PyInterpreterFrame *f, IndexedGathe
         f->localsplus[q->outer] = PyStackRef_FromPyObjectNew(order);
         PyStackRef_XCLOSE(old);
     }
-    *f->stackpointer++ = PyStackRef_FromPyObjectSteal(result);
+    if (returned) *returned = result;
+    else *f->stackpointer++ = PyStackRef_FromPyObjectSteal(result);
     f->instr_ptr = _PyCode_CODE(co) + q->after;
     p->entries[q->site] += view.count + 1;
     ++p->projections;
@@ -212,6 +295,9 @@ static int project_tuple(PyThreadState *ts, _PyInterpreterFrame *f, IndexedGathe
 
 static PyObject *projection_count(IndexedGather *p, void *ignored) {
     return PyLong_FromUnsignedLongLong(p->projections);
+}
+static PyObject *gather_whole_hits(IndexedGather *p, void *ignored) {
+    return PyLong_FromUnsignedLongLong(ignored ? p->steps : p->whole_hits);
 }
 static PyObject *gather_views(IndexedGather *p, void *ignored) {
     return PyLong_FromUnsignedLongLong(p->views);
@@ -236,15 +322,30 @@ static PyObject *scan_steps(IndexedGather *p, void *ignored) {
     return PyLong_FromUnsignedLongLong(p->scan.steps);
 }
 
+static PyObject *gather_suspensions(IndexedGather *p, void *ignored) {
+    return PyLong_FromUnsignedLongLong(ignored ? p->suspension.resumes :
+        p->suspension.yields + (p->setup ? p->setup->initial.yields : 0));
+}
+
 static PyGetSetDef gather_getset[] = {
+    {"native_yields", (getter)gather_suspensions, NULL, NULL, NULL},
+    {"native_resumes", (getter)gather_suspensions, NULL, NULL, (void *)1},
+    {"stream_steps", (getter)gather_whole_hits, NULL, NULL, (void *)1},
+    {"whole_hits", (getter)gather_whole_hits, NULL, NULL, NULL},
     {"slice_views", (getter)gather_views, NULL, NULL, NULL},
     {"projections", (getter)projection_count, NULL, NULL, NULL},
     {"scan_steps", (getter)scan_steps, NULL, NULL, NULL},
     {"fused_generators", (getter)gather_fused, NULL, NULL, NULL},
     {"hits", (getter)gather_hits, NULL, NULL, NULL}, {NULL}
 };
+static void gather_free(IndexedGather *p) {
+    PyMem_Free(p->setup);
+    PyObject_Del(p);
+}
+
 static PyTypeObject IndexedGather_Type = {
     PyVarObject_HEAD_INIT(NULL, 0)
+    .tp_dealloc = (destructor)gather_free,
     .tp_name = "recompyler.ir.IndexedGather",
     .tp_basicsize = sizeof(IndexedGather),
     .tp_flags = Py_TPFLAGS_DEFAULT,
@@ -317,24 +418,91 @@ static int gather_dispatch(PyThreadState *ts, _PyInterpreterFrame *f, int event,
                            PyObject *owner, PyObject **result) {
     IndexedGather *p = (IndexedGather *)owner;
     PyCodeObject *co = _PyFrame_GetCode(f);
-    Py_ssize_t pc = f->instr_ptr - _PyCode_CODE(co);
-    if (event != Py_RP_BACKEDGE || pc < 0 || pc >= 1024 ||
-        ts->current_frame != f || f->frame_obj || ts->py_recursion_remaining < 8) return Py_RP_DECLINE;
-    if (p->scan.edges[pc >> 6] & (1ULL << (pc & 63))) {
-        if (!scan_run(ts, f, &p->scan, (int)pc)) return Py_RP_DECLINE;
-        if (p->projection.after && f->instr_ptr == _PyCode_CODE(co) + p->scan.other &&
-            move_run(f, &p->moves)) project_tuple(ts, f, p);
+    if (ts->current_frame != f || f->frame_obj || ts->py_recursion_remaining < 8)
+        return Py_RP_DECLINE;
+    if (event == Py_RP_START) {
+        if (f->stackpointer != _PyFrame_Stackbase(f) || !tier0_unobserved(ts, co))
+            return Py_RP_DECLINE;
+        if (p->setup) {
+            if (f->owner != FRAME_OWNED_BY_GENERATOR || !init_run(ts, f, &p->setup->init))
+                return Py_RP_DECLINE;
+            if (!project_tuple(ts, f, p, &p->setup->first, NULL)) return Py_RP_CONTINUE;
+            ++p->hits;
+            ++p->whole_hits;
+            ++g_rc_native_entries;
+            ++g_rc_native_completions;
+            return indexed_suspend(f, &p->setup->initial, result);
+        }
+        if (p->scan.ret) {
+            if (!scan_whole(ts, f, &p->scan, result)) return Py_RP_DECLINE;
+            p->steps = p->scan.steps;
+        } else if (!p->projection.whole || !project_tuple(ts, f, p, &p->projection, result)) return Py_RP_DECLINE;
+        ++p->whole_hits;
         ++p->hits;
         ++g_rc_native_entries;
         ++g_rc_native_completions;
+        return Py_RP_RETURN;
+    }
+    Py_ssize_t pc = f->instr_ptr - _PyCode_CODE(co);
+    int resumed = event == Py_RP_RESUME;
+    int initial_resume = resumed && p->setup && pc == p->setup->initial.resume;
+    if (resumed) {
+        if ((!initial_resume && pc != p->suspension.resume) || f->owner != FRAME_OWNED_BY_GENERATOR ||
+            f->stackpointer != _PyFrame_Stackbase(f)+(initial_resume ? 1 : 2) ||
+            PyStackRef_AsPyObjectBorrow(f->stackpointer[-1]) != Py_None ||
+            (!initial_resume && Py_TYPE(PyStackRef_AsPyObjectBorrow(f->stackpointer[-2])) != &PyRangeIter_Type) ||
+            (_Py_atomic_load_uintptr_relaxed(&ts->eval_breaker) & _PY_EVAL_EVENTS_MASK))
+            return Py_RP_DECLINE;
+        pc = p->suspension.edge;
+    } else if (event != Py_RP_BACKEDGE) return Py_RP_DECLINE;
+    if (pc < 0 || pc >= 1024) return Py_RP_DECLINE;
+    if (p->scan.edges[pc >> 6] & (1ULL << (pc & 63))) {
+        _PyStackRef sent, iterator;
+        if (resumed) {
+            sent = *--f->stackpointer;
+            if (!initial_resume) iterator = *--f->stackpointer;
+        }
+        if (!scan_run(ts, f, &p->scan, (int)pc)) {
+            if (resumed) {
+                if (!initial_resume) *f->stackpointer++ = iterator;
+                *f->stackpointer++ = sent;
+            }
+            return Py_RP_DECLINE;
+        }
+        if (resumed) {
+            PyStackRef_CLOSE(sent);
+            if (!initial_resume) PyStackRef_CLOSE(iterator);
+            ++p->suspension.resumes;
+        }
+        int projected = p->projection.after && f->instr_ptr == _PyCode_CODE(co) + p->scan.other &&
+                        move_run(f, &p->moves) && project_tuple(ts, f, p, &p->projection, NULL);
+        ++p->hits;
+        ++g_rc_native_entries;
+        ++g_rc_native_completions;
+        if (projected) {
+            if (resumed && p->setup) ++p->whole_hits;
+            return indexed_suspend(f, &p->suspension, result);
+        }
+        if (resumed && p->setup && f->instr_ptr == _PyCode_CODE(co)+p->scan.header &&
+            f->stackpointer == _PyFrame_Stackbase(f)+1) {
+            PyObject *it = PyStackRef_AsPyObjectBorrow(f->stackpointer[-1]);
+            if (Py_IS_TYPE(it, &PyRangeIter_Type) && !((_PyRangeIterObject *)it)->len) {
+                _PyStackRef exhausted = *--f->stackpointer;
+                PyStackRef_CLOSE(exhausted);
+                f->instr_ptr = _PyCode_CODE(co)+p->setup->ret;
+                *result = Py_NewRef(Py_None);
+                ++p->whole_hits;
+                return Py_RP_RETURN;
+            }
+        }
         return Py_RP_CONTINUE;
     }
     if (p->projection.edges[pc >> 6] & (1ULL << (pc & 63))) {
-        if (!project_tuple(ts, f, p)) return Py_RP_DECLINE;
+        if (!project_tuple(ts, f, p, &p->projection, NULL)) return Py_RP_DECLINE;
         ++p->hits;
         ++g_rc_native_entries;
         ++g_rc_native_completions;
-        return Py_RP_CONTINUE;
+        return indexed_suspend(f, &p->suspension, result);
     }
     if (!(p->edges[pc >> 6] & (1ULL << (pc & 63))) ||
         f->stackpointer - _PyFrame_Stackbase(f) < 2) return Py_RP_DECLINE;
@@ -407,34 +575,49 @@ static PyObject *install_indexed_gather(PyObject *module, PyObject *fn) {
             }
         }
     }
+    if (!extended && scan.count) scan_outer((IndexedCursor){s, 0, (int)Py_SIZE(co)}, co, &scan);
     Projection proj = {0};
     IndexMoves moves = {0};
     if (!extended && found) {
         if (scan.count && scan.compare >= 0) {
             if (move_plan((IndexedCursor){s, scan.other, (int)Py_SIZE(co)}, co, &moves, &proj))
                 proj.header = -1;
-        } else if (!scan.count) {
+        } else if (!scan.count && !projection_entry((IndexedCursor){s, 0, (int)Py_SIZE(co)}, co, &proj)
+                   && !projection_reduction((IndexedCursor){s, 0, (int)Py_SIZE(co)}, co, &proj)) {
             for (int i = 0; i < Py_SIZE(co); ++i) {
                 if (s[2*i] == FOR_ITER && projection_loop(
                         (IndexedCursor){s, i, (int)Py_SIZE(co)}, co, &proj)) break;
             }
         }
     }
+    IndexedSuspension suspension = {0};
+    if ((co->co_flags & CO_GENERATOR) && proj.after)
+        indexed_suspend_point((IndexedCursor){s, 0, (int)Py_SIZE(co)}, proj.after, &suspension);
+    GatherInit setup = {0};
+    int initial = gather_init_plan((IndexedCursor){s, 0, (int)Py_SIZE(co)}, co,
+                                   &scan, &suspension, &setup);
     Py_DECREF(raw);
     if (!found && !scan.count) Py_RETURN_NONE;
     IndexedGather *p = PyObject_New(IndexedGather, &IndexedGather_Type);
     if (!p) return NULL;
+    p->setup = NULL;
     p->scan = scan;
+    p->suspension = suspension;
     p->projection = (Projection){0};
     p->moves = moves;
     p->views = p->projections = 0;
     p->n = 0;
-    p->hits = 0;
+    p->hits = p->whole_hits = p->steps = 0;
     memcpy(p->edges, edges, sizeof(edges));
     for (Py_ssize_t i = 0; i < PyTuple_GET_SIZE(co->co_consts) && p->n < GATHER_SITES; ++i) {
         PyObject *child = PyTuple_GET_ITEM(co->co_consts, i);
         int binary;
         if (PyCode_Check(child) && indexed_expr((PyCodeObject *)child, &binary) && binary == -1) {
+            if (initial && setup.first.expr == i) {
+                setup.first.site = p->n;
+                p->setup = PyMem_Malloc(sizeof(setup));
+                if (p->setup) *p->setup = setup;
+            }
             if (proj.after && proj.expr == i) {
                 proj.site = p->n;
                 p->projection = proj;
@@ -445,7 +628,12 @@ static PyObject *install_indexed_gather(PyObject *module, PyObject *fn) {
         if (PyErr_Occurred()) { Py_DECREF(p); return NULL; }
     }
     if (!scan.count && (!found || !p->n)) { Py_DECREF(p); Py_RETURN_NONE; }
-    PyObject *handle = PyUnstable_RPCode_SetNative(co, gather_dispatch, (PyObject *)p, Py_RP_BACKEDGE);
+    int events = Py_RP_BACKEDGE;
+    if (!p->projection.after) { PyMem_Free(p->setup); p->setup = NULL; }
+    if (p->setup || p->projection.whole || scan.ret) events |= Py_RP_START;
+    if (p->projection.after && suspension.edge && suspension.edge == scan.entry)
+        events |= Py_RP_RESUME;
+    PyObject *handle = PyUnstable_RPCode_SetNative(co, gather_dispatch, (PyObject *)p, events);
     Py_DECREF(p);
     if (handle && handle != Py_None && !scan.count && !p->projection.after && (found == 1 || repeated == 1)) {
         int offset = 2 * (found == 1 ? only : hot);

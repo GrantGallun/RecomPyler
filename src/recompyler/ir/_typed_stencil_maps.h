@@ -289,10 +289,12 @@ static int64_t rc_st_vdict_inc_f64(int64_t *slots, int64_t off_a, int64_t off_b,
     return 0;
 }
 
+/* Set algebra only walks keys. Value and item readers below still
+   require a dictionary because sets have no value array. */
 static int64_t rc_st_vdict_iter_init(int64_t *slots, int64_t off_a, int64_t off_b, int64_t off_d) {
     (void)off_b;
     StencilVDict *vd = rc_st_map_at(slots, off_a);
-    if (!vd || vd->is_set) return -1;
+    if (!vd) return -1;
     int st = (int)(off_d >> 3);
     slots[st]     = slots[off_a >> 3];
     slots[st + 1] = 0;
@@ -305,7 +307,7 @@ static int64_t rc_st_vdict_next_key(int64_t *slots, int64_t off_a, int64_t off_b
     (void)off_b;
     int st = (int)(off_a >> 3);
     StencilVDict *vd = rc_st_map_at(slots, off_a);
-    if (!vd || vd->is_set) return -1;
+    if (!vd) return -1;
     if ((int64_t)vd->used != slots[st + 2]) return -1;
     int64_t pos = slots[st + 1];
     if (pos < 0) return -1;

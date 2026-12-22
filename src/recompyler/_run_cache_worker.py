@@ -6,11 +6,16 @@ import sys
 
 
 _MODULE_LIMIT = 8
+_ROOT = os.path.dirname(os.path.dirname(__file__))
+if not __package__:
+    # The isolated worker needs the runner's lease and stamp helpers before
+    # it can decide whether to open a snapshot or install its search paths.
+    sys.path.insert(0, _ROOT)
 
 
 def _dependency_candidate(observation):
     """Estimate work that can stay native before starting an LLVM worker."""
-    from dis import _all_opname, get_instructions
+    from recompyler._instruction_stream import instructions, opcode
 
     code, locations, adaptive = observation[:3]
     if not locations:
@@ -26,15 +31,15 @@ def _dependency_candidate(observation):
     loop = any(event == 4 for event, _ in locations)
     arithmetic = calls = branches = 0
     indexed = False
-    for op in get_instructions(code):
-        kind = _all_opname[adaptive[op.offset]]
+    for offset, name, _, _ in instructions(code):
+        kind = opcode.opname[adaptive[offset]]
         if kind.startswith("BINARY_OP_SUBSCR_") or kind.startswith("STORE_SUBSCR_"):
             indexed = True
         elif kind.startswith("BINARY_OP_") and kind.endswith(("_INT", "_FLOAT")):
             arithmetic += 1
-        if op.opname in ("CALL", "CALL_KW", "CALL_FUNCTION_EX"):
+        if name in ("CALL", "CALL_KW", "CALL_FUNCTION_EX"):
             calls += 1
-        elif op.opname.startswith(("POP_JUMP", "JUMP")):
+        elif name.startswith(("POP_JUMP", "JUMP")):
             branches += 1
     # Hot starts alone include a great many short wrappers. Favor straight
     # arithmetic or an observed loop with specialized operations. Many calls
@@ -74,27 +79,70 @@ def _select_dependencies(job, only=None):
             )
 
 
-def _read(task, only=None):
+def _read(task, *, compiler=False):
     with open(task, "rb") as stream:
-        source_stamp, paths, job, *policy = marshal.load(stream)
-    if policy == ["auto"]:
-        _select_dependencies(job, only)
-    root = os.path.dirname(os.path.dirname(__file__))
-    sys.path[:] = [root, *paths]
-    return source_stamp, job
+        source_stamp, paths, job, *options = marshal.load(stream)
+        cold_generators = ()
+        if not compiler and len(options) > 3:
+            cold_generators = options[3]
+            if cold_generators == "watch-v1":
+                cold_generators = marshal.load(stream, allow_code=False)
+            if type(cold_generators) is not tuple:
+                raise ValueError("invalid generator observations")
+    auto = bool(options) and options[0] == "auto"
+    layout_inputs = options[1] if len(options) > 1 else ()
+    monitor = options[2] if len(options) > 2 else None
+    if monitor is not None and type(monitor) is not bool:
+        raise ValueError("invalid monitoring policy")
+    return source_stamp, paths, job, auto, layout_inputs, monitor, cold_generators
 
 
 def compile_module(task, name):
-    _, job = _read(task, only=name)
-    from dis import _all_opname, get_instructions
-    from types import CellType, FunctionType, ModuleType
-
     from _recompyler_run import file_stamp
-    from recompyler.ir.typed_cache import TrainingRun
 
+    _, paths, job, auto, *_ = _read(task, compiler=True)
     source, stamp, functions, bindings = job[name]
     if file_stamp(source) != stamp:
         return False
+    if auto:
+        _select_dependencies(job, only=name)
+    sys.path[:] = [_ROOT, *paths]
+    directory = os.path.dirname(task)
+    # Each generation lives below <cache>/run/<script>/<generation>.
+    runs = os.path.dirname(os.path.dirname(directory))
+    shared = os.path.dirname(runs) if os.path.basename(runs) == "run" else None
+    return _compile_snapshot(name, functions, bindings, directory=directory, shared=shared)
+
+
+def _has_training_input(functions):
+    """Screen whole modules only. Cold callees can still be inlined by a hot caller."""
+    from recompyler.ir._adaptive import (
+        has_adaptive_evidence, has_training_entry, has_type_evidence, snapshot_feedback,
+    )
+
+    for _, observations in functions.values():
+        for item in observations:
+            code, locations, adaptive = item[:3]
+            if has_training_entry(code, locations):
+                hints = item[4] if len(item) > 4 else ()
+                if not hints:
+                    if has_adaptive_evidence(code, adaptive):
+                        return True
+                elif has_type_evidence(snapshot_feedback(code, adaptive, hints).values()):
+                    return True
+    return False
+
+
+def _compile_snapshot(name, functions, bindings, *, directory=None, shared=None, sink=None):
+    from recompyler.ir._adaptive import snapshot_feedback
+
+    # Live delivery bypasses the process scheduler. The disk worker was
+    # already admitted using this same snapshot before the child started.
+    if sink is not None and not _has_training_input(functions):
+        return False
+    from types import CellType, FunctionType, ModuleType
+    from recompyler.ir.typed_cache import TrainingRun
+
     training = TrainingRun()
     module = ModuleType(name)
     namespace = vars(module)
@@ -120,13 +168,14 @@ def compile_module(task, name):
                 chints = ()
             if locations:
                 training._counts[id(child)] = lambda value=child: value, dict.fromkeys(locations, training._HOT)
-            fb_map = {op.offset: _all_opname[adaptive[op.offset]]
-                      for op in get_instructions(child)}
-            for soff, sopname in synth:
-                cur = fb_map.get(soff)
-                if cur in ("BINARY_OP", "COMPARE_OP", "FOR_ITER", "STORE_SUBSCR", "LOAD_ATTR", "STORE_ATTR"):
-                    fb_map[soff] = sopname
-            feedback[id(child)] = fb_map
+            feedback[id(child)] = snapshot_feedback(child, adaptive, synth)
+            if len(item) > 7:
+                # Bytecode offsets are nonnegative. Include local width in
+                # the same specialization profile used by the object cache.
+                mask = item[7]
+                if type(mask) is int and 0 < mask < 1 << 64:
+                    feedback[id(child)].update((~i, 'WIDE_INT') for i in range(child.co_nlocals)
+                                               if mask & (1 << i))
             for off, fid in hints:
                 method_hints.append((id(child), off, fid))
             for off, ckind, cval in chints:
@@ -170,11 +219,11 @@ def compile_module(task, name):
             namespace[key] = cls
         else:
             namespace[key] = value
-    directory = os.path.dirname(task)
     previous = sys.modules.get(name)
     sys.modules[name] = module
     try:
-        result = training.publish([name], directory, modules={name: module}, feedback=feedback)
+        result = training.publish([name], directory, modules={name: module}, feedback=feedback,
+                                  shared=shared, sink=sink)
     finally:
         if previous is None:
             del sys.modules[name]
@@ -183,16 +232,15 @@ def compile_module(task, name):
     return bool(result["published"])
 
 
-def publish(task, source_stamp, job):
+def publish(task, source_stamp, job, layout_inputs=(), monitor=None, cold_generators=()):
     from _sha2 import sha256
-    from subprocess import DEVNULL, TimeoutExpired, run
     from time import monotonic, time_ns
 
-    from _recompyler_run import file_stamp
+    from _recompyler_run import _generator_key, _manifest_record, file_stamp
 
     directory = os.path.dirname(task)
     parent, generation = os.path.split(directory)
-    names, inputs, retry_at = [], {}, 0
+    names, inputs, retry_at = [], dict(layout_inputs), 0
     # Prioritize __main__ and modules with the most hot observations; bound total
     # background build wall time so large libraries publish promptly instead of
     # building dozens of cold submodules for minutes.
@@ -200,11 +248,22 @@ def publish(task, source_stamp, job):
     for name, (source, stamp, functions, _) in job.items():
         count = sum(bool(item[1]) for _, obs in functions.values() for item in obs)
         if count:
+            try:
+                if not _has_training_input(functions):
+                    inputs[source] = stamp
+                    continue
+            except Exception:
+                # Leave undecodable input to the isolated compiler and its
+                # existing retry policy. Other modules can still publish.
+                pass
             ranked.append((name, source, stamp, count))
         else:
             # An empty pack still needs invalidation when a dependency changes.
             inputs[source] = stamp
     ranked.sort(key=lambda row: (row[0] == "__main__", row[3]), reverse=True)
+    if ranked:
+        from subprocess import DEVNULL, TimeoutExpired, run
+
     deadline = monotonic() + 20.0
     for name, source, stamp, _ in ranked[:_MODULE_LIMIT]:
         if file_stamp(source) != stamp:
@@ -228,12 +287,37 @@ def publish(task, source_stamp, job):
             names.append(name)
             pack = sha256(name.encode("utf-8")).hexdigest() + ".typed-module"
             inputs[pack] = file_stamp(os.path.join(directory, pack))
-    if any(file_stamp(os.path.join(directory, path)) != stamp for path, stamp in inputs.items()):
-        return
-
+    # An empty direct pack depends on its layouts. Losing them would leave
+    # permanent passthrough. Trained packs and live monitoring have their
+    # own entry points and must tolerate a missing optional hint.
+    if "layouts" in inputs and (names or monitor or (
+            monitor is None and os.path.isfile(os.path.join(parent, "use-tier0")))):
+        del inputs["layouts"]
     manifest = os.path.join(directory, "manifest")
+    pending = ()
+    try:
+        if "__main__" in job or cold_generators:
+            from recompyler._instruction_stream import pending_generators
+            pending = pending_generators(job, _generator_key, cold_generators)
+    except Exception:
+        # Optional discovery must not prevent publication of valid entries.
+        pass
+    record = _manifest_record(source_stamp, generation, tuple(names), tuple(inputs.items()),
+                              retry_at, pending, monitor)
+    data = marshal.dumps(record, allow_code=False)
     with open(manifest, "wb") as stream:
-        marshal.dump((source_stamp, generation, tuple(names), tuple(inputs.items()), retry_at), stream)
+        stream.write(data)
+    # Check the closed file before replacing the previous generation. This
+    # also puts the first read of a newly written manifest on the worker.
+    with open(manifest, "rb") as stream:
+        if stream.read(len(data) + 1) != data:
+            return
+    try:
+        if any(file_stamp(os.path.join(directory, path)) != stamp for path, stamp in inputs.items()):
+            return
+    except FileNotFoundError:
+        # A staged dependency disappeared while this generation was built.
+        return
     for attempt in range(5):
         try:
             os.replace(manifest, os.path.join(parent, "ready"))
@@ -248,7 +332,6 @@ def publish(task, source_stamp, job):
 
 
 def _publish_once(task):
-    source_stamp, job = _read(task)
     from _recompyler_run import _build_lease, _ready
 
     parent = os.path.dirname(os.path.dirname(task))
@@ -256,9 +339,14 @@ def _publish_once(task):
     if not lease:
         return
     with lease:
+        source_stamp, paths, job, auto, layout_inputs, monitor, cold_generators = _read(task)
         # Another worker might have completed between staging and startup.
-        if _ready(parent, source_stamp) is None:
-            publish(task, source_stamp, job)
+        if _ready(parent, source_stamp) is not None:
+            return
+        if auto:
+            _select_dependencies(job)
+        sys.path[:] = [_ROOT, *paths]
+        publish(task, source_stamp, job, layout_inputs, monitor, cold_generators)
 
 
 def _prune(parent, generation):

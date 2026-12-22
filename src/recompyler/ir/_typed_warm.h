@@ -4,7 +4,7 @@
 enum { WARM_HASH_SIZE = 32, WARM_HEADER_SIZE = 4 + WARM_HASH_SIZE };
 
 typedef struct {
-    PyObject *loads, *load_keywords, *frames, *addresses, *signature;
+    PyObject *loads, *load_keywords, *frames, *helpers, *addresses, *signature;
     uintptr_t image_low, image_high;
     int tried;
     unsigned long long registered, loaded, functions_loaded, rejected;
@@ -85,9 +85,17 @@ static int warm_hash_matches(const char *data, Py_ssize_t size, const char *expe
    SHA-256 support for packs made on machines without the instruction. */
 #ifdef _M_X64
 static int warm_has_crc32c(void) {
-    int registers[4];
-    __cpuid(registers, 1);
-    return (registers[2] & (1 << 20)) != 0;
+    /* CPUID serializes execution. Share its result across payloads and
+       sessions, including the negative result on pre-SSE4.2 hosts. */
+    static volatile LONG support;
+    LONG known = InterlockedCompareExchange(&support, 0, 0);
+    if (!known) {
+        int registers[4];
+        __cpuid(registers, 1);
+        known = (registers[2] & (1 << 20)) ? 1 : -1;
+        InterlockedExchange(&support, known);
+    }
+    return known > 0;
 }
 
 static uint32_t warm_crc32c(const char *data, Py_ssize_t size) {
@@ -154,22 +162,12 @@ static PyObject *warm_unmarshal(WarmRuntime *runtime, const char *data, Py_ssize
     return result;
 }
 
-/* Only exact strings can be live module/type dictionary keys on a cache
-   hit. An exotic key with an equal hash could otherwise call Python __eq__. */
-static int warm_string_keys(PyObject *dict) {
-    Py_ssize_t position = 0;
-    PyObject *key;
-    if (!dict || !PyDict_CheckExact(dict)) return 0;
-    while (PyDict_Next(dict, &position, &key, NULL))
-        if (!PyUnicode_CheckExact(key)) return 0;
-    return 1;
-}
-
 static void warm_runtime_free(PyObject *owner) {
     WarmRuntime *runtime = PyCapsule_GetPointer(owner, "typed_cache.runtime");
     Py_XDECREF(runtime->loads);
     Py_XDECREF(runtime->load_keywords);
     Py_XDECREF(runtime->frames);
+    Py_XDECREF(runtime->helpers);
     Py_XDECREF(runtime->addresses);
     Py_XDECREF(runtime->signature);
     PyMem_Free(runtime);
@@ -324,18 +322,10 @@ static int warm_prepare_addresses(WarmRuntime *runtime, PyObject *adapter) {
     PyObject *frames = rc_warm_frame_addresses();
     PyObject *addresses = frames ? PyDict_New() : NULL;
     if (addresses) {
-        Py_ssize_t position = 0;
-        PyObject *key, *address;
-        int valid = 1;
-        while (PyDict_Next(frames, &position, &key, &address)) {
-            PyObject *name = PyUnicode_FromFormat("rc_ir_frame_%U", key);
-            valid = name && PyDict_SetItem(addresses, name, address) == 0;
-            Py_XDECREF(name);
-            if (!valid) break;
-        }
-        PyObject *base = valid ? PyLong_FromVoidPtr((void *)runtime->image_low) : NULL;
+        PyObject *base = PyLong_FromVoidPtr((void *)runtime->image_low);
         if (base && PyDict_SetItemString(addresses, "rpdll_base", base) == 0) {
             runtime->addresses = Py_NewRef(addresses);
+            runtime->helpers = Py_NewRef(frames);
             runtime->frames = Py_NewRef(adapter);  /* Owns the linked helper addresses. */
         }
         Py_XDECREF(base);
@@ -469,7 +459,7 @@ static void warm_install_group(WarmSession *session, WarmRuntime *runtime, PyObj
     PyObject *entries = PyTuple_GET_ITEM(recipe, 2), *direct = PyTuple_GET_ITEM(recipe, 3);
     PyObject *code = warm_nested_code(root, path);
     if (!code || !PyUnicode_CheckExact(expected) || !PyBool_Check(direct)) return;
-    PyObject *observer = PyDict_GetItemString(runtime->addresses, "rc_ir_frame_observers_active");
+    PyObject *observer = PyDict_GetItemString(runtime->helpers, "observers_active");
     if (!observer) return;
     PyObject *group = warm_group_new(pack, function, root, code, digest, expected), *backedge = NULL;
     PyObject *table = group ? warm_table(group, entries, &backedge) : NULL;
@@ -487,7 +477,19 @@ static void warm_install_group(WarmSession *session, WarmRuntime *runtime, PyObj
         PyErr_Clear();
         Py_XDECREF(result);
     }
-    if (session->closed || PyList_Append(session->handles, handle) < 0) goto close;
+    // Closing a retired handle clears handle.owner. Retain the entry counters
+    // for diagnostics without keeping the dispatch hook installed.
+    PyObject *owner = PyObject_GetAttrString(handle, "owner");
+    if (!owner) goto close;
+    if (!Py_IS_TYPE(owner, &ForkOwner_Type)) { Py_DECREF(owner); goto close; }
+    ForkOwner *native = (ForkOwner *)owner;
+    native->warm_handle_ref = PyWeakref_NewRef(handle, NULL);
+    PyObject *pair = native->warm_handle_ref ? PyTuple_Pack(2, handle, owner) : NULL;
+    Py_DECREF(owner);
+    if (!pair) goto close;
+    int added = !session->closed && PyList_Append(session->handles, pair) == 0;
+    Py_DECREF(pair);
+    if (!added) goto close;
     runtime->registered++;
     Py_DECREF(handle);
     return;
@@ -574,22 +576,39 @@ static void warm_scan(WarmSession *session, WarmRuntime *runtime, PyObject *pack
     Py_DECREF(values);
 }
 
+static int warm_can_read(WarmRuntime *runtime) {
+    PyThreadState *thread = PyThreadState_Get();
+    return runtime->loads && !thread->interp->audit_hooks && !thread->interp->runtime->audit_hooks.head;
+}
+
+static PyObject *warm_read_pack(WarmSession *session, WarmRuntime *runtime, PyObject *name,
+                                PyObject **owner) {
+    PyTime_t start = warm_now(), signature_before = runtime->signature_ns;
+    PyObject *mapped = warm_map_pack(session, name), *index = NULL;
+    if (mapped) {
+        WarmPack *pack = PyCapsule_GetPointer(mapped, "typed_cache.pack");
+        index = warm_index(session, name, pack);
+        if (session->closed) Py_CLEAR(index);
+        if (index) *owner = mapped;
+        else Py_DECREF(mapped);
+    }
+    runtime->pack_ns += warm_now() - start - (runtime->signature_ns - signature_before);
+    return index;
+}
+
 static int warm_register(WarmSession *session, PyObject *module, PyObject *name) {
     if (session->closed || !PyModule_CheckExact(module)) return 0;
     WarmRuntime *runtime = PyCapsule_GetPointer(session->runtime_owner, "typed_cache.runtime");
-    PyThreadState *thread = PyThreadState_Get();
-    if (!runtime->loads || thread->interp->audit_hooks || thread->interp->runtime->audit_hooks.head)
-        return 0;
-
-    PyTime_t start = warm_now(), signature_before = runtime->signature_ns;
-    PyObject *owner = warm_map_pack(session, name), *index = NULL;
-    if (owner) {
-        WarmPack *pack = PyCapsule_GetPointer(owner, "typed_cache.pack");
-        index = warm_index(session, name, pack);
-    }
+    if (!warm_can_read(runtime)) return 0;
+    PyObject *owner = NULL, *index = warm_read_pack(session, runtime, name, &owner);
     PyTime_t stage = warm_now();
-    runtime->pack_ns += stage - start - (runtime->signature_ns - signature_before);
     if (index && !session->closed) {
+        /* Use one validated snapshot for existing and future definitions.
+           The watcher still verifies the live code and each payload on use. */
+        if (!session->main_pack && warm_is(name, "__main__")) {
+            session->main_pack = Py_NewRef(owner);
+            session->main_index = Py_NewRef(index);
+        }
         PyObject *seen = PySet_New(NULL);
         if (seen) {
             warm_scan(session, runtime, owner, index, PyModule_GetDict(module), name, seen, 0);
@@ -646,7 +665,7 @@ static void warm_remove_main(WarmSession *self) {
 static PyObject *warm_watch_main(WarmSession *self, PyObject *unused) {
     if (self->closed || self->main_watcher >= 0) Py_RETURN_NONE;
     WarmRuntime *runtime = PyCapsule_GetPointer(self->runtime_owner, "typed_cache.runtime");
-    if (!runtime->loads) Py_RETURN_NONE;
+    if (!warm_can_read(runtime)) Py_RETURN_NONE;
     PyObject *state = PyInterpreterState_GetDict(PyInterpreterState_Get());
     if (!state || PyDict_GetItemString(state, warm_main_session_key)) Py_RETURN_NONE;
 
@@ -656,13 +675,12 @@ static PyObject *warm_watch_main(WarmSession *self, PyObject *unused) {
     if (!self->main_name) return NULL;
     self->main_globals = Py_NewRef(PyModule_GetDict(main));
 
-    PyTime_t start = warm_now(), signature_before = runtime->signature_ns;
-    self->main_pack = warm_map_pack(self, self->main_name);
-    if (self->main_pack) {
-        WarmPack *pack = PyCapsule_GetPointer(self->main_pack, "typed_cache.pack");
-        self->main_index = warm_index(self, self->main_name, pack);
+    if (!warm_is(self->main_name, "__main__")) {
+        Py_CLEAR(self->main_index);
+        Py_CLEAR(self->main_pack);
     }
-    runtime->pack_ns += warm_now() - start - (runtime->signature_ns - signature_before);
+    if (!self->main_index)
+        self->main_index = warm_read_pack(self, runtime, self->main_name, &self->main_pack);
     if (self->main_index) {
         self->main_watcher = PyFunction_AddWatcher(warm_main_function);
         if (self->main_watcher >= 0 &&
@@ -706,7 +724,7 @@ static void warm_remove_entries(WarmSession *self) {
     warm_remove_main(self);
     if (!self->handles) return;
     for (Py_ssize_t i = PyList_GET_SIZE(self->handles); i > 0; i--) {
-        if (PyUnstable_RPNative_Close(PyList_GET_ITEM(self->handles, i-1)) < 0) PyErr_Clear();
+        if (PyUnstable_RPNative_Close(PyTuple_GET_ITEM(PyList_GET_ITEM(self->handles, i-1), 0)) < 0) PyErr_Clear();
     }
     Py_CLEAR(self->handles);
 }
@@ -878,14 +896,11 @@ static PyObject *warm_entry_stats(WarmSession *session, PyObject *unused) {
     PyObject *handles = PyList_AsTuple(session->handles);
     if (!handles) { Py_DECREF(rows); return NULL; }
     for (Py_ssize_t i = 0; i < PyTuple_GET_SIZE(handles); ++i) {
-        PyObject *owner = PyObject_GetAttrString(PyTuple_GET_ITEM(handles, i), "owner");
-        if (!owner) goto error;
-        if (!Py_IS_TYPE(owner, &ForkOwner_Type)) { Py_DECREF(owner); continue; }
-        ForkOwner *native = (ForkOwner *)owner;
+        PyObject *pair = PyTuple_GET_ITEM(handles, i);
+        ForkOwner *native = (ForkOwner *)PyTuple_GET_ITEM(pair, 1);
         PyObject *object = NULL;
         int live = native->code_ref ? PyWeakref_GetRef(native->code_ref, &object) : 0;
         if (live <= 0) {
-            Py_DECREF(owner);
             if (live < 0) goto error;
             continue;
         }
@@ -901,13 +916,11 @@ static PyObject *warm_entry_stats(WarmSession *session, PyObject *unused) {
             if (!row || PyList_Append(rows, row) < 0) {
                 Py_XDECREF(row);
                 Py_DECREF(object);
-                Py_DECREF(owner);
                 goto error;
             }
             Py_DECREF(row);
         }
         Py_DECREF(object);
-        Py_DECREF(owner);
     }
     Py_DECREF(handles);
     return rows;

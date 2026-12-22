@@ -7,6 +7,55 @@ static PyObject *typed_run_build(PyObject *adapter, PyObject *unused) {
     return warm_adapter_build();
 }
 
+static PyObject *typed_script_config(PyObject *adapter, PyObject *unused) {
+    PyInterpreterState *interp = PyThreadState_Get()->interp;
+    if (interp->audit_hooks || interp->runtime->audit_hooks.head ||
+        !interp->builtins_copy || !warm_string_keys(interp->builtins) ||
+        PyDict_GetItemString(interp->builtins, "compile") !=
+        PyDict_GetItemString(interp->builtins_copy, "compile")) Py_RETURN_NONE;
+    /* The runner itself may be frozen or loaded from a .pyc that was
+       compiled with different position information than today's source. */
+    return PyConfig_Get("code_debug_ranges");
+}
+
+#include <winioctl.h>
+
+/* A live-session invalidation hint, never authority for loading persisted
+   code. Even ChangeTime can repeat within the Windows clock tick. Require
+   an actual update sequence number and take identity and version from one
+   handle. Exclude writers during the query. Unsupported volumes, disabled
+   journals and audit hooks all use the source comparison. */
+static PyObject *typed_source_stamp(PyObject *adapter, PyObject *path) {
+    PyInterpreterState *interp = PyThreadState_Get()->interp;
+    if (!PyUnicode_CheckExact(path) || interp->audit_hooks ||
+        interp->runtime->audit_hooks.head) Py_RETURN_NONE;
+    wchar_t *wide = PyUnicode_AsWideCharString(path, NULL);
+    if (!wide) return NULL;
+    HANDLE file = CreateFileW(wide, GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_DELETE,
+                              NULL, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, NULL);
+    PyMem_Free(wide);
+    if (file == INVALID_HANDLE_VALUE) Py_RETURN_NONE;
+    BY_HANDLE_FILE_INFORMATION info;
+    union { USN_RECORD_V2 record; BYTE bytes[4096]; } result;
+    DWORD received;
+    BOOL ok = GetFileInformationByHandle(file, &info) &&
+              !(info.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) &&
+              (info.nFileIndexHigh || info.nFileIndexLow) &&
+              DeviceIoControl(file, FSCTL_READ_FILE_USN_DATA, NULL, 0,
+                              result.bytes, sizeof(result), &received, NULL);
+    CloseHandle(file);
+    if (!ok || received < offsetof(USN_RECORD_V2, FileName) ||
+        result.record.MajorVersion != 2 || result.record.Usn <= 0 ||
+        result.record.RecordLength > received ||
+        result.record.RecordLength < offsetof(USN_RECORD_V2, FileName)) Py_RETURN_NONE;
+    uint64_t id = ((uint64_t)info.nFileIndexHigh << 32) | info.nFileIndexLow;
+    if (result.record.FileReferenceNumber != id) Py_RETURN_NONE;
+    return Py_BuildValue("(kKKKK)", info.dwVolumeSerialNumber, id,
+        (uint64_t)result.record.Usn,
+        ((uint64_t)info.ftLastWriteTime.dwHighDateTime << 32) | info.ftLastWriteTime.dwLowDateTime,
+        ((uint64_t)info.nFileSizeHigh << 32) | info.nFileSizeLow);
+}
+
 static PyObject *typed_run_file(PyObject *adapter, PyObject *args) {
     PyObject *script;
     int skip_first_line;
@@ -35,6 +84,47 @@ static PyObject *typed_run_file(PyObject *adapter, PyObject *args) {
     int status = PyRun_AnyFileExFlags(file, PyBytes_AS_STRING(filename), 1, &flags);
     Py_DECREF(filename);
     return PyLong_FromLong(status != 0);
+}
+
+/* Evaluate an authenticated source compilation with the same __main__
+   lifetime as PyRun_SimpleFile. Keep exceptions out of the runner's Python
+   frames, including the SystemExit and traceback paths. */
+static PyObject *typed_run_code(PyObject *adapter, PyObject *args) {
+    PyObject *code, *loader;
+    if (!PyArg_ParseTuple(args, "O!O:run_code", &PyCode_Type, &code, &loader)) return NULL;
+    PyObject *filename = ((PyCodeObject *)code)->co_filename;
+    if (PySys_Audit("cpython.run_file", "O", filename) < 0 || Py_MakePendingCalls() < 0)
+        return NULL;
+    PyObject *main = PyImport_AddModuleRef("__main__");
+    if (!main) return NULL;
+    PyObject *ns = PyModule_GetDict(main);
+    if (PyDict_SetItemString(ns, "__file__", filename) < 0 ||
+        PyDict_SetItemString(ns, "__cached__", Py_None) < 0 ||
+        PyDict_SetItemString(ns, "__loader__", loader) < 0) {
+        Py_DECREF(main);
+        return NULL;
+    }
+    PyObject *result = PyEval_EvalCode(code, ns, ns);
+    PyObject *error = PyErr_GetRaisedException();
+    const char *streams[] = {"stderr", "stdout"};
+    for (int i = 0; i < 2; i++) {
+        PyObject *stream = PySys_GetObject(streams[i]);
+        if (stream && stream != Py_None) {
+            PyObject *flushed = PyObject_CallMethod(stream, "flush", NULL);
+            if (!flushed) PyErr_Clear();
+            Py_XDECREF(flushed);
+        }
+    }
+    int failed = result == NULL;
+    Py_XDECREF(result);
+    if (error) {
+        PyErr_SetRaisedException(error);
+        PyErr_Print();
+    }
+    if (PyDict_PopString(ns, "__file__", NULL) < 0) PyErr_Print();
+    if (PyDict_PopString(ns, "__cached__", NULL) < 0) PyErr_Print();
+    Py_DECREF(main);
+    return PyLong_FromLong(failed);
 }
 
 static PyObject *typed_run_spawn(PyObject *adapter, PyObject *args) {

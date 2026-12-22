@@ -6,6 +6,7 @@
 enum { WARM_FORMAT = 3 };
 static const wchar_t *const warm_compiler_files[] = RC_WARM_COMPILER_FILES;
 static const wchar_t *const warm_package_files[] = RC_WARM_PACKAGE_FILES;
+enum { WARM_INPUT_COUNT = Py_ARRAY_LENGTH(warm_compiler_files) + Py_ARRAY_LENGTH(warm_package_files) };
 
 typedef struct {
     uint64_t id, change, write, size;
@@ -31,13 +32,26 @@ static int warm_directory_stamps(wchar_t *path, const wchar_t *const *names,
     /* Valid file IDs are nonzero. Reuse each stamp as its own presence
        flag so adding compiler inputs cannot overflow a fixed-width mask. */
     memset(stamps, 0, count * sizeof(*stamps));
+    /* The directory supplies lengths, but its names are not NUL terminated.
+       Bucket the build inputs once per scan and compare the full name on
+       every candidate. One-based links leave zero as the end of a chain. */
+    size_t heads[64] = {0};
+    struct { size_t length, next; } inputs[WARM_INPUT_COUNT];
+    for (size_t i = 0; i < count; i++) {
+        size_t length = wcslen(names[i]), bucket = length % Py_ARRAY_LENGTH(heads);
+        inputs[i].length = length;
+        inputs[i].next = heads[bucket];
+        heads[bucket] = i + 1;
+    }
     size_t found = 0;
     while (GetFileInformationByHandleEx(directory, type, buffer.data, sizeof(buffer.data))) {
         FILE_ID_BOTH_DIR_INFO *entry = (FILE_ID_BOTH_DIR_INFO *)buffer.data;
         do {
             size_t length = entry->FileNameLength / sizeof(wchar_t);
-            for (size_t i = 0; i < count; i++) {
-                if (wcslen(names[i]) != length || wcsncmp(names[i], entry->FileName, length)) continue;
+            for (size_t link = heads[length % Py_ARRAY_LENGTH(heads)]; link; ) {
+                size_t i = link - 1;
+                link = inputs[i].next;
+                if (inputs[i].length != length || wmemcmp(names[i], entry->FileName, length)) continue;
                 if (stamps[i].id || !entry->FileId.QuadPart || !entry->ChangeTime.QuadPart ||
                     (entry->FileAttributes & (FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_REPARSE_POINT))) {
                     found = 0;
@@ -66,7 +80,7 @@ static PyObject *warm_stamps_at(PyObject *root, int *present) {
     const wchar_t package[] = L"\\recompyler";
     const wchar_t ir[] = L"\\ir";
     PyObject *result = NULL;
-    WarmFileStamp stamps[Py_ARRAY_LENGTH(warm_compiler_files) + Py_ARRAY_LENGTH(warm_package_files)];
+    WarmFileStamp stamps[WARM_INPUT_COUNT];
     if (wcslen(path) != (size_t)length) goto done;
     const wchar_t *prefix = length ? path : L".";
     if (!length) length = 1;

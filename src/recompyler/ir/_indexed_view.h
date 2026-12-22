@@ -127,14 +127,7 @@ static inline int index_view(_PyInterpreterFrame *f, const IndexSource *src, PyO
     if (!seq) return 0;
     *v = (IndexView){.stride = 1};
     if (Py_TYPE(seq) == &PyRange_Type) {
-        PyObject *it = PyObject_GetIter(seq);
-        if (!it) { PyErr_Clear(); return 0; }
-        if (Py_TYPE(it) != &PyRangeIter_Type) { Py_DECREF(it); return 0; }
-        _PyRangeIterObject *r = (_PyRangeIterObject *)it;
-        v->first = r->start;
-        v->step = r->step;
-        v->count = r->len;
-        Py_DECREF(it);
+        if (!rc_compact_range(seq, &v->first, &v->step, &v->count)) return 0;
     } else if (PyTuple_CheckExact(seq) || PyList_CheckExact(seq)) {
         v->keys = seq;
         v->count = Py_SIZE(seq);
@@ -142,15 +135,20 @@ static inline int index_view(_PyInterpreterFrame *f, const IndexSource *src, PyO
     return index_adjust(f, src, limit, v);
 }
 
-static PyObject *index_tuple(PyObject *row, const IndexView *v) {
-    if (!row || (!PyList_CheckExact(row) && !PyTuple_CheckExact(row))) return NULL;
-    PyObject *items[256];
-    if (v->count > 256) return NULL;
+static inline int index_items(PyObject *row, const IndexView *v, PyObject **items) {
+    if (!row || (!PyList_CheckExact(row) && !PyTuple_CheckExact(row)) || v->count > 256)
+        return 0;
     int64_t i = v->first;
     for (Py_ssize_t k = 0; k < v->count; ++k, i += v->step) {
         items[k] = indexed_lookup(row, v->keys, v->offset + k*v->stride, &i);
-        if (!items[k]) return NULL;
+        if (!items[k]) return 0;
     }
+    return 1;
+}
+
+static PyObject *index_tuple(PyObject *row, const IndexView *v) {
+    PyObject *items[256];
+    if (!index_items(row, v, items)) return NULL;
     /* Pin selected references before allocation. Nothing borrowed from
        the view or the source list is read again after this point. */
     for (int k = 0; k < v->count; ++k) Py_INCREF(items[k]);

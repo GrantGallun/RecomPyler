@@ -1,6 +1,6 @@
 """Local value numbering for restartable Tier-0 slot programs."""
 
-from ._stencil_compile import (
+from ._stencil_ops import (
     ST_ARR_LOAD, ST_ARR_STORE, ST_FIELD_STORE, ST_FABS, ST_FADD, ST_FIELD_LOAD, ST_FMUL, ST_FNEG, ST_FSUB,
     ST_I64_TO_F64, ST_IAND, ST_IOR, ST_IXOR, ST_MOV, _PURE_BINARY, _PURE_UNARY,
 )
@@ -200,10 +200,36 @@ def _forward_stores(body, targets):
     return drop
 
 
-def optimize(body):
-    """Reuse expressions and remove redundant writes in place before relocation."""
-    targets = {row[5] for row in body if row[5] >= 0}
-    if _has_store_consumer(body):
+def optimize(body, *, budget=0, constants=None):
+    """Share control-flow facts across the restartable optimization passes.
+
+    Only loop motion inserts new edges. Fusion and store removal can change
+    their positions, so remap targets before the next consumer.
+    """
+    from . import _stencil_ops as st
+    targets, headers = set(), []
+    masked = stores = False
+    for pc, row in enumerate(body):
+        if row[5] >= 0:
+            targets.add(row[5])
+        op = row[0]
+        if op == st.ST_RANGE_NEXT:
+            headers.append(pc)
+        elif op == ST_IAND:
+            masked = True
+        elif op == ST_ARR_STORE or op == ST_FIELD_STORE:
+            stores = True
+    if headers and budget > 0:
+        from ._stencil_compile import _hoist_range_invariants
+        _hoist_range_invariants(body, budget, targets, headers)
+    if masked and constants:
+        fused = st._fuse_masked_arithmetic(body, constants, targets)
+        if fused is not body:
+            body[:] = fused
+            targets = {row[5] for row in body if row[5] >= 0}
+    if len(body) < 3:
+        return
+    if stores and _has_store_consumer(body):
         erased = _forward_stores(body, targets)
         if erased:
             _compact(body, targets, erased)
@@ -770,6 +796,13 @@ def _project(body, owned, constants, negative, next_slot, budget, independent):
     return extra
 
 
+def fresh_numeric_ops(integer):
+    """Arithmetic whose result can be boxed without preserving a borrowed identity."""
+    from . import _stencil_compile as st
+    return ((st.ST_IADD, st.ST_ISUB, st.ST_IMUL) if integer else
+            (st.ST_FADD, st.ST_FSUB, st.ST_FMUL, st.ST_FDIV, st.ST_FNEG))
+
+
 def boxable_list(body, owned, constants):
     """Require one freshly computed numeric value per returned element.
 
@@ -784,8 +817,7 @@ def boxable_list(body, owned, constants):
     if (op != st.ST_CALL_HELPER or out != body[-1][1] or base // 8 not in owned
             or helper not in (st.ST_HELPER_BOX_INTS, st.ST_HELPER_BOX_FLOATS)):
         return False
-    numeric = ({st.ST_IADD, st.ST_ISUB, st.ST_IMUL} if helper == st.ST_HELPER_BOX_INTS
-               else {st.ST_FADD, st.ST_FSUB, st.ST_FMUL, st.ST_FDIV, st.ST_FNEG})
+    numeric = fresh_numeric_ops(helper == st.ST_HELPER_BOX_INTS)
     values = SlotValues()
     length = header = None
     fresh = set()
@@ -832,7 +864,7 @@ def boxable_list(body, owned, constants):
     return False
 
 
-def promote_zero(body, constants, slot, value):
+def promote_zero(body, constants, slot, value, *, start=0):
     """Prove the first use of an integer zero is a float reduction.
 
     The seed has the same bits as +0.0. Remove only the conversion on
@@ -850,7 +882,8 @@ def promote_zero(body, constants, slot, value):
         return
     seed = None
     headers = []
-    for pc, row in enumerate(body[:-2]):
+    for pc in range(start, len(body) - 2):
+        row = body[pc]
         op, a, b, dst, _, _ = row
         if op in (st.ST_SEQ_NEXT, st.ST_RANGE_NEXT):
             if (seed is None or source in (a, b, dst)
@@ -962,3 +995,57 @@ def float_only_iteration(body, base):
         else:
             return False
     return False
+
+
+def bounded_float_reduction(ops, parameters):
+    """Prove a zipped expression can use double precision for small integers.
+
+    Guards require a nonempty float first row and exact float or signed
+    magnitude < 2**16 thereafter. The first row promotes the zero seed.
+    Track the width of every potentially integral subtree, including copies.
+    Products add widths, sums and differences add at most one carry bit.
+    The result must only feed an ordered floating-point accumulation.
+    """
+    body = [(op, arg, value) for _, op, arg, value in ops if op != "NOP"]
+    n = len(parameters)
+    if len(body) < 2*n + 14 or not 2 <= n <= 4:
+        return False
+    seed, store, fn = body[:3]
+    if (seed[0] != "LOAD_CONST" or type(seed[2]) is not int or seed[2] != 0 or
+            store[0] != "STORE_FAST" or fn[0] != "LOAD_GLOBAL" or fn[2] != "zip"):
+        return False
+    total = store[2]
+    inputs = body[3:3+n]
+    if (total in parameters or any(op != "LOAD_FAST" for op, _, _ in inputs) or
+            {name for _, _, name in inputs} != set(parameters)):
+        return False
+    call, get, loop, unpack = body[3+n:7+n]
+    if (call[:2] != ("CALL", n) or get[0] != "GET_ITER" or loop[0] != "FOR_ITER"
+            or unpack[:2] != ("UNPACK_SEQUENCE", n)):
+        return False
+    if [op for op, _, _ in body[-6:]] != [
+            "BINARY_OP", "STORE_FAST", "JUMP_BACKWARD", "POP_ITER", "LOAD_FAST", "RETURN_VALUE"]:
+        return False
+    if body[-6][1] not in (0, 10, 13, 23) or body[-5][2] != total or body[-2][2] != total:
+        return False
+    widths = {}
+    stack = [16] * n
+    for op, arg, val in body[7+n:-6]:
+        if op == "STORE_FAST" and stack and val != total and val not in parameters:
+            width = stack.pop()
+            if not width:
+                return False
+            widths[val] = width
+        elif op == "LOAD_FAST" and (val == total or val in widths):
+            stack.append(0 if val == total else widths[val])
+        elif op == "BINARY_OP" and arg in (0, 5, 10) and len(stack) >= 2:
+            a, b = stack.pop(), stack.pop()
+            if not a or not b:
+                return False
+            width = a + b if arg == 5 else max(a, b) + 1
+            if width > 53:
+                return False
+            stack.append(width)
+        else:
+            return False
+    return len(stack) == 2 and not stack[0] and bool(stack[1])

@@ -1,8 +1,70 @@
 """Measured optimization with lazy, cached native delivery."""
+import os as _os
 
 __version__ = "0.2.0"
 __all__ = ["__version__", "optimize", "enable", "disable"]
 _startup = None
+
+
+def _cache_root(directory=None):
+    """Common location for foreground manifests and persistent compiler caches."""
+    return _os.path.abspath(directory or _os.environ.get("RECOMPYLER_LIBRARY_CACHE") or _os.path.join(
+        _os.environ.get("RECOMPYLER_CACHE") or _os.environ["LOCALAPPDATA"], "recompyler", "typed-run"))
+
+
+def _plain_source(raw):
+    # Encoding hooks can execute code. Leave coding declarations and
+    # binary inputs to the interpreter on both script reuse paths.
+    first = raw.find(b"\n")
+    second = raw.find(b"\n", first + 1) if first >= 0 else -1
+    return b"\0" not in raw and raw.find(b"coding", 0, second if second >= 0 else len(raw)) < 0
+
+
+_CodeType = type(_plain_source.__code__)
+_reverse_constants = reversed
+
+
+def _sources(code, *, all_scopes=False, pruned=None):
+    """Visit exact code constants in tree order, optionally saving excluded roots."""
+    pending = [code]
+    while pending:
+        current = pending.pop()
+        yield current
+        # Discovery prunes these subtrees. A watch must check every scope
+        # for duplicate keys, even after finding all requested generators.
+        for value in _reverse_constants(current.co_consts):
+            if type(value) is _CodeType:
+                if all_scopes or not value.co_flags & 0x180:
+                    pending.append(value)
+                elif pruned is not None:
+                    pruned.append(value)
+
+
+_SCRIPT_CACHE_MIN_BYTES = 16 * 1024
+
+
+def _script_code(filename, size, *, adapter=None, directory=None, raw=None, stats=False):
+    # Avoid importing the bytecode cache or its storage layer for short
+    # scripts. Reading a sealed record can cost more than parsing these.
+    if size < _SCRIPT_CACHE_MIN_BYTES or not filename.endswith((".py", ".pyw")):
+        return None
+    try:
+        if adapter is None:
+            from _recompyler_adapter import adapter
+        if not hasattr(adapter, "run_code"):
+            return None
+        from ._script_cache import prepare
+        result = prepare(adapter, filename, directory, raw)
+    except Exception:
+        # Ordinary compilation owns syntax diagnostics and warnings.
+        return None
+    if result is None:
+        return None
+    code, reused = result
+    if stats:
+        import sys
+        print("[recompyler] script_cache=" + ("hit" if reused else "miss"), file=sys.stderr)
+    return code
 
 
 class _StartupSession:

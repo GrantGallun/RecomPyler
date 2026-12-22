@@ -9,6 +9,7 @@ typedef struct {
 typedef struct {
     int header, index, count, entry, condition, bound, reversed, range;
     int compare, equal, other, repeat;
+    int ret, times, limit, reverse, range_name, reverse_name;
     ScanOp ops[4];
     uint64_t edges[16];
     unsigned long long steps;
@@ -156,6 +157,161 @@ static int scan_builtin(PyThreadState *ts, _PyInterpreterFrame *f, int slot) {
 
 static int scan_int(PyObject *x) {
     return x && PyLong_CheckExact(x) && PyUnstable_Long_IsCompact((PyLongObject *)x);
+}
+
+/* Reuse the inner scan proof. Match only a complete enclosing range or
+   countdown and an immediate return of the mutated argument. */
+static int scan_outer(IndexedCursor c, PyCodeObject *co, IndexedScan *p) {
+    int args = co->co_argcount + co->co_kwonlyargcount;
+    if (co->co_flags & (CO_GENERATOR | CO_VARARGS | CO_VARKEYWORDS) ||
+        co->co_nlocalsplus != co->co_nlocals || PyBytes_GET_SIZE(co->co_exceptiontable) ||
+        indexed_take(&c, RESUME, 0) < 0 || p->index < args || p->repeat < 0) return 0;
+    ScanOp op = p->ops[0];
+    if (op.target >= args || (op.kind == SCAN_DIFFERENCE && op.arg >= args)) return 0;
+    int times, header, end, exit = -1;
+    if (p->compare >= 0) {
+        if (p->count != 2 || op.kind != SCAN_ADD ||
+            p->ops[1].target != op.target || p->ops[1].kind != SCAN_CONSTANT) return 0;
+        header = c.pos;
+        times = indexed_fast(&c);
+        if (indexed_take(&c, TO_BOOL, 0) < 0) return 0;
+        int skip = indexed_take(&c, POP_JUMP_IF_FALSE, -1);
+        exit = c.pos + skip;
+        if (skip < 0 || indexed_take(&c, NOT_TAKEN, 0) < 0) return 0;
+        end = -1;
+    } else {
+        if (p->count != 1 || !indexed_global(&c, co, "range")) return 0;
+        times = indexed_fast(&c);
+        if (indexed_take(&c, CALL, 1) < 0 || indexed_take(&c, GET_ITER, 0) < 0) return 0;
+        header = c.pos;
+        int span = indexed_take(&c, FOR_ITER, -1);
+        end = c.pos + span;
+        int outer = indexed_take(&c, STORE_FAST, -1);
+        if (span < 0 || outer < args || outer >= co->co_nlocals || outer == p->index) return 0;
+    }
+    if (times < 0 || times >= args) return 0;
+    IndexedCursor saved = c;
+    int rev = indexed_global(&c, co, "reversed");
+    if (!rev) c = saved;
+    int range = c.pos;
+    if (!indexed_global(&c, co, "range")) return 0;
+    int limit = indexed_fast(&c);
+    if (limit < 0 || limit >= args || (exit >= 0 && times == limit) ||
+        indexed_take(&c, CALL, 1) < 0 || (rev && indexed_take(&c, CALL, 1) < 0) ||
+        indexed_take(&c, GET_ITER, 0) < 0 || c.pos != p->header) return 0;
+    int span = indexed_take(&c, FOR_ITER, -1);
+    int stop = c.pos + span;
+    if (p->repeat != p->ops[p->count-1].after) return 0;
+    c.pos = p->repeat;
+    if (indexed_take(&c, JUMP_BACKWARD, c.pos+2-p->header) < 0) return 0;
+    if (exit >= 0 && (c.pos != p->other || indexed_take(&c, POP_TOP, 0) < 0 ||
+                      indexed_take(&c, JUMP_FORWARD, 2) < 0)) return 0;
+    if (c.pos != stop || indexed_take(&c, END_FOR, 0) < 0 || indexed_take(&c, POP_ITER, 0) < 0)
+        return 0;
+    if (exit >= 0) {
+        if (indexed_fast(&c) != times || indexed_take(&c, LOAD_SMALL_INT, 1) < 0 ||
+            indexed_take(&c, BINARY_OP, NB_INPLACE_SUBTRACT) < 0 ||
+            indexed_take(&c, STORE_FAST, times) < 0 ||
+            indexed_take(&c, JUMP_BACKWARD, c.pos+2-header) < 0 || c.pos != exit) return 0;
+    } else if (!flow_end(&c, header, end)) return 0;
+    if (indexed_fast(&c) != op.target || indexed_take(&c, RETURN_VALUE, 0) < 0 || c.pos != c.end)
+        return 0;
+    p->times = times;
+    p->limit = limit;
+    p->reverse = rev;
+    p->reverse_name = c.s[2*saved.pos+1] >> 1;
+    p->range_name = c.s[2*range+1] >> 1;
+    p->ret = c.pos-1;
+    return 1;
+}
+
+/* Compose the index permutation in scratch space. The final commit
+   transfers each owned pointer once, including duplicate references. */
+static void scan_permute(PyObject **items, int n, int width, int reverse, int repeats) {
+    int map[256], next[256];
+    PyObject *scratch[256];
+    for (int i = 0; i < n; ++i) map[i] = i;
+    for (int k = 0; k < width; ++k) {
+        int i = reverse ? width-1-k : k, first = map[i];
+        memmove(map+i, map+i+1, (n-i-1)*sizeof(int));
+        map[n-1] = first;
+    }
+    for (;;) {
+        if (repeats & 1) {
+            for (int i = 0; i < n; ++i) scratch[i] = items[map[i]];
+            memcpy(items, scratch, n*sizeof(*items));
+        }
+        if (!(repeats >>= 1)) break;
+        for (int i = 0; i < n; ++i) next[i] = map[map[i]];
+        memcpy(map, next, n*sizeof(int));
+    }
+}
+
+/* Compute exact integer stores privately. A failed guard, event or
+   allocation before publication leaves the input entirely untouched. */
+static int scan_whole(PyThreadState *ts, _PyInterpreterFrame *f, IndexedScan *p, PyObject **out) {
+    ScanOp op = p->ops[0];
+    PyObject *a = indexed_local(f, op.target);
+    int64_t width, repeats, base = 0;
+    if (!a || !PyList_CheckExact(a) || !scan_builtin(ts, f, p->range_name) ||
+        (p->reverse && !scan_builtin(ts, f, p->reverse_name)) ||
+        !flow_int(indexed_local(f, p->limit), &width) ||
+        !flow_int(indexed_local(f, p->times), &repeats) ||
+        width <= 0 || width > 256 || repeats <= 0 || width > PyList_GET_SIZE(a)) return 0;
+    PyObject **items = ((PyListObject *)a)->ob_item;
+    unsigned long long steps = 0;
+    if (op.kind == SCAN_ROTATE) {
+        if (PyList_GET_SIZE(a) > 256) return 0;
+        scan_permute(items, (int)PyList_GET_SIZE(a), (int)width, p->reverse, (int)repeats);
+        steps = width*repeats;
+    } else {
+        if (op.kind == SCAN_DIFFERENCE && !flow_int(indexed_local(f, op.arg), &base)) return 0;
+        PyObject *fresh[256];
+        int64_t calls = repeats;
+        int n = 0;
+        for (; n < width && calls; ++n) {
+            int i = p->reverse ? (int)width-1-n : n;
+            int64_t x;
+            if (!flow_int(items[i], &x)) goto miss;
+            steps += calls;
+            if (p->compare >= 0) {
+                /* Only equality propagates to the next index. Count the
+                   first crossing and subsequent full reset cycles. */
+                int64_t distance = p->compare - x, delta = op.arg;
+                if (!delta) goto miss;
+                int64_t first = distance / delta;
+                if (distance % delta || first <= 0 || first > calls) {
+                    x += calls * delta;
+                    calls = 0;
+                } else {
+                    int64_t reset = p->ops[1].arg, remaining = calls-first;
+                    int64_t period = (p->compare-reset) / delta;
+                    calls = 1;
+                    if ((p->compare-reset) % delta == 0 && period > 0) {
+                        calls += remaining/period;
+                        remaining %= period;
+                    }
+                    x = reset + remaining*delta;
+                }
+            } else if (op.kind == SCAN_ADD) x += op.arg*calls;
+            else x = op.kind == SCAN_CONSTANT ? op.arg : base-i;
+            fresh[n] = PyLong_FromLongLong(x);
+            if (!fresh[n]) { PyErr_Clear(); goto miss; }
+        }
+        for (int j = 0; j < n; ++j) {
+            int pos = p->reverse ? (int)width-1-j : j;
+            Py_SETREF(items[pos], fresh[j]);
+        }
+        goto done;
+miss:
+        while (n) Py_DECREF(fresh[--n]);
+        return 0;
+    }
+done:
+    p->steps += steps;
+    *out = Py_NewRef(a);
+    f->instr_ptr = _PyCode_CODE(_PyFrame_GetCode(f)) + p->ret;
+    return 1;
 }
 
 static _PyRangeIterObject *scan_reversed(PyThreadState *ts, _PyInterpreterFrame *f, IndexedScan *p) {

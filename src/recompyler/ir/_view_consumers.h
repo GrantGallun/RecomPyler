@@ -15,13 +15,13 @@ static int view_builtin(IndexedCursor *c, PyCodeObject *co, int *name) {
     return 0;
 }
 
-static int view_plan(IndexedCursor c, PyCodeObject *co, IndexedReduction *p) {
+static int view_plan(IndexedCursor c, PyCodeObject *co, IndexedReduction *p, int allow_whole) {
     int first = view_builtin(&c, co, &p->names[0]);
     if (!first) return 0;
     int start = c.pos;
     if (p->flow.local >= 0) {
         if (indexed_fast(&c) != p->flow.local) return 0;
-    } else if (!index_source(&c, co, &p->source, -1) || !p->source.sliced) return 0;
+    } else if (!index_source(&c, co, &p->source, -1) || (!allow_whole && !p->source.sliced)) return 0;
     int width = c.pos - start;
     if (indexed_take(&c, CALL, 1) < 0 || c.pos >= p->exhausted) return 0;
     p->after = c.pos;
@@ -82,42 +82,51 @@ static PyObject *view_box(const IndexView *v, const ViewStats *s, int kind) {
     }
 }
 
-/* Bounded exact integers keep sums within int64. Strict comparisons
-   preserve the first winning object on ties. No callback may observe
-   the missing slice, even when checking truth or comparing elements. */
-static PyObject *view_evaluate(IndexedReduction *p, _PyInterpreterFrame *f, PyObject *snapshot,
-                               PyObject **extra) {
-    PyObject *seq = snapshot ? snapshot : indexed_local(f, p->source.slot);
-    if (!seq) return NULL;
+static int view_resolve(IndexedReduction *p, _PyInterpreterFrame *f, PyObject *seq,
+                        int snapshot, IndexView *out, const unsigned char **bytes) {
     int mask = p->kinds[0] | p->kinds[1];
-    Py_ssize_t limit = mask == VIEW_LEN ? PY_SSIZE_T_MAX : 2048;
-    const unsigned char *bytes = NULL;
+    /* Scanning compact integer slots needs no scratch array, and even a
+       full dependency span sums safely in int64. Keep materialization and
+       range arithmetic on their own bounds. */
+    Py_ssize_t limit = mask == VIEW_LEN ? PY_SSIZE_T_MAX :
+        rc_dep_seq(seq) && !(mask & (VIEW_LIST | VIEW_TUPLE)) ? RC_DEP_LIMIT : 2048;
     IndexView v;
     if (snapshot) {
         v = (IndexView){.keys = seq, .stride = 1, .count = Py_SIZE(seq)};
     } else if (PyBytes_CheckExact(seq) || PyByteArray_CheckExact(seq)) {
         v = (IndexView){.stride = 1, .count = Py_SIZE(seq)};
-        if (!index_adjust(f, &p->source, limit, &v)) return NULL;
-        bytes = (const unsigned char *)(PyBytes_CheckExact(seq) ? PyBytes_AS_STRING(seq)
+        if (!index_adjust(f, &p->source, limit, &v)) return 0;
+        *bytes = (const unsigned char *)(PyBytes_CheckExact(seq) ? PyBytes_AS_STRING(seq)
                                                                  : PyByteArray_AS_STRING(seq));
-    } else if (!index_view(f, &p->source, seq, limit, &v)) return NULL;
-    if (mask & (VIEW_LIST | VIEW_TUPLE)) return view_copy(seq, &v, mask);
-    if (!v.count && (mask & (VIEW_MIN | VIEW_MAX))) return NULL;
-    PyObject **items = !v.keys ? NULL : PyList_CheckExact(seq) ? ((PyListObject *)seq)->ob_item
-                                                               : ((PyTupleObject *)seq)->ob_item;
+    } else if (!index_view(f, &p->source, seq, limit, &v)) return 0;
+    *out = v;
+    return 1;
+}
+
+static inline int view_number(PyObject *obj, int ops, int64_t *x) {
+    if (PyLong_CheckExact(obj) && PyUnstable_Long_IsCompact((PyLongObject *)obj))
+        *x = PyUnstable_Long_CompactValue((PyLongObject *)obj);
+    else if (PyBool_Check(obj)) *x = obj == Py_True;
+    else if (obj == Py_None && !(ops & (VIEW_SUM | VIEW_MIN | VIEW_MAX))) *x = 0;
+    else return 0;
+    return 1;
+}
+
+/* Bounded exact integers keep sums within int64. Strict comparisons
+   preserve the first winning object on ties. Truth tests short circuit. */
+static int view_scan_items(IndexView v, PyObject **items, const unsigned char *bytes, int mask,
+                           ViewStats *out, unsigned long long *reads) {
+    if (!v.count && (mask & (VIEW_MIN | VIEW_MAX))) return 0;
     ViewStats s = {.low = INT64_MAX, .high = INT64_MIN, .all = 1};
     int ops = mask & ~VIEW_LEN;
-    for (Py_ssize_t k = 0; ops && k < v.count; ++k) {
+    Py_ssize_t k = 0;
+    for (; ops && k < v.count; ++k) {
         Py_ssize_t pos = v.offset + k*v.stride;
         PyObject *obj = NULL;
         int64_t x;
         if (items) {
             obj = items[pos];
-            if (PyLong_CheckExact(obj) && PyUnstable_Long_IsCompact((PyLongObject *)obj))
-                x = PyUnstable_Long_CompactValue((PyLongObject *)obj);
-            else if (PyBool_Check(obj)) x = obj == Py_True;
-            else if (obj == Py_None && !(ops & (VIEW_SUM | VIEW_MIN | VIEW_MAX))) x = 0;
-            else return NULL;
+            if (!view_number(obj, ops, &x)) return 0;
         } else x = bytes ? bytes[pos] : v.first + k*v.step;
         if (ops & VIEW_SUM) s.sum += x;
         if ((ops & VIEW_MIN) && x < s.low) { s.low = x; s.lo_obj = obj; }
@@ -125,6 +134,27 @@ static PyObject *view_evaluate(IndexedReduction *p, _PyInterpreterFrame *f, PyOb
         if ((ops & VIEW_ANY) && x) { s.any = 1; ops &= ~VIEW_ANY; }
         if ((ops & VIEW_ALL) && !x) { s.all = 0; ops &= ~VIEW_ALL; }
     }
+    if (reads) *reads += k;
+    *out = s;
+    return 1;
+}
+
+static int view_scan(IndexView v, const unsigned char *bytes, int mask,
+                     ViewStats *out, unsigned long long *reads) {
+    PyObject **items = v.keys ? PySequence_Fast_ITEMS(v.keys) : NULL;
+    return view_scan_items(v, items, bytes, mask, out, reads);
+}
+
+static PyObject *view_evaluate(IndexedReduction *p, _PyInterpreterFrame *f, PyObject *snapshot,
+                               PyObject **extra) {
+    PyObject *seq = snapshot ? snapshot : indexed_local(f, p->source.slot);
+    int mask = p->kinds[0] | p->kinds[1];
+    const unsigned char *bytes = NULL;
+    IndexView v;
+    ViewStats s;
+    if (!seq || !view_resolve(p, f, seq, snapshot != NULL, &v, &bytes)) return NULL;
+    if (mask & (VIEW_LIST | VIEW_TUPLE)) return view_copy(seq, &v, mask);
+    if (!view_scan(v, bytes, mask, &s, NULL)) return NULL;
     PyObject *value = view_box(&v, &s, p->kinds[0]);
     if (value && p->consumers == 2) {
         *extra = view_box(&v, &s, p->kinds[1]);

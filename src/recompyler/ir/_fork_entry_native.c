@@ -12,10 +12,16 @@
 #ifdef _M_X64
 #include <intrin.h>
 #include <nmmintrin.h>
+#if defined(_MSC_VER)
+#include <immintrin.h>
+#define RC_ST_HAS_X64_INTRIN 1
+static int rc_st_has_avx2(void);
+#endif
 #endif
 #endif
 #include "rp_native.h"
 #include "internal/pycore_ceval.h"
+#include "internal/pycore_dict.h"
 #include "internal/pycore_frame.h"
 #include "internal/pycore_interpframe.h"
 #include "internal/pycore_interp.h"
@@ -38,6 +44,7 @@ typedef struct {
     uint32_t total_deopts;
     uint8_t retired;
     uint8_t saw_return;
+    uint8_t retry_debt;
 } ForkEntry;
 typedef struct {
     PyObject_HEAD
@@ -47,6 +54,9 @@ typedef struct {
     Py_ssize_t max_loop_offset;
     Observers observed;
     int count, borrow_guards, generator_scope;
+    PyObject *warm_handle_ref;
+    ForkEntry *retry_start, *retry_loop;
+    uint8_t retry_slot, narrow_streak;
     uint8_t all_retired;
     uint32_t leaf_consec_zero;
     uint32_t leaf_entries;
@@ -74,10 +84,12 @@ static HMODULE loaded_python(void) {
 
 static int owner_traverse(ForkOwner *self, visitproc visit, void *arg) {
     Py_VISIT(self->function_ref); Py_VISIT(self->code_ref); Py_VISIT(self->owners);
+    Py_VISIT(self->warm_handle_ref);
     Py_VISIT(self->bytecode); Py_VISIT(self->provider); Py_VISIT(self->loaded); return 0;
 }
 static int owner_clear(ForkOwner *self) {
     Py_CLEAR(self->function_ref); Py_CLEAR(self->code_ref); Py_CLEAR(self->owners);
+    Py_CLEAR(self->warm_handle_ref);
     Py_CLEAR(self->bytecode); Py_CLEAR(self->provider); Py_CLEAR(self->loaded); return 0;
 }
 static void owner_dealloc(ForkOwner *self) {
@@ -91,10 +103,39 @@ static PyTypeObject ForkOwner_Type = {
     .tp_dealloc=(destructor)owner_dealloc, .tp_traverse=(traverseproc)owner_traverse,
     .tp_clear=(inquiry)owner_clear,
 };
+static void retire_owner(ForkOwner *self) {
+    self->all_retired = 1;
+    // The fork pins the owner during dispatch. Detach only automatic warm
+    // installations, so future calls can specialize normally in CPython.
+    if (!self->warm_handle_ref) return;
+    PyObject *error = PyErr_GetRaisedException(), *handle = NULL;
+    if (PyWeakref_GetRef(self->warm_handle_ref, &handle) > 0) {
+        PyUnstable_RPNative_Close(handle);
+        Py_DECREF(handle);
+    }
+    PyErr_SetRaisedException(error);
+}
+
 static int decline(ForkOwner *self) {
     if (self->count) self->declines++;
     return Py_RP_DECLINE;
 }
+
+/* Only exact strings can be live module/type dictionary keys on a cache
+   hit. An exotic key with an equal hash could otherwise call Python __eq__. */
+static int warm_string_keys(PyObject *dict) {
+    Py_ssize_t position = 0;
+    PyObject *key;
+    if (!dict || !PyDict_CheckExact(dict)) return 0;
+    /* The fork converts Unicode tables to general tables on insertion
+       of any non-exact str (including subclasses). Check the live kind
+       on every lookup. A general table may have lost its exotic keys. */
+    if (DK_IS_UNICODE(((PyDictObject *)dict)->ma_keys)) return 1;
+    while (PyDict_Next(dict, &position, &key, NULL))
+        if (!PyUnicode_CheckExact(key)) return 0;
+    return 1;
+}
+
 /* The resolver uses ordinary Python builtins. Avoid executing rebound
    builtins as a side effect of loading an entry. Site-added names are OK. */
 static int original_builtins(PyInterpreterState *interp) {
@@ -104,11 +145,7 @@ static int original_builtins(PyInterpreterState *interp) {
         "any", "bytes", "id", "int", "len", "set", "tuple", "type", "vars", "ValueError",
     };
     PyObject *original = interp->builtins_copy, *current = interp->builtins;
-    if (!original || !current) return 0;
-    Py_ssize_t position = 0;
-    PyObject *key;
-    while (PyDict_Next(current, &position, &key, NULL))
-        if (!PyUnicode_CheckExact(key)) return 0;
+    if (!original || !warm_string_keys(current)) return 0;
     for (size_t i = 0; i < Py_ARRAY_LENGTH(names); i++) {
         PyObject *expected = PyDict_GetItemString(original, names[i]);
         if (!expected || expected != PyDict_GetItemString(current, names[i])) return 0;
@@ -200,22 +237,17 @@ static int dispatch_leaf(PyThreadState *thread, _PyInterpreterFrame *frame, int 
         self->leaf_deopts++;
         if (++self->leaf_consec_zero >= RC_RETIRE_CONSEC_DEOPTS ||
             (self->leaf_entries >= 64 && self->leaf_deopts * 2 >= self->leaf_entries)) {
-            self->all_retired = 1;
+            retire_owner(self);
             g_rc_native_retired++;
         }
     }
     return rc;
 }
 
-static int dispatch(PyThreadState *thread, _PyInterpreterFrame *frame, int event,
-                    PyObject *object, PyObject **result) {
-    ForkOwner *self=(ForkOwner *)object;
-    if (self->all_retired) return decline(self);
+static int check_anchor(ForkOwner *self, _PyInterpreterFrame *frame, PyCodeObject *code) {
     PyObject *function=NULL, *code_object=NULL;
-    if (!self->function_ref || !self->code_ref) return decline(self);
     if (self->borrow_guards) {
-        /* GIL-held, callback-free guards only. The executing real frame owns
-           its function/code. No borrowed source survives the body call. */
+        /* The generator's anchor can differ from the executing function. */
         function=PyWeakref_GET_OBJECT(self->function_ref);
         code_object=PyWeakref_GET_OBJECT(self->code_ref);
         if (function==Py_None) function=NULL;
@@ -225,8 +257,7 @@ static int dispatch(PyThreadState *thread, _PyInterpreterFrame *frame, int event
         if (PyWeakref_GetRef(self->function_ref, &function)<0) return Py_RP_ERROR;
         if (PyWeakref_GetRef(self->code_ref, &code_object)<0) { Py_XDECREF(function); return Py_RP_ERROR; }
     }
-    PyCodeObject *code=_PyFrame_GetCode(frame);
-    int valid=function && code_object==(PyObject *)code && thread->current_frame==frame;
+    int valid=function && code_object==(PyObject *)code;
     if (valid && self->generator_scope) {
         /* Each execution loads its original cells. The compiler may still embed
            the anchor's global and builtin dictionaries, so guard both identities. */
@@ -238,7 +269,93 @@ static int dispatch(PyThreadState *thread, _PyInterpreterFrame *frame, int event
             PyStackRef_AsPyObjectBorrow(frame->f_funcobj)==function;
     }
     if (!self->borrow_guards) { Py_XDECREF(function); Py_XDECREF(code_object); }
-    if (!valid) return decline(self);
+    return valid;
+}
+
+/* Training and warm dispatch must agree on the integer representation the
+   frame emitter can unbox. Never retain an object or materialize f_locals. */
+static inline int local_width(_PyStackRef ref) {
+    if (PyStackRef_IsNullOrInt(ref)) return -1;
+    PyObject *value = PyStackRef_AsPyObjectBorrow(ref);
+    if (!PyLong_CheckExact(value)) return -1;
+    return _PyLong_DigitCount((PyLongObject *)value) > 2;
+}
+
+static uint64_t wide_mask(_PyInterpreterFrame *frame, PyCodeObject *code) {
+    if (!(code->co_flags & CO_OPTIMIZED) || code->co_nlocals > 64) return 0;
+    uint64_t mask = 0;
+    for (int i = 0; i < code->co_nlocals; i++) {
+        if (local_width(frame->localsplus[i]) == 1) mask |= UINT64_C(1) << i;
+    }
+    return mask;
+}
+
+/* A retired start can have a useful loop with a wider representation.
+   Remember one exact wide local on the first fallback, then check only
+   that slot at the same jump. A failed body cannot advance the streak. */
+static int observe_fallback(ForkOwner *self, ForkEntry *loop,
+                            _PyInterpreterFrame *frame, PyCodeObject *code) {
+    if (!self->retry_loop) {
+        uint64_t mask = wide_mask(frame, code);
+        if (!mask) {
+            self->retry_start = NULL;
+            return 0;
+        }
+        self->retry_loop = loop;
+        self->retry_slot = 0;
+        while (!(mask & 1)) {
+            self->retry_slot++;
+            mask >>= 1;
+        }
+        return 0;
+    }
+    if (self->retry_loop != loop) return 0;
+    int streak = self->narrow_streak;
+    self->narrow_streak = 0;
+    return local_width(frame->localsplus[self->retry_slot]) == 0 ? streak + 1 : 0;
+}
+
+static inline void complete_entry(ForkOwner *self, ForkEntry *entry, int streak) {
+    entry->consec_zero = 0;
+    g_rc_native_completions++;
+    if (entry->retry_debt) entry->retry_debt--;
+    if (!streak || self->retry_loop != entry || !self->retry_start || entry->retired) return;
+    if (streak < RC_RETIRE_CONSEC_DEOPTS) {
+        self->narrow_streak = (uint8_t)streak;
+        return;
+    }
+    /* Only the next function invocation can try the original checked
+       start. A misleading local cannot fund another retry until the
+       start has itself completed useful work for a full window. */
+    ForkEntry *start = self->retry_start;
+    start->retry_debt = RC_RETIRE_CONSEC_DEOPTS;
+    start->consec_zero = 0;
+    start->retired = 0;
+    self->retry_start = NULL;
+    self->retry_loop = NULL;
+}
+
+static int dispatch(PyThreadState *thread, _PyInterpreterFrame *frame, int event,
+                    PyObject *object, PyObject **result) {
+    ForkOwner *self=(ForkOwner *)object;
+    if (self->all_retired || !self->function_ref || !self->code_ref ||
+        thread->current_frame!=frame) return decline(self);
+    PyCodeObject *code=_PyFrame_GetCode(frame);
+    if (self->borrow_guards && !self->generator_scope) {
+        /* As in the fork's _PyRP_Dispatch, both compared objects are held
+           by this frame. Read the weak pointers only for identity, never
+           dereference a potentially dead target. No callback can intervene. */
+        PyObject *function=PyStackRef_AsPyObjectBorrow(frame->f_funcobj);
+        if (((PyWeakReference *)self->function_ref)->wr_object!=function ||
+            ((PyWeakReference *)self->code_ref)->wr_object!=(PyObject *)code ||
+            PyFunction_GET_CODE(function)!=(PyObject *)code)
+            return decline(self);
+    }
+    else {
+        int valid=check_anchor(self,frame,code);
+        if (valid<0) return Py_RP_ERROR;
+        if (!valid) return decline(self);
+    }
     Py_ssize_t pc=(frame->instr_ptr-_PyCode_CODE(code))*2;
     FrameBody body=NULL;
     ForkEntry *matched=NULL;
@@ -267,6 +384,8 @@ static int dispatch(PyThreadState *thread, _PyInterpreterFrame *frame, int event
     _Py_CODEUNIT *entry_ptr=frame->instr_ptr;
     g_rc_native_entries++;
     matched->total_entries++;
+    int streak = self->retry_start && event == Py_RP_BACKEDGE
+        ? observe_fallback(self, matched, frame, code) : 0;
     _Py_CODEUNIT *next=body(frame,frame->stackpointer,thread);
     if (!next) {
         if (!PyErr_Occurred()) PyErr_SetString(PyExc_SystemError,"fork LLVM body returned NULL without error");
@@ -286,9 +405,8 @@ static int dispatch(PyThreadState *thread, _PyInterpreterFrame *frame, int event
     if (!self->observed(frame)) {
         if (opcode==RETURN_VALUE && frame->stackpointer==stack_base+1) {
             *result=PyStackRef_AsPyObjectSteal(*--frame->stackpointer);
-            matched->consec_zero = 0;
             matched->saw_return = 1;
-            g_rc_native_completions++;
+            complete_entry(self, matched, streak);
             if (self->count) self->returns++;
             return Py_RP_RETURN;
         }
@@ -296,8 +414,7 @@ static int dispatch(PyThreadState *thread, _PyInterpreterFrame *frame, int event
             frame->stackpointer>stack_base && (arg==0 || arg==1)) {
             *result=PyStackRef_AsPyObjectSteal(*--frame->stackpointer);
             frame->instr_ptr=next+1;
-            matched->consec_zero = 0;
-            g_rc_native_completions++;
+            complete_entry(self, matched, streak);
             if (self->count) self->yields++;
             return arg ? Py_RP_YIELD_FROM : Py_RP_YIELD;
         }
@@ -326,11 +443,17 @@ static int dispatch(PyThreadState *thread, _PyInterpreterFrame *frame, int event
             for (Py_ssize_t k = 0; k < self->size; k++) {
                 if (!self->entries[k].retired) { any_live = 1; break; }
             }
-            if (!any_live) self->all_retired = 1;
+            if (!any_live) retire_owner(self);
+            else if (event == Py_RP_START && self->warm_handle_ref && !self->generator_scope &&
+                     !matched->retry_debt && matched->consec_zero == RC_RETIRE_CONSEC_DEOPTS) {
+                self->retry_start = matched;
+                self->retry_loop = NULL;
+                self->narrow_streak = 0;
+            }
+            else if (matched == self->retry_loop) self->retry_start = NULL;
         }
     } else {
-        matched->consec_zero = 0;
-        g_rc_native_completions++;
+        complete_entry(self, matched, streak);
     }
     return Py_RP_CONTINUE;
 }
@@ -370,6 +493,9 @@ static PyObject *install(PyObject *module, PyObject *args) {
     self->function_ref=self->code_ref=self->owners=self->bytecode=self->provider=self->loaded=NULL;
     self->entries=NULL; self->size=PyTuple_GET_SIZE(entries); self->max_loop_offset=-1; self->observed=NULL;
     self->count=count; self->borrow_guards=borrow_guards; self->generator_scope=generator_scope;
+    self->warm_handle_ref=NULL;
+    self->retry_start=self->retry_loop=NULL;
+    self->retry_slot=self->narrow_streak=0;
     self->all_retired=0; self->leaf_consec_zero=0; self->leaf_entries=0; self->leaf_deopts=0;
     self->calls=self->start=self->resume=self->backedge=0;
     self->yields=self->returns=self->declines=0;
@@ -538,28 +664,48 @@ static void unmap_cache_image(PyObject *owner) {
 /* All fields are little-endian, as is the Windows AMD64 JIT target.
    Normalize ELF off the warm path; this loop only adds the live addresses. */
 static PyObject *map_cache_image(PyObject *module, PyObject *args) {
-    const char *image, *local, *external;
-    Py_ssize_t size, local_size, external_size, text_size, body;
-    PyObject *addresses;
-    if (!PyArg_ParseTuple(args, "nny#y#y#O!", &text_size, &body, &image, &size,
+    const char *local, *external;
+    Py_ssize_t local_size, external_size, text_size, body;
+    PyObject *image, *addresses;
+    if (!PyArg_ParseTuple(args, "nnOy#y#O!", &text_size, &body, &image,
                           &local, &local_size, &external, &external_size,
                           &PyTuple_Type, &addresses)) return NULL;
     SYSTEM_INFO system;
     GetSystemInfo(&system);
-    if (text_size <= 0 || text_size > size || text_size % system.dwPageSize ||
-        body < 0 || body >= text_size || local_size % 4 || external_size % 8) {
-        PyErr_SetString(PyExc_ValueError, "invalid native cache image layout");
-        return NULL;
+    if (text_size <= 0 || text_size % system.dwPageSize || body < 0 ||
+        local_size % 4 || external_size % 8) goto invalid_layout;
+    const char *text, *data;
+    Py_ssize_t stored, data_size;
+    if (PyBytes_CheckExact(image)) {
+        /* Older packs include the page-alignment gap in one byte string. */
+        if (PyBytes_GET_SIZE(image) < text_size) goto invalid_layout;
+        text = PyBytes_AS_STRING(image);
+        stored = text_size;
+        data = text + text_size;
+        data_size = PyBytes_GET_SIZE(image) - text_size;
+    } else {
+        if (!PyTuple_CheckExact(image) || PyTuple_GET_SIZE(image) != 2) goto invalid_layout;
+        PyObject *rx = PyTuple_GET_ITEM(image, 0), *rw = PyTuple_GET_ITEM(image, 1);
+        if (!PyBytes_CheckExact(rx) || !PyBytes_CheckExact(rw)) goto invalid_layout;
+        text = PyBytes_AS_STRING(rx);
+        stored = PyBytes_GET_SIZE(rx);
+        data = PyBytes_AS_STRING(rw);
+        data_size = PyBytes_GET_SIZE(rw);
     }
+    if (stored > text_size || text_size - stored >= system.dwPageSize ||
+        body >= stored || data_size > PY_SSIZE_T_MAX - text_size) goto invalid_layout;
+    const Py_ssize_t size = text_size + data_size;
     unsigned char *memory = VirtualAlloc(NULL, (SIZE_T)size, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
     if (!memory) return PyErr_SetFromWindowsErr(0);
-    memcpy(memory, image, size);
+    memcpy(memory, text, stored);
+    if (data_size) memcpy(memory + text_size, data, data_size);
     uint64_t base = (uintptr_t)memory;
     for (Py_ssize_t i = 0; i < local_size; i += 4) {
         uint32_t offset;
         uint64_t value;
         memcpy(&offset, local + i, 4);
-        if (offset > (size_t)size - 8) goto invalid_fixup;
+        if (offset > (size_t)size - 8 ||
+            (offset < text_size && (size_t)offset + 8 > (size_t)stored)) goto invalid_fixup;
         memcpy(&value, memory + offset, 8);
         value += base;
         memcpy(memory + offset, &value, 8);
@@ -570,7 +716,8 @@ static PyObject *map_cache_image(PyObject *module, PyObject *args) {
         uint64_t value;
         memcpy(&offset, external + i, 4);
         memcpy(&symbol, external + i + 4, 4);
-        if (offset > (size_t)size - 8 || (symbol >> 1) >= (size_t)count)
+        if (offset > (size_t)size - 8 || (symbol >> 1) >= (size_t)count ||
+            (offset < text_size && (size_t)offset + 8 > (size_t)stored))
             goto invalid_fixup;
         PyObject *address = PyTuple_GET_ITEM(addresses, symbol >> 1);
         if (!PyLong_CheckExact(address)) goto invalid_fixup;
@@ -591,6 +738,9 @@ static PyObject *map_cache_image(PyObject *module, PyObject *args) {
     if (!owner) goto fail;
     return Py_BuildValue("(KN)", (unsigned long long)(uintptr_t)(memory + body), owner);
 
+invalid_layout:
+    PyErr_SetString(PyExc_ValueError, "invalid native cache image layout");
+    return NULL;
 invalid_fixup:
     PyErr_SetString(PyExc_ValueError, "invalid native cache fixup");
 fail:
@@ -603,9 +753,13 @@ fail:
 #include "_typed_warm_inputs.h"
 #include "_typed_warm.h"
 #include "_typed_run.h"
+#include "_source_watch.h"
 #include "_typed_tier0.h"
+#include "_data_dependencies.h"
 #include "_typed_stencil_rt.h"
+#include "_typed_stencil_recipe.h"
 #include "_indexed_reduction.h"
+#include "_numeric_leaf.h"
 #include "_indexed_gather.h"
 #include "_typed_array_simd.h"
 
@@ -622,20 +776,8 @@ static PyObject *stencil_recipe(PyObject *module, PyObject *args) {
     if (!crypt) crypt = LoadLibraryExW(L"crypt32.dll", NULL, LOAD_LIBRARY_SEARCH_SYSTEM32);
     if (!crypt) Py_RETURN_NONE;
     DATA_BLOB input = {(DWORD)PyBytes_GET_SIZE(payload), (BYTE *)PyBytes_AS_STRING(payload)};
-    DATA_BLOB entropy = {32, (BYTE *)PyBytes_AS_STRING(identity)};
     DATA_BLOB out = {0};
-    BOOL ok;
-    if (writing) {
-        typedef BOOL (WINAPI *Seal)(DATA_BLOB *, LPCWSTR, DATA_BLOB *, PVOID,
-                                    CRYPTPROTECT_PROMPTSTRUCT *, DWORD, DATA_BLOB *);
-        Seal seal = (Seal)GetProcAddress(crypt, "CryptProtectData");
-        ok = seal && seal(&input, NULL, &entropy, NULL, NULL, CRYPTPROTECT_UI_FORBIDDEN, &out);
-    } else {
-        typedef BOOL (WINAPI *Open)(DATA_BLOB *, LPWSTR *, DATA_BLOB *, PVOID,
-                                    CRYPTPROTECT_PROMPTSTRUCT *, DWORD, DATA_BLOB *);
-        Open unseal = (Open)GetProcAddress(crypt, "CryptUnprotectData");
-        ok = unseal && unseal(&input, NULL, &entropy, NULL, NULL, CRYPTPROTECT_UI_FORBIDDEN, &out);
-    }
+    BOOL ok = rc_st_recipe_crypt(crypt, &input, (BYTE *)PyBytes_AS_STRING(identity), writing, &out);
     if (!ok) Py_RETURN_NONE;
     PyObject *result = PyBytes_FromStringAndSize((char *)out.pbData, out.cbData);
     LocalFree(out.pbData);
@@ -644,16 +786,46 @@ static PyObject *stencil_recipe(PyObject *module, PyObject *args) {
 
 /* Only the portable launcher provides this one-shot callback. The launcher
    rechecks source bytes and authenticates the published plan itself. */
-static PyObject *plan_pending(PyObject *module, PyObject *Py_UNUSED(ignored)) {
+static int has_pending_plan(void) {
     typedef int (*Pending)(void);
     Pending pending = (Pending)GetProcAddress(GetModuleHandleW(NULL), "recompyler_plan_pending_v1");
-    return PyBool_FromLong(pending && pending());
+    return pending && pending();
 }
 
-static PyObject *launch_prepared(PyObject *module, PyObject *Py_UNUSED(ignored)) {
-    typedef int (*Launch)(void);
-    Launch launch = (Launch)GetProcAddress(GetModuleHandleW(NULL), "recompyler_launch_prepared_v1");
-    int status = launch ? launch() : 0;
+static PyObject *plan_pending(PyObject *module, PyObject *Py_UNUSED(ignored)) {
+    return PyBool_FromLong(has_pending_plan());
+}
+
+static PyObject *launch_prepared(PyObject *module, PyObject *args) {
+    PyObject *handles = NULL;
+    if (!PyArg_ParseTuple(args, "|O!", &PyList_Type, &handles)) return NULL;
+    typedef int (*Launch)(HANDLE, HANDLE);
+    Launch launch = (Launch)GetProcAddress(GetModuleHandleW(NULL), "recompyler_launch_prepared_v2");
+    int status = 0;
+    if (launch) {
+        HANDLE files[2] = {NULL};
+        if (handles) {
+            if (!has_pending_plan()) Py_RETURN_FALSE;
+            if (PyList_GET_SIZE(handles) > 2)
+                return PyErr_Format(PyExc_ValueError, "too many published files");
+            for (Py_ssize_t i = 0; i < PyList_GET_SIZE(handles); ++i) {
+                PyObject *item = PyList_GET_ITEM(handles, i);
+                if (!PyLong_CheckExact(item))
+                    return PyErr_Format(PyExc_TypeError, "expected a Windows file handle");
+                files[i] = PyLong_AsVoidPtr(item);
+                if (PyErr_Occurred()) return NULL;
+            }
+            /* Transfer only after every argument passed validation. The
+               Python caller closes any handles remaining on failure. */
+            if (PyList_Clear(handles) < 0) return NULL;
+        }
+        status = launch(files[0], files[1]);
+    }
+    else {
+        typedef int (*Retry)(void);
+        Retry retry = (Retry)GetProcAddress(GetModuleHandleW(NULL), "recompyler_launch_prepared_v1");
+        if (retry) status = retry();
+    }
     if (status < 0) {
         PyErr_SetString(PyExc_OSError, "unable to write the native result");
         return NULL;
@@ -670,24 +842,49 @@ static PyObject *runtime_stats(PyObject *module, PyObject *Py_UNUSED(ignored)) {
         "retired", g_rc_native_retired);
 }
 
+/* Called once when a monitored location becomes hot. Read only the live
+   function's local slots, without constructing f_locals or retaining values.
+   The frame emitter unboxes up to two base-2**30 digits on this fork. */
+static PyObject *wide_locals(PyObject *module, PyObject *code) {
+    if (!PyCode_Check(code)) Py_RETURN_NONE;
+    _PyInterpreterFrame *frame = _PyFrame_GetFirstComplete(PyThreadState_Get()->current_frame);
+    /* The monitor calls record through its event callback. */
+    for (int i = 0; frame && i < 3; i++) {
+        if ((PyObject *)_PyFrame_GetCode(frame) == code) {
+            uint64_t mask = wide_mask(frame, (PyCodeObject *)code);
+            if (mask) return PyLong_FromUnsignedLongLong(mask);
+            break;
+        }
+        frame = _PyFrame_GetFirstComplete(frame->previous);
+    }
+    Py_RETURN_NONE;
+}
+
 static PyMethodDef methods[]={
     {"install",install,METH_VARARGS,NULL},{"stats",stats,METH_O,NULL},
     {"runtime_stats",runtime_stats,METH_NOARGS,NULL},
+    {"wide_locals",wide_locals,METH_O,NULL},
 #ifdef MS_WINDOWS
     {"open_warm_cache",warm_open,METH_VARARGS,NULL},
     {"stencil_recipe",stencil_recipe,METH_VARARGS,NULL},
     {"plan_pending",plan_pending,METH_NOARGS,NULL},
-    {"launch_prepared",launch_prepared,METH_NOARGS,NULL},
+    {"launch_prepared",launch_prepared,METH_VARARGS,NULL},
     {"stencil_type_version",stencil_type_version,METH_O,NULL},
     {"run_file",typed_run_file,METH_VARARGS,NULL},
+    {"script_config",typed_script_config,METH_NOARGS,NULL},
+    {"source_stamp",typed_source_stamp,METH_O,NULL},
+    {"watch_source",source_watch_begin,METH_VARARGS,NULL},
+    {"run_code",typed_run_code,METH_VARARGS,NULL},
     {"run_cache_build",typed_run_build,METH_NOARGS,NULL},
     {"spawn_run_compiler",typed_run_spawn,METH_VARARGS,NULL},
     {"install_tier0",install_tier0,METH_VARARGS,NULL},
     {"install_stencil",install_stencil,METH_VARARGS,NULL},
+    {"stencil_page_stats",stencil_page_stats,METH_NOARGS,NULL},
     {"install_stencil_pair",install_stencil_pair,METH_VARARGS,NULL},
     {"install_stencil_variants",install_stencil_variants,METH_VARARGS,NULL},
     {"install_indexed_gather",install_indexed_gather,METH_O,NULL},
     {"install_indexed_reduction",install_indexed_reduction,METH_O,NULL},
+    {"install_numeric_leaf",install_numeric_leaf,METH_VARARGS,NULL},
     {"install_listcomp_loops",install_listcomp_loops,METH_VARARGS,NULL},
     {"install_fused_np",install_fused_np,METH_VARARGS,NULL},
 #ifdef RC_ST_HAS_X64_INTRIN
@@ -697,6 +894,8 @@ static PyMethodDef methods[]={
     {"python_image",python_image,METH_NOARGS,NULL},
     {"cache_signature",warm_cache_signature,METH_VARARGS,NULL},
     {"cache_payload_digest",warm_payload_digest,METH_O,NULL},
+    {"executable_digest",warm_executable_digest,METH_O,NULL},
+    {"lowering_digest",warm_lowering_digest,METH_O,NULL},
     {"cache_builtin_identity",cache_builtin_identity,METH_O,NULL},
     {"cache_export",cache_export,METH_VARARGS,NULL},
     {"map_cache_image",map_cache_image,METH_VARARGS,NULL},
@@ -704,7 +903,8 @@ static PyMethodDef methods[]={
     {NULL}
 };
 #ifdef MS_WINDOWS
-static struct PyModuleDef module={PyModuleDef_HEAD_INIT,"_recompyler_fork",NULL,-1,methods};
+static struct PyModuleDef module={PyModuleDef_HEAD_INIT,"_recompyler_fork",NULL,-1,methods,
+                                  NULL,NULL,NULL,rc_st_clear_pages};
 PyMODINIT_FUNC PyInit__recompyler_fork(void) {
 #else
 static struct PyModuleDef module={PyModuleDef_HEAD_INIT,"_fork_entry_native",NULL,-1,methods};
@@ -712,6 +912,10 @@ PyMODINIT_FUNC PyInit__fork_entry_native(void) {
 #endif
     PyObject *result = PyModule_Create(&module);
 #ifdef MS_WINDOWS
+    if (result) rc_dep_init();
+#ifndef Py_GIL_DISABLED
+    if (result) rc_idle_enabled = 1;
+#endif
     if (result && (warm_init_types(result) < 0 ||
                    PyModule_AddIntConstant(result, "STENCIL_SIMD_PLAN", 2) < 0 ||
                    PyModule_AddIntConstant(result, "ARRAY_SIMD_PREFIX", 1) < 0 ||

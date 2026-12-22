@@ -1,9 +1,12 @@
 """Conservative session routing for trusted scripts. No script code runs during analysis."""
 import ast
-from importlib.machinery import (FileFinder, SourceFileLoader, ExtensionFileLoader,
-                                 SourcelessFileLoader, EXTENSION_SUFFIXES)
+from _frozen_importlib_external import (FileFinder, SourceFileLoader, ExtensionFileLoader,
+                                        SourcelessFileLoader, EXTENSION_SUFFIXES)
 import os
 import sys
+
+from ._source_guard import (MAX_WATCHED_SOURCES, SourceGuard as _SourceGuard,
+                            stamp_reader as _stamp_reader, subscribe)
 
 
 _BUILTINS = set("abs all any bool bytes divmod enumerate float int len list max min print range "
@@ -45,16 +48,61 @@ def _guard(test, modules):
         return left.slice.value - 1, test.comparators[0].value, isinstance(test.ops[0], ast.Eq)
 
 
+class _Imports:
+    """Watch the directory decisions that allowed an import to run locally."""
+
+    def __init__(self, directory, reader):
+        self.directory = directory
+        self.reader = reader
+        self.expected = {}
+        self.watch = None
+
+    def find(self, name):
+        if not self.expected:
+            self.watch = subscribe(self.reader, self.directory, True)
+        spec = _nearby(self.directory, name)
+        self.expected.setdefault(name, self._identity(spec))
+        if self.watch and os.path.isdir(os.path.join(self.directory, name)):
+            # A package can gain __init__.py without a parent directory event.
+            self.watch = None
+        if self.watch is None:
+            self.reader = None
+        return spec
+
+    @staticmethod
+    def _identity(spec):
+        if spec is not None:
+            return spec.origin, type(spec.loader), spec.submodule_search_locations is not None
+
+    def matches(self):
+        if not self.expected or (self.watch is not None and self.watch()):
+            return True
+        self.watch = None
+        watch = subscribe(self.reader, self.directory, True)
+        for name, identity in self.expected.items():
+            if self._identity(_nearby(self.directory, name)) != identity:
+                return False
+            if watch and os.path.isdir(os.path.join(self.directory, name)):
+                watch = None
+        if watch is not None and not watch():
+            return False
+        self.watch = watch
+        return True
+
+
 class _Effects(ast.NodeVisitor):
     """Record reasons to isolate, together with any direct top-level argv guard."""
 
-    def __init__(self, tree, directory, helper=False):
+    def __init__(self, tree, directory, helper=False, stamp_reader=None, imports=None):
         self.modules = {}
         self.functions = set()
         self.helpers = {}
+        self.sources = {}
         self.conditional = {}
         self.directory = directory
         self.helper = helper
+        self.stamp_reader = stamp_reader
+        self.imports = imports or _Imports(directory, stamp_reader)
         self.risks = []
         self.guard = None
         for statement in tree.body:
@@ -65,7 +113,7 @@ class _Effects(ast.NodeVisitor):
                 for alias in statement.names:
                     if (alias.name not in _MODULES[statement.module] or (alias.asname or alias.name) in self.modules
                             or (statement.module not in sys.builtin_module_names
-                                and _nearby(self.directory, statement.module))):
+                                and self.imports.find(statement.module))):
                         self.risk("unknown-import")
                     self.functions.add(alias.asname or alias.name)
             elif isinstance(statement, ast.If) and not helper and (guard := _guard(statement.test, self.modules)):
@@ -95,28 +143,36 @@ class _Effects(ast.NodeVisitor):
         if self.guard is not None:
             self.conditional[binding] = self.guard
         if name in _MODULES:
-            if name not in sys.builtin_module_names and _nearby(self.directory, name):
+            if name not in sys.builtin_module_names and self.imports.find(name):
                 self.risk("shadowed-import")
             return
         if self.helper or name in sys.modules or name in sys.stdlib_module_names or sys.flags.safe_path:
             self.risk("unknown-import")
             return
-        spec = _nearby(self.directory, name)
+        spec = self.imports.find(name)
         if (spec is None or spec.submodule_search_locations is not None
                 or type(spec.loader) is not SourceFileLoader or os.path.islink(spec.origin)):
             self.risk("unknown-import")
             return
         try:
-            path = spec.origin
-            stamp = _stamp(path)
-            with open(path, "rb") as f:
-                module = _Effects(ast.parse(f.read(), filename=path), self.directory, helper=True)
+            # Keep subscriptions bounded even for generated import lists.
+            reader = self.stamp_reader if len(self.helpers) + 1 < MAX_WATCHED_SOURCES else None
+            raw, guard = _SourceGuard.read(spec.origin, reader)
+            module = _Effects(ast.parse(raw, filename=spec.origin), self.directory, helper=True,
+                              imports=self.imports)
         except (OSError, SyntaxError, ValueError, RecursionError):
             self.risk("unreadable-helper")
             return
         if module.risks:
             self.risk("helper-" + module.risks[0][1])
-        self.helpers[binding] = (name, path, stamp)
+        elif guard.watch and getattr(reader, "config", None):
+            # Keep only session-validated inputs. An explicit encoding can
+            # run a codec with different behavior on successive imports.
+            first = raw.find(b"\n")
+            second = raw.find(b"\n", first + 1) if first >= 0 else -1
+            if raw.find(b"coding", 0, second if second >= 0 else len(raw)) < 0:
+                self.sources[name] = guard, raw
+        self.helpers[binding] = (name, guard)
 
     def generic_visit(self, node):
         if isinstance(node, _SIMPLE):
@@ -192,11 +248,6 @@ def _nearby(directory, name):
                       (SourceFileLoader, [".py"]), (SourcelessFileLoader, [".pyc"])).find_spec(name)
 
 
-def _stamp(path):
-    stat = os.stat(path)
-    return stat.st_mtime_ns, stat.st_size, stat.st_ino
-
-
 def _marker(filename):
     """Use the cache root so a detached compiler can still be publishing."""
     try:
@@ -247,13 +298,17 @@ def _write_hint(path, record):
 class SessionPolicy:
     """Safety decisions precede timing. Measurements can only increase isolation."""
 
-    def __init__(self, source, filename, *, learn=True, persist=False, arrays=False):
+    @staticmethod
+    def read_source(filename, *, native):
+        return _SourceGuard.read(filename, _stamp_reader(native))
+
+    def __init__(self, source, filename, *, learn=True, persist=False, arrays=False, guard=None):
         self.history = {}
         self.filename = filename
-        self.stamp = _stamp(filename)
+        self.guard = guard or _SourceGuard(filename, source)
         tree = ast.parse(source, filename=filename)
         try:
-            self.analysis = _Effects(tree, os.path.dirname(filename))
+            self.analysis = _Effects(tree, os.path.dirname(filename), stamp_reader=self.guard.reader)
         except (RecursionError, OSError, ValueError):
             self.analysis = _Effects(ast.Module(body=[], type_ignores=[]), os.path.dirname(filename))
             self.analysis.risk("unsupported-analysis")
@@ -265,8 +320,7 @@ class SessionPolicy:
         self.hint = self.restored = self.digest = None
         if (persist and self.learn and not self.analysis.risks and not self.analysis.helpers
                 and os.environ.get("RECOMPYLER_JIT") not in ("0", "1")):
-            from _sha2 import sha256
-            self.digest = (sha256(source).hexdigest(), self.stamp, arrays, sys.flags.optimize,
+            self.digest = (self.guard.digest.hex(), self.guard.stamp, arrays, sys.flags.optimize,
                            os.environ.get("RECOMPYLER_ARRAY_SIMD"), os.environ.get("RECOMPYLER_IMPORT_PACK"))
             path = _marker(filename)
             if path:
@@ -274,7 +328,7 @@ class SessionPolicy:
 
     def choose(self, argv):
         try:
-            if _stamp(self.filename) != self.stamp:
+            if not self.guard.matches():
                 return "process", "changed-script"
         except OSError:
             return "process", "missing-script"
@@ -287,7 +341,7 @@ class SessionPolicy:
                     continue
             return "process", reason
         local = False
-        for binding, (name, path, stamp) in self.analysis.helpers.items():
+        for binding, (name, guard) in self.analysis.helpers.items():
             if binding in self.analysis.conditional:
                 index, literal, equal = self.analysis.conditional[binding]
                 if index >= len(argv):
@@ -295,11 +349,16 @@ class SessionPolicy:
                 if (argv[index] == literal) != equal:
                     continue
             try:
-                if name in sys.modules or _stamp(path) != stamp:
+                if name in sys.modules or not guard.matches():
                     return "process", "changed-helper"
             except OSError:
                 return "process", "missing-helper"
             local = True
+        try:
+            if not self.analysis.imports.matches():
+                return "process", "changed-helper"
+        except OSError:
+            return "process", "missing-helper"
         return self._timed_choice(argv, local)
 
     def _timed_choice(self, argv, reset):

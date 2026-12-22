@@ -10,6 +10,27 @@ from tempfile import NamedTemporaryFile, TemporaryFile
 from time import monotonic, perf_counter_ns, sleep
 
 
+from ._source_guard import MAX_WATCHED_SOURCES as _MAX_WATCHED_SOURCES, SourceGuard, stamp_reader
+_CHANGED = "source or warm cache changed during calibration"
+
+
+def _generation(directory, source):
+    # Keep the exact manifest whose inputs passed validation. A second
+    # open could pick up a replacement with a different dependency set.
+    from _recompyler_run import _read_manifest, _validate_manifest
+    manifest = _read_manifest(directory)
+    return manifest, _validate_manifest(directory, manifest, source)
+
+
+def _guard_source(path, reader):
+    try:
+        if not os.path.isfile(path):
+            raise RuntimeError(_CHANGED)
+        return SourceGuard.read(path, reader)[1]
+    except OSError as exc:
+        raise RuntimeError(_CHANGED) from exc
+
+
 def _sample(command, environment, expected_mode=None):
     with TemporaryFile() as stdout, TemporaryFile() as stderr:
         start = perf_counter_ns()
@@ -27,6 +48,12 @@ def _sample(command, environment, expected_mode=None):
                                          and (not count or f" excluded={count} " in line)
                                          for line in tail.splitlines()):
                 raise RuntimeError(f"could not verify {expected_mode} during calibration")
+            # Another argument set can skip every saved layout. Still
+            # verify its stdout, but do not tune an inactive candidate.
+            if expected_mode == "tier0" and not any(
+                    line.startswith("[recompyler] mode=tier0 ") and " layout_hits=" in line
+                    and " layout_hits=0 " not in line for line in tail.splitlines()):
+                elapsed = None
         stdout.seek(0)
         return elapsed, hashlib.file_digest(stdout, "sha256").digest()
 
@@ -70,7 +97,9 @@ def _save_route(marker, excluded):
         return
     with NamedTemporaryFile(dir=marker.parent, delete=False) as file:
         tmp = Path(file.name)
-        if excluded:
+        if excluded == "layouts":
+            file.write(b"layouts")
+        elif excluded:
             file.write(",".join(excluded).encode("ascii"))
     try:
         tmp.replace(marker)
@@ -87,7 +116,7 @@ def tune_script(script, arguments, *, functions=0):
         adapter = None
     if not hasattr(adapter, "run_cache_build"):
         raise RuntimeError("use the portable RecomPyler runtime to tune a warm cache")
-    from _recompyler_run import _ready, _run_directory, _tune_marker, file_stamp
+    from _recompyler_run import _run_directory, _tune_marker, file_stamp
 
     invocation = [str(script), *arguments]
     script = Path(os.path.abspath(script))
@@ -98,6 +127,9 @@ def tune_script(script, arguments, *, functions=0):
     if not directory or sys._jit.is_enabled() or os.environ.get("RECOMPYLER_JIT") in ("0", "1"):
         raise RuntimeError("tuning requires the default automatic runner")
 
+    # Cover the initial training run as well as the paired launches.
+    reader = stamp_reader(True)
+    guards = {str(script): _guard_source(str(script), reader)}
     runtime = Path(sys.executable).parent
     launcher = runtime.parent / "recompyler.exe"
     entry = runtime / "Lib/site-packages/_recompyler_entry.py"
@@ -106,19 +138,29 @@ def tune_script(script, arguments, *, functions=0):
     environment = dict(os.environ)
     environment.pop("RECOMPYLER_STATS", None)
     environment.pop("_RECOMPYLER_TUNE_TRIAL", None)
+    environment.pop("_RECOMPYLER_TUNE_SETUP", None)
     training_output = None
-    ready = _ready(directory, source)
+    manifest, ready = _generation(directory, source)
     if ready is None:
-        _, training_output = _sample(command + invocation, environment)
+        _, training_output = _sample(command + invocation, dict(environment, _RECOMPYLER_TUNE_SETUP="1"))
         end = monotonic() + 30
-        while (ready := _ready(directory, source)) is None and monotonic() < end:
+        manifest, ready = _generation(directory, source)
+        while ready is None and monotonic() < end:
             if not any(Path(directory).glob("*/feedback")):
-                ready = _ready(directory, source)
+                manifest, ready = _generation(directory, source)
                 break
             sleep(0.05)
+            manifest, ready = _generation(directory, source)
     if ready is None or not ready[0]:
         print("No warm native entries available to tune.")
         return 0
+
+    # Relative entries are generated packs and stay under manifest checks.
+    # Bound OS subscriptions, but still verify every additional source.
+    for path, _ in manifest[3]:
+        if type(path) is str and os.path.isabs(path) and path not in guards:
+            monitor = reader if len(guards) < _MAX_WATCHED_SOURCES else None
+            guards[path] = _guard_source(path, monitor)
 
     marker = Path(_tune_marker(ready[1], arguments))
     routes = {name: dict(environment, _RECOMPYLER_TUNE_TRIAL=f"{name}:{marker}")
@@ -145,9 +187,29 @@ def tune_script(script, arguments, *, functions=0):
             print(f"{label} median {median(current):.2f} ms vs {median(candidate):.2f} ms "
                   f"without native entry, {'excluded' if faster else 'kept'}.")
 
+    # Restored layouts and trained functions are independent. Rejecting
+    # slow function entries need not throw away profitable regions.
+    if (Path(ready[1]) / "layouts").is_file():
+        trial = dict(environment, _RECOMPYLER_TUNE_TRIAL=f"layouts:{marker}")
+        active_ms, output = _sample(command + ["--stats"] + invocation, trial, "tier0")
+        if output != expected:
+            raise RuntimeError("stdout changed with layouts alone")
+        if active_ms is not None:
+            current, candidate = _paired(command + invocation, routes["native"], trial, expected)
+            faster = all(b < a for a, b in zip(current, candidate))
+            if faster:
+                excluded = "layouts"
+                routes["native"] = trial
+            print(f"Warm entries median {median(current):.2f} ms vs layouts alone "
+                  f"{median(candidate):.2f} ms, {'kept layouts alone' if faster else 'kept warm entries'}.")
+
     native, bypass = _paired(command + invocation, routes["native"], routes["bypass"], expected)
-    if file_stamp(script) != source or _ready(directory, source) != ready:
-        raise RuntimeError("source or warm cache changed during calibration")
+    try:
+        if (file_stamp(script) != source or _generation(directory, source) != (manifest, ready)
+                or not all(guard.stable() for guard in guards.values())):
+            raise RuntimeError(_CHANGED)
+    except OSError as exc:
+        raise RuntimeError(_CHANGED) from exc
 
     if all(a > b for a, b in zip(native, bypass)):
         _save_route(marker, None)
@@ -155,7 +217,9 @@ def tune_script(script, arguments, *, functions=0):
     elif all(a < b for a, b in zip(native, bypass)):
         _save_route(marker, excluded)
         result = "selected native"
-        if excluded:
+        if excluded == "layouts":
+            result += " with layouts alone"
+        elif excluded:
             result += f" with {len(excluded)} function exclusions"
     else:
         result = "mixed timings, retained previous route"

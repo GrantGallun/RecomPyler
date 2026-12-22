@@ -23,7 +23,7 @@ def _string(table, offset):
 
 
 def prepare_image(obj, externals):
-    """Return text extent, body offset, image bytes and compact fixup tables."""
+    """Return entry points and an image with virtual offsets and unpadded storage."""
     ident, kind, machine, version, _, _, shoff, _, _, _, _, shsize, shnum, shstr = _ELF.unpack_from(obj)
     if (ident[:7] != b'\x7fELF\x02\x01\x01' or (kind, machine, version) != (1, 62, 1)
             or shsize != _SECTION.size or not 0 < shstr < shnum):
@@ -37,10 +37,14 @@ def prepare_image(obj, externals):
         return obj[offset:offset + size]
 
     names = section_data(shstr)
-    image = bytearray()
+    text, data = bytearray(), bytearray()
     layout = {}
-    # Keep executable pages separate from runtime data, including entry budgets.
+    # VirtualAlloc supplies the zero-filled gap between RX text and RW data.
+    # Both buffers start at page-aligned virtual offsets, so ELF alignment
+    # within a buffer also satisfies alignment in the final address space.
+    text_size = 0
     for executable in (True, False):
+        image = text if executable else data
         for index, (name, typ, flags, _, _, size, _, _, align, _) in enumerate(sections):
             if not size or not flags & 2 or bool(flags & 4) != executable:
                 continue
@@ -54,10 +58,9 @@ def prepare_image(obj, externals):
             start = _align(len(image), align)
             image.extend(bytes(start - len(image)))
             image.extend(bytes(size) if typ == 8 else section_data(index))
-            layout[index] = start
+            layout[index] = text_size + start
         if executable:
-            text_size = _align(len(image), _PAGE)
-            image.extend(bytes(text_size - len(image)))
+            text_size = _align(len(text), _PAGE)
 
     tables = {}
     functions = {}
@@ -76,7 +79,7 @@ def prepare_image(obj, externals):
                 functions[name] = layout[section] + value
             table.append((name, section, value))
         tables[index] = table
-    if 'body' not in functions or any(offset >= text_size for offset in functions.values()):
+    if 'body' not in functions or any(offset >= len(text) for offset in functions.values()):
         raise ValueError('native frame body missing')
 
     local, external, used = bytearray(), bytearray(), {}
@@ -113,5 +116,8 @@ def prepare_image(obj, externals):
                 external.extend(_EXTERNAL.pack(place, 2 * index + (kind == 25)))
             else:
                 raise ValueError(f'unsupported ELF relocation {kind}: {name}')
-            _U64.pack_into(image, place, value & _MASK)
-    return functions, (text_size, bytes(image), bytes(local), bytes(external), tuple(used))
+            if place < text_size:
+                _U64.pack_into(text, place, value & _MASK)
+            else:
+                _U64.pack_into(data, place - text_size, value & _MASK)
+    return functions, (text_size, (bytes(text), bytes(data)), bytes(local), bytes(external), tuple(used))
