@@ -216,13 +216,14 @@ def test_view_audit_verifies_work_and_output(attach):
         root = compile(source.replace("* 1100", "* 2").replace("* 580", "* 2"), name, "exec")
         out = []
         views, projections = Counter(), Counter()
-        native_counts(root, lambda: exec(root, {"print": out.append}), views=views,
-                      projections=projections)
+        hits, regions, _ = native_counts(root, lambda: exec(root, {"print": out.append}),
+                                         views=views, projections=projections)
+        assert sum(hits.values()) == 1 and not sum(regions.values()), name
         assert len(out) == 1
         results[name] = out[0]
-        assert sum(views.values()) == (0 if name == "view_direct" else 255), name
-        assert sum(projections.values()) == (0 if name in ("view_weighted", "view_distinct", "view_list")
-                                             else 255), name
+        reduction = name in ("view_weighted", "view_distinct", "view_list")
+        assert sum(views.values()) == (0 if name == "view_direct" else 256), name
+        assert sum(projections.values()) == (0 if reduction else 256), name
     assert len({results["view_" + style] for style in
                 ("direct", "prefix", "middle", "reverse", "strided")}) == 1
     assert results["view_weighted"] == results["view_list"]

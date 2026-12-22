@@ -1,0 +1,146 @@
+{
+  "prices": {
+    "repo": "realpython/materials",
+    "commit": "1746e07c71947fa83656a0929bbf3d60cc4a1151",
+    "path": "iterate-through-dictionary-python/iterate-unpacking.py",
+    "sha256": "ba3f000643e1d88cbc68b7166f5f5659b749beabf68af276bf181b550d565dbe"
+  },
+  "adoption": {
+    "repo": "realpython/materials",
+    "commit": "1746e07c71947fa83656a0929bbf3d60cc4a1151",
+    "path": "iterate-through-dictionary-python/iterate-upacking-duplicate.py",
+    "sha256": "dfb303a6ff197664dbedd65298a7e4d128e16c3bc0c2c26e89a47fadce747737"
+  },
+  "drain": {
+    "repo": "realpython/materials",
+    "commit": "1746e07c71947fa83656a0929bbf3d60cc4a1151",
+    "path": "iterate-through-dictionary-python/remove-popitem.py",
+    "sha256": "6e4fa6a31d775e21590ef8ca62cbadfc780ab879c99a611d36060d86c60c4ca6"
+  },
+  "rectangle": {
+    "repo": "realpython/materials",
+    "commit": "1746e07c71947fa83656a0929bbf3d60cc4a1151",
+    "path": "python-class-constructor/rectangle.py",
+    "sha256": "accca95a3f1dbaddcb93ba5ecd90c039f785497fb7fe12b215e50e588e3cc09e"
+  },
+  "kwargs": {
+    "repo": "realpython/materials",
+    "commit": "1746e07c71947fa83656a0929bbf3d60cc4a1151",
+    "path": "python-function/unpacking.py",
+    "sha256": "0587bdf3867074713528460772b4363d60e78a3f86df28a6b8ace6bb99c48eeb"
+  },
+  "unpack": {
+    "repo": "realpython/materials",
+    "commit": "1746e07c71947fa83656a0929bbf3d60cc4a1151",
+    "path": "python-kwargs-and-args/extract_list_body.py",
+    "sha256": "75a66f9af019cbb290b5393aaa91a4efac874302e51bc42fc3d0d195011ebd27"
+  },
+  "settings": {
+    "repo": "realpython/materials",
+    "commit": "1746e07c71947fa83656a0929bbf3d60cc4a1151",
+    "path": "python-kwargs-and-args/forward_kwargs.py",
+    "sha256": "99497562009af59c0d45218f88992eee826135632a71ae1fae2830551b16ef7d"
+  },
+  "merge": {
+    "repo": "realpython/materials",
+    "commit": "1746e07c71947fa83656a0929bbf3d60cc4a1151",
+    "path": "python-kwargs-and-args/merging_dicts.py",
+    "sha256": "eba071c27a7c69906b6a2a2540ea0a7dcb3b8205192c6a6c8ddf7df0a0650e76"
+  },
+  "variadic": {
+    "repo": "realpython/materials",
+    "commit": "1746e07c71947fa83656a0929bbf3d60cc4a1151",
+    "path": "python-kwargs-and-args/sum_integers_args_3.py",
+    "sha256": "76ca3dc77ef81e81b29fedb5d790201cec6e5ccce81528cb57e844d917699d7f"
+  },
+  "delete_item": {
+    "repo": "realpython/materials",
+    "commit": "1746e07c71947fa83656a0929bbf3d60cc4a1151",
+    "path": "python-lists-tuples/remove_items.py",
+    "sha256": "be39bb7a1485baa2137a8a2b5b79721d14f1b43e30a85cf266488f7c69c60dc3"
+  },
+  "group_counts": {
+    "repo": "realpython/materials",
+    "commit": "1746e07c71947fa83656a0929bbf3d60cc4a1151",
+    "path": "python-multiple-exceptions/catch_all.py",
+    "sha256": "cc4fe11f39966d854f62853f0158eccb24e49a40f96eedc6b77b51c73efcf101"
+  },
+  "first_error": {
+    "repo": "realpython/materials",
+    "commit": "1746e07c71947fa83656a0929bbf3d60cc4a1151",
+    "path": "python-multiple-exceptions/catch_first_only.py",
+    "sha256": "f0ce1c606f6fd2a5432035a491d30acc4bbe6761776baf76f013037c8057ae7b"
+  },
+  "truth": {
+    "repo": "realpython/materials",
+    "commit": "1746e07c71947fa83656a0929bbf3d60cc4a1151",
+    "path": "python-operators-expressions/boolean_context.py",
+    "sha256": "d1c2a6f4387d6d01fae977425cfe58084208bae5241006dd71d28fd46ab3915e"
+  },
+  "groups": {
+    "repo": "realpython/materials",
+    "commit": "1746e07c71947fa83656a0929bbf3d60cc4a1151",
+    "path": "python-raise-exception/group.py",
+    "sha256": "e1335cfe8aaac48f73e2b945e8beaee483e8b4d27eca3fe983a989d90d86cabb"
+  },
+  "global_binding": {
+    "repo": "realpython/materials",
+    "commit": "1746e07c71947fa83656a0929bbf3d60cc4a1151",
+    "path": "python-scope-legb-rule/lazy_global.py",
+    "sha256": "8bc24711acc649b68c7a0512db9d5939e5c612a62ce1155c76e427e81f8c212f"
+  },
+  "powers": {
+    "repo": "realpython/materials",
+    "commit": "1746e07c71947fa83656a0929bbf3d60cc4a1151",
+    "path": "python-set-comprehension/complex_expression.py",
+    "sha256": "84cb5066fcdb02b30159e1beed6589b711f657a1ffa7f45a7d669c7c30063e34"
+  },
+  "matrix": {
+    "repo": "realpython/materials",
+    "commit": "1746e07c71947fa83656a0929bbf3d60cc4a1151",
+    "path": "python-set-comprehension/matrix.py",
+    "sha256": "0b2ebf51ef6bf643504d1843d316c1711141f68f394f4d97f4e5a2cd15ecf801"
+  },
+  "geometry": {
+    "repo": "realpython/materials",
+    "commit": "1746e07c71947fa83656a0929bbf3d60cc4a1151",
+    "path": "python-super/single_inheritance.py",
+    "sha256": "a3bde49a9bd8a637bbf3811472d0fd6ad074cbf2b7ec9fb030eb50ab2bf1d0f2"
+  },
+  "suppression": {
+    "repo": "realpython/materials",
+    "commit": "1746e07c71947fa83656a0929bbf3d60cc4a1151",
+    "path": "python-with-statement/exc_handling.py",
+    "sha256": "9443d04bca229e24b8dd3e229c9ab4392a16fcbca7fa88f6792e7183e8c887e9"
+  },
+  "indenter": {
+    "repo": "realpython/materials",
+    "commit": "1746e07c71947fa83656a0929bbf3d60cc4a1151",
+    "path": "python-with-statement/indenter.py",
+    "sha256": "2d153a5d0e6b5d15dfa6ad59e628b96c777472290712ed58a3677e96463d02c3"
+  },
+  "power_factory": {
+    "repo": "realpython/materials",
+    "commit": "1746e07c71947fa83656a0929bbf3d60cc4a1151",
+    "path": "python-313/repl/power_factory.py",
+    "sha256": "dc2054e3985f4612a453d2e220dc7a0690c5a2d592827438416fa3e14badc371"
+  },
+  "delegation": {
+    "repo": "fluentpython/example-code-2e",
+    "commit": "cf3161ca006b106bfc0ba698e9135e9cdfb51e55",
+    "path": "17-it-generator/yield_delegate_fix.py",
+    "sha256": "bdf4cbfdfdacba4dbf3be28d55f1e96d8f4641c46d2177d6048f0a6c78b0669e"
+  },
+  "tree_merge": {
+    "repo": "TheAlgorithms/Python",
+    "commit": "9059f70e80e3be3c987b9e7c20d63f5053b0d440",
+    "path": "data_structures/binary_tree/merge_two_binary_trees.py",
+    "sha256": "56a00d7bdd9b1d83db1dc03dc5b5f0b2ff1c353c19957b2cfdd3aa027b47f3c0"
+  },
+  "knapsack": {
+    "repo": "TheAlgorithms/Python",
+    "commit": "9059f70e80e3be3c987b9e7c20d63f5053b0d440",
+    "path": "dynamic_programming/knapsack.py",
+    "sha256": "380ab6e529d0a09993f7b4390b1ba1f84d2f0f0899366cad0fb54aba79208a70"
+  }
+}

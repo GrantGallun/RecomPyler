@@ -3,6 +3,34 @@ import ctypes
 from llvmlite import binding, ir
 
 
+def test_shared_frame_pipeline_promotes_slots_and_preserves_strict_arithmetic():
+    from recompyler.ir.llvm_semantics import optimize_module
+    binding.initialize_native_target()
+    binding.initialize_native_asmprinter()
+    machine = binding.Target.from_default_triple().create_target_machine(opt=3)
+    source = """
+    declare double @llvm.experimental.constrained.fadd.f64(double, double, metadata, metadata)
+    declare void @observe()
+    define double @step(double %x, double %y) {
+        %slot = alloca double
+        store double %x, ptr %slot
+        call void @observe()
+        %before = load double, ptr %slot
+        %sum = call double @llvm.experimental.constrained.fadd.f64(
+            double %before, double %y, metadata !"round.dynamic", metadata !"fpexcept.strict")
+        call void @observe()
+        ret double %sum
+    }
+    """
+    for shared in (False, True):
+        module = binding.parse_assembly(source)
+        optimize_module(module, machine, shared_frame=shared)
+        text = str(module)
+        assert 'strictfp' in text and 'fpexcept.strict' in text
+        assert 'alloca' not in text and ' fast ' not in text
+        assert text.count('call void @observe()') == 2
+
+
 def test_full_o3_promotes_stack_and_eliminates_redundant_field_load():
     from recompyler.ir.llvm_semantics import annotate_access, optimize_module
     p=ir.IntType(64).as_pointer();module=ir.Module()

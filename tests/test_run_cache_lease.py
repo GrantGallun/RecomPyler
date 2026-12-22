@@ -20,7 +20,7 @@ from pathlib import Path
 worker, task, hold = sys.argv[1:]
 publish_once = runpy.run_path(worker)["_publish_once"]
 
-def publish(task, source_stamp, job):
+def publish(task, source_stamp, job, layout_inputs=(), monitor=None, cold_generators=()):
     marker = Path(task).with_name("started")
     marker.touch()
     if hold == "hold":

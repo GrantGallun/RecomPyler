@@ -10,6 +10,603 @@ import pytest
 from recompyler.ir import typed
 
 
+@pytest.mark.skipif(not typed._on_fork(), reason="requires the Windows fork")
+@pytest.mark.parametrize("first", ["list", "range"])
+def test_overlapping_loop_entries_preserve_dispatch(first):
+    import dis
+    from types import ModuleType
+    from recompyler import _run_cache_worker as worker
+    from recompyler.ir import _fork_entry_native as fork, typed_loader
+
+    module = ModuleType("sequential")
+    exec("""
+def compute(xs, ys):
+    total = 0
+    for x in xs:
+        total += x
+    for y in ys:
+        total -= y * 7
+    return total
+""", vars(module))
+    compute = module.compute
+    xs = list(range(11)) if first == "list" else range(11)
+    ys = [7, -5, 8, 6, 2]
+    for _ in range(64):
+        assert compute(xs, ys) == -71
+    code = compute.__code__
+    jumps = [(4, i.offset) for i in dis.get_instructions(code) if i.opname == "JUMP_BACKWARD"]
+    assert len(jumps) == 2
+    functions = {1: (code, [(code, jumps, code._co_code_adaptive)])}
+    packs = []
+    assert worker._compile_snapshot(module.__name__, functions, {}, sink=packs.append)
+    pack, = packs
+    _, index = typed_loader._read_index(pack, typed_loader._runtime()[2], module.__name__, True)
+    _, (group,) = index[typed_loader._selector(code)]
+    entries = group[2]
+    assert [(event, pc) for event, pc, _ in entries] == jumps
+    # One image dispatches to the selected header's own iterator state.
+    assert entries[0][2] == entries[1][2]
+    with typed_loader._install_snapshot(module, pack) as session:
+        assert session.stats["registered"] == 1
+        before = fork.runtime_stats()
+        assert compute(xs, ys) == -71
+        assert session.stats["loaded"] == 1
+        assert compute(xs[:0], ys) == -126
+        assert session.stats["loaded"] == 2
+        assert fork.runtime_stats()["completions"] == before["completions"] + 2
+        # Republish a different iterator at the second header on a guard
+        # miss. An incorrect resume at the first header adds instead.
+        assert compute(xs[:0], range(6)) == -105
+
+    with typed_loader._install_snapshot(module, pack):
+        before = fork.runtime_stats()
+        for _ in range(24):
+            assert compute((x for x in (11, 13, 17)), []) == 41
+        assert fork.runtime_stats()["retired"] == before["retired"] + 1
+        before = fork.runtime_stats()
+        assert compute(xs[:0], ys) == -126
+        assert fork.runtime_stats()["completions"] == before["completions"] + 1
+
+
+@pytest.mark.skipif(not typed._on_fork(), reason="requires the Windows fork")
+@pytest.mark.parametrize('outer,inner', [
+    (list, list), (list, range), (range, range), (range, list),
+])
+def test_nested_loop_entries_check_depth_before_reading_suffix(outer, inner):
+    import dis
+    from types import ModuleType
+    from recompyler import _run_cache_worker as worker
+    from recompyler.ir import _fork_entry_native as fork, typed_loader
+
+    module = ModuleType("nested_iters")
+    exec("""
+def fold(xs, ys):
+    total = 0
+    for x in xs:
+        total += x
+        for y in ys:
+            total += x * y - 1
+    return total
+""", vars(module))
+    fold = module.fold
+    xs = outer(range(7)) if outer is list else range(7)
+    ys = inner(range(6)) if inner is list else range(6)
+
+    def reference(xs, ys):
+        return sum(x + sum(x * y - 1 for y in ys) for x in xs)
+
+    for _ in range(64):
+        assert fold(xs, ys) == reference(xs, ys)
+    code = fold.__code__
+    jumps = [(4, i.offset) for i in dis.get_instructions(code) if i.opname == "JUMP_BACKWARD"]
+    assert len(jumps) == 2
+    functions = {1: (code, [(code, jumps, code._co_code_adaptive)])}
+    packs = []
+    assert worker._compile_snapshot(module.__name__, functions, {}, sink=packs.append)
+    pack, = packs
+    _, index = typed_loader._read_index(pack, typed_loader._runtime()[2], module.__name__, True)
+    _, (group,) = index[typed_loader._selector(code)]
+    entries = group[2]
+    assert [(event, pc) for event, pc, _ in entries] == jumps
+    assert entries[0][2] == entries[1][2]
+    with typed_loader._install_snapshot(module, pack) as session:
+        before = fork.runtime_stats()
+        assert fold(xs, ys[:0]) == sum(xs)
+        assert session.stats['loaded'] == 1
+        assert fold(xs, ys) == reference(xs, ys)
+        assert session.stats['loaded'] == 2
+        assert fork.runtime_stats()['completions'] >= before['completions'] + 2
+        # The inner route must retain the outer iterator and exact progress
+        # if its second word fails the representation guard.
+        changed = range(2, 7) if inner is list else [4, -5, 6, 7]
+        assert fold(xs, changed) == reference(xs, changed)
+        assert fold((x for x in xs), ys) == reference(xs, ys)
+        assert fold(xs, ys) == reference(xs, ys)
+
+
+@pytest.mark.skipif(not typed._on_fork(), reason="requires the Windows fork")
+def test_shared_empty_and_nested_iterator_entries(tmp_path):
+    import dis
+    from types import ModuleType
+    from recompyler import _run_cache_worker as worker
+    from recompyler.ir import typed_loader
+
+    module = ModuleType("three_levels")
+    exec("""
+def collect(n, xs, ys):
+    total = 0
+    while n > 0:
+        n -= 1
+        total += 7
+        for x in xs:
+            total -= x
+            for y in ys:
+                total += x * y + n
+    return total
+""", vars(module))
+    collect = module.collect
+    xs, ys = list(range(6)), range(8)
+    for _ in range(64):
+        collect(4, xs, ys)
+    code = collect.__code__
+    jumps = [(4, i.offset) for i in dis.get_instructions(code) if i.opname == "JUMP_BACKWARD"]
+    assert len(jumps) == 3
+    packs = []
+    functions = {1: (code, [(code, jumps, code._co_code_adaptive)])}
+    assert worker._compile_snapshot(module.__name__, functions, {}, sink=packs.append)
+    pack, = packs
+    _, index = typed_loader._read_index(pack, typed_loader._runtime()[2], module.__name__, True)
+    _, (group,) = index[typed_loader._selector(code)]
+    entries = group[2]
+    assert [(event, pc) for event, pc, _ in entries] == jumps
+    assert len({record for _, _, record in entries}) == 1
+    cases = [(4, [], ys), (4, xs, range(0)), (4, xs, ys),
+             (5, xs, [3, 9, 0]), (3, range(4), ys), (2, [2**80, 3], ys)]
+    expected = [collect(*args) for args in cases]
+    with typed_loader._install_snapshot(module, pack) as session:
+        for i, (args, answer) in enumerate(zip(cases, expected)):
+            assert collect(*args) == answer
+            assert session.stats["loaded"] == min(i + 1, 3)
+
+
+@pytest.mark.skipif(not typed._on_fork(), reason="requires the Windows fork")
+def test_background_training_reuses_matching_objects(tmp_path, monkeypatch):
+    import marshal
+    from recompyler.ir import typed_cache
+    from _recompyler_run import file_stamp
+    from recompyler import _run_cache_worker as worker
+
+    monkeypatch.setattr(sys, "path", list(sys.path))
+    monkeypatch.setenv("RECOMPYLER_STENCIL_CACHE", "1")
+    # The worker produces relocatable objects. None should become live here.
+    def unexpected_engine(*args, **kwargs):
+        pytest.fail("offline training started an execution engine")
+
+    monkeypatch.setattr(typed.binding, "create_mcjit_compiler", unexpected_engine)
+    temporary_file = typed_cache.NamedTemporaryFile
+    writes = []
+
+    def record_file(*args, **kwargs):
+        writes.append(kwargs["dir"])
+        return temporary_file(*args, **kwargs)
+
+    monkeypatch.setattr(typed_cache, "NamedTemporaryFile", record_file)
+    original = typed.compile_typed
+    lowered = []
+
+    def track(fn, **options):
+        lowered.append(fn.__name__)
+        entries = original(fn, **options)
+        for _, _, entry in entries:
+            assert "typed_adopt" not in entry.module.globals
+            assert "typed_restore_all" not in entry.module.globals
+        return entries
+
+    monkeypatch.setattr(typed, "compile_typed", track)
+
+    def train(app, constant, number=1):
+        script = tmp_path / (app + ".py")
+        script.write_text("\n" * len(app) + f"""
+def affine(a, b):
+    return ((a + b) + b) + {constant}
+def repeat(a, b):
+    return ((a + b) + b) + b
+""")
+        scope = {}
+        exec(compile(script.read_text(), str(script), "exec"), scope)
+        functions = {}
+        for name in ("affine", "repeat"):
+            fn = scope[name]
+            for _ in range(100):
+                fn(number, number)
+            code = fn.__code__
+            functions[name] = code, [(code, [(1, None)], code._co_code_adaptive)]
+        task = tmp_path / "run" / app / "1" / "feedback"
+        task.parent.mkdir(parents=True)
+        job = {"__main__": (str(script), file_stamp(str(script)), functions, {})}
+        task.write_bytes(marshal.dumps((None, sys.path, job)))
+        lowered.clear()
+        writes.clear()
+        assert worker.compile_module(str(task), "__main__")
+        assert writes == [task.parent]  # Only the final module gets a temporary file.
+        assert list(task.parent.glob("*.typed-module"))
+        return sorted(lowered)
+
+    assert train("a", 3) == ["affine", "repeat"]
+    assert train("other", 3) == []
+    objects = list((tmp_path / "trained-objects-v2").glob("*.rpo"))
+    assert len(objects) == 2
+    # Sibling objects can share a protected group. Swap one path with an
+    # authentic group from a different profile, preserving the sibling.
+    assert train("float", 7, 1.5) == ["affine", "repeat"]
+    foreign = next(p for p in objects[0].parent.glob("*.rpo") if p not in objects)
+    os.replace(foreign, objects[0])
+    assert len(train("repaired", 3)) == 1
+    assert train("edited", 7) == ["affine"]
+    assert train("again", 7) == []
+    monkeypatch.setenv("RECOMPYLER_STENCIL_CACHE", "0")
+    assert train("disabled", 7) == ["affine", "repeat"]
+
+
+@pytest.mark.skipif(not typed._on_fork(), reason="requires the Windows fork")
+def test_training_tracks_only_reachable_profiles(tmp_path, monkeypatch):
+    import dis
+    import marshal
+    from types import ModuleType
+    from weakref import ref
+
+    from _recompyler_run import _snapshot
+    from recompyler import _run_cache_worker as worker
+    from recompyler.ir import typed_loader
+
+    monkeypatch.setattr(sys, "path", list(sys.path))
+    monkeypatch.setenv("RECOMPYLER_STENCIL_CACHE", "1")
+    original = typed.compile_typed
+    lowered = []
+
+    def track(fn, **options):
+        lowered.append(fn.__name__)
+        return original(fn, **options)
+
+    monkeypatch.setattr(typed, "compile_typed", track)
+
+    def train(app, *, leaf=2, method=12, target="leaf", base=3, float_helper=False,
+              package="worker_deps"):
+        module = ModuleType(package)
+        monkeypatch.setitem(sys.modules, module.__name__, module)
+        script = tmp_path / (app + ".py")
+        module.__file__ = str(script)
+        script.write_text("\n" * len(app) + f"""
+BASE = {base}
+def leaf(x): return x + x + {leaf}
+def middle(x): return leaf(x) + 1
+def root(x): return middle(x) + 1
+def alt(x): return x * 5
+def via(fn, x): return fn(x) + 1
+def sibling(x): return x + BASE
+class C:
+    def transform(self, x): return x + {method}
+def apply(c, x): return c.transform(x) + 1
+def upper(x): return x.upper()
+def control(x): return x + 8
+""")
+        exec(compile(script.read_text(), str(script), "exec"), vars(module))
+        obj = module.C()
+
+        def run():
+            return (module.root(3), module.via(vars(module)[target], 2), module.sibling(4),
+                    module.apply(obj, 6), module.upper("hi"), module.control(10))
+
+        for _ in range(200):
+            expected = run()
+        if float_helper:
+            for _ in range(300):
+                module.leaf(1.5)
+        counts = {}
+        for name in ("root", "via", "sibling", "apply", "upper", "control"):
+            code = vars(module)[name].__code__
+            counts[id(code)] = ref(code), {(1, None): 10}
+        offset = next(i.offset for i in dis.get_instructions(module.via) if i.opname == "CALL")
+        targets = {id(module.via.__code__): {offset: vars(module)[target]}}
+        job = _snapshot(counts, 8, str(script), call_targets=targets)
+        task = tmp_path / "run" / app / "1" / "feedback"
+        task.parent.mkdir(parents=True)
+        task.write_bytes(marshal.dumps((None, sys.path, job)))
+        lowered.clear()
+        assert worker.compile_module(str(task), module.__name__)
+        session = typed_loader.install_module(module, task.parent, trained_only=True)
+        try:
+            assert run() == expected
+            assert session.stats["functions_loaded"] == 6
+            module.BASE += 4
+            module.leaf = module.alt
+            module.C.transform = lambda self, x: -3
+            assert run() == (17, 11, 8 + base, -2, "HI", 18)
+        finally:
+            session.close()
+        return sorted(lowered)
+
+    assert train("first") == ["apply", "control", "root", "sibling", "upper", "via"]
+    assert train("moved", base=100) == []  # The global value is loaded at runtime.
+    assert train("changed_leaf", leaf=5) == ["root", "via"]
+    assert train("new_target", target="alt") == ["via"]
+    assert train("changed_method", method=19) == ["apply"]
+    assert train("new_profile", float_helper=True) == ["root", "via"]
+    assert train("original") == []
+
+    # Every binding belongs to the new package, including the inline helper
+    # and method targets. None of their entry graphs need to be lowered again.
+    from recompyler.ir.typed_cache import CACHE_STATS
+    before = CACHE_STATS.copy()
+    assert train("renamed", package="another_package", base=42) == []
+    assert CACHE_STATS["trained_hit"] - before["trained_hit"] == 6
+    assert CACHE_STATS["trained_written"] == before["trained_written"]
+    assert CACHE_STATS["llvm_emitted"] == before["llvm_emitted"]
+    assert train("edited_package", package="pkg.impl", leaf=18) == ["root", "via"]
+    assert train("reverted", package="third_package") == []
+
+
+@pytest.mark.skipif(not typed._on_fork(), reason="requires the Windows fork")
+def test_offline_shared_frame_pipeline_preserves_callback_edits(tmp_path, monkeypatch):
+    from types import ModuleType
+    from recompyler.ir import llvm_semantics, typed_cache, typed_loader
+
+    target = ModuleType("frame_feedback")
+    monkeypatch.setitem(sys.modules, target.__name__, target)
+    exec("""
+def transform(x, y, observe):
+    a = x + 7
+    b = y * 2.5
+    observe()
+    a = (a + x) * 3 - (x * 2 - 1)
+    b = (b + y) * 0.75 - (y * 2.5 + 1.25)
+    observe()
+    c = (a + x) * 2 + (a - x) * 3
+    d = (b + y) * 0.5 + (b - y) * 1.75
+    return c + d, a, b
+
+def scalar(x, y):
+    return (x + y) * y + 3
+""", vars(target))
+    calls = []
+    original = llvm_semantics.optimize_module
+
+    def record(module, machine, **options):
+        calls.append(('typed_reload_frame' in str(module), options.get('shared_frame', False)))
+        return original(module, machine, **options)
+
+    monkeypatch.setattr(llvm_semantics, 'optimize_module', record)
+
+    def run(change):
+        seen = []
+
+        def observe():
+            data = sys._getframe(1).f_locals
+            seen.append((data['a'], data['b']))
+            if len(seen) == 1 and change is not None:
+                data['a'] = change
+
+        return target.transform(1000, 2.0, observe), seen
+
+    with typed_cache.TrainingRun() as training:
+        for _ in range(80):
+            run(None)
+            target.scalar(2, 3)
+    result = training.publish([target.__name__], tmp_path)
+    assert result['published'] == 2
+    assert sorted(calls) == [(False, False), (True, True)]
+    changes = [None, 9000, 1 << 95, -0.5, None]
+    expected = [run(change) for change in changes]
+    session = typed_loader.install_module(target, tmp_path, trained_only=True)
+    try:
+        assert target.scalar(6, 2) == 19
+        assert [run(change) for change in changes] == expected
+        assert session.stats["functions_loaded"] == 2
+    finally:
+        session.close()
+
+
+@pytest.mark.skipif(not typed._on_fork(), reason="requires the Windows fork")
+def test_offline_list_updates_restore_before_exception(tmp_path, monkeypatch):
+    from types import ModuleType
+    from recompyler.ir import typed_cache, typed_loader
+
+    target = ModuleType("trained_update")
+    monkeypatch.setitem(sys.modules, target.__name__, target)
+    exec("""
+def update(xs, gain):
+    for i in range(3):
+        xs[i] = xs[i] * gain + 0.5
+""", vars(target))
+    with typed_cache.TrainingRun() as training:
+        for _ in range(60):
+            target.update([1.0, 2.0, 3.0], 0.5)
+    result = training.publish([target.__name__], tmp_path)
+    assert result["published"] > 0
+    session = typed_loader.install_module(target, tmp_path, trained_only=True)
+    try:
+        values = [1.0, 2.0, 3.0]
+        target.update(values, 2.0)
+        assert type(values) is list and values == [2.5, 4.5, 6.5]
+        assert session.stats["functions_loaded"] == 1
+        short = [2.0, 4.0]
+        with pytest.raises(IndexError):
+            target.update(short, 2.0)
+        assert type(short) is list and short == [4.5, 8.5]
+    finally:
+        session.close()
+
+
+@pytest.mark.skipif(not typed._on_fork(), reason="requires the Windows fork")
+def test_portable_profile_shares_images_and_repairs_damaged_objects(tmp_path, monkeypatch):
+    import dis
+    import marshal
+    from types import ModuleType
+    from recompyler.ir import _typed_image, typed_cache, typed_loader
+
+    monkeypatch.setenv("RECOMPYLER_STENCIL_CACHE", "1")
+    stats = typed_cache.CACHE_STATS
+    original = typed.binding.TargetMachine.emit_object
+    emissions = []
+
+    def track(target, module):
+        emissions.append(1)
+        return original(target, module)
+
+    monkeypatch.setattr(typed.binding.TargetMachine, "emit_object", track)
+    prepare = _typed_image.prepare_image
+    preparations = []
+
+    def count_image(obj, symbols):
+        preparations.append(1)
+        return prepare(obj, symbols)
+
+    monkeypatch.setattr(_typed_image, "prepare_image", count_image)
+
+    def publish(name, constant):
+        target = ModuleType(name)
+        monkeypatch.setitem(sys.modules, name, target)
+        exec(f"""
+def {name}_first(x, y): return (x + y) * y + {constant}
+def {name}_second(x, y): return (x + y) * y + {constant}
+""", vars(target))
+        functions = getattr(target, name + '_first'), getattr(target, name + '_second')
+        with typed_cache.TrainingRun() as training:
+            for _ in range(60):
+                for fn in functions:
+                    fn(2, 3)
+        feedback = {
+            id(fn.__code__): {op.offset: op.opname for op in dis.get_instructions(fn, adaptive=True)}
+            for fn in functions
+        }
+        emissions.clear()
+        preparations.clear()
+        before = stats.copy()
+        result = training.publish([name], tmp_path, feedback=feedback, shared=tmp_path)
+        assert result["published"] == 2
+        assert len(preparations) == 1
+        # Independent entry state and live bindings share one serialized image.
+        path = Path(typed_loader._module_path(tmp_path, name))
+        raw = path.read_bytes()
+        size = int.from_bytes(raw[:4], "little")
+        _, _, _, index = marshal.loads(raw[36:36 + size], allow_code=False)
+        locations = [record for _, groups in index.values() for _, _, entries, _ in groups
+                     for _, _, record in entries]
+        assert len(locations) == 2 and len(set(locations)) == 1
+        session = typed_loader.install_module(target, tmp_path, trained_only=True)
+        try:
+            for fn in functions:
+                assert fn(3, 5) == 40 + constant
+            assert session.stats['functions_loaded'] == 2
+        finally:
+            session.close()
+        delta = stats - before
+        return len(emissions), delta["trained_hit"], delta["llvm_shared_hit"]
+
+    assert publish("alpha", 3) == (1, 1, 0)
+    assert publish("beta", 3) == (0, 2, 0)
+    profile, = (tmp_path / "trained-objects-v2").glob("*.rpo")
+    profile.unlink()
+    assert publish("recover_metadata", 3) == (0, 1, 1)
+    assert publish("gamma", 4) == (1, 1, 0)
+    assert publish("alpha", 3) == (0, 2, 0)
+    objects = list((tmp_path / "llvm-objects-v2").glob("*.rpi"))
+    assert len(objects) == 2
+    first, second = (path.read_bytes() for path in objects)
+    objects[0].write_bytes(second)
+    objects[1].write_bytes(first)
+    assert publish("swapped", 3) == (1, 1, 0)
+    for path in objects:
+        path.write_bytes(b"truncated")
+    assert publish("delta", 3) == (1, 1, 0)
+    for path in objects:
+        path.unlink()
+    assert publish("removed", 3) == (1, 1, 0)
+
+
+@pytest.mark.skipif(not typed._on_fork(), reason="requires the Windows fork")
+def test_object_pool_deduplicates_distinct_inputs_and_checks_references(tmp_path):
+    from hashlib import sha256
+    from _recompyler_adapter import adapter
+    from recompyler._stencil_cache import StencilCache
+    from recompyler.ir.typed_cache import _LLVMObjects
+
+    cache = StencilCache(adapter, tmp_path, "test")
+    left, right = sha256(b"left").digest(), sha256(b"right").digest()
+    obj = b"same emitted bytes"
+    first = _LLVMObjects(cache)
+    first.save(left, obj)
+    first.flush()
+    second = _LLVMObjects(cache)
+    second.save(right, obj)
+    assert not second.store.dirty
+    second.flush()
+    third = _LLVMObjects(cache)
+    assert third.lookup(left) == third.lookup(right) == obj
+    path, = third.root.glob("*.rpi")
+    digest = sha256(obj).digest()
+    assert path.stem == digest.hex()
+    # Even authenticated bytes under the right key must match the content hash.
+    third.store.stage(path, digest, (b"different",))
+    third.flush()
+    assert _LLVMObjects(cache).lookup(left) is None
+
+
+def test_llvm_object_key_includes_target_and_pipeline(monkeypatch):
+    from recompyler.ir import typed_cache
+
+    monkeypatch.setattr(typed_cache, "_build_id", lambda: "compiler")
+    key = typed_cache._LLVMObjects(None).key
+    assert len({
+        key("module", "cpu", "-fma", 3),
+        key("module", "cpu", "-fma", 2),
+        key("module", "cpu", "+fma", 3),
+        key("module", "other", "-fma", 3),
+        key("changed", "cpu", "-fma", 3),
+    }) == 5
+
+
+def test_portable_profile_preserves_nonlocal_owners_and_aliases():
+    from recompyler.ir.typed_cache import _rebase_table
+
+    local = ["qualified", "source", "worker", "function"]
+    table = {"rpo": [
+        ["constant", ["function-code", local, "digest"], [2, 1]],
+        ["name", ["function-code", local, "digest"], 3],
+        ["qualified", "external", "source", "function"],
+        ["module-dict", "source"],
+        ["value", "source"],
+    ]}
+    relative = _rebase_table(table, "source", None)
+    restored = _rebase_table(relative, None, "destination")
+    assert restored["rpo"][0][1][1][1] == restored["rpo"][1][1][1][1] == "destination"
+    assert restored["rpo"][2:] == [
+        table["rpo"][2], ["module-dict", "destination"], table["rpo"][4],
+    ]
+    assert _rebase_table(relative, None, "source") == table
+
+
+def test_training_profile_cycles_and_distinct_bindings():
+    from types import FunctionType
+    from recompyler.ir.typed_cache import _TrainingProfiles
+
+    def describe(*, distinct=False, extra=1):
+        scope = {}
+        exec("""
+def left(x): return right(x) + alias(x)
+def right(x): return left(x)
+def unrelated(x): return x + 3
+""", scope)
+        left, right = scope["left"], scope["right"]
+        scope["alias"] = FunctionType(right.__code__, scope) if distinct else right
+        feedback = {id(left.__code__): {}, id(right.__code__): {},
+                    id(scope["unrelated"].__code__): {0: str(extra)}}
+        return _TrainingProfiles(feedback).describe(left, left.__code__)
+
+    assert describe() == describe(extra=2)
+    assert describe() != describe(distinct=True)
+
+
 def test_missing_optional_type_guards_have_distinct_bindings(monkeypatch):
     from recompyler.ir._typed_cache_bindings import Bindings
     from recompyler.ir.typed_loader import _RuntimeObjects
@@ -167,6 +764,12 @@ def test_native_cache_across_processes(tmp_path):
     """), encoding="utf-8")
     env = dict(os.environ, PYTHONPATH=str(Path(typed.__file__).resolve().parents[2]))
     for mode in ("compile", "load"):
+        if mode == "load":
+            # Another application moved all definitions, including the
+            # inlined helper. Every cache-only request must still succeed.
+            moved = tmp_path / "other_app.py"
+            moved.write_text("# moved\n\n" + script.read_text(encoding="utf-8"), encoding="utf-8")
+            script = moved
         process = subprocess.run(
             [sys.executable, "-X", "faulthandler", str(script), mode, str(tmp_path / "cache")],
             env=env, capture_output=True, text=True,

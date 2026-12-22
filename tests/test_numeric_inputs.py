@@ -241,19 +241,25 @@ def test_alternating_numeric_entry_guards(fn, first):
             return iter([42.0])
 
     values = [first, [1, 2], (-4.0, 1.25), (1, 2, 3), [-0.0, 3.0]]
-    fallback = [[0.25, 1], [True, 1], [1, None], [2**90], Items([1]), []]
+    dynamic = [[0.25, 1], [True, 1], [2**90]]
+    fallback = [[1, None], Items([1])]
     def args(seq):
         return (seq,) if fn is plain else (seq, seq)
 
-    expected = [outcome(fn, args(x)) for x in values + fallback]
+    expected = [outcome(fn, args(x)) for x in values + dynamic + fallback + [[]]]
     spec = st.compile_stencil(fn, arg0=first)
     h = st.install_numeric_variants(adapter, fn, spec)
     try:
         assert [outcome(fn, args(x)) for x in values] == expected[:len(values)]
         assert h.owner.hits == len(values)
         assert h.owner.alternate_hits == 2
-        assert [outcome(fn, args(x)) for x in fallback] == expected[len(values):]
-        assert h.owner.hits <= len(values) + 1
+        end = len(values) + len(dynamic)
+        assert [outcome(fn, args(x)) for x in dynamic] == expected[len(values):end]
+        assert h.owner.hits == end
+        assert [outcome(fn, args(x)) for x in fallback] == expected[end:-1]
+        assert h.owner.hits == end
+        # The float-specialized entry may decline an empty integer seed.
+        assert outcome(fn, args([])) == expected[-1]
         if fn is zip_distance:
             assert fn([1, 2], [2.5, 3.5]) == 4.5
     finally:

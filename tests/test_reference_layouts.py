@@ -511,7 +511,10 @@ def test_field_guards_scope_offsets_to_each_invocation():
     row = Mutable(1)
     h = adapter.install_stencil(column, *st.compile_stencil(column, require_loop=True))
     try:
+        assert row.value == 1  # Prime CPython's type version before native access.
         assert column([row]) == [1]
+        row.value = 8
+        assert column([row]) == [8]
         Mutable.value = property(lambda self: events.append("property") or 2)
         assert column([Row(0), row]) == [0, 2]
         assert events == ["property"]
@@ -526,7 +529,7 @@ def test_field_guards_scope_offsets_to_each_invocation():
         del row.value
         with pytest.raises(AttributeError):
             column([Row(7), row])
-        assert h.owner.hits == 2
+        assert h.owner.hits == 3
     finally:
         h.close()
 
@@ -581,6 +584,34 @@ def test_reference_aliases_follow_assignments_and_branches():
             assert h.owner.hits == 1
         finally:
             h.close()
+
+
+@native
+def test_returned_reference_storage_survives_reuse_and_resize():
+    from _recompyler_adapter import adapter
+
+    marker = Opaque()
+    spec = st.compile_stencil(replace, require_loop=True)
+    handle = adapter.install_stencil(replace, *spec)
+    try:
+        before = sys.getrefcount(marker)
+        # Exercise inline storage, exact growth and a partially filled buffer.
+        sizes = (3, 32768, 32769)
+        results = [replace([None] * n, None, marker) for n in sizes]
+        assert handle.owner.hits == len(sizes)
+        assert sys.getrefcount(marker) == before + sum(sizes)
+        handle.close()
+        handle = None
+        for result, n in zip(results, sizes):
+            assert result.__sizeof__() == ([None] * n).__sizeof__()
+            assert all(item is marker for item in result)
+            result.append(None)
+            assert result.pop() is None
+            result.clear()
+        assert sys.getrefcount(marker) == before
+    finally:
+        if handle is not None:
+            handle.close()
 
 
 @native
@@ -707,3 +738,123 @@ def test_generated_field_reads_and_branches():
             assert h.owner.hits >= 70, source
         finally:
             h.close()
+
+
+@native
+@pytest.mark.parametrize("builtin", ["any", "all"])
+def test_generator_truth_guards_and_short_circuit(builtin):
+    from _recompyler_adapter import adapter
+
+    class Record:
+        def __init__(self, flag):
+            self.flag = flag
+
+    calls = []
+
+    class Hook:
+        def __bool__(self):
+            calls.append(1)
+            raise ValueError("called")
+
+    scope = {}
+    exec(f"def decide(xs): return {builtin}(x.flag for x in xs if x)", scope)
+    fn = scope["decide"]
+    stop = builtin == "any"
+    handle = adapter.install_stencil(fn, *st.compile_stencil(fn, require_loop=True))
+    try:
+        assert fn([]) is not stop
+        assert fn([None, 0, Record(not stop), Record(stop), Hook()]) is stop
+        assert not calls and handle.owner.hits == 2
+        for item in (Hook(), Record(Hook())):
+            with pytest.raises(ValueError, match="called"):
+                fn([item])
+        assert calls == [1, 1] and handle.owner.hits == 2
+        scope[builtin] = lambda xs: "rebound"
+        assert fn([Hook()]) == "rebound"
+        assert calls == [1, 1] and handle.owner.hits == 2
+    finally:
+        handle.close()
+
+
+@native
+@pytest.mark.parametrize("builtin", ["any", "all"])
+def test_compound_predicates_preserve_comparison_and_evaluation_order(builtin):
+    from _recompyler_adapter import adapter
+
+    class Pair:
+        def __init__(self, a, b):
+            self.a, self.b = a, b
+
+    class Trap:
+        @property
+        def b(self):
+            raise AssertionError("read past short circuit")
+
+    nan = float("nan")
+    rows = [Pair(0, False), Pair(2**53 + 1, float(2**53)), Pair(nan, nan),
+            Pair(True, 1), Pair("a", "b"), Pair(b"b", b"a")]
+    cases = [[], [None], rows, *([r] for r in rows)]
+    for op in ("<", "<=", "==", "!=", ">", ">="):
+        scope = {}
+        exec(f"def decide(xs): return {builtin}(x.a {op} x.b for x in xs if x)", scope)
+        fn = scope["decide"]
+        expected = [fn(xs) for xs in cases]
+        handle = adapter.install_stencil(fn, *st.compile_stencil(fn, require_loop=True))
+        try:
+            assert [fn(xs) for xs in cases] == expected
+            assert handle.owner.hits == len(cases)
+        finally:
+            handle.close()
+
+    for expr in ("x.a and not x.b", "x.a and x.b > 1", "not x.a or x.b < 1.5",
+                 "x.a and x.b and x.a > 0", "x.a or x.b"):
+        scope = {}
+        exec(f"def decide(xs): return {builtin}({expr} for x in xs if x)", scope)
+        fn = scope["decide"]
+        trap = Trap()
+        trap.a = expr == "x.a or x.b"
+        inputs = [[trap], [None, trap], *([r] for r in rows[:4]), rows[:4]]
+        expected = [fn(xs) for xs in inputs]
+        handle = adapter.install_stencil(fn, *st.compile_stencil(fn, require_loop=True))
+        try:
+            assert [fn(xs) for xs in inputs] == expected
+            assert handle.owner.hits == len(inputs)
+        finally:
+            handle.close()
+
+
+@native
+def test_generated_short_circuit_expressions_against_python():
+    from itertools import product
+    from _recompyler_adapter import adapter
+
+    class Record:
+        def __init__(self, a, b):
+            self.a, self.b = a, b
+
+    def observe(fn, rows):
+        try:
+            return fn(rows)
+        except TypeError as error:
+            return type(error), str(error)
+
+    rng = random.Random(1215)
+    values = [-0.0, 1, 2**53 + 1, 2**150, float("nan"), None, True, False, 0, 1.25, "abc", "", b""]
+    cases = [[Record(rng.choice(values), rng.choice(values)) if rng.randrange(3) else None
+              for _ in range(rng.randrange(10))] for _ in range(70)]
+    terms = ("r.a", "r.b", "not r.a", "r.a > 0", "r.b != r.a", "r.a is not None",
+             "r.b < 0.5", "r.b == r.a")
+    for a, op, b, reduce in product(terms, ("and", "or"), terms, ("any", "all")):
+        ns = {}
+        expr = f"{reduce}({a} {op} {b} for r in rows if r)"
+        exec(f"def kernel(rows): return {expr}", ns)
+        fn = ns["kernel"]
+        expected = [observe(fn, rows) for rows in cases]
+        spec = st.compile_stencil(fn, require_loop=True)
+        assert spec, expr
+        handle = adapter.install_stencil(fn, *spec)
+        try:
+            assert [observe(fn, rows) for rows in cases] == expected, expr
+            assert handle.owner.hits, expr
+        finally:
+            handle.close()

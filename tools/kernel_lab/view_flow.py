@@ -56,11 +56,10 @@ def score(data, starts, width, end):
     return total
 print(score([(k * 37 + 9) % 251 + 1 for k in range(1024)], list(range(512))*{n//512}, {width}, {width+1}))
 """
-        named = form.startswith("named")
         yield f"variant_{family}_{form}", script, dict(
-            regions=n-1, slice_views=0 if named else lanes*(n-1),
-            shared_views=n-1 if family == "windowspan" else 0,
-            bound_views=n-1 if named else 0, stream_steps=loop*width*(n-1))
+            hits=1, regions=0, slice_views=lanes*n,
+            shared_views=n if family == "windowspan" else 0,
+            bound_views=0, stream_steps=loop*width*n)
 
 
 def check_flow(records):

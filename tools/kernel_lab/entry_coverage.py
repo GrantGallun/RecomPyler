@@ -4,9 +4,9 @@ from textwrap import indent
 
 def entry_cases():
     """Yield name, source and required counter for two independent backends."""
-    for kind, iterator, argument, counter in (
-        ("range", "range(n)", "500000", "regions"),
-        ("sequence", "n", "list(range(500000))", "hits"),
+    for kind, iterator, argument in (
+        ("range", "range(n)", "500000"),
+        ("sequence", "n", "list(range(500000))"),
     ):
         body = f"""    total = 0
     for i in {iterator}:
@@ -34,14 +34,14 @@ def entry_cases():
                          + "    return score\n", "make(0)(data)"),
             )
         for form, (source, call) in forms.items():
-            yield f"entry_{kind}_{form}", f"{source}data = {argument}\nprint({call})\n", counter
+            yield f"entry_{kind}_{form}", f"{source}data = {argument}\nprint({call})\n", "hits"
 
 
-    # Keep the same sum across a native function and two partial regions.
+    # Require the same whole-call result across equivalent return expressions.
     for name, setup, finish, counter in (
         ("plain", "", "return total", "hits"),
-        ("events", "events = []\n    events.append(n)\n    ", "return (total, events)[0]", "regions"),
-        ("format", "", "return float.fromhex(total.hex())", "regions"),
+        ("events", "events = []\n    events.append(n)\n    ", "return (total, events)[0]", "hits"),
+        ("format", "", "return float.fromhex(total.hex())", "hits"),
     ):
         yield "entry_float_" + name, f"""def score(n):
     {setup}total = 0.0

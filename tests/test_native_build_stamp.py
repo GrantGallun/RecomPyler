@@ -62,11 +62,17 @@ PyMODINIT_FUNC PyInit__helper(void){PyObject *m=PyModule_Create(&module);if(m)Py
         return python("import sys;sys.path.insert(0,'src');from recompyler import _rploader,_helper;print(_rploader.build_stamp(),_helper.value)").strip().split()
     initial,value=build_and_read();assert value=='1'
     helper.write_text('#define EXTRA 1\n'+helper_source)
-    # Ensure distutils sees the helper source as newer, without a blocking sleep.
-    newer=helper.stat().st_mtime+5;os.utime(helper,(newer,newer))
+    def mark_changed(path):
+        # Base the edit on actual build products. Under load the previous
+        # build can take longer than a fixed offset from its source time.
+        newest = max(p.stat().st_mtime for p in tmp_path.rglob('*') if p.is_file())
+        os.utime(path, (newest + 5, newest + 5))
+
+    mark_changed(helper)
     changed,value=build_and_read();assert value=='2'
     assert changed!=initial,'loader stamp stayed stale after native helper source changed'
-    header.write_text('#define VALUE 2\n');newer=helper.stat().st_mtime+5;os.utime(header,(newer,newer))
+    header.write_text('#define VALUE 2\n')
+    mark_changed(header)
     final,value=build_and_read()
     assert value=='3','native helper did not rebuild after its header changed'
     assert final!=changed,'loader stamp stayed stale after native header changed'
@@ -85,7 +91,7 @@ PyMODINIT_FUNC PyInit__helper(void){PyObject *m=PyModule_Create(&module);if(m)Py
         assert not list(package.glob('_helper*.pyd'))
     # A current policy stamp cannot certify an obsolete optional native helper.
     helper.write_text('#error literal native helper rebuild failure\n'+helper_source)
-    newer=header.stat().st_mtime+5;os.utime(helper,(newer,newer))
+    mark_changed(helper)
     optional_script=script.replace(
         "Extension('recompyler._helper',['src/recompyler/_helper.c'])",
         "Extension('recompyler._helper',['src/recompyler/_helper.c'],optional=True)")

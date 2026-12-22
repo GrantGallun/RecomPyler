@@ -105,7 +105,8 @@ def test_generator_throw_close_and_errors(install):
 
     with pytest.raises(ValueError, match="source failed"):
         list(counts(broken(), range(2)))
-    assert h.owner.hits == 3
+    assert h.owner.hits == h.owner.native_yields == 3
+    assert not h.owner.whole_hits
 
 
 def test_unsupported_rows_and_observers_fall_back(install):
@@ -206,7 +207,8 @@ def test_source_failure_reaches_original_handler(install):
     assert handle.owner.hits == 1
 
 
-def test_session_releases_region_and_counts_separately(install):
+@pytest.mark.parametrize("iterable, whole, regions", [("rows", 1, 0), ("iter(rows)", 0, 4)])
+def test_session_releases_region_and_counts_separately(install, iterable, whole, regions):
     from recompyler._session_native import start_session
     root = compile("""
 def score(rows, positions):
@@ -214,8 +216,9 @@ def score(rows, positions):
     for row in rows:
         total += sum(row[i] * i for i in positions)
     return total
-answer = score([(1, 2, 3)] * 5, range(3))
-""", "indexed.py", "exec")
+rows = [(1, 2, 3)] * 5
+answer = score(INPUT, range(3))
+""".replace("INPUT", iterable), "indexed.py", "exec")
     session = start_session(root)
     try:
         for _ in range(2):
@@ -224,7 +227,8 @@ answer = score([(1, 2, 3)] * 5, range(3))
             exec(root, ns)
             session.end()
             assert ns["answer"] == 40
-            assert session.hits == session.region_hits == 4
+            assert session.hits == whole + regions
+            assert session.region_hits == regions
             assert session.installed == 0 and session.regions == 1
     finally:
         session.close()
@@ -444,9 +448,45 @@ def test_indexed_audit_variants_enter_native_regions(install):
         root = compile(source.replace("data * 600", "data * 2"), name + ".py", "exec")
         ns = {"print": lambda value: None}
         hits, regions, _ = native_counts(root, lambda: exec(root, ns))
-        assert not hits
-        assert regions[id(ns["score"].__code__)] == (128 if name.startswith("variant_gather_")
-                                                     and not name.endswith("comprehension") else 127), name
+        key = id(ns["score"].__code__)
+        assert hits[key] == 1 and not regions[key], name
+
+
+@pytest.mark.parametrize("expr", ["sum(row[i] * i for i in ix)", "len(set(row[i] + i for i in ix))",
+                                  "sum([row[i] * i for i in ix])", "len(set([row[i] + i for i in ix]))"])
+def test_whole_indexed_reduction_declines_before_observable_work(install, expr):
+    ns = {}
+    exec(f"""def score(rows, ix):
+    total = 5
+    for row in rows:
+        part = {expr}
+        total -= part
+    return total
+""", ns)
+    fn = ns["score"]
+    rows = [[1, 2, 3], [8, -4, 6], [0, 0, 1]]
+    indices = [range(-3, 3), (-1, 0, 1, 1), [2], ()]
+    expected = [fn(rows, ix) for ix in indices]
+    owner = install(fn).owner
+    assert [fn(rows, ix) for ix in indices] == expected
+    assert owner.whole_hits == len(indices)
+    if owner.fused_generator is not None:
+        assert owner.fused_generator[1] == sum(len(rows)*(len(ix)+1) for ix in indices)
+
+    events = []
+    class Custom(list):
+        def __getitem__(self, i):
+            events.append(i)
+            return super().__getitem__(i)
+
+    assert fn(rows[:-1] + [Custom(rows[-1])], [2]) == expected[2]
+    assert events == [2]
+    assert fn(iter(rows), [2]) == expected[2]
+    with pytest.raises(IndexError):
+        fn(rows, [0, 3])
+    ns["sum" if expr.startswith("sum") else "len"] = lambda values: 9
+    assert fn(rows, [2]) == 5 - 9*len(rows)
+    assert owner.whole_hits == len(indices)
 
 
 def test_inlined_tuple_owns_duplicate_objects_and_preserves_finalizers(install):
@@ -482,3 +522,92 @@ def test_inlined_tuple_owns_duplicate_objects_and_preserves_finalizers(install):
     assert ref() is None and events == ["released"]
     assert list(it) == [(2, 2, 2)]
     assert h.owner.hits == 2
+
+
+def matching(rows, n):
+    keys = range(n)
+    for row in rows:
+        if n == len(set(row[i] - i for i in keys)) == len(set(row[i] + i for i in keys)):
+            yield row
+
+
+def test_filter_activations_and_handoff(install):
+    rows = [(0, 1, 2), (2, 1, 0), (2, 6, 9), (8, 4, 0)]
+    expected = list(matching(rows, 3))
+    owner = install(matching).owner
+    got = list(matching(rows, 3))
+    assert got == expected and got[0] is rows[2] and got[1] is rows[3]
+    assert owner.whole_hits == 3 and owner.stream_steps == 4
+    assert owner.native_yields == owner.native_resumes == 2
+    gen = matching(rows, 3)
+    assert next(gen) is rows[2] and gen.send(False) is rows[3]
+    with pytest.raises(ValueError, match="abort"):
+        gen.throw(ValueError("abort"))
+    assert list(gen) == []
+
+
+def test_filter_custom_rows_and_short_circuit(install):
+    events = []
+
+    class Observed(list):
+        def __getitem__(self, key):
+            events.append(key)
+            return super().__getitem__(key)
+
+    rows = [(0, 1, 2), Observed([0, 1, 2]), Observed([2, 6, 9]), ()]
+    install(matching)
+    gen = matching(rows, 3)
+    assert next(gen) is rows[2]
+    assert events == [0, 1, 2] * 3
+    with pytest.raises(IndexError):
+        next(gen)
+
+
+def test_filter_producer_rebind_and_error(install, monkeypatch):
+    events = []
+
+    def source(keys):
+        yield (0, 1, 2)
+        monkeypatch.setitem(matching.__globals__, "set", lambda it: events.append(list(it)) or {})
+        yield (2, 6, 9)
+        raise LookupError("end")
+
+    def select(n):
+        keys = range(n)
+        for row in make_rows(keys):
+            if n == len(set(row[i] + i for i in keys)):
+                yield row
+
+    monkeypatch.setitem(select.__globals__, "make_rows", source)
+    install(select)
+    it = select(3)
+    assert next(it) == (0, 1, 2)
+    with pytest.raises(LookupError, match="end"):
+        next(it)
+    assert events == [[2, 7, 11]]
+
+
+def test_filter_differential_and_late_builtin_change(install, monkeypatch):
+    import random
+
+    rng = random.Random(378)
+    cases = []
+    for n in range(1, 12):
+        rows = [tuple(rng.randrange(-n, 2*n) for _ in range(n)) for _ in range(120)]
+        cases.append((rows, n, list(matching(rows, n))))
+    owner = install(matching).owner
+    for rows, n, expected in cases:
+        assert list(matching(rows, n)) == expected
+    assert owner.stream_steps == 1320
+    rows = [(0, 5, 10), (1, 4, 8), (0, 1, 2)]
+    it = matching(rows, 3)
+    assert next(it) is rows[0]
+    events = []
+
+    def count(keys):
+        events.append(keys)
+        return 3
+
+    monkeypatch.setitem(matching.__globals__, "len", count)
+    assert list(it) == rows[1:]
+    assert events == [{1, 3, 6}, {1, 5, 10}, {0}, {0, 2, 4}]

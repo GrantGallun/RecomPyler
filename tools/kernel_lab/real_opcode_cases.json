@@ -1,0 +1,162 @@
+{
+  "alg": "https://github.com/TheAlgorithms/Python/blob/9059f70e80e3be3c987b9e7c20d63f5053b0d440/",
+  "nayuki": "https://github.com/nayuki/Project-Euler-solutions/blob/12f3dbc66ab9b7905c6cfe6f2fb4810583307923/",
+  "cases": {
+    "a0011": {
+      "path": "alg/project_euler/problem_001/sol1.py",
+      "sha256": "176e3abe3a8596d4cbd60e767619048db75d43471ba3efac60674b28b9a7b286",
+      "executed": [
+        "LOAD_NAME",
+        "STORE_NAME"
+      ]
+    },
+    "a0015": {
+      "path": "alg/project_euler/problem_001/sol5.py",
+      "sha256": "c1369d5644129aa644f5b67337a1b3e2fc10b2a70c4bcd3a5a14cd9eb0887007",
+      "executed": [
+        "LOAD_NAME",
+        "STORE_NAME"
+      ]
+    },
+    "a0021": {
+      "path": "alg/project_euler/problem_002/sol1.py",
+      "sha256": "b56ad4a0ff8d7389d6792d6cf7ee4ce4594208e1640a7101db505cdf6c5cd7f7",
+      "executed": [
+        "LOAD_NAME",
+        "STORE_NAME"
+      ]
+    },
+    "a0022": {
+      "path": "alg/project_euler/problem_002/sol2.py",
+      "sha256": "517aaac7489aaee062297c8d2fa3215a2b49d6369a88704cefed74e4e41b8730",
+      "executed": [
+        "LOAD_NAME",
+        "STORE_NAME"
+      ]
+    },
+    "a0023": {
+      "path": "alg/project_euler/problem_002/sol3.py",
+      "sha256": "a176b7e62f3926fbe66dfbc33b78bf75ca191281d6a044a0d510534edbe63e1b",
+      "executed": [
+        "LOAD_NAME",
+        "STORE_NAME"
+      ]
+    },
+    "a0025": {
+      "path": "alg/project_euler/problem_002/sol5.py",
+      "sha256": "61386992e0357913922ed964fd3850f42d4c7e4480c10f0c75f23cec3fe490fd",
+      "executed": [
+        "LOAD_NAME",
+        "STORE_NAME"
+      ]
+    },
+    "a0061": {
+      "path": "alg/project_euler/problem_006/sol1.py",
+      "sha256": "42acd8bb03d9aeb1dab5e91dac97b8aa880c85203a11c9491b1588e6d7bc7b03",
+      "executed": [
+        "LOAD_NAME",
+        "STORE_NAME"
+      ]
+    },
+    "a0062": {
+      "path": "alg/project_euler/problem_006/sol2.py",
+      "sha256": "71f64ac568c43ceda05b1ecba606ff2059db014394b46ff87747288afdc8b917",
+      "executed": [
+        "LOAD_NAME",
+        "STORE_NAME"
+      ]
+    },
+    "a0092": {
+      "path": "alg/project_euler/problem_009/sol2.py",
+      "sha256": "154ac2ec6ffcc4201bb16921af0c4dc998b1a3cdb8d54a7388854f445a166733",
+      "executed": [
+        "LOAD_NAME",
+        "STORE_NAME"
+      ]
+    },
+    "a0094": {
+      "path": "alg/project_euler/problem_009/sol4.py",
+      "sha256": "220c835258d02bd622b7df16e6bef8b94e370c55d2b1cb18f93d4bf1fd0b2201",
+      "executed": [
+        "LOAD_NAME",
+        "STORE_NAME"
+      ]
+    },
+    "a0152": {
+      "path": "alg/project_euler/problem_015/sol2.py",
+      "sha256": "783687c38f5a6ca8821eb2062ff855a7af588a635efa8414e98fbd8d4a82e6fc",
+      "executed": [
+        "LOAD_NAME",
+        "STORE_NAME"
+      ]
+    },
+    "jaccard": {
+      "path": "alg/maths/jaccard_similarity.py",
+      "sha256": "6a8805dabbe527841f56c6dfbce84985a3b0955b90743e9de30c3c1de9f9ac1a",
+      "executed": [
+        "BUILD_SET",
+        "SET_UPDATE",
+        "MATCH_CLASS"
+      ]
+    },
+    "n005": {
+      "path": "nayuki/python/p005.py",
+      "sha256": "51f6b269fecfb53528182e4d7af7238dae48f9b8eed9858e5c0ffe7c441c8da7",
+      "executed": [
+        "IMPORT_NAME",
+        "CALL_FUNCTION_EX"
+      ]
+    },
+    "n015": {
+      "path": "nayuki/python/p015.py",
+      "sha256": "b5eeb7c24cc1a6c4227449a19cf2733fb5a93811ac625850ce8f729f86182c4f",
+      "executed": [
+        "IMPORT_NAME"
+      ]
+    },
+    "n113": {
+      "path": "nayuki/python/p113.py",
+      "sha256": "526b081cef05e72e9a5319667b5075900971e94e16ac27e817c8451456a26256",
+      "executed": [
+        "IMPORT_NAME"
+      ]
+    },
+    "n085": {
+      "path": "nayuki/python/p085.py",
+      "sha256": "54aa6690c63b4bce55e9609d787a567f4e9796c460ae698eba695dbb863604dc",
+      "executed": [
+        "IMPORT_NAME",
+        "STORE_DEREF",
+        "CALL_FUNCTION_EX"
+      ]
+    },
+    "pangram": {
+      "path": "alg/strings/is_pangram.py",
+      "sha256": "f47f09b33e298c37bf813dc2a2b0460a1bb0c5f8fa9a8d1c5609a23408d135fd",
+      "function": "is_pangram_fastest",
+      "driver": "print(is_pangram_fastest())",
+      "executed": [
+        "BUILD_SET",
+        "SET_ADD"
+      ]
+    },
+    "low_bit": {
+      "path": "alg/bit_manipulation/index_of_rightmost_set_bit.py",
+      "sha256": "6cce20f15744c258f04da06f2f53ecad06734c56d609ddf6d8ba4bfc3feebd45",
+      "function": "get_index_of_rightmost_set_bit",
+      "driver": "print(get_index_of_rightmost_set_bit(1048576))",
+      "executed": [
+        "UNARY_INVERT"
+      ]
+    },
+    "bitap": {
+      "path": "alg/strings/bitap_string_match.py",
+      "sha256": "aa3e3569312951659b343658ad69b26c6123c378f1d34e30f67dba976aaf7a85",
+      "function": "bitap_string_match",
+      "driver": "print(bitap_string_match('abdabababc', 'ababc'))",
+      "executed": [
+        "UNARY_INVERT"
+      ]
+    }
+  }
+}

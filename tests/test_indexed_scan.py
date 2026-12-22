@@ -233,6 +233,49 @@ def test_generator_state_and_partial_rotation_fallback(attach):
     assert list(gen) == []
 
 
+def test_projection_yield_resume_and_late_guard(attach, monkeypatch):
+    def produce(pool, order, digits, n):
+        while n:
+            for i in reversed(range(n)):
+                digits[i] -= 1
+                if digits[i] == 0:
+                    digits[i] = n - i
+                else:
+                    yield tuple(pool[j] for j in order)
+                    break
+            else:
+                return
+
+    h = attach(produce)
+    pool, order = [11, 12, 13], [1, 2]
+    digits = [4, 3, 1]
+    gen = produce(pool, order, digits, 3)
+    assert next(gen) == (12, 13)
+    assert next(gen) == (12, 13)
+    assert next(gen) == (12, 13)
+    assert h.owner.native_yields >= 2 and h.owner.native_resumes >= 1
+    sent = object()
+    assert gen.send(sent) == (12, 13)
+    order[1] = 99
+    with pytest.raises(IndexError):
+        next(gen)
+    assert digits == [2, 2, 1]
+    assert not h.owner.whole_hits
+    for close in (True, False):
+        gen = produce(pool, [1, 0], [4, 3, 1], 3)
+        assert next(gen) == next(gen) == (12, 11)
+        if close:
+            gen.close()
+        else:
+            with pytest.raises(RuntimeError, match="stop"):
+                gen.throw(RuntimeError("stop"))
+        assert list(gen) == []
+    gen = produce(pool, [1, 2], [4, 3, 1], 3)
+    assert next(gen) == next(gen) == (12, 13)
+    monkeypatch.setitem(produce.__globals__, "reversed", lambda x: iter(()))
+    assert list(gen) == []
+
+
 def test_scan_audit_counters_are_separate(attach):
     from collections import Counter
     from tools.kernel_lab.bench_native_coverage import native_counts
@@ -242,6 +285,123 @@ def test_scan_audit_counters_are_separate(attach):
         root = compile(source, name + ".py", "exec")
         ns, scans = {"print": lambda *args: None}, Counter()
         hits, regions, _ = native_counts(root, lambda: exec(root, ns), scans=scans)
-        assert not hits
-        assert sum(scans.values()) > 0, name
-        assert sum(regions.values()) <= sum(scans.values())
+        assert sum(hits.values()) == 1 and not sum(regions.values()), name
+        assert sum(scans.values()) == (197 if name == "scan_carry" else
+                                       96 if name.startswith("rotate_") else 384), name
+
+
+@pytest.mark.parametrize("reverse", [False, True])
+@pytest.mark.parametrize("body", ["a[i] -= 7", "a[i] = width - i", "a[i] = 13",
+                                   "a[i:] = a[i+1:] + a[i:i+1]"])
+def test_repeated_updates_keep_aliases_and_commit_once(attach, reverse, body):
+    source = "reversed(range(width))" if reverse else "range(width)"
+    ns = {}
+    exec(f"def run(a, width, n):\n    for t in range(n):\n        for i in {source}:\n            {body}\n    return a", ns)
+    run = ns["run"]
+    rng = random.Random(714)
+    cases = [(rng.randrange(1, 16), rng.randrange(1, 48)) for _ in range(50)]
+    values = [object() for _ in range(17)] if "a[i:]" in body else list(range(17))
+    expected = [run(values.copy(), w, n) for w, n in cases]
+    h = attach(run)
+    for (w, n), want in zip(cases, expected):
+        data = values.copy()
+        assert run(data, w, n) is data and data == want
+    assert h.owner.whole_hits == len(cases)
+    assert h.owner.scan_steps == sum(w*n for w,n in cases)
+    ns["range"] = lambda n: range(0)
+    assert run(values.copy(), 2, 4) == values
+    assert h.owner.whole_hits == len(cases)
+
+
+def test_scan_guard_before_any_store(attach):
+    def run(data, width, count):
+        for _ in range(count):
+            for i in range(width):
+                data[i] += 3
+        return data
+    h = attach(run)
+    a = [2, 4, None]
+    with pytest.raises(TypeError):
+        run(a, 3, 10)
+    assert a == [5, 7, None]
+    assert h.owner.whole_hits == 0
+
+
+@pytest.mark.parametrize("step,reset", [(1, 3), (2, 8), (-1, 0), (3, 1)])
+def test_carry_distance_and_period(attach, step, reset):
+    ns = {}
+    op = f"-= {step}" if step > 0 else f"+= {-step}"
+    exec(f'''def run(a, width, n):
+    while n:
+        for i in reversed(range(width)):
+            a[i] {op}
+            if a[i] == 1:
+                a[i] = {reset}
+            else:
+                break
+        n -= 1
+    return a''', ns)
+    run = ns["run"]
+    rng = random.Random(302)
+    cases = [([rng.randrange(-2, 12) for _ in range(8)], rng.randrange(1, 180)) for _ in range(80)]
+    want = [run(a.copy(), len(a), n) for a, n in cases]
+    h = attach(run)
+    assert [run(a.copy(), len(a), n) for a, n in cases] == want
+    assert h.owner.whole_hits == len(cases)
+
+
+def arrangements(values, width=None):
+    pool = tuple(values)
+    n = len(pool)
+    if width is None:
+        width = n
+    order = list(range(n))
+    digits = list(range(n - width + 1, n + 1))[::-1]
+    yield tuple(pool[j] for j in order[:width])
+    while n:
+        for i in reversed(range(width)):
+            digits[i] -= 1
+            if digits[i] == 0:
+                order[i:] = order[i+1:] + order[i:i+1]
+                digits[i] = n-i
+            else:
+                k = digits[i]
+                order[i], order[-k] = order[-k], order[i]
+                yield tuple(pool[j] for j in order[:width])
+                break
+        else:
+            return
+
+
+def test_setup_and_exhaustion_are_native(attach):
+    owner = attach(arrangements).owner
+    for n in range(2, 7):
+        for width in (None, n-1):
+            expected = list(itertools.permutations(range(n), width))
+            before = owner.whole_hits
+            assert list(arrangements(range(n), width)) == expected
+            assert owner.whole_hits - before == len(expected)+1
+    assert owner.native_yields == owner.native_resumes == owner.projections
+
+
+def test_setup_guard_and_real_frame(attach, monkeypatch):
+    owner = attach(arrangements).owner
+    events = []
+
+    def record(values):
+        events.append(tuple(values))
+        return [*events[-1]]
+
+    with monkeypatch.context() as patch:
+        patch.setitem(arrangements.__globals__, "list", record)
+        gen = arrangements(range(3))
+        assert next(gen) == (0, 1, 2)
+        assert events == [(0, 1, 2), (1, 2, 3)] and not owner.whole_hits
+        gen.close()
+    gen = arrangements(range(3))
+    assert next(gen) == (0, 1, 2)
+    frame = gen.gi_frame
+    assert frame.f_locals["digits"] == [3, 2, 1] and frame.f_locals["width"] == 3
+    frame.f_locals["order"][0] = 2
+    assert next(gen) == (2, 2, 1)
+    gen.close()

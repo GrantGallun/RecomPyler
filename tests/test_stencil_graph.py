@@ -14,6 +14,23 @@ def row(op, a=0, b=0, dst=0, imm=0, target=-1):
     return [op, a, b, dst, imm, target]
 
 
+def test_shared_targets_after_hoist_and_fusion():
+    body = [row(st.ST_RANGE_NEXT, 0, 8, 16, target=7),
+            row(st.ST_IMUL, 24, 32, 40),
+            row(st.ST_IADD, 16, 40, 48),
+            row(st.ST_IAND, 48, 56, 48),
+            row(st.ST_IADD, 64, 48, 64),
+            row(st.ST_POLL_BREAKER),
+            row(st.ST_JMP, target=0),
+            row(st.ST_RET_I64, 64)]
+    optimize(body, budget=1, constants={56: 255})
+    assert [r[0] for r in body] == [st.ST_BR_IGE, st.ST_IMUL, st.ST_RANGE_NEXT,
+                                     st.ST_IADD_MASK, st.ST_IADD, st.ST_POLL_BREAKER,
+                                     st.ST_JMP, st.ST_RET_I64]
+    assert body[0][5] == body[2][5] == len(body) - 1
+    assert body[-2][5] == 2
+
+
 def test_forward_through_copy_and_preserve_destinations():
     body = [row(st.ST_IMUL, 0, 8, 16), row(st.ST_MOV, 16, 0, 24),
             row(st.ST_MOV, 32, 0, 16), row(st.ST_IMUL, 0, 8, 40)]

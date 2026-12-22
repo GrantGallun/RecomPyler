@@ -66,9 +66,16 @@ def kernel(a, b, c):
         ("three", three, "[(ints, floats, ints), (floats, ints, floats)]", 32),
         ("method", method, "[(ints, floats), (floats, mixed)]", 32),
         ("linear", linear, "[(mixed, mixed, mixed), (ints, floats, mixed)]", 32),
-        # The product of two integers must stay integer even within a
-        # changing list. No fixed layout covers both columns here.
-        ("fallback", dot, "[(mixed, mixed)]", 0),
+        # Keep the historical name for comparisons with the old fallback.
+        ("fallback", dot, "[(mixed, mixed)]", 32),
+        ("three_items", three, "[(mixed, mixed, mixed)]", 32),
+        ("custom", dot + """
+class Custom(int):
+    def __mul__(self, other):
+        return 41
+custom = mixed.copy()
+custom[-5] = Custom(13)
+""", "[(custom, mixed)]", 32),
     ):
         args = ", ".join(f"case[{i}]" for i in range(3 if body in (three, linear) else 2))
         yield "mixed_" + name, setup + body + f"""
@@ -82,7 +89,18 @@ print(out)
 
 
 def mixed_checks(records):
-    return completion_checks(records, mixed_cases(), 32)
+    checks = completion_checks(records, mixed_cases(), 32)
+    if "mixed_custom" in checks:
+        # The live method is a literal leaf. Require every pair, including
+        # the overload and its suffix. Effectful methods have separate tests.
+        check = checks["mixed_custom"]
+        rows = records["mixed_custom"]["builds"][-1]["rows"]
+        keys = ("regions", "stream_steps")
+        actual = {k: sum(r.get(k, 0) for r in rows if r["name"].partition("@")[0] == "kernel")
+                  for k in keys}
+        expected = dict(regions=0, stream_steps=32 * 32768)
+        check.update(work=actual, expected_work=expected, passed=check["passed"] and actual == expected)
+    return checks
 
 
 def completion_checks(records, cases, calls):

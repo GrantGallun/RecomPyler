@@ -115,3 +115,90 @@ def test_alias_and_custom_keys_decline_without_replay():
         shared = {}
         assert score(["a", "a"], shared, shared) == 3.0
         assert shared == {"a": 2} and owner.hits == 0
+
+
+def test_counter_branch_reuses_increment_helper():
+    from recompyler import _stencil_compile as st
+
+    instructions = st.compile_stencil(score)[2]
+    helpers = [row[4] for row in instructions if row[0] == st.ST_CALL_HELPER]
+    assert st.ST_HELPER_DICT_INC_OBJ in helpers
+    assert st.ST_HELPER_DICT_HAS_OBJ not in helpers
+
+
+def test_counter_branch_nonunit_delta_and_late_overflow():
+    from recompyler import _stencil_compile as st
+
+    def count(keys, table):
+        seen = 0
+        for key in keys:
+            if key in table:
+                table[key] = table[key] + 3
+            else:
+                table[key] = 3
+            seen += 1
+        return seen
+
+    assert any(row[0] == st.ST_CALL_HELPER and row[4] == st.ST_HELPER_DICT_INC_OBJ
+               for row in st.compile_stencil(count)[2])
+
+    with compiled(count) as owner:
+        counts = {}
+        assert count(["x", "y", "x"], counts) == 3
+        assert list(counts.items()) == [("x", 6), ("y", 3)]
+        assert owner.hits == 1
+        counts["y"] = 2**63 - 2
+        assert count(["x", "y", "x"], counts) == 3
+        assert counts == {"x": 12, "y": 2**63 + 1}
+        assert owner.hits == 1
+
+
+@pytest.mark.parametrize("initial", ["2", "True", "1.0"])
+def test_counter_branch_rejects_different_seed(initial):
+    from recompyler import _stencil_compile as st
+
+    namespace = {}
+    exec(f"""
+def count(keys, table):
+    seen = 0
+    for key in keys:
+        if key in table:
+            table[key] = table[key] + 1
+        else:
+            table[key] = {initial}
+        seen += 1
+    return seen
+""", namespace)
+    spec = st.compile_stencil(namespace["count"])
+    if spec is not None:
+        assert not any(row[0] == st.ST_CALL_HELPER and row[4] == st.ST_HELPER_DICT_INC_OBJ
+                       for row in spec[2])
+
+def test_integer_counter_join_after_success_and_overflow():
+    from _recompyler_adapter import adapter
+    from recompyler import _stencil_compile as st
+
+    def fill(n, table):
+        seen = 0
+        for i in range(n):
+            k = i % 13
+            if k in table:
+                table[k] = table[k] + 2
+            else:
+                table[k] = 2
+            seen += 1
+        return seen
+
+    spec = st.compile_stencil(fill, arg_kinds=[st.ST_ARG_I64, st.ST_ARG_DICT])
+    assert any(row[0] == st.ST_CALL_HELPER and row[4] == st.ST_HELPER_DICT_INC_I64
+               for row in spec[2])
+    handle = adapter.install_stencil(fill, *spec)
+    try:
+        counts = {}
+        assert fill(26, counts) == 26 and counts == dict.fromkeys(range(13), 4)
+        counts[5] = 2**63 - 1
+        assert fill(13, counts) == 13
+        assert counts == {i: (2**63 + 1 if i == 5 else 6) for i in range(13)}
+        assert handle.owner.hits == 1
+    finally:
+        handle.close()

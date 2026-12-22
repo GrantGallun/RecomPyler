@@ -3,6 +3,7 @@ import _imp
 import importlib.util
 import marshal
 import os
+import subprocess
 from pathlib import Path
 import sys
 from types import SimpleNamespace
@@ -95,3 +96,35 @@ def test_install_is_idempotent_and_respects_existing_finders(imports, monkeypatc
     mod.install()
     assert sys.path_hooks == [custom, mod._hook, original]
     assert sys.path_importer_cache[sys._stdlib_dir] is custom
+
+
+@pytest.mark.skipif(not os.getenv("RECOMPYLER_TEST_LAUNCHER"), reason="needs portable release")
+def test_portable_session_frozen_package_and_custom_path(tmp_path):
+    launcher = Path(os.environ["RECOMPYLER_TEST_LAUNCHER"]).resolve()
+    script = tmp_path / "probe.py"
+    script.write_text("""
+import _imp, os, sys, recompyler
+from recompyler import _session_native, _stencil_compile, _stencil_analysis, _session_policy
+from recompyler import _element_graph, _storage, _stencil_ranges, _native_discovery
+from recompyler import _native_tree, _native_driver, _native_link, _stencil_liveness, engine
+assert recompyler.__doc__
+assert os.path.dirname(recompyler.__file__) in recompyler.__path__
+frozen = not os.environ.get('PYTHONPATH') and not sys.flags.optimize
+assert _imp.is_frozen('_recompyler_native_run') == frozen
+assert not _imp.is_frozen('_native_run')
+for mod in (recompyler, _session_native, _stencil_compile, _stencil_analysis,
+            _element_graph, _storage, _stencil_ranges, _native_discovery, _session_policy,
+            _native_tree, _native_driver, _native_link, _stencil_liveness, engine):
+    assert os.path.isfile(mod.__file__), mod.__file__
+    assert os.path.samefile(os.path.dirname(mod.__file__), recompyler.__path__[0])
+    expected = mod is not engine and frozen
+    if _imp.is_frozen(mod.__name__) != expected:
+        raise AssertionError(mod.__name__)
+print("ok")
+""", encoding="utf8")
+    clean = {k: v for k, v in os.environ.items() if not k.startswith(("PYTHON", "RECOMPYLER_"))}
+    for options in ({}, {"PYTHONPATH": str(tmp_path)}, {"PYTHONOPTIMIZE": "1"}):
+        result = subprocess.run([launcher, "session", "--native", "--repeat", "1", script],
+                                cwd=tmp_path, capture_output=True, env=clean | options, timeout=30)
+        assert result.returncode == 0, result.stderr
+        assert result.stdout.strip() == b"ok"

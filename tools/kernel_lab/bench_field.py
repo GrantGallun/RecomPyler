@@ -141,7 +141,12 @@ def run_case(script, launcher, pairs, cache_pairs=0):
     end, entries = stats()
     stock, runtime, current = map(median, times)
     modes = [re.search(r"\bmode=([\w-]+)", s) for s in (start, end)]
-    comparison = compare_cache(script, commands[2], cache, env, expected, cache_pairs) if cache_pairs else None
+    comparison = None
+    if cache_pairs:
+        if all(m and m[1] in ("tier0", "warm-passthrough") for m in modes) and modes[0][1] == modes[1][1]:
+            comparison = dict(skipped=f"{modes[0][1]} has no warm-cache route")
+        else:
+            comparison = compare_cache(script, commands[2], cache, env, expected, cache_pairs)
     return dict(cache_trial=comparison, source_sha256=sha256(script.read_bytes()).hexdigest(),
                 stdout_sha256=sha256(expected).hexdigest(),
                 stock=times[0], runtime=times[1], current=times[2], first=cold,

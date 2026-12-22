@@ -22,6 +22,63 @@ def installed(fn):
         handle.close()
 
 
+def test_idle_stencil_pages_validate_bytes_and_rebind_globals():
+    from _recompyler_adapter import adapter
+    from recompyler._stencil_compile import compile_stencil
+
+    def program(factor):
+        scope = {}
+        exec(f"""def compute(n):
+    a = 0
+    for k in range(n):
+        a += (k * {factor}) % 97
+    return a""", scope)
+        fn = scope["compute"]
+        return fn, compile_stencil(fn)
+
+    def run(factor, *, shadow=False):
+        fn, spec = program(factor)
+        handle = adapter.install_stencil(fn, *spec)
+        try:
+            if shadow:
+                fn.__globals__["range"] = lambda n: (5,)
+            assert fn(170) == sum((k * factor) % 97 for k in ((5,) if shadow else range(170)))
+            assert handle.owner.hits == int(not shadow)
+        finally:
+            handle.close()
+
+    run(47)
+    first = adapter.stencil_page_stats()
+    run(47, shadow=True)
+    run(47)
+    assert adapter.stencil_page_stats()["reused"] >= first["reused"] + 2
+    # Active code must stay out of the eviction queue, even with an
+    # identical entry installed and released under a different binding.
+    live, spec = program(47)
+    handle = adapter.install_stencil(live, *spec)
+    try:
+        run(47, shadow=True)
+        for factor in range(100, 200):
+            run(factor)
+        assert live(200) == sum(k * 47 % 97 for k in range(200))
+        assert handle.owner.hits == 1
+    finally:
+        handle.close()
+    stats = adapter.stencil_page_stats()
+    assert 0 < stats["idle"] <= stats["capacity"]
+    assert stats["evicted"] > first["evicted"]
+    run(47)
+    # Even byte-identical instructions must bypass the pool if lowering
+    # did not certify that their constants are address-free.
+    fn, spec = program(47)
+    spec[5][4][1] = 0
+    before = adapter.stencil_page_stats()
+    adapter.install_stencil(fn, *spec).close()
+    after = adapter.stencil_page_stats()
+    assert after["reused"] == before["reused"]
+    assert after["mapped"] == before["mapped"] + 1
+
+
 def test_checked_read_only_on_nonempty_range():
     def total(xs, k, n):
         acc = 0

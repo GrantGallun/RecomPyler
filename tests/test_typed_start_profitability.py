@@ -47,7 +47,7 @@ def test_trained_constructor_skips_field_copies_but_keeps_arithmetic():
     not hasattr(ctypes.pythonapi, 'PyUnstable_RPCode_SetNative'),
     reason='requires fork native frames',
 )
-def test_small_trained_start_needs_a_loop_path_without_generic_calls():
+def test_small_trained_start_needs_a_loop_path_without_generic_calls(tmp_path):
     from recompyler.ir import typed
 
     def mandatory(n, callback):
@@ -71,11 +71,11 @@ def test_small_trained_start_needs_a_loop_path_without_generic_calls():
     for _ in range(40):
         assert mandatory(8, callback) == optional(8, callback, True) == 28
 
-    def entries(function, *, trained):
+    def entries(function, *, trained, cache=None):
         offset = next(op.offset for op in dis.get_instructions(function)
                       if op.opname == 'JUMP_BACKWARD')
         observed = {id(function.__code__): {(1, None), (4, offset)}} if trained else None
-        compiled = typed.compile_typed(function, install=False, _observed=observed)
+        compiled = typed.compile_typed(function, install=False, _observed=observed, cache=cache)
         return [(event, pc) for event, pc, _ in compiled], offset
 
     selected, offset = entries(mandatory, trained=True)
@@ -84,3 +84,9 @@ def test_small_trained_start_needs_a_loop_path_without_generic_calls():
 
     selected, offset = entries(optional, trained=True)
     assert selected == [(1, None), (4, offset)]
+
+    # Auto-published loops must repay a Python call on every trip. Keep
+    # the manual entry and the branch with an entirely local path.
+    with pytest.raises(typed.UnsupportedBytecode, match="no native region"):
+        entries(mandatory, trained=True, cache=tmp_path)
+    assert entries(optional, trained=True, cache=tmp_path)[0] == selected

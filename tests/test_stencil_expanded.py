@@ -4,6 +4,7 @@ import math
 import pytest
 
 from recompyler import _stencil_compile as sc
+from recompyler._native_discovery import _FunctionAnalysis
 import _recompyler_adapter
 
 
@@ -69,12 +70,12 @@ def test_retry_reuses_analysis_but_rechecks_live_arguments(monkeypatch):
     monkeypatch.setattr(sc, "_analyze_usage", count_usage)
     pending = {}
     code = apply.__code__
-    plan = sc._StencilPlan.for_attempt(code, pending, retry=False)
+    plan = _FunctionAnalysis(code).plan()
     frame = SimpleNamespace(f_locals={"n": 0, "op": object()})
     assert sc.compile_stencil_with_feedback(apply, frame, require_loop=True, _plan=plan) is None
     plan.remember(pending)
     frame.f_locals = {"n": 1000, "op": square}
-    retry = sc._StencilPlan.for_attempt(code, pending, retry=True)
+    retry = _FunctionAnalysis(code, pending).plan()
     assert not pending
     result = sc.compile_stencil_with_feedback(apply, frame, require_loop=True, _plan=retry)
     assert result is not None
@@ -161,6 +162,132 @@ def test_retry_plan_shares_listcomp_decode_and_keeps_loop_policy(monkeypatch):
     assert sc.compile_stencil_with_feedback(straight, _plan=plan) is not None
 
 
+def test_local_storage_reuses_facts_and_rejects_escaping_aliases():
+    def work(items):
+        counts = {}
+        other = counts
+        table = dict()
+        active = set()
+        for key in active:
+            table[key] = items[0]
+        return len(table), other
+
+    code = work.__code__
+    plan = sc._StencilPlan(code)
+    body = sc._prepare_stencil(code, True, plan)
+    uses = body.local_uses()
+    assert uses.private_maps == {"table", "active"}
+    assert "active" in uses.iterated and "counts" not in uses.private_maps
+    assert sc._prepare_stencil(code, False, plan).local_uses() is uses
+
+
+def test_copied_lists_and_nested_reads_have_independent_lifetimes():
+    def read(src):
+        data = src.copy()
+        exposed = src.copy()
+        alias = exposed
+        row = src[0]
+        return data[0], row[1], alias
+
+    body = sc._prepare_stencil(read.__code__, False, None)
+    uses = body.local_uses()
+    assert uses.rows == {"src"}
+    assert uses.reusable_copy("data")
+    assert not uses.reusable_copy("exposed")
+
+
+def test_owner_compatibility_is_rechecked_per_layout():
+    def update(a, b):
+        a[0] = b[0]
+
+    body = sc._prepare_stencil(update.__code__, False, None)
+    names = ("a", "b")
+    assert body.caller_writes([sc.ST_ARG_DICT, sc.ST_ARG_I64_SEQ_RO], names) == (0,)
+    assert body.caller_writes([sc.ST_ARG_DICT, sc.ST_ARG_I64_SEQ_RW], names) is None
+    assert body.caller_writes([sc.ST_ARG_I64_SEQ_RW, sc.ST_ARG_I64_ROWS], names) is None
+    assert body.caller_writes([sc.ST_ARG_I64_SEQ_RW, sc.ST_ARG_I64_SEQ_RO], names) == ()
+    assert body.caller_writes([sc.ST_ARG_REF_SEQ_RO, sc.ST_ARG_PYOBJ], names, references=True) is None
+
+
+def test_borrowed_holds_preserve_owned_destinations_and_validate_before_rewrite():
+    def hold(src, dst):
+        return [sc.ST_CALL_HELPER, src, 0, dst, sc.ST_HELPER_REF_HOLD, -1]
+
+    specs = [(0, sc.ST_ARG_REF_SEQ_RO, 0), (1, sc.ST_ARG_REF_SEQ_RO, 3)]
+    body = [[sc.ST_SEQ_NEXT, 0, 0, 48, 0, -1],
+            [sc.ST_CALL_HELPER, 16, 0, 56, sc.ST_HELPER_REF_GET, -1],
+            [sc.ST_CALL_HELPER, 40, 0, 64, sc.ST_HELPER_REF_GET, -1],
+            hold(48, 80), hold(48, 88), hold(64, 88)]
+    invalid = [*body, [sc.ST_CALL_HELPER, 0, 0, 0, -1, -1]]
+    assert not sc._borrowed_accesses(invalid, specs, boxed=True, boxed_loop=True)
+    assert body[3][0] == sc.ST_CALL_HELPER and specs[1][1] == sc.ST_ARG_REF_SEQ_RO
+    assert sc._borrowed_accesses(body, specs, boxed=True, boxed_loop=True)
+    assert [row[0] for row in body[3:]] == [sc.ST_MOV, sc.ST_CALL_HELPER, sc.ST_CALL_HELPER]
+    assert [spec[1] for spec in specs] == [sc.ST_ARG_REF_SEQ_RO, sc.ST_ARG_REF_INDEX_RO]
+
+
+def test_hosted_map_comprehension_preserves_independent_region():
+    def work(n):
+        squares = [i * i for i in range(n)]
+        return {i: i + 1 for i in squares}
+
+    plan = sc._StencilPlan(work.__code__)
+    assert sc.compile_stencil_with_feedback(work, _plan=plan) is None
+    assert plan.regions(work)
+
+
+def test_shared_body_rechecks_policy_and_code_identity():
+    def straight(n):
+        return n + 1
+
+    def mapping(n):
+        return {i: i * i for i in range(n)}
+
+    code = straight.__code__
+    plan = sc._StencilPlan(code)
+    first = sc._prepare_stencil(code, False, plan)
+    assert first is not None and first is plan.body
+    assert sc._prepare_stencil(code, True, plan) is None
+    assert sc._prepare_stencil(code.replace(), False, plan) is not first
+    assert sc._prepare_stencil(code, False, plan) is first
+
+    code = mapping.__code__
+    plan = sc._StencilPlan(code)
+    assert sc._prepare_stencil(code, False, plan, map_comprehensions=True) is not None
+    assert sc._prepare_stencil(code, False, plan) is None
+
+
+def test_variants_reuse_lexical_decoding(monkeypatch):
+    from recompyler import _stencil_analysis as analysis
+
+    def total(xs):
+        return sum(x * x for x in xs)
+
+    code = total.__code__
+    child, = (c for c in code.co_consts if type(c) is type(code))
+    expanded = []
+    original = analysis._expand_bytecode
+
+    def count(co, **kwargs):
+        expanded.append(co)
+        return original(co, **kwargs)
+
+    monkeypatch.setattr(analysis, "_expand_bytecode", count)
+    monkeypatch.setattr(sc, "_expand_bytecode", count)
+    plan = sc._StencilPlan(code)
+    for kind in (sc.ST_ARG_I64_SEQ_RO, sc.ST_ARG_F64_SEQ_RO):
+        result = sc.compile_stencil_with_feedback(total, arg_kinds=[kind], _plan=plan)
+        assert result is not None
+    assert expanded == [code, child]
+
+
+def test_resume_index_includes_prefixes_and_excludes_paired_halves():
+    code = (lambda x: x).__code__
+    ops = [(4, "LOAD_FAST", 0, "x"), (4, "LOAD_FAST", 0, "x"), (6, "RETURN_VALUE", 0, None)]
+    body = sc._BodyAnalysis(code, ops, {0: 0, 2: 0, 4: 0, 6: 2}, 6)
+    assert [body.resume_pc(i) for i in range(-1, 4)] == [None, 0, None, 6, None]
+
+
 def test_retry_plans_bounded_and_identity_checked():
     import gc
     import weakref
@@ -169,14 +296,14 @@ def test_retry_plans_bounded_and_identity_checked():
     codes = [seed.replace() for _ in range(sc._StencilPlan.LIMIT + 1)]
     pending = {}
     for code in codes:
-        plan = sc._StencilPlan.for_attempt(code, pending, retry=False)
+        plan = _FunctionAnalysis(code).plan()
         plan.decode(code)
         plan.remember(pending)
     assert len(pending) == sc._StencilPlan.LIMIT
     assert id(codes[0]) not in pending
     # Simulate an id being recycled for a structurally equal code object.
     pending[id(codes[1])] = plan
-    assert sc._StencilPlan.for_attempt(codes[1], pending, retry=True) is not plan
+    assert _FunctionAnalysis(codes[1], pending).plan() is not plan
     weak = weakref.ref(code)
     del code, codes
     gc.collect()
@@ -948,7 +1075,72 @@ def test_stencil_listcomp_backedge_loops_and_deopt():
     assert build_two(20, big_scale)[2] == [i * big_scale + 1 for i in range(20)]
 
 
+def test_closed_form_reads_current_free_cell_and_declines_empty():
+    def make(seed):
+        def score(n):
+            total = seed
+            for i in range(n):
+                total += i * i
+            return total
+        return score
+
+    fn = make(12)
+    other = make(22)
+    plan = sc._StencilPlan(fn.__code__)
+    result, closed = plan.entry(fn, 8)
+    assert closed and result
+    h = _adapter().install_stencil(fn, *result[0])
+    try:
+        assert fn(8) == 152 and other(8) == 162
+        before = h.owner.hits
+        seed = int("123456789")
+        fn.__closure__[0].cell_contents = seed
+        assert fn(8) == seed + 140 and fn(0) is seed
+        assert h.owner.hits == before + 1
+        del fn.__closure__[0].cell_contents
+        with pytest.raises(NameError):
+            fn(8)
+    finally:
+        h.close()
 
 
+def test_finally_with_effects_must_execute():
+    def score(n, events):
+        try:
+            total = 0
+            for i in range(n):
+                total += i * i
+            return total
+        finally:
+            events.append(n)
+
+    plan = sc._StencilPlan(score.__code__)
+    assert plan.entry(score, 3)[0] is None
 
 
+def test_hex_inverse_preserves_nan_behavior_and_rechecks_float(monkeypatch):
+    import struct
+    def convert(x, n):
+        for i in range(n):
+            x += i
+        return float.fromhex(x.hex())
+
+    cases = [(x, 0) for x in (-0.0, 0.25, 1e-310, math.inf, -math.inf,
+             struct.unpack("d", struct.pack("Q", 0xfff8000000000123))[0])] + [(1.25, 10)]
+    expected = [struct.pack("d", convert(*args)) for args in cases]
+    spec = sc.compile_stencil(convert, arg_kinds=[sc.ST_ARG_F64, sc.ST_ARG_I64], require_loop=True)
+    assert spec
+    h = _adapter().install_stencil(convert, *spec)
+    try:
+        assert [struct.pack("d", convert(*args)) for args in cases] == expected
+        assert h.owner.hits >= 1
+        before = h.owner.hits
+        class Replacement:
+            @staticmethod
+            def fromhex(value):
+                return value
+        monkeypatch.setitem(convert.__globals__, "float", Replacement)
+        assert convert(2.0, 1) == (2.0).hex()
+        assert h.owner.hits == before
+    finally:
+        h.close()

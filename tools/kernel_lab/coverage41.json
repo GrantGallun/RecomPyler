@@ -1,0 +1,426 @@
+{
+  "templates": {
+    "parts": [
+      {
+        "path": "test/test_string/test_templatelib.py",
+        "name": "TestTemplate.test_template_values",
+        "start": 91,
+        "end": 102,
+        "sha256": "3647bd50a55bfb26f83781c4c453ad5107c6fc963ccb4b3df385cbe7525002c2"
+      }
+    ],
+    "executed": [
+      "BUILD_TEMPLATE",
+      "BUILD_INTERPOLATION"
+    ],
+    "driver": "class Check:\n    def __init__(self):\n        self.count = 0\n    def assertEqual(self, actual, expected):\n        if actual != expected:\n            raise AssertionError\n        self.count += 1\n@0\ndef check():\n    result = Check()\n    test_template_values(result)\n    return result.count\nprint(check())",
+    "witnesses": {
+      "test_template_values": [
+        "BUILD_INTERPOLATION",
+        "BUILD_TEMPLATE"
+      ]
+    }
+  },
+  "group": {
+    "parts": [
+      {
+        "path": "test/test_sys_settrace.py",
+        "name": "TraceTestCase.test_try_except_star_named_exception_caught.<locals>.func",
+        "start": 1448,
+        "end": 1456,
+        "sha256": "16d3a5f4410268345d7c068aefd364d05e4ac528eb38e0284a2d2151e5b00df8"
+      }
+    ],
+    "executed": [
+      "CHECK_EG_MATCH",
+      "CALL_INTRINSIC_2",
+      "DELETE_FAST",
+      "PUSH_EXC_INFO",
+      "POP_EXCEPT",
+      "RAISE_VARARGS"
+    ],
+    "driver": "@0\ndef count(n):\n    total = 0\n    for _ in range(n):\n        func()\n        total += 1\n    return total\nprint(count(12000))",
+    "witnesses": {
+      "func": [
+        "CALL_INTRINSIC_2",
+        "CHECK_EG_MATCH",
+        "DELETE_FAST",
+        "POP_EXCEPT",
+        "PUSH_EXC_INFO",
+        "RAISE_VARARGS"
+      ]
+    }
+  },
+  "tk_root": {
+    "parts": [
+      {
+        "path": "tkinter/__init__.py",
+        "name": "NoDefaultRoot",
+        "start": 305,
+        "end": 316,
+        "sha256": "91cbe26a6dbe8e553ad166c91537af7735f40617d4dbd652d32e855824395404"
+      }
+    ],
+    "executed": [
+      "STORE_GLOBAL",
+      "DELETE_GLOBAL"
+    ],
+    "driver": "@0\ndef check():\n    NoDefaultRoot()\n    return int(_support_default_root)\nprint(check())",
+    "witnesses": {
+      "NoDefaultRoot": [
+        "DELETE_GLOBAL",
+        "STORE_GLOBAL"
+      ]
+    }
+  },
+  "lazy_annotation": {
+    "parts": [
+      {
+        "path": "test/test_opcodes.py",
+        "name": "OpcodeTest.test_do_not_recreate_annotations.<locals>.C",
+        "start": 48,
+        "end": 53,
+        "sha256": "6d274bd701ff9942033ee46059e8c3e74893ce326921c2ca7b321374c4b47d29"
+      }
+    ],
+    "executed": [
+      "DELETE_NAME",
+      "LOAD_LOCALS",
+      "LOAD_FROM_DICT_OR_GLOBALS",
+      "LOAD_BUILD_CLASS",
+      "CHECK_EXC_MATCH"
+    ],
+    "driver": "def check():\n    @0\n    return len(C.__annotations__)\nprint(check())",
+    "witnesses": {
+      "check": [
+        "LOAD_BUILD_CLASS"
+      ],
+      "check.<locals>.C": [
+        "CHECK_EXC_MATCH",
+        "DELETE_NAME",
+        "LOAD_LOCALS"
+      ],
+      "check.<locals>.C.__annotate__": [
+        "LOAD_FROM_DICT_OR_GLOBALS"
+      ]
+    }
+  },
+  "class_cell": {
+    "parts": [
+      {
+        "path": "test/test_scope.py",
+        "name": "ScopeTests.testClassNamespaceOverridesClosure.<locals>.X",
+        "start": 774,
+        "end": 776,
+        "sha256": "b5f7f18ea9e254f7d224eb2f0cd0d2e166bafb4f0a100c3cf20b9a42a52e22d9"
+      }
+    ],
+    "executed": [
+      "LOAD_FROM_DICT_OR_DEREF",
+      "LOAD_LOCALS"
+    ],
+    "driver": "def read(x):\n    @0\n    return X.y + x\nprint(read(42))",
+    "witnesses": {
+      "read.<locals>.X": [
+        "LOAD_FROM_DICT_OR_DEREF",
+        "LOAD_LOCALS"
+      ]
+    }
+  },
+  "future_annotation": {
+    "parts": [
+      {
+        "path": "test/typinganndata/ann_module5.py",
+        "name": "MyClass",
+        "start": 9,
+        "end": 10,
+        "sha256": "5de0b82d1083ca378f5731bb0d5215f04d26fee7243d50b29d9f2cd55ea6a7f4"
+      },
+      {
+        "path": "test/typinganndata/ann_module5.py",
+        "name": "annotations import",
+        "start": 3,
+        "end": 3,
+        "sha256": "5de0b82d1083ca378f5731bb0d5215f04d26fee7243d50b29d9f2cd55ea6a7f4"
+      }
+    ],
+    "executed": [
+      "IMPORT_FROM",
+      "SETUP_ANNOTATIONS"
+    ],
+    "driver": "@1\n@0\nprint(MyClass.value + len(MyClass.__annotations__))",
+    "witnesses": {
+      "<module>": [
+        "IMPORT_FROM"
+      ],
+      "MyClass": [
+        "SETUP_ANNOTATIONS"
+      ]
+    }
+  },
+  "teardown": {
+    "parts": [
+      {
+        "path": "test/test_ttk/test_extensions.py",
+        "name": "OptionMenuTest.tearDown",
+        "start": 202,
+        "end": 204,
+        "sha256": "2c25a76eb02921f2645eee767935f4b220567e239bf6209dd10d30def50d5b6c"
+      }
+    ],
+    "executed": [
+      "DELETE_ATTR",
+      "LOAD_SUPER_ATTR"
+    ],
+    "driver": "class Base:\n    def tearDown(self):\n        self.calls += 1\nclass Resource(Base):\n    def __init__(self, value):\n        self.textvar = value\n        self.calls = 0\n    @0\ndef check():\n    item = Resource(19)\n    item.tearDown()\n    return item.calls\nprint(check())",
+    "witnesses": {
+      "Resource.tearDown": [
+        "DELETE_ATTR",
+        "LOAD_SUPER_ATTR"
+      ]
+    }
+  },
+  "task_done": {
+    "parts": [
+      {
+        "path": "queue.py",
+        "name": "Queue.task_done",
+        "start": 72,
+        "end": 92,
+        "sha256": "5c2a0057e95a12f5de3e5c7d3f8de747eaea7139a5eb64626f185d93f48f8b79"
+      }
+    ],
+    "executed": [
+      "LOAD_SPECIAL",
+      "WITH_EXCEPT_START",
+      "RERAISE"
+    ],
+    "driver": "class Monitor:\n    def __enter__(self):\n        return self\n    def __exit__(self, kind, value, traceback):\n        return False\n    def notify_all(self):\n        pass\nclass Work:\n    def __init__(self, count):\n        self.all_tasks_done = Monitor()\n        self.unfinished_tasks = count\n    @0\ndef check(n):\n    queue = Work(n)\n    queue.task_done()\n    try:\n        queue.task_done()\n    except ValueError:\n        return queue.unfinished_tasks + 1\n    return 0\nprint(check(1))",
+    "witnesses": {
+      "Work.task_done": [
+        "LOAD_SPECIAL",
+        "RERAISE",
+        "WITH_EXCEPT_START"
+      ]
+    }
+  },
+  "deleted_cell": {
+    "parts": [
+      {
+        "path": "test/test_scope.py",
+        "name": "ScopeTests.testUnboundLocal_AfterDel.<locals>.errorInInner",
+        "start": 333,
+        "end": 338,
+        "sha256": "b5f7f18ea9e254f7d224eb2f0cd0d2e166bafb4f0a100c3cf20b9a42a52e22d9"
+      }
+    ],
+    "executed": [
+      "DELETE_DEREF"
+    ],
+    "driver": "@0\ndef check(n):\n    total = 0\n    for _ in range(n):\n        try:\n            errorInInner()\n        except NameError:\n            total += 1\n    return total\nprint(check(7000))",
+    "witnesses": {
+      "errorInInner": [
+        "DELETE_DEREF"
+      ]
+    }
+  },
+  "async_collect": {
+    "parts": [
+      {
+        "path": "test/test_unittest/testmock/testasync.py",
+        "name": "AsyncIteratorTest.test_mock_async_for.<locals>.iterate",
+        "start": 757,
+        "end": 762,
+        "sha256": "b6d566ed2bcd560f533085f9a3b451ad4aae3b8457e6af498bed3c27dd3ed2ba"
+      },
+      {
+        "path": "test/test_coroutines.py",
+        "name": "CoroutineTest.test_func_15.<locals>.reader",
+        "start": 777,
+        "end": 778,
+        "sha256": "e92e517fbc5da70f90e2455cfbe8546fa53405fb42362a91fffc8da4e6731164"
+      }
+    ],
+    "executed": [
+      "GET_AITER",
+      "GET_ANEXT",
+      "END_ASYNC_FOR",
+      "GET_AWAITABLE",
+      "SEND",
+      "END_SEND"
+    ],
+    "driver": "@0\n@1\nasync def generate(n):\n    for i in range(n):\n        yield i % 71\ntry:\n    reader(iterate(generate(32000))).send(None)\nexcept StopIteration as done:\n    print(sum(done.value))",
+    "witnesses": {
+      "iterate": [
+        "END_ASYNC_FOR",
+        "END_SEND",
+        "GET_AITER",
+        "GET_ANEXT",
+        "SEND"
+      ],
+      "reader": [
+        "END_SEND",
+        "GET_AWAITABLE",
+        "SEND"
+      ]
+    }
+  },
+  "delegate": {
+    "parts": [
+      {
+        "path": "test/test_yield_from.py",
+        "name": "TestPEP380Operation.test_delegator_is_visible_to_debugger.<locals>.spam",
+        "start": 973,
+        "end": 974,
+        "sha256": "e4c20f378610b8f5d8818f0b31132b5c64cf7e8bf6c485c70ea8a8f8dbd68e94"
+      },
+      {
+        "path": "test/test_yield_from.py",
+        "name": "TestPEP380Operation.test_delegator_is_visible_to_debugger.<locals>.eggs",
+        "start": 976,
+        "end": 977,
+        "sha256": "e4c20f378610b8f5d8818f0b31132b5c64cf7e8bf6c485c70ea8a8f8dbd68e94"
+      }
+    ],
+    "executed": [
+      "GET_YIELD_FROM_ITER",
+      "CLEANUP_THROW",
+      "SEND",
+      "END_SEND"
+    ],
+    "driver": "@0\n@1\ndef consume(n):\n    it = spam(range(5, n))\n    total = next(it)\n    it.close()\n    for x in eggs(range(n)):\n        total += x % 11\n    return total\nprint(consume(50000))",
+    "witnesses": {
+      "spam": [
+        "CLEANUP_THROW",
+        "GET_YIELD_FROM_ITER",
+        "SEND"
+      ],
+      "eggs": [
+        "END_SEND",
+        "GET_YIELD_FROM_ITER",
+        "SEND"
+      ]
+    }
+  },
+  "record_match": {
+    "parts": [
+      {
+        "path": "test/test_patma.py",
+        "name": "TestPatma.test_patma_211.<locals>.f",
+        "start": 2266,
+        "end": 2271,
+        "sha256": "ce4a802e1722fdd02ca6da58138a465a050edd360a150bbbba829586b3d15f55"
+      }
+    ],
+    "executed": [
+      "MATCH_KEYS",
+      "MATCH_MAPPING",
+      "GET_LEN",
+      "DELETE_SUBSCR"
+    ],
+    "driver": "@0\ndef read(a,b):\n    out = f({'x': a, 'y': 'y', 'z': b})\n    return out['x'] + out['z']\nprint(read(27, 4))",
+    "witnesses": {
+      "f": [
+        "DELETE_SUBSCR",
+        "GET_LEN",
+        "MATCH_KEYS",
+        "MATCH_MAPPING"
+      ]
+    }
+  },
+  "triple_match": {
+    "parts": [
+      {
+        "path": "test/test_patma.py",
+        "name": "TestPatma.test_patma_210.<locals>.f",
+        "start": 2249,
+        "end": 2254,
+        "sha256": "ce4a802e1722fdd02ca6da58138a465a050edd360a150bbbba829586b3d15f55"
+      }
+    ],
+    "executed": [
+      "MATCH_SEQUENCE",
+      "GET_LEN",
+      "DELETE_SUBSCR"
+    ],
+    "driver": "@0\ndef read(a,b,c):\n    out = f((a,b,c))\n    return out['x'] * out['y'] + out['z']\nprint(read(3,5,7))",
+    "witnesses": {
+      "f": [
+        "DELETE_SUBSCR",
+        "GET_LEN",
+        "MATCH_SEQUENCE"
+      ]
+    }
+  },
+  "subelement": {
+    "parts": [
+      {
+        "path": "xml/etree/ElementTree.py",
+        "name": "SubElement",
+        "start": 419,
+        "end": 434,
+        "sha256": "c0219b8554532be939142b7ac4247158433b936e880a420f48be34145b43e5b0"
+      }
+    ],
+    "executed": [
+      "DICT_UPDATE"
+    ],
+    "driver": "@0\nclass Parent:\n    def __init__(self):\n        self.count = 0\n    def makeelement(self, tag, attrib):\n        return attrib\n    def append(self, child):\n        self.count += 1\ndef check():\n    parent = Parent()\n    data = SubElement(parent, 'node', {'id': 12, 'size': 6}, size=14)\n    return parent.count + data['id'] * data['size']\nprint(check())",
+    "witnesses": {
+      "SubElement": [
+        "DICT_UPDATE"
+      ]
+    }
+  },
+  "call": {
+    "parts": [
+      {
+        "path": "operator.py",
+        "name": "call",
+        "start": 234,
+        "end": 236,
+        "sha256": "a9f9910965c31f841caad0447ee47299ac539a371422aefe200c86c60f3b4697"
+      },
+      {
+        "path": "operator.py",
+        "name": "pos",
+        "start": 128,
+        "end": 130,
+        "sha256": "a9f9910965c31f841caad0447ee47299ac539a371422aefe200c86c60f3b4697"
+      }
+    ],
+    "executed": [
+      "DICT_MERGE",
+      "CALL_INTRINSIC_1"
+    ],
+    "driver": "@0\n@1\ndef total(n):\n    s = 0\n    for i in range(n):\n        s += call(pos, a=i)\n    return s\nprint(total(45000))",
+    "witnesses": {
+      "call": [
+        "DICT_MERGE"
+      ],
+      "pos": [
+        "CALL_INTRINSIC_1"
+      ]
+    }
+  },
+  "topmost": {
+    "parts": [
+      {
+        "path": "importlib/metadata/__init__.py",
+        "name": "_topmost",
+        "start": 1054,
+        "end": 1059,
+        "sha256": "5476c7c22a65f9e8b5a07b799336d87fa70e792758fd95b161b53b530e3b2654"
+      }
+    ],
+    "executed": [
+      "UNPACK_EX"
+    ],
+    "driver": "@0\nclass Path:\n    def __init__(self, parts):\n        self.parts = parts\nprint(len(_topmost(Path(('library', 'utils', 'script.py')))))",
+    "witnesses": {
+      "_topmost": [
+        "UNPACK_EX"
+      ]
+    }
+  }
+}

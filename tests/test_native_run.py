@@ -42,7 +42,7 @@ def test_plan_does_not_execute_driver(source, capsys):
 @pytest.mark.parametrize("source", [
     "import os\n" + LOOP,
     "print('first')\n" + LOOP,
-    LOOP + "print('second')",
+    LOOP + "print('second', flush=True)",
     LOOP.replace("s = 0", "range = 42\ns = 0"),
     LOOP.replace("s = 0", "s = open('absent')"),
     LOOP.replace("s = 0", "s = 0\nprint = len"),
@@ -52,7 +52,7 @@ def test_plan_does_not_execute_driver(source, capsys):
     SQUARE.replace("x * x", "str(x) + str(x)"),
     SQUARE.replace("x * x", "globals()"),
     SQUARE.replace("import sys", "pass"),
-    SQUARE.replace("x * x", "[x]"),
+    SQUARE.replace("x * x", "[x, object()]"),
     SQUARE.replace("def square", "def print(x): pass\ndef square"),
 ])
 def test_python_effects_have_no_plan(source, capsys):
@@ -77,12 +77,82 @@ def launch(tmp_path):
     env.update(RECOMPYLER_LIBRARY_CACHE=str(tmp_path / "cache"), PYTHONNOUSERSITE="1")
 
     def run(source, *args, bare=False, flags=("--native", "--stats"), settings=None, shorthand=False):
-        script.write_text(source, encoding="utf8")
+        # A hosted recipe also checks the file stamp. Pass None to relaunch
+        # the same on-disk script without invalidating its training data.
+        if source is not None:
+            script.write_text(source, encoding="utf8")
         program = isolated if bare else exe
         command = [] if shorthand else ["run", *flags]
         return subprocess.run([program, *command, script, *map(str, args)], cwd=tmp_path,
                               capture_output=True, env={**env, **(settings or {})}, timeout=20)
     return run
+
+
+def test_combined_builtin_imports(launch):
+    source = """import array, math, sys
+values = array.array('d', [4.0, 9.0])
+print(math.sqrt(values[int(sys.argv[1])]))
+"""
+    for i in (0, 1):
+        result = launch(source, i, bare=bool(i))
+        assert result.returncode == 0 and result.stdout.strip() == str(float(i + 2)).encode(), result.stderr
+        assert (b"mode=native-run" if i else b"mode=native-cold") in result.stderr
+
+
+@pytest.mark.parametrize("provider", ["hashlib", "_hashlib"])
+@pytest.mark.parametrize("package", [False, True])
+def test_buffer_observation_rechecks_local_provider(launch, tmp_path, provider, package):
+    from hashlib import sha256
+    from array import array
+    source = """import hashlib
+from array import array
+def run():
+    data = array("d", [0.125, -0.0, 3.5]) * 1200
+    return hashlib.sha256(data).hexdigest()
+print(run())
+"""
+    expected = sha256(array("d", [0.125, -0.0, 3.5]) * 1200).hexdigest().encode()
+    for bare in False, True:
+        p = launch(source, bare=bare)
+        assert p.returncode == 0 and p.stdout.strip() == expected, p.stderr
+        assert (b"mode=native-run" if bare else b"mode=native-cold") in p.stderr
+    local = tmp_path / (provider + ".py")
+    if package:
+        (tmp_path / provider).mkdir()
+        local = tmp_path / provider / "__init__.py"
+    local.write_text("print('local provider')\nraise RuntimeError('overridden')", encoding="utf-8")
+    for _ in range(2):
+        p = launch(source, settings={"PYTHONDONTWRITEBYTECODE": "1"})
+        assert p.returncode and p.stdout.strip() == b"local provider", p.stderr
+        assert p.stderr.count(b"RuntimeError: overridden") == 1 and b"mode=native-" not in p.stderr
+    local.unlink()
+    if package:
+        local.parent.rmdir()
+    p = launch(source, bare=True)
+    assert p.returncode == 0 and p.stdout.strip() == expected and b"mode=native-run" in p.stderr
+
+
+@pytest.mark.parametrize("kind,values", [
+    ("d", [-0.0, 1.5, -2.0, 0.0]), ("q", [2**53 + 3, -21, 0]), ("q", []),
+])
+def test_buffer_observation_uses_live_storage_and_preserves_failure(launch, kind, values):
+    from array import array
+    from hashlib import sha256
+    source = f"""import array, sys
+from hashlib import sha256 as observe
+def run(n):
+    items = array.array({kind!r}, {values!r}) * n
+    return observe(items).hexdigest()
+print(run(int(sys.argv[1])))
+"""
+    for k, n in enumerate((1, 0, 2049, -1, "bad", 5)):
+        p = launch(source, n, bare=bool(k and n != "bad"))
+        if n == "bad":
+            assert p.returncode and not p.stdout and p.stderr.count(b"ValueError:") == 1
+            assert b"native_plan=guard-fallback" in p.stderr
+        else:
+            assert p.returncode == 0 and p.stdout.strip() == sha256(array(kind, values) * n).hexdigest().encode(), p.stderr
+            assert (b"mode=native-run" if k else b"mode=native-cold") in p.stderr
 
 
 def test_standalone_uses_live_args_and_recovers_from_damage(launch, tmp_path):
@@ -362,7 +432,7 @@ def test_private_maps_grow_preserve_order_and_reset(launch, source, args):
 @pytest.mark.parametrize("body", [
     "d = {1: 3.0, 2: 4}\nreturn d[n]",
     "d = {1: 3}\nreturn d",
-    "d = {1: 3}\na = d\nreturn a[n]",
+    "d = {1: 3}\na = d\na[n] = 0.5\nreturn a[n]",
     "d = {}\nfor i in range(n):\n    if i:\n        n = d[0]\n    d[0] = 1.5\nreturn n",
     "s = set()\ns.add(n)\nfor i in s:\n    n = i\nreturn n",
     "a = {}\nb = {}\nc = {}\nd = {}\ne = {}\nreturn len(e)",
@@ -446,6 +516,270 @@ def test_private_list_mutations_through_aliases(launch):
         assert result.returncode and b"IndexError" in result.stderr and not result.stdout
 
 
+PRIVATE_PREFIX = """\
+import sys
+def transform(n, start, stop):
+    source = list(range(n))
+    work = source[:]
+    put = work.insert
+    take = work.pop
+    put(0, take(-1))
+    work[:stop] = work[start::-1]
+    return len(work), work[0], work[-1], source[0], source[-1]
+print(transform(int(sys.argv[1]), int(sys.argv[2]), int(sys.argv[3])))
+"""
+
+CAPTURED_LIST = """\
+import sys
+def change(n):
+    data = list(range(n))
+    original = data
+    put = data.insert
+    take = data.pop
+    data = data[:]
+    data.append(99)
+    put(0, take(-1))
+    return original[0], data[0], original[-1], data[-1]
+print(change(int(sys.argv[1])))
+"""
+
+
+PREVIOUS_COPY = """\
+import sys
+def accumulate(n):
+    source = list(range(n))
+    total = 0
+    for i in range(n):
+        current = source[:]
+        if i > 0:
+            total += previous[0]
+        previous = current
+        current[0] = i
+    return total
+print(accumulate(int(sys.argv[1])))
+"""
+
+
+RESIZED_ALIAS = """\
+import sys
+def measure(n, start, stop):
+    values = list(range(n))
+    old = values
+    add = values.append
+    values = list(range(3))
+    old[:stop] = old[start::-1]
+    add(41)
+    total = 0
+    for i in range(len(old)):
+        total += (i + 1) * old[i]
+    return total, len(old), len(values)
+print(measure(int(sys.argv[1]), int(sys.argv[2]), int(sys.argv[3])))
+"""
+
+
+@pytest.mark.parametrize("source", [PRIVATE_PREFIX, CAPTURED_LIST, PREVIOUS_COPY, RESIZED_ALIAS])
+def test_plan_private_list_edits(source):
+    assert plan(source) is not None
+
+
+def test_full_list_slice_shares_copy_lowering():
+    snapshot = plan(PRIVATE_PREFIX)
+    assert snapshot and snapshot == plan(PRIVATE_PREFIX.replace("source[:]", "source.copy()"))
+
+
+@pytest.mark.parametrize("before,after", [
+    ("work[start::-1]", "source[start::-1]"),
+    ("work[:stop]", "work[:work.pop()]"),
+    ("start::-1", "start::-2"),
+    ("take(-1)", "take(index=-1)"),
+])
+def test_decline_uncertain_private_list_edits(before, after):
+    assert plan(PRIVATE_PREFIX.replace(before, after)) is None
+
+
+@pytest.mark.parametrize("source,inputs", [
+    (PRIVATE_PREFIX, [(7, 3, 4), (11, -3, -2), (9, -100, 0), (20, 30, 80), (2000, 1001, 1002),
+                      (8, 4, 2), (9, 2, 6), (6, -7, 2), (1024, -1, 0), (2048, 2046, 100)]),
+    (PRIVATE_PREFIX.replace("work[:stop] = work[start::-1]", "work[:] = work[::-1]"),
+     [(4, 0, 0), (7, 0, 0)]),
+    (PRIVATE_PREFIX.replace("work[:stop] = work[start::-1]", "work[:3] = work[2::-1]"),
+     [(6, 0, 0), (2, 0, 0)]),
+    (PRIVATE_PREFIX.replace("list(range(n))", "[1.75, -0.0, 3.125, -4.5]"),
+     [(4, 2, 3), (4, -2, 1), (4, -2, 4)]),
+    (PRIVATE_PREFIX.replace("list(range(n))", "[False, True, True, False]"),
+     [(4, 2, 3), (4, 3, 0), (4, 0, 4)]),
+    (CAPTURED_LIST, [(5,), (1,), (2000,)]),
+    (PREVIOUS_COPY, [(2,), (21,), (1025,)]),
+    (RESIZED_ALIAS, [(0, -1, 0), (8, -9, 8), (9, 1, 4), (1024, -1, 0), (2048, 2046, 100)]),
+])
+def test_private_list_edits_preserve_receivers_and_copy(launch, source, inputs):
+    import sys
+
+    for i, args in enumerate(inputs):
+        expected = subprocess.check_output([sys.executable, "-c", source, *map(str, args)])
+        result = launch(source, *args, bare=bool(i))
+        assert (result.returncode, result.stdout) == (0, expected), result.stderr
+        assert (b"mode=native-run" if i else b"mode=native-cold") in result.stderr
+
+
+@pytest.mark.parametrize("source,invalid,error,valid,expected", [
+    # Removing the entire prefix succeeds. Reading the first element then fails.
+    (PRIVATE_PREFIX, (8, -9, 8), b"IndexError: list index out of range",
+     (8, 1, 2), b"(8, 0, 6, 0, 7)"),
+    # The saved pop still targets the empty original after the copy gets an item.
+    (CAPTURED_LIST, (0,), b"IndexError: pop from empty list", (5,), b"(4, 0, 3, 99)"),
+])
+def test_private_list_failure_replays_once_and_preserves_plan(launch, tmp_path, source, invalid, error, valid, expected):
+    for cold in (True, False):
+        result = launch(source, *invalid)
+        assert result.returncode and not result.stdout
+        assert result.stderr.count(error) == 1, result.stderr
+        assert b"mode=native-" not in result.stderr
+        if cold:
+            assert b"native_plan=saved" in result.stderr
+            [recipe] = (tmp_path / "cache/native-run").iterdir()
+            original = recipe.read_bytes()
+        else:
+            assert b"native_plan=guard-fallback" in result.stderr
+            assert b"native_plan=saved" not in result.stderr
+            assert recipe.read_bytes() == original
+    recovered = launch(source, *valid, bare=True)
+    assert recovered.returncode == 0 and recovered.stdout.splitlines() == [expected], recovered.stderr
+    assert b"mode=native-run" in recovered.stderr
+
+
+@pytest.mark.parametrize("flags", [("--stats",), ("--native", "--stats")])
+def test_private_list_restores_hosted_recipe_after_failed_read(launch, flags):
+    source = """\
+import sys
+def edit(n, start, stop):
+    xs = list(range(1, n + 1))
+    alias = xs
+    add = xs.append
+    for i in range(1):
+        xs[:stop] = xs[start::-1]
+    first = alias[0]
+    add(41)
+    return first + 3 * len(alias) + 5 * xs[-2] + 7 * alias[-1]
+
+n = int(sys.argv[1])
+for i in range(40):
+    a = edit(n, -1, 0)
+try:
+    edit(8, -9, 8)
+except IndexError:
+    print('empty')
+for i in range(40):
+    b = edit(n, 2, n - 1)
+print(a, b)
+if 'warm' in sys.argv:
+    assert 'recompyler._stencil_compile' not in sys.modules
+"""
+    # The exception handler keeps the driver in Python. Count successful
+    # native calls separately from the one deliberately failed read.
+    cold = launch(source, 1024, flags=flags)
+    assert cold.returncode == 0 and cold.stdout.splitlines() == [b"empty", b"12578 5425"], cold.stderr
+    assert b"stencils=1(edit)" in cold.stderr and b"hits=80" in cold.stderr.split()
+    for n, expected in [(2048, b"24866 10545"), (5, b"350 330")]:
+        warm = launch(None, n, "warm", flags=flags)
+        assert warm.returncode == 0 and warm.stdout.splitlines() == [b"empty", expected], warm.stderr
+        stats = warm.stderr.split()
+        assert b"stencil_reused=1" in stats and b"layout_hits=80" in stats, warm.stderr
+        assert b"hits=80" in stats
+
+
+ADJACENT_SLICES = """\
+import sys
+def exchange(n, lo, end, start, hi):
+    data = list(range(n))
+    alias = data
+    data[lo:hi] = data[start:hi] + data[lo:end]
+    return alias
+print(exchange(int(sys.argv[1]), int(sys.argv[2]), int(sys.argv[3]), int(sys.argv[4]), int(sys.argv[5])))
+"""
+
+
+@pytest.mark.parametrize("before,after", [
+    ("data[lo:end]", "data[lo:data.pop()]"),
+    ("data[lo:end]", "data[lo:alias.pop()]"),
+    ("data[lo:hi]", "data[data.pop():hi]"),
+    ("data[lo:end]", "list(range(n))[lo:end]"),
+    ("data[start:hi]", "data[start:hi:2]"),
+    ("data[lo:hi]", "data[lo:hi:2]"),
+    ("data[lo:hi] =", "saved ="),
+])
+def test_decline_unsafe_slice_exchange(before, after):
+    changed = ADJACENT_SLICES.replace(before, after)
+    assert changed != ADJACENT_SLICES
+    assert plan(changed) is None
+
+
+def test_decline_unsafe_slice_exchange_through_saved_method():
+    source = ADJACENT_SLICES.replace("alias = data", "alias = data\n    take = alias.pop")
+    assert plan(source) is not None
+    changed = source.replace("data[lo:end]", "data[lo:take()]")
+    assert changed != source and plan(changed) is None
+
+
+@pytest.mark.parametrize("direction", ["range(n)", "reversed(range(n))"])
+def test_plan_adjacent_loops(direction):
+    source = ADJACENT_SLICES.replace(
+        "data[lo:hi] = data[start:hi] + data[lo:end]",
+        f"for i in {direction}:\n        data[i:] = data[i + 2:] + data[i:i + 2]")
+    assert source != ADJACENT_SLICES
+    assert plan(source) is not None
+
+
+@pytest.mark.parametrize("source", [
+    ADJACENT_SLICES,
+    ADJACENT_SLICES.replace("list(range(n))", "[True, True, False, False, True]"),
+    ADJACENT_SLICES.replace("list(range(n))", "[1.25, -0.0, 3.5, 0.0, -2.75, 4.0]"),
+    ADJACENT_SLICES.replace("data[lo:hi] = data[start:hi] + data[lo:end]", "data[:] = data[start:] + data[:end]"),
+    ADJACENT_SLICES.replace("data[lo:hi] = data[start:hi] + data[lo:end]", "data[1:5] = data[3:5] + data[1:3]"),
+])
+def test_exchange_preserves_alias_and_clips_each_bound(launch, source):
+    import sys
+
+    for i, args in enumerate([(9, 1, 3, 3, 5), (7, -6, -3, -3, -1), (0, 0, 0, 0, 0),
+                              (6, -2**63, 2, 2, 2**63-1), (7, 0, 0, 0, 7), (12, 2, 6, 6, 10)]):
+        expected = subprocess.check_output([sys.executable, "-c", source, *map(str, args)])
+        result = launch(source, *args, bare=bool(i))
+        assert (result.returncode, result.stdout) == (0, expected), result.stderr
+        assert (b"mode=native-run" if i else b"mode=native-cold") in result.stderr
+
+
+def test_repeated_exchange_moves_either_end_or_two_blocks(launch):
+    import sys
+
+    source = ADJACENT_SLICES.replace(
+        "data[lo:hi] = data[start:hi] + data[lo:end]",
+        "for i in range(7):\n        alias[lo:hi] = data[start:hi] + alias[lo:end]")
+    for i, args in enumerate([(71, 2, 3, 3, 70), (71, 2, 69, 69, 70),
+                              (129, -97, -60, -60, -2), (601, 0, 300, 300, 600),
+                              (36, 5, 5, 5, 30), (36, 5, 30, 30, 30)]):
+        expected = subprocess.check_output([sys.executable, "-I", "-S", "-c", source, *map(str, args)])
+        result = launch(source, *args, bare=bool(i))
+        assert (result.returncode, result.stdout) == (0, expected), result.stderr
+        assert (b"mode=native-run" if i else b"mode=native-cold") in result.stderr
+
+
+def test_exchange_replays_gap_or_overlap_and_keeps_cached_plan(launch, tmp_path):
+    import sys
+
+    assert b"mode=native-cold" in launch(ADJACENT_SLICES, 8, 0, 3, 3, 8).stderr
+    [recipe] = (tmp_path / "cache/native-run").iterdir()
+    original = recipe.read_bytes()
+    for args in [(9, 0, 2, 4, 7), (6, 0, 4, 2, 5)]:
+        expected = subprocess.check_output([sys.executable, "-c", ADJACENT_SLICES, *map(str, args)])
+        result = launch(ADJACENT_SLICES, *args)
+        assert (result.returncode, result.stdout) == (0, expected), result.stderr
+        assert b"mode=native-" not in result.stderr and b"native_plan=guard-fallback" in result.stderr
+        assert b"native_plan=saved" not in result.stderr and recipe.read_bytes() == original
+    recovered = launch(ADJACENT_SLICES, 5, 1, 2, 2, 4, bare=True)
+    assert recovered.returncode == 0 and recovered.stdout.splitlines() == [b"[0, 2, 3, 1, 4]"]
+    assert b"mode=native-run" in recovered.stderr
+
+
 def test_module_loop_pops_integer_list_into_dict(launch):
     source = """\
 import sys
@@ -518,6 +852,7 @@ print(run(int(sys.argv[1])))
 @pytest.mark.parametrize("source,inputs", [
     (PARTICLE, [(0, "0.0"), (1, "-0.0"), (1000000, "0.001"), (17, "-0.25")]),
     (COUNTER, [(1,), (-13,), (2222,)]),
+    (COUNTER.replace("class Counter:", "class Counter(object):"), [(2,), (5,)]),
     (RECORD_LOOP, [(0,), (1,), (10000,)]),
 ])
 def test_native_records_match_python(launch, source, inputs):
@@ -533,7 +868,7 @@ def test_native_records_match_python(launch, source, inputs):
 
 @pytest.mark.parametrize("source", [
     COUNTER.replace("class Counter:", "@print\nclass Counter:"),
-    COUNTER.replace("class Counter:", "class Counter(object):"),
+    COUNTER.replace("class Counter:", "class Counter(Unknown):"),
     COUNTER.replace("class Counter:", "class Counter:\n    print('class body')"),
     COUNTER.replace("class Counter:", "class Counter:\n    __slots__ = ('value',)"),
     COUNTER.replace("def bump", "@property\n    def bump"),
@@ -924,9 +1259,9 @@ def test_only_unobservable_intermediate_lists_are_removed(launch, change, arrays
         assert b"mode=native-" in result.stderr
 
 
-def test_checked_read_requires_definite_binding():
+def test_checked_read_after_comprehension_has_a_guard():
     source = DEVIATIONS.replace("    data =", "    if n > 3:\n        x = 3.0\n    data =")
-    assert plan(source.replace("return total", "return total + x")) is None
+    assert plan(source.replace("return total", "return total + x"))
 
 
 @pytest.mark.parametrize("expr,expected", [
@@ -1085,8 +1420,8 @@ print(run(int(sys.argv[1])))
 
 @pytest.mark.parametrize("tail", [
     'f"n={a}, value={b:.3f}, 100% {b - 0.25} ({a * 2})"',
-    "a, b", "(b,)", "a * 2, b, a + 1", 'f"{a} {b}"',
-    'f"{a + 1}{a + 2}{a + 3}"', 'f"{a}"',
+    "a, b", "(b,)", "a * 2, b, a + 1", 'f"{a} {b}"', 'f"{a}\\n{b}"',
+    'f"{a + 1}{a + 2}{a + 3}"', 'f"{a}"', 'f"{a!r}"', 'f"{b!a} {a!s}"',
 ])
 def test_compound_numeric_output(launch, tail):
     import sys
@@ -1098,8 +1433,8 @@ def test_compound_numeric_output(launch, tail):
         assert b"mode=native-" in result.stderr
 
 
-@pytest.mark.parametrize("tail", ['f"{a!r}"', 'f"{a:.2f}"', 'f"{b:.21f}"',
-                                  'f"{a}\\x00{b}"', 'f"{a}\\n{b}"',
+@pytest.mark.parametrize("tail", ['f"{a!r:.2f}"', 'f"{a:.2f}"', 'f"{b:.21f}"',
+                                  'f"{a}\\x00{b}"', 'f"{a}\\r{b}"',
                                   'f"' + "{a}" * 13 + '"', 'f"' + "p" * 513 + '{a}"'])
 def test_compound_output_bounds(tail):
     assert plan(MULTI.replace(MULTI.split("    return ")[-1].splitlines()[0], tail)) is None
@@ -1249,6 +1584,493 @@ print(run(int(sys.argv[1])))
 """
 
 
+@pytest.mark.parametrize("expr,found,missing", [
+    ("any(x == n for x in range(10))", b"True", b"False"),
+    ("all(x != n for x in range(10))", b"False", b"True"),
+])
+def test_inline_truth_result_survives_generator_exit(launch, expr, found, missing):
+    source = f"""\
+import sys
+def choose(n):
+    return {expr}
+def wrapper(n):
+    return choose(n)
+print(wrapper(int(sys.argv[1])))
+"""
+    for i, (n, expected) in enumerate([(0, found), (9, found), (12, missing)]):
+        p = launch(source, n, bare=bool(i))
+        assert p.returncode == 0 and p.stdout.strip() == expected, p.stderr
+        assert (b"mode=native-run" if i else b"mode=native-cold") in p.stderr
+
+
+@pytest.mark.parametrize("expr,hit,empty", [
+    ("any(6 // x > 0 for x in range(n, -1, -1))", b"True", b"False"),
+    ("all(6 // x < 0 for x in range(n, -1, -1))", b"False", b"True"),
+])
+def test_inline_truth_exit_skips_later_exception(launch, expr, hit, empty):
+    source = f"""\
+import sys
+def choose(n):
+    return {expr}
+def wrapper(n):
+    return choose(n)
+print(wrapper(int(sys.argv[1])))
+"""
+    for i, (n, want) in enumerate([(7, hit), (-1, empty), (1, hit)]):
+        p = launch(source, n, bare=bool(i))
+        assert p.returncode == 0 and p.stdout.strip() == want, p.stderr
+        assert (b"mode=native-run" if i else b"mode=native-cold") in p.stderr
+    failed = launch(source, 0)
+    assert failed.returncode and not failed.stdout
+    assert failed.stderr.count(b"ZeroDivisionError:") == 1
+    assert b"native_plan=guard-fallback" in failed.stderr
+
+
+@pytest.mark.parametrize("success,exhausted,want,miss", [
+    ("i", "-1", b"4", b"-1"),
+    ("1.25", "-1", b"1.25", b"-1"),
+    ("i, n", "-1, n", b"(4, 3)", b"(-1, 17)"),
+])
+def test_inline_loop_returns_to_caller(launch, success, exhausted, want, miss):
+    source = f"""\
+import sys
+def choose(n):
+    for i in (x*x for x in range(5)):
+        if i >= n:
+            return {success}
+    return {exhausted}
+def wrapper(n):
+    return choose(n)
+print(wrapper(int(sys.argv[1])))
+"""
+    for n, expected in [(3, want), (17, miss)]:
+        p = launch(source, n, bare=n == 17)
+        assert p.returncode == 0 and p.stdout.strip() == expected, p.stderr
+        assert (b"mode=native-run" if n == 17 else b"mode=native-cold") in p.stderr
+
+
+TUPLE_TOTAL = """\
+import sys
+def reduce_values(n, mode):
+    total = 0
+    for i in range(n):
+        total += hash((i, mode))
+    return total
+print(reduce_values(int(sys.argv[1]), int(sys.argv[2])))
+"""
+TUPLE_STREAM = """\
+import sys
+def collect(n, base):
+    out = []
+    for i in range(n):
+        if i % 3 == 1:
+            out.append((base, -i))
+        else:
+            out.append((i, base))
+    return len(out), hash(tuple(out))
+print(collect(int(sys.argv[1]), int(sys.argv[2])))
+"""
+TUPLE_KEYS = """\
+import sys
+def select(rows, keys):
+    total = 0
+    for row in rows:
+        projected = tuple(row[i] for i in keys)
+        total += hash(projected)
+    return total
+rows = [tuple(range(i, i+7)) for i in range(-5,9)]
+keys = [1, int(sys.argv[1]), -1, 0]
+print(select(rows * int(sys.argv[2]), keys))
+"""
+
+
+@pytest.mark.parametrize("source", [TUPLE_TOTAL, TUPLE_STREAM,
+    TUPLE_STREAM.replace("(base, -i)", "base").replace("(i, base)", "i"),
+])
+def test_native_tuple_order_and_signed_boundaries(launch, source):
+    import sys
+
+    for i, args in enumerate([(0, -1), (1, 0), (100, 3), (23, -5), (18, (1 << 61) - 1),
+                              (9, -(1 << 61)), (25, (1 << 63) - 1), (4, -(1 << 63))]):
+        expected = subprocess.check_output([sys.executable, "-c", source, *map(str, args)])
+        p = launch(source, *args, bare=bool(i))
+        assert p.returncode == 0 and p.stdout == expected, p.stderr
+        assert (b"mode=native-run" if i else b"mode=native-cold") in p.stderr
+
+
+@pytest.mark.parametrize("expr", ["(n, -1, True)", "tuple([n, 0, n])", "tuple(range(n))"])
+def test_native_tuple_hash_exact_fields(launch, expr):
+    source = f"import sys\nn = int(sys.argv[1])\nprint(hash({expr}))"
+    for i, n in enumerate([0, -3, 17]):
+        value = {"(n, -1, True)": (n, -1, True), "tuple([n, 0, n])": (n, 0, n),
+                 "tuple(range(n))": tuple(range(n))}[expr]
+        p = launch(source, n, bare=bool(i))
+        assert p.returncode == 0 and p.stdout.strip() == str(hash(value)).encode(), p.stderr
+        assert (b"mode=native-run" if i else b"mode=native-cold") in p.stderr
+
+
+ROW_PERIOD = """\
+import sys
+def project(lines, start, stride):
+    acc = 0
+    for line in lines:
+        items = tuple(x for x in line[start::stride])
+        acc += hash(items)
+    return acc
+blocks = [list(range(-j, j+1)) for j in range(int(sys.argv[1]))]
+print(project(blocks * int(sys.argv[2]), int(sys.argv[3]), int(sys.argv[4])))
+"""
+
+
+def test_row_period_preserves_skipped_errors_and_recovery(launch):
+    import sys
+
+    for args, mode in [
+        ((5, 9, -4, 2), b"mode=native-cold"),
+        ((0, 10, 0, 0), b"mode=native-run"),
+        ((7, 0, 0, 0), b"mode=native-run"),
+        ((4, -8, 0, 0), b"mode=native-run"),
+        ((3, 2, 0, 0), b"native_plan=guard-fallback"),
+        ((8, 19, -1, -2), b"mode=native-run"),
+    ]:
+        expected = subprocess.run([sys.executable, "-c", ROW_PERIOD, *map(str, args)], capture_output=True)
+        p = launch(ROW_PERIOD, *args, bare=mode == b"mode=native-run")
+        assert p.returncode == expected.returncode and p.stdout == expected.stdout, p.stderr
+        assert mode in p.stderr
+        if expected.returncode:
+            assert not p.stdout and p.stderr.count(b"ValueError: slice step cannot be zero") == 1
+
+
+def test_row_period_preserves_each_write_to_indices(launch):
+    import sys
+
+    # A five-position update cycle crosses the fourteen-row boundary.
+    source = TUPLE_KEYS.replace("        projected =", "        keys[0] = (keys[0] + 1) % 5\n        projected =")
+    for i, args in enumerate([(1, 1), (-4, 0), (3, 5)]):
+        expected = subprocess.check_output([sys.executable, "-c", source, *map(str, args)])
+        p = launch(source, *args, bare=bool(i))
+        assert not p.returncode and p.stdout == expected, p.stderr
+        assert (b"mode=native-run" if i else b"mode=native-cold") in p.stderr
+
+
+@pytest.mark.parametrize("before,after,fold", [
+    ("rows * int(sys.argv[2])", "int(sys.argv[2]) * rows", True),
+    ("row[i]", "row[i] - 2", True),
+    ("row[i]", "row[i] + keys[0]", True),
+    ("row[i]", "row[i] + previous", False),
+    ("tuple(row[i] for i in keys)", "tuple(previous)", False),
+    ("row[i]", "row[keys.pop()]", False),
+    ("rows * int(sys.argv[2])", "rows", False),
+    ("projected = tuple", "keys[0] = 1\n        projected = tuple", False),
+    ("projected = tuple", "keys = keys[::-1]\n        projected = tuple", False),
+    ("projected = tuple", "if row[0]: continue\n        projected = tuple", False),
+    ("projected = tuple", "other = projected\n        projected = tuple", False),
+    ("projected = tuple", "row.append(1)\n        projected = tuple", False),
+    ("projected = tuple", "other = transform(row)\n        projected = tuple", False),
+    ("projected = tuple", "other = (x for x in keys)\n        projected = tuple", False),
+])
+def test_row_period_requires_a_stable_summand(before, after, fold):
+    import ast
+    from recompyler._native_driver import ROW_INTRINSICS
+    from recompyler._native_hashes import normalize
+
+    source = TUPLE_KEYS.replace(before, after)
+    assert source != TUPLE_KEYS
+    original = ast.parse(source)
+    saved = ast.dump(original, include_attributes=True)
+    tree = normalize(original)
+    assert tree is not None and ast.dump(original, include_attributes=True) == saved
+    calls = {node.id for node in ast.walk(tree) if isinstance(node, ast.Name) and node.id in ROW_INTRINSICS}
+    assert calls == (set(ROW_INTRINSICS) if fold else set())
+
+
+def test_tuple_total_replays_bad_index_without_prior_output(launch):
+    import sys
+
+    for n, count, mode in [(-7, 12, b"mode=native-cold"), (7, 1, b"native_plan=guard-fallback"),
+                           (-8, 2, b"native_plan=guard-fallback"), (6, 0, b"mode=native-run"),
+                           (-1, 5, b"mode=native-run")]:
+        expected = subprocess.run([sys.executable, "-c", TUPLE_KEYS, str(n), str(count)], capture_output=True)
+        p = launch(TUPLE_KEYS, n, count, bare=mode == b"mode=native-run")
+        assert p.returncode == expected.returncode and p.stdout == expected.stdout, p.stderr
+        assert mode in p.stderr
+        if expected.returncode:
+            assert p.stderr.count(b"IndexError:") == 1 and not p.stdout
+
+
+def test_tuple_total_does_not_reinterpret_other_returns(launch):
+    source = TUPLE_TOTAL.replace("        total +=", "        if i == 0:\n            return (3, 5)\n        total +=")
+    for n, want in [(2, b"(3, 5)"), (0, b"0")]:
+        p = launch(source, n, 1)
+        assert p.returncode == 0 and p.stdout.strip() == want, p.stderr
+
+
+@pytest.mark.parametrize("expr", ["[x, 1]", "(1, 2.5)", "tuple([1.0, 2.0])", "str(x)", "sys.argv[1]",
+                                  "bytes(range(3))", "([x],)", "object()", "(None, x)"])
+def test_native_tuple_hash_declines_other_kinds(expr):
+    assert plan(f"import sys\nx = int(sys.argv[1])\nprint(hash({expr}))") is None
+
+
+@pytest.mark.parametrize("source", [
+    TUPLE_STREAM.replace("out = []", "out = []\n    alias = out"),
+    TUPLE_STREAM.replace("out = []", "out = []\n    out.append(*[])"),
+    TUPLE_STREAM.replace("return len(out)", "out.reverse()\n    return len(out)"),
+    TUPLE_STREAM.replace("return len(out)", "return out[0]"),
+    TUPLE_STREAM.replace("out = []", "out = []\n    hash = len"),
+    TUPLE_STREAM.replace("out = []", "out = []\n    tuple = list"),
+    TUPLE_STREAM.replace("out = []", "out = []\n    len = sum"),
+    TUPLE_STREAM.replace("collect(n, base)", "collect(n, base=1)"),
+    TUPLE_TOTAL.replace("total = 0", "total = 1"),
+    TUPLE_TOTAL.replace("total = 0", "total = 0.0"),
+    TUPLE_TOTAL.replace("total +=", "other = total\n        total +="),
+    TUPLE_TOTAL.replace("total +=", "if mode: return (7, 1)\n        total +="),
+    TUPLE_TOTAL.replace("print(reduce_values", "alias = reduce_values\nprint(reduce_values"),
+])
+def test_tuple_stream_rejects_unproven_uses(source):
+    import ast
+    from recompyler._native_hashes import normalize
+
+    assert normalize(ast.parse(source)) is None
+
+
+CYCLIC_OUTPUT = """\
+import sys
+def total(first, second):
+    value = 0
+    for x, y in zip(first, second):
+        value += x * y
+    return value
+a = [2, -3, 4] * 3
+b = [float(sys.argv[1]), 0.25] * 4
+c = [1.5, -3.25] * int(sys.argv[2])
+runs = [(a, b), (a, c), (a, a)]
+for step in range(8):
+    left, right = runs[step % 3]
+    print(total(left, right))
+"""
+
+
+@pytest.mark.parametrize("count", [3, 4, 8, 19, 301, 520, 1703])
+def test_cyclic_output_keeps_live_arguments_and_partial_periods(launch, count):
+    import sys
+
+    source = CYCLIC_OUTPUT.replace("range(8)", f"range({count})")
+    for i, args in enumerate([("1.125", "3"), ("-3.5", "1"), ("0.25", "9")]):
+        expected = subprocess.check_output([sys.executable, "-c", source, *args])
+        p = launch(source, *args, bare=bool(i))
+        assert p.returncode == 0 and p.stdout == expected, p.stderr
+        assert (b"mode=native-run" if i else b"mode=native-cold") in p.stderr
+
+
+@pytest.mark.parametrize("source,good,bad", [
+    (CYCLIC_OUTPUT.split("runs =")[0] + "print(total(a,b))\nprint(total(a,c))", (1.125, 3), (-9.5, 0)),
+    (CYCLIC_OUTPUT, (1.125, 3), (-9.5, -1)),
+    (CYCLIC_OUTPUT.replace("range(8)", "range(7500)"), (0.25, 3), (1e45, 3)),
+    (CYCLIC_OUTPUT.replace("x * y", "x / y").replace("1.5,", "float(sys.argv[3]),"),
+     (1.125, 3, 1.0), (-9.5, 1, 0.0)),
+])
+def test_independent_reductions_replay_only_once(launch, source, good, bad):
+    import sys
+
+    for args, mode in [(good, b"mode=native-cold"), (bad, b"native_plan=guard-fallback"),
+                       (good, b"mode=native-run")]:
+        expected = subprocess.run([sys.executable, "-c", source, *map(str, args)], capture_output=True)
+        p = launch(source, *args, bare=mode == b"mode=native-run")
+        assert p.returncode == expected.returncode and p.stdout == expected.stdout, p.stderr
+        assert mode in p.stderr
+        if p.returncode:
+            assert p.stderr.count(b"ZeroDivisionError:") == 1
+
+
+@pytest.mark.parametrize("before,after", [
+    ("value = 0", "first.append(1)\n    value = 0"),
+    ("value = 0", "first[0] = 10\n    value = 0"),
+    ("value = 0", "alias = first\n    alias += second\n    value = 0"),
+    ("value = 0", "print(123)\n    value = 0"),
+    ("value = 0", "value = step"),
+    ("value = 0", "value = len(runs)"),
+    ("x * y", "x * y + float(sys.argv[1])"),
+    ("a = [2, -3, 4] * 3", "a = iter([1, 2, 3])"),
+    ("a = [2, -3, 4] * 3", "a = [[1], [2]]"),
+    ("(a, b)", "(a, b, c)"),
+    ("(a, b)", "(a, c.copy())"),
+    ("step % 3", "step % 4"),
+    ("step % 3", "step % 2"),
+    ("step % 3", "step % True"),
+    ("range(8)", "range(0)"),
+    ("range(8)", "range(2)"),
+    ("range(8)", "range(65536)"),
+    ("for step in", "range = list\nfor step in"),
+    ("left, right =", "step, right ="),
+    ("left, right =", "left, left ="),
+    ("left, right =", "runs, right ="),
+    ("total(left, right)", "total(a, right)"),
+    ("print(total(left, right))", "print(total(left, right), flush=True)"),
+])
+def test_cyclic_output_declines_unstable_observations(before, after):
+    source = CYCLIC_OUTPUT.replace(before, after)
+    assert source != CYCLIC_OUTPUT
+    try:
+        payload = plan(source)
+    except ValueError:
+        payload = None
+    assert payload is None
+
+
+@pytest.mark.parametrize("bounds,body", [
+    ("n", "total += xs[i]"),
+    ("n", "if i == 1:\n            continue\n        total += xs[i]"),
+    ("n - 1, -1, -1", "total += xs[i]"),
+    ("0, n, 2", "total = xs[i]"),
+])
+def test_indexed_numeric_loop_preserves_seed_and_late_float(launch, bounds, body):
+    import sys
+
+    source = f"""import sys
+def measure(xs, n):
+    total = 0
+    for i in range({bounds}):
+        {body}
+    return total
+
+data = [9007199254740993, -9007199254740992, -0.5, 1, 2]
+print(measure(data, int(sys.argv[1])))
+"""
+    for j, n in enumerate((0, 1, 2, 3, 5, -1, 7, 4)):
+        ref = subprocess.run([sys.executable, "-I", "-S", "-c", source, str(n)], capture_output=True)
+        warm = j and not ref.returncode
+        p = launch(source, n, bare=bool(warm))
+        assert (p.returncode, p.stdout) == (ref.returncode, ref.stdout), p.stderr
+        if ref.returncode:
+            assert p.stderr.count(b"IndexError:") == 1 and b"native_plan=guard-fallback" in p.stderr
+        else:
+            assert (b"mode=native-run" if warm else b"mode=native-cold") in p.stderr
+
+
+COLLECTED = """import sys
+first = [i - 3 for i in range(9)]
+second = [n if k % 2 else n * 0.5 for k, n in enumerate(first)]
+third = second.copy()
+third[-2] = float(sys.argv[1])
+
+class Math:
+    def combine(self, a, b):
+        acc = 0
+        for x, y in zip(a, b):
+            acc += x * y
+        return acc
+
+apply = Math().combine
+table = [(first, first), (first, third), (second, first)]
+results = []
+for j in range(8):
+    row = table[j % len(table)]
+    results.append(apply(row[0], row[-1]))
+print(results)
+"""
+
+
+@pytest.mark.parametrize("count", [3, 4, 5, 6, 8, 19])
+def test_collected_cycle_keeps_numeric_types_and_dynamic_inputs(launch, count):
+    import sys
+
+    source = COLLECTED.replace("range(8)", f"range({count})")
+    for i, value in enumerate(("1.25", "-7.5", "-0.0")):
+        expected = subprocess.check_output([sys.executable, "-I", "-S", "-c", source, value])
+        p = launch(source, value, bare=bool(i))
+        assert p.returncode == 0 and p.stdout == expected, p.stderr
+        assert (b"mode=native-run" if i else b"mode=native-cold") in p.stderr
+
+
+@pytest.mark.parametrize("formula,rows", [
+    ("for i in range(len(a)):\n            acc += a[i] * b[i]",
+     "(first, third), (third, second)"),
+    ("for y in b:\n            acc += a * y",
+     "(2, first), (float(sys.argv[1]), third), (0.25, second)"),
+])
+def test_collected_cycle_typed_arguments(launch, formula, rows):
+    import sys
+
+    source = COLLECTED.replace("for x, y in zip(a, b):\n            acc += x * y", formula)
+    source = source.replace("(first, first), (first, third), (second, first)", rows)
+    for i, value in enumerate(("3.5", "-11.25", "-0.0")):
+        expected = subprocess.check_output([sys.executable, "-I", "-S", "-c", source, value])
+        p = launch(source, value, bare=bool(i))
+        assert p.returncode == 0 and p.stdout == expected, p.stderr
+        assert (b"mode=native-run" if i else b"mode=native-cold") in p.stderr
+
+
+def test_collected_cycle_replays_only_the_original_error(launch):
+    import sys
+
+    source = COLLECTED.replace("i - 3", "i + 1").replace("x * y", "x / y")
+    for value, mode in (("2.5", b"mode=native-cold"), ("0", b"native_plan=guard-fallback"),
+                        ("-1.25", b"mode=native-run")):
+        expected = subprocess.run([sys.executable, "-I", "-S", "-c", source, value], capture_output=True)
+        p = launch(source, value, bare=mode == b"mode=native-run")
+        assert p.returncode == expected.returncode and p.stdout == expected.stdout, p.stderr
+        assert mode in p.stderr
+        if p.returncode:
+            assert not p.stdout and p.stderr.count(b"ZeroDivisionError:") == 1
+
+
+REPEATED_SAMPLES = """\
+import sys
+class Sample:
+    def __init__(self, active, reading):
+        self.valid = active
+        self.value = reading
+def scan(samples, limit):
+    return any(s.valid and s.value > limit for s in samples if s)
+data = [Sample(True, -1), None, Sample(False, object()), Sample(True, 0.25)] * 23
+data.append(Sample(True, 9))
+print(scan(data, int(sys.argv[1])))
+"""
+
+
+@pytest.mark.parametrize("predicate", [
+    "any(s.valid and s.value > limit for s in samples if s)",
+    "all(not s.valid or s.value <= limit for s in samples if s)",
+])
+def test_repeated_record_threshold_stays_live(launch, predicate):
+    import sys
+
+    source = REPEATED_SAMPLES.replace("any(s.valid and s.value > limit for s in samples if s)", predicate)
+    for i, n in enumerate([9, -2, 0, 1, 10]):
+        expected = subprocess.check_output([sys.executable, "-c", source, str(n)])
+        p = launch(source, n, bare=bool(i))
+        assert p.returncode == 0 and p.stdout == expected, p.stderr
+        assert (b"mode=native-run" if i else b"mode=native-cold") in p.stderr
+
+
+def test_repeated_record_keeps_exact_integer_boundaries(launch):
+    source = REPEATED_SAMPLES.replace("True, -1", "True, 2**53").replace("s.value > limit", "s.value == limit")
+    for i, (n, expected) in enumerate([(2**53, b"True"), (2**53+1, b"False"), (2**53-1, b"False")]):
+        p = launch(source, n, bare=bool(i))
+        assert p.returncode == 0 and p.stdout.strip() == expected, p.stderr
+        assert (b"mode=native-run" if i else b"mode=native-cold") in p.stderr
+
+
+@pytest.mark.parametrize("before,after", [
+    ("False, object()", "True, object()"),
+    ("False, object()", "False, 1 // 0"),
+    ("if s)", ")"),
+    ("* 23", "* 0"),
+    ("* 23", "* -1"),
+    ("True, 9", "True, 9007199254740993"),
+    ("True, 9", "True, 2**1024"),
+    ("s.value > limit", "s.value + 1 > limit"),
+    ("self.value = reading", "self.value = reading\n        print(active)"),
+    ("data.append", "alias = data\ndata.append"),
+    ("print(scan(", "print(len(data), scan("),
+    ("scan(data, int(sys.argv[1]))", "scan(data, data)"),
+])
+def test_repeated_record_scan_rejects_unproven_inputs(before, after):
+    changed = REPEATED_SAMPLES.replace(before, after)
+    assert changed != REPEATED_SAMPLES
+    assert plan(changed) is None
+
+
 def test_private_record_literals_are_independent(launch):
     assert plan(RECORD_LITERAL)
     for n, expected in [(4, b"(14, 5, 4, 1.5)"), (7, b"(7, 18, 7, 0.5)")]:
@@ -1265,6 +2087,84 @@ def test_private_record_literals_are_independent(launch):
 ])
 def test_record_literal_rejects_aliases_and_mixed_fields(body):
     assert plan(RECORD_LITERAL.replace("return [Pair(n, 1.5), Pair(n + 1, 0.5)]", body)) is None
+
+
+@pytest.mark.parametrize("helper", [
+    "ST_NATIVE_REPEAT", "ST_HELPER_LOCAL_INSERT", "ST_HELPER_LOCAL_REVERSE_PREFIX",
+])
+def test_native_slot_packing_retains_edit_inputs(helper):
+    from recompyler import _stencil_compile as st
+    from recompyler._stencil_dependencies import _pack_native_slots
+
+    # Slot 11 stays live over a dead write to 12. Its only use is the
+    # helper's third operand, which looks like an ordinary destination.
+    source = 48 if helper == "ST_NATIVE_REPEAT" else 0
+    rows = [(st.ST_CONST_I64, 0, 0, 88, 13, 0),
+            (st.ST_CONST_I64, 0, 0, 96, 5, 0),
+            (st.ST_CALL_HELPER, 24, source, 88, getattr(st, helper), 0),
+            (st.ST_RET_I64, 32, 0, 0, 0, 0)]
+    assert _pack_native_slots((), rows, (3, 6), 6, retry=False) is None
+    _, size, packed, owners = _pack_native_slots((), rows, (3, 6), 7)
+    assert size == 7 and owners == (1, 3)
+    assert packed[0][3] == packed[2][3] != packed[1][3]
+    assert packed[3][1] == packed[2][1] + 8
+
+    # One scalar word suffices only if the edit consumes 13 before
+    # the write of 5. A jump ends the block and forbids that delay.
+    _, size, packed, owners = _pack_native_slots((), rows, (3, 6), 6)
+    assert size == 6 and owners == (1, 3)
+    assert [row[0] for row in packed] == [st.ST_CONST_I64, st.ST_CALL_HELPER, st.ST_CONST_I64, st.ST_RET_I64]
+    assert [row[4] for row in packed[:3]] == [13, getattr(st, helper), 5]
+    assert packed[0][3] == packed[1][3] == packed[2][3]
+    rows.insert(2, (st.ST_JMP, 0, 0, 0, 0, 3))
+    assert _pack_native_slots((), rows, (3, 6), 6) is None
+
+
+def test_native_slot_packing_reuses_dead_input_for_pop_result():
+    from recompyler import _stencil_compile as st
+    from recompyler._stencil_dependencies import _pack_native_slots
+
+    # Copy, reverse and clear retain the owners. A later pop defines
+    # a fresh scalar so its result can reuse a previously dead word.
+    rows = [(st.ST_CONST_I64, 0, 0, 96, -1, 0),
+            (st.ST_CALL_HELPER, 48, 24, 0, st.ST_HELPER_LOCAL_COPY, 0),
+            (st.ST_CALL_HELPER, 24, 0, 0, st.ST_HELPER_LOCAL_CLEAR, 0),
+            (st.ST_CALL_HELPER, 48, 0, 0, st.ST_HELPER_LOCAL_REVERSE, 0),
+            (st.ST_CONST_I64, 0, 0, 88, 123, 0),
+            (st.ST_CALL_HELPER, 48, 96, 104, st.ST_HELPER_LOCAL_POP, 0),
+            (st.ST_RET_I64, 104, 0, 0, 0, 0)]
+    assert _pack_native_slots((), rows, (3, 6), 6) is None
+    _, count, packed, owners = _pack_native_slots((), rows, (3, 6), 7)
+    assert count == 7 and owners == (1, 3)
+    assert packed[1][1:3] == (24, 8)
+    assert packed[0][3] == packed[5][2] != packed[5][3]
+    assert packed[4][3] == packed[5][3] == packed[6][1]
+
+
+def test_cyclic_output_slot_packing_preserves_order_and_overflow(launch):
+    import sys
+
+    source = """\
+import sys
+def combine(p, q):
+    acc = 0
+    for x, y in zip(p, q):
+        acc += (x + y) * y
+    return acc
+a = [int(sys.argv[1]), 1, -2] * 4
+b = [1.0, 1.0, 1.0, 1.0, 1.0] * 2
+c = [1e16, 1, -1e16, 0.25] * 3
+table = [(c, b), (a, b), (b, c), (a, a), (c, a), (a, c)]
+for i in range(23):
+    p, q = table[i % 6]
+    print(combine(p, q))
+"""
+    for n, mode in [(7, b"mode=native-cold"), (2**30, b"native_plan=guard-fallback"),
+                    (-8, b"mode=native-run")]:
+        expected = subprocess.check_output([sys.executable, "-c", source, str(n)])
+        result = launch(source, n, bare=n == -8)
+        assert result.returncode == 0 and result.stdout == expected, result.stderr
+        assert mode in result.stderr
 
 
 def test_native_slot_packing_respects_backedges_and_output():
@@ -1330,9 +2230,230 @@ print(run(int(sys.argv[1])))
         assert b"mode=native-" in p.stderr
 
 
+@pytest.mark.parametrize("seed,first,width", [
+    ("", 1.25, 1), (", []", 1.25, 1), (", [2, -0.0, 0.5, -3]", 2.0, 5),
+])
+def test_native_array_literal_owns_typed_storage(launch, seed, first, width):
+    source = f"""from array import array
+import sys
+def run(n):
+    a = array('d'{seed})
+    a.append(1.25)
+    b = n * a
+    a[-1] = 4.0
+    return len(b), b[0], b[-1], a[-1]
+print(run(int(sys.argv[1])))
+"""
+    for bare, n in [(False, 3), (True, 1)]:
+        p = launch(source, n, bare=bare)
+        assert p.returncode == 0 and p.stdout.strip() == str((width * n, first, 1.25, 4.0)).encode(), p.stderr
+        assert (b"mode=native-run" if bare else b"mode=native-cold") in p.stderr
+
+
+@pytest.mark.parametrize("values", [
+    [7, -3, 0, 11, 2] * 8 + [-9],
+    [0.0, -1.5, 3.25, -0.0] * 11 + [-2.0],
+    [True, False, False] * 16,
+    [-6, -8, 0, 1, -17, 9] * 25 + [4, 5, 6, 7],
+])
+def test_long_literal_column(launch, values):
+    source = f"""def collect():
+    xs = {values!r}
+    ys = xs * 2
+    xs[0] = xs[-1]
+    return len(ys), ys[0], ys[-1], xs[0]
+print(collect())
+"""
+    want = repr((2 * len(values), values[0], values[-1], values[-1])).encode()
+    for bare in (False, True):
+        result = launch(source, bare=bare)
+        assert result.returncode == 0 and result.stdout.strip() == want, result.stderr
+        assert (b"mode=native-run" if bare else b"mode=native-cold") in result.stderr
+
+
+def test_long_literal_column_array_conversion(launch):
+    values = [True, -3, -0.0, 0.5] * 9 + [9007199254740993]
+    source = f"""import array
+def read():
+    xs = array.array('d', {values!r})
+    return xs[0], xs[1], xs[2], xs[-1]
+print(read())
+"""
+    for bare in (False, True):
+        result = launch(source, bare=bare)
+        assert result.returncode == 0 and result.stdout.strip() == b"(1.0, -3.0, -0.0, 9007199254740992.0)"
+        assert (b"mode=native-run" if bare else b"mode=native-cold") in result.stderr
+
+
+@pytest.mark.parametrize("tag,values", [
+    ("q", list(range(-311, -57))),
+    ("d", [n / 16 for n in range(-126, 145)]),
+])
+def test_long_literal_column_array_sum(launch, tag, values):
+    source = f"""import sys
+from array import array
+def check(n):
+    xs = array({tag!r}, {values!r})
+    return len(xs), xs[n], xs[-1], sum(xs)
+print(check(int(sys.argv[1])))
+"""
+    for bare, index in ((False, -1), (True, 0), (True, 103)):
+        result = launch(source, index, bare=bare)
+        expected = len(values), values[index], values[-1], sum(values)
+        assert result.returncode == 0 and result.stdout.strip() == repr(expected).encode(), result.stderr
+        assert (b"mode=native-run" if bare else b"mode=native-cold") in result.stderr
+
+
+def test_long_literal_column_raising_operand(launch):
+    values = ", ".join(["2"] * 35 + ["1 // n", "3"])
+    source = f"""import sys
+def collect(n):
+    xs = [{values}]
+    return len(xs)
+print(collect(int(sys.argv[1])))
+"""
+    for _ in range(2):
+        result = launch(source, 0)
+        assert result.returncode and not result.stdout
+        assert result.stderr.count(b"ZeroDivisionError:") == 1
+        assert b"mode=native-" not in result.stderr
+
+
+@pytest.mark.parametrize("values", [
+    [(-1)**k * (1000 + k) for k in range(253)],
+    [-0.0, 0.0, 0.0, -0.0] * 42 + [0.125 * k for k in range(95)],
+    [True] + [False] * 170 + [True, False] * 43,
+])
+def test_long_literal_column_replay_and_reuse(launch, values):
+    source = f"""import sys
+def select(n):
+    xs = {values!r}
+    alias = xs
+    before = xs[n]
+    xs[n] = xs[0]
+    return before, alias[n], xs[-1], len(xs)
+print(select(int(sys.argv[1])))
+"""
+    for i, index in enumerate((1, len(values), -1, 0, -len(values), len(values) - 2)):
+        fallback = index == len(values)
+        result = launch(source, index, bare=bool(i and not fallback))
+        if fallback:
+            assert result.returncode and not result.stdout
+            assert result.stderr.count(b"IndexError:") == 1
+            assert b"mode=native-" not in result.stderr
+            continue
+        want = values.copy()
+        want[index] = values[0]
+        assert result.returncode == 0 and result.stdout.strip() == repr(
+            (values[index], want[index], want[-1], len(values))).encode(), result.stderr
+        assert (b"mode=native-run" if i else b"mode=native-cold") in result.stderr
+
+
+@pytest.mark.parametrize("wrapper", ["xs", "list(xs)", "tuple(xs)"])
+def test_closed_callback_rebinds_column_without_changing_seed(launch, wrapper):
+    import sys
+    source = f"""import sys
+def combine(entry):
+    i, samples = entry
+    total = 0
+    for j, sample in enumerate(samples):
+        total += (i - j + 0.5) * sample
+    return total
+
+def visit(fn, xs):
+    return [fn((i, xs)) for i in range(len({wrapper}))]
+
+def repeat(n):
+    data = [4, 0, -5, 3]
+    initial = data
+    for _ in range(n):
+        data = visit(combine, data)
+    return initial, data
+print(repeat(int(sys.argv[1])))
+"""
+    for i, trips in enumerate((0, 1, 4, -1)):
+        expected = subprocess.check_output([sys.executable, "-I", "-S", "-c", source, str(trips)])
+        result = launch(source, trips, bare=bool(i))
+        assert result.returncode == 0 and result.stdout == expected, result.stderr
+        assert (b"mode=native-run" if i else b"mode=native-cold") in result.stderr
+
+
+def test_closed_callback_failure_replays_once_and_recovers(launch):
+    source = """import sys
+def inverse(x):
+    return 12 // x
+def apply(action, value):
+    return action(value)
+def visit(callback, n):
+    return [apply(callback, x) for x in range(3, n, -1)]
+print(visit(inverse, int(sys.argv[1])))
+"""
+    assert b"mode=native-cold" in launch(source, 0).stderr
+    failed = launch(source, -1)
+    assert failed.returncode and not failed.stdout
+    assert failed.stderr.count(b"ZeroDivisionError:") == 1
+    assert b"native_plan=guard-fallback" in failed.stderr
+    recovered = launch(source, 0, bare=True)
+    assert recovered.stdout.strip() == b"[4, 6, 12]" and b"mode=native-run" in recovered.stderr
+
+
+def test_native_array_evaluated_literal(launch):
+    source = """import array
+import sys
+def run(n):
+    values = array.array('d', [n, n+1, n-1, -0.0])
+    indices = array.array('q', [n, -n])
+    return values[0], values[1], values[2], values[3], indices[-1]
+print(run(int(sys.argv[1])))
+"""
+    for bare, n in [(False, 4), (True, 9007199254740993)]:
+        p = launch(source, n, bare=bare)
+        expected = (float(n), float(n + 1), float(n - 1), -0.0, -n)
+        assert p.returncode == 0 and p.stdout.strip() == str(expected).encode(), p.stderr
+        assert b"mode=native-" in p.stderr
+
+
+def test_native_array_repeated_seed(launch):
+    source = """from array import array
+import sys
+def run(n):
+    x = array("q", [2, -4, 6] * n)
+    y = array("d", n * [-0.25, 1.0])
+    x.append(5)
+    y.append(1.5)
+    return len(x), len(y), sum(x), sum(y)
+print(run(int(sys.argv[1])))
+"""
+    for i, n in enumerate([3, -1, 0, 205]):
+        p = launch(source, n, bare=bool(i))
+        k = max(0, n)
+        expected = (3 * k + 1, 2 * k + 1, 4 * k + 5, 0.75 * k + 1.5)
+        assert p.returncode == 0 and p.stdout.strip() == str(expected).encode(), p.stderr
+        assert b"mode=native-" in p.stderr
+
+
+def test_native_array_literal_replays_once(launch):
+    source = """import array
+import sys
+def run(n):
+    a = array.array('d', [-1, 1.0 / n])
+    return a[-1].hex()
+print(run(int(sys.argv[1])))
+"""
+    cold = launch(source, 4)
+    assert cold.stdout.strip() == (0.25).hex().encode() and b"mode=native-cold" in cold.stderr
+    failed = launch(source, 0)
+    assert failed.returncode and not failed.stdout and failed.stderr.count(b"ZeroDivisionError:") == 1
+    assert b"native_plan=guard-fallback" in failed.stderr
+    warm = launch(source, -2, bare=True)
+    assert warm.stdout.strip() == (-0.5).hex().encode() and b"mode=native-run" in warm.stderr
+
+
 @pytest.mark.parametrize("expr", [
     "array.array('q', source)", "array.array('d', [1] * n)", "array.array('q', [1.0] * n)",
     "array.array('b', [1] * n)", "array.array('q', (v := [1] * n))", "array('q', [1] * n)",
+    "array.array('q', [1, 2.5])", "array.array('d', (v := [1.5, 2.0]))",
+    "array.array('i')", "array.array('d', [*source])", "array.array('q', [1.0])",
 ])
 def test_array_requires_fresh_storage_and_exact_dtype(expr):
     source = f"import array\ndef f(n):\n    source = [1] * n\n    x = {expr}\n    return x[0]\nprint(f(2))"
@@ -1393,6 +2514,177 @@ def test_string_key_encoding_is_not_observable(statement):
     source = ("def run(n):\n    labels = [f'key{i}!' for i in range(n)]\n"
               "    d = {s: i for i, s in enumerate(labels)}\n    " + statement + "\nprint(run(9))")
     assert plan(source) is None
+
+
+SNAPSHOT_LOOP = "rows = []\n    for i in starts:\n        rows.append(data[i:i+width:step])"
+SNAPSHOT_ROWS = f"""import sys
+def collect(data, starts, width, step):
+    {SNAPSHOT_LOOP}
+    data[1] = -7
+    rows[0][0] = 93
+    return rows[0][0], rows[1][0], len(rows[-1]), data[1]
+print(collect(list(range(12)), [1, 1, 9], int(sys.argv[1]), int(sys.argv[2])))
+"""
+
+
+@pytest.mark.parametrize("build", [
+    SNAPSHOT_LOOP,
+    "rows = [data[i:i+width:step] for i in starts]",
+])
+def test_native_slice_rows_keep_independent_copies(launch, build):
+    source = SNAPSHOT_ROWS.replace(SNAPSHOT_LOOP, build)
+    for j, (width, step) in enumerate([(5, 1), (9, 2), (-1, -1), (-20, -3)]):
+        last = len(list(range(12))[9:9 + width:step])
+        p = launch(source, width, step, bare=bool(j))
+        assert p.returncode == 0 and p.stdout.strip() == str((93, 1, last, -7)).encode(), p.stderr
+        assert (b"mode=native-run" if j else b"mode=native-cold") in p.stderr
+
+
+def test_native_slice_rows_keep_empty_ordinals(launch):
+    source = """def f(data):
+    rows = []
+    for start in [3, 1, 5, 4]:
+        rows.append(data[start:3])
+    rows[0].append(11)
+    rows[2].append(12)
+    return rows[0][0], rows[1][1], rows[2][0], len(rows[3])
+print(f([6, 7, 8, 9]))
+"""
+    p = launch(source)
+    assert p.returncode == 0 and p.stdout.strip() == b"(11, 8, 12, 0)", p.stderr
+    assert b"mode=native-cold" in p.stderr
+
+
+def test_native_slice_rows_recover_after_bounds_failure(launch):
+    cold = launch(SNAPSHOT_ROWS, 5, 1)
+    assert b"mode=native-cold" in cold.stderr
+    for width, step, error in [(0, 1, b"IndexError:"), (2, 0, b"ValueError:")]:
+        p = launch(SNAPSHOT_ROWS, width, step)
+        assert p.returncode and not p.stdout and p.stderr.count(error) == 1
+        assert b"native_plan=guard-fallback" in p.stderr
+    warm = launch(SNAPSHOT_ROWS, 3, 2, bare=True)
+    assert warm.stdout.strip() == b"(93, 1, 2, -7)" and b"mode=native-run" in warm.stderr
+
+
+@pytest.mark.parametrize("statement", [
+    "x = data[1:]\n    rows.append(x)\n    rows.append(x)",
+    "rows.append(data)\n    rows.append(data)",
+    "rows.append(data[:])\n    rows.append(rows[0])",
+    "rows.append(data[:])\n    rows.append(rows[0][:])",
+    "rows.append(reversed(data))",
+    "rows.append(tuple(data[:]))",
+    "rows.append(data[:])\n    rows.append(tuple(data)[:])",
+])
+def test_decline_nonfresh_or_incompatible_slice_rows(statement):
+    assert plan(f"def f(data):\n    rows = []\n    {statement}\n    return len(rows)\nprint(f([1,2,3]))") is None
+
+
+def test_slice_rows_keep_container_semantics():
+    source = """def f(data):
+    rows = [data[i:] for i in range(3)]
+    return rows
+print(f(tuple(range(8))))
+"""
+    assert plan(source)
+    assert plan(source.replace("return rows", "rows[0][0] = 8\n    return rows")) is None
+    array = source.replace("tuple(range(8))", "array('q', [i for i in range(8)])")
+    assert plan("from array import array\n" + array) is None
+
+
+@pytest.mark.parametrize("setup,scan,observe", [
+    ("xs = [token, [], other, None, False, 0] * 13",
+     "def count(xs, key):\n    n = 0\n    for x in xs:\n        if x is key:\n            n += 1\n    return n",
+     "value = count(xs, other)\nprint(value)"),
+    ("xs = [token, alias, {}, other, False, 0] * 7\nys = 9 * [alias, token, {}, other, 0, False]",
+     "def count(xs, ys):\n    n = 0\n    for x, y in zip(xs, ys):\n        n += x is not y\n    return n",
+     "print(count(xs, ys))"),
+    ("xs = [token, None, False, 0] * 18\nweights = (3, other, -5, 256) * 17",
+     "def tally(xs, ys):\n    n = 0\n    for x, y in zip(xs, ys):\n        if None is not x:\n            n += y\n    return n",
+     "print(tally(xs, weights))"),
+    ("table = {'red': token, 'blue': other}\norder = 3 * ['blue', 'red', 'red']",
+     "def gather(t, keys):\n    return [t[k] for k in keys]",
+     "picked = gather(table, order)\nprint((len(picked), picked[0] is other, picked[-1] is alias))"),
+    ("xs = [token, other, None, {}] * 7\nys = [False, None, other] * 8",
+     "def pick(xs, ys):\n    return [x for x, y in zip(xs, ys) if y is not None]",
+     "out = []\nfor j in range(3):\n    picked = pick(xs, ys)\n    out.append((len(picked), picked[0] is alias))\nprint(out)"),
+    ("items = [None, 0.5, other, -6, alias] * 8",
+     "def pick(xs):\n    return [x for x in xs if x is not None]",
+     "value = pick(items)\nprint((len(value), value[-6] is other, value[7] is alias))"),
+    ("items = [257, other, -0.0, True] * 9\nkeys = [-35, 5, 8, -1] * 5",
+     "def pick(xs, indices):\n    return [xs[i] for i in indices]",
+     "value = pick(items, keys)\nprint((len(value), value[-20] is other, value[15] is True))"),
+    ("items = [None, alias, 0.5, other] * 7",
+     "def pick(xs, key):\n    n = -9\n    for x in xs:\n        n += x is key\n    return n",
+     "print(pick(items, token))"),
+    ("items = [None, alias, other] * 7",
+     "def pick(xs, start):\n    last = start\n    for x in xs:\n        if x is not None:\n            last = x\n    return last",
+     "value = pick(items, token)\nprint((value is items[-4], len(items)))"),
+    ("items = [None, alias, other] * 7",
+     "def pick(xs, ys):\n    return [ys[8] for x in xs if x is not None]",
+     "value = pick(items, items)\nprint((value[5] is other, len(value), value[-1] is items[20]))"),
+    ("edge = -1048577\nitems = [edge, None, True, 1, False, 0, -6, -7, -8] * 3",
+     "def pick(xs):\n    return [x for x in xs if x is not None]",
+     "value = pick(items)\nprint((len(value), value[0] is edge, value[1] is True, value[2] is True, value[4] is False))"),
+])
+def test_private_reference_scan(launch, setup, scan, observe):
+    import sys
+    source = "token = object()\nalias = token\nother = []\n" + "\n".join([setup, scan, observe])
+    expected = subprocess.check_output([sys.executable, "-I", "-S", "-c", source])
+    for bare in (False, True):
+        result = launch(source, bare=bare)
+        assert result.returncode == 0 and result.stdout == expected, result.stderr
+        assert (b"mode=native-run" if bare else b"mode=native-cold") in result.stderr
+
+
+@pytest.mark.parametrize("source, index", [
+    ("[None, None] * 7", "3"),
+    ("[None, token] * 7", "7"),
+    ("[token, None] * 7", "-8"),
+])
+def test_periodic_reference_index_error(launch, source, index):
+    program = f"""token = object()
+items = {source}
+def pick(xs):
+    return [x for x in xs if x is not None]
+value = pick(items)
+print((len(value), value[{index}] is token))
+"""
+    for expected in (b"native_plan=saved", b"native_plan=guard-fallback"):
+        result = launch(program)
+        assert result.returncode == 1 and not result.stdout
+        assert result.stderr.count(b"IndexError: list index out of range") == 1
+        assert expected in result.stderr
+
+
+@pytest.mark.parametrize("source_rows,observe", [
+    ("[Wrap(pool[i % 4]) for i in range(20)] * 3", "item.link"),
+    ("[Wrap(item) for item in source[::-2]] * 3", "item.link.link"),
+    ("[[item.link] for item in source[1::3]] * 4", "item[-1]"),
+    ("[cls(pool[i]) for i, cls in enumerate(family)] * 9", "item.link"),
+])
+def test_private_record_projection(launch, source_rows, observe):
+    import sys
+    source = f"""class Wrap:
+    __slots__ = ('link',)
+    def __init__(self, x):
+        self.link = x
+
+token = object()
+pool = (False, token, None, [])
+source = [Wrap(pool[k % 4]) for k in range(16)] * 3
+family = [type('Child' + str(j), (Wrap,), {{}}) for j in range(4)]
+values = {source_rows}
+def read(items):
+    return [{observe} for item in items if {observe} is not None]
+
+selected = read(values)
+print((len(selected), selected[0] is False, selected[1] is token, selected[-1] is False))
+"""
+    expected = subprocess.check_output([sys.executable, "-I", "-S", "-c", source])
+    for bare in (False, True):
+        result = launch(source, bare=bare)
+        assert result.returncode == 0 and result.stdout == expected, result.stderr
+        assert (b"mode=native-run" if bare else b"mode=native-cold") in result.stderr
 
 
 JAGGED = """
@@ -1538,6 +2830,8 @@ print(run(10))
 @pytest.mark.parametrize("source", [
     "import sys, os\nprint('output',sys.argv[1])\n",
     "import sys\nprint('output',sys.argv[1])\n",
+    "import collections, sys\nprint('output',collections.deque(sys.argv)[1])\n",
+    "import hashlib, sys\nprint('output',sys.argv[1])\n",
 ])
 def test_unsupported_source_skips_only_the_planner(launch, tmp_path, source):
     first = launch(source, "first")
@@ -1567,3 +2861,70 @@ def test_runtime_guard_keeps_original_plan(launch, tmp_path):
         assert b"native_plan=saved" not in p.stderr
         assert recipe.read_bytes() == original
     assert launch(SQUARE, 6, bare=True).stdout.strip() == b"36"
+
+
+@pytest.mark.parametrize("numbers, seed, copies", [
+    ("1, 2, None, 2**90", 0, 48),
+    ("-5, None, 2**87", 13, 1800),
+    ("-123456789012345678901234, None, 45", -91, 1),
+    ("1073741824, -1073741825, 0", -9, 7),
+    ("-100000000000000000000000, 99999999999999999999999", 1, 2),
+    ("None, -1000000000, 1", 0, 5),
+])
+def test_guarded_wide_sum_prints_exact_signed_values(launch, numbers, seed, copies):
+    source = f"""def measure(xs):
+    acc = {seed}
+    for v in xs:
+        if None is not v:
+            acc += v
+    return acc
+answers = []
+for i in range({copies}):
+    answers.append(measure([{numbers}]))
+print(answers)
+"""
+    expected = subprocess.check_output([os.sys.executable, "-I", "-B", "-c", source])
+    for bare, mode in [(False, b"mode=native-cold"), (True, b"mode=native-run")]:
+        result = launch(source, bare=bare)
+        assert result.returncode == 0 and mode in result.stderr, result.stderr
+        assert result.stdout == expected
+
+def test_wide_sum_separates_aligned_identity_and_numeric_columns(launch):
+    source = """def f(flags, weights):
+    n = -4
+    for flag, weight in zip(flags, weights):
+        if flag is None:
+            n += weight
+    return n
+flags = [None, False] * 3
+weights = (2**88, {}) * 4
+print(f(flags, weights))
+"""
+    expected = str(3 * (2**88) - 4).encode()
+    for bare in (False, True):
+        result = launch(source, bare=bare)
+        assert result.returncode == 0 and result.stdout.strip() == expected, result.stderr
+        assert (b"mode=native-run" if bare else b"mode=native-cold") in result.stderr
+
+
+@pytest.mark.parametrize("size, times", [(8, 1), (1, 2300)])
+def test_wide_sum_and_output_limits_replay_once(launch, size, times):
+    source = f"""def reduce_values(data):
+    n = 0
+    for x in data:
+        if x is not None:
+            n += x
+    return n
+items = (None, 2**90) * {size}
+out = []
+for i in range({times}):
+    out.append(reduce_values(items))
+print(out)
+"""
+    assert plan(source)
+    expected = str([size * (2**90)] * times).encode()
+    for _ in range(2):
+        result = launch(source)
+        assert result.returncode == 0 and result.stdout.strip() == expected
+        assert b"mode=native-" not in result.stderr
+    assert b"native_plan=guard-fallback" in result.stderr

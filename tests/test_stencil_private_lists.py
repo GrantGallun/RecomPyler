@@ -289,16 +289,47 @@ def test_reverse_assignment_checks_normalized_lengths(adapter):
     cases = [(n, start, stop) for n in (0, 1, 2, 7)
              for start in (-2**63, -9, -2, -1, 0, 1, 6, 2**63-1)
              for stop in (-2**63, -9, -2, -1, 0, 1, 2, 7, 2**63-1)]
+    # Exercise both transitions from scratch storage and growth of a
+    # previously allocated buffer, with an overlapping tail in each case.
+    cases.extend([(1024, -1, 0), (1024, 999, 1), (2048, 2046, 100), (2048, 2, 2047)])
     expected = [reverse_prefix(*args) for args in cases]
     spec = st.compile_stencil(reverse_prefix, arg0=7)
     handle = adapter.install_stencil(reverse_prefix, *spec)
     try:
         for args, want in zip(cases, expected):
-            n, start, stop = args
-            data = range(n)
             before = handle.owner.hits
             assert reverse_prefix(*args) == want
-            assert handle.owner.hits - before == (len(data[start::-1]) == len(data[:stop]))
+            assert handle.owner.hits - before == 1
+    finally:
+        handle.close()
+
+
+def test_resize_preserves_saved_receiver_and_replays_empty_read(adapter):
+    def edit(n, start, stop):
+        xs = list(range(1, n + 1))
+        alias = xs
+        add = xs.append
+        for i in range(1):
+            xs[:stop] = xs[start::-1]
+        first = alias[0]
+        add(41)
+        return first + 3 * len(alias) + 5 * xs[-2] + 7 * alias[-1]
+
+    # Grow past scratch capacity, shrink, then remove the last element.
+    # A failed read must restart in Python without retiring the entry.
+    valid = [(1024, -1, 0), (2048, 2, 2047), (8, 1, 2), (1025, 1024, 1)]
+    expected = [edit(*args) for args in valid]
+    spec = st.compile_stencil(edit, arg_kinds=[st.ST_ARG_I64] * 3)
+    assert spec and spec[3] & st.ST_GUARD_PRIVATE_LISTS
+    handle = adapter.install_stencil(edit, *spec)
+    try:
+        for i, (args, want) in enumerate(zip(valid, expected)):
+            if i == 2:
+                with pytest.raises(IndexError, match="list index out of range"):
+                    edit(8, -9, 8)
+                assert handle.owner.hits == i
+            assert edit(*args) == want
+            assert handle.owner.hits == i + 1
     finally:
         handle.close()
 
@@ -364,3 +395,12 @@ def test_no_helper_list_guard_and_decline(adapter):
         assert handle.owner.hits == 1
     finally:
         handle.close()
+
+
+def test_cannot_drop_live_storage_from_a_private_plan(adapter):
+    fn = sieve()
+    args, count, rows, flags, pc, extra = st.compile_stencil(fn, arg0=1)
+    assert extra[3]
+    without_storage = (*extra[:3], (), *extra[4:])
+    with pytest.raises(ValueError, match="lacks storage"):
+        adapter.install_stencil(fn, args, count, rows, flags, pc, without_storage)

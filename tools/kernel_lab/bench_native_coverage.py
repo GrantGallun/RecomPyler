@@ -78,8 +78,20 @@ def baseline(root, hits):
         mon.free_tool_id(tool)
 
 
+def _active_entries(session):
+    # The current auditor also runs inside the previous release when
+    # comparing launchers. Older sessions tracked every binding as a trial.
+    if hasattr(session, "active_entries"):
+        yield from session.active_entries()
+    else:
+        for (key, _, _), profile in session.profiles.items():
+            handle = session.trials.get(profile)
+            if handle is not None:
+                yield key, handle.owner, profile in session.region_trials
+
+
 def native_counts(root, execute, arguments=(), *, fused=None, scans=None, views=None, projections=None, shared=None,
-                  bound=None, steps=None, discovery=None):
+                  bound=None, steps=None, discovery=None, yields=None, resumes=None, view_work=None):
     """Run without profiling. Read live handles before the job closes."""
     from recompyler._session_native import start_session
 
@@ -95,33 +107,46 @@ def native_counts(root, execute, arguments=(), *, fused=None, scans=None, views=
                                  inventory=set(session.codes) if session else set(),
                                  attempted=set(session.attempted) if session else set())
             if session:
-                for (key, _, _), profile in session.profiles.items():
-                    handle = session.trials.get(profile)
-                    if handle is not None:
-                        bank = regions if profile in session.region_trials else hits
-                        bank[key] += handle.owner.hits
-                        if bound is not None:
-                            bound[key] += getattr(handle.owner, "bound_views", 0)
-                        if steps is not None:
-                            steps[key] += getattr(handle.owner, "stream_steps", 0)
-                        if shared is not None:
-                            shared[key] += getattr(handle.owner, "shared_views", 0)
-                        if views is not None:
-                            views[key] += getattr(handle.owner, "slice_views", 0)
-                        if projections is not None:
-                            projections[key] += getattr(handle.owner, "projections", 0)
-                        if scans is not None:
-                            scans[key] += getattr(handle.owner, "scan_steps", 0)
-                        if fused is not None:
-                            info = getattr(handle.owner, "fused_generator", None)
-                            sites = (info,) if info is not None else getattr(handle.owner, "fused_generators", ())
-                            for index, entries in sites:
-                                child = session.codes[key].co_consts[index]
-                                fused[id(child)] += entries
+                for key, owner, regional in _active_entries(session):
+                    if regional:
+                        whole = getattr(owner, "whole_hits", 0)
+                        regions[key] += owner.hits - whole
+                        if whole:
+                            hits[key] += whole
+                    else:
+                        hits[key] += owner.hits
+                    if yields is not None:
+                        yields[key] += getattr(owner, "native_yields", 0)
+                    if resumes is not None:
+                        resumes[key] += getattr(owner, "native_resumes", 0)
+                    if bound is not None:
+                        bound[key] += getattr(owner, "bound_views", 0)
+                    if view_work is not None:
+                        for field, totals in view_work.items():
+                            totals[key] += getattr(owner, field, 0)
+                    if steps is not None:
+                        steps[key] += getattr(owner, "stream_steps", 0)
+                    if shared is not None:
+                        shared[key] += getattr(owner, "shared_views", 0)
+                    if views is not None:
+                        views[key] += getattr(owner, "slice_views", 0)
+                    if projections is not None:
+                        projections[key] += getattr(owner, "projections", 0)
+                    if scans is not None:
+                        scans[key] += getattr(owner, "scan_steps", 0)
+                    if fused is not None:
+                        info = getattr(owner, "fused_generator", None)
+                        sites = (info,) if info is not None else getattr(owner, "fused_generators", ())
+                        for index, entries in sites:
+                            child = session.codes[key].co_consts[index]
+                            fused[id(child)] += entries
         finally:
             if session:
                 session.end()
-        return hits, regions, {k[0] for k in session.profiles} if session else set()
+        tried = {k[0] for k in session.profiles} if session else set()
+        if getattr(session, "direct", None) is not None:
+            tried.add(id(session.direct))
+        return hits, regions, tried
     finally:
         if session:
             session.close()

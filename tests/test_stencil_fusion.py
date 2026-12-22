@@ -27,6 +27,75 @@ def installed(handle):
         handle.close()
 
 
+@pytest.mark.parametrize("expression", ["term(i)", "lib.term(i)"])
+def test_imported_scalar_helper_uses_live_binding_and_code(backend, expression):
+    from types import ModuleType
+    adapter, st = backend
+    lib = ModuleType("operations")
+    exec("def term(i): return i * 3 + 2", vars(lib))
+    scope = dict(lib=lib, term=lib.term)
+    exec(f"def total(n):\n    s=0\n    for i in range(n):\n        s+={expression}\n    return s", scope)
+    total = scope["total"]
+    expected = total(513)
+    spec = st.compile_stencil(total)
+    assert spec is not None
+    with installed(adapter.install_stencil(total, *spec)) as owner:
+        assert total(513) == expected and owner.hits == 1
+        saved = lib.term.__code__
+        import sys
+        mon = sys.monitoring
+        events = []
+        tool = next(i for i in (3, 4) if mon.get_tool(i) is None)
+        mon.use_tool_id(tool, "observe imported function")
+        try:
+            mon.register_callback(tool, mon.events.PY_START, lambda code, pc: events.append(code))
+            mon.set_local_events(tool, saved, mon.events.PY_START)
+            assert total(3) == 15 and events == [saved] * 3
+            assert owner.hits == 1
+        finally:
+            mon.set_local_events(tool, saved, 0)
+            mon.clear_tool_id(tool)
+            mon.free_tool_id(tool)
+        lib.term.__code__ = (lambda x: 9).__code__
+        assert total(513) == 9 * 513 and owner.hits == 1
+        lib.term.__code__ = saved
+        assert total(513) == expected and owner.hits == 2
+        if expression.startswith("lib."):
+            lib.term = lambda x: 4
+        else:
+            scope["term"] = lambda x: 4
+        assert total(513) == 4 * 513 and owner.hits == 2
+
+
+def test_foreign_globals_are_guarded_at_each_call(backend, monkeypatch):
+    from types import ModuleType
+    import sys
+    adapter, st = backend
+    lib = ModuleType("foreign_math")
+    monkeypatch.setitem(sys.modules, lib.__name__, lib)
+    exec("""
+scale = 3
+def factor(i): return scale * i
+def term(i, bias=5): return factor(i) + bias
+""", vars(lib))
+    scope = dict(term=lib.term, scale=77, factor=lambda x: -1)
+    exec("def total(n):\n    s=0\n    for i in range(n): s+=term(i)\n    return s", scope)
+    total = scope["total"]
+    spec = st.compile_stencil(total)
+    assert spec is not None
+    with installed(adapter.install_stencil(total, *spec)) as owner:
+        assert total(31) == 1550 and owner.hits == 1
+        lib.scale = 4
+        assert total(31) == 2015 and owner.hits == 1
+        lib.scale = 3
+        lib.term.__defaults__ = (6,)
+        assert total(31) == 1581 and owner.hits == 1
+        lib.factor = lambda i: 0
+        assert total(31) == 186 and owner.hits == 1
+    with pytest.raises(ValueError, match="stale linked"):
+        adapter.install_stencil(total, *spec)
+
+
 def test_control_flow_and_opt_out(backend, monkeypatch):
     adapter, st = backend
 
@@ -97,15 +166,21 @@ def test_fused_variable_shift_guards(backend):
     def calc(x, n):
         return ((x - 1) >> (n + 1)) ^ 7
 
-    cases = [(x, n) for x in (-9001, 1, 2**63-1) for n in (-1, 0, 1, 61, 62)]
+    # n+1 crosses the signed word width and the x86 masked count boundary.
+    cases = [(x, n) for x in (-9001, 1, 2**63-1)
+             for n in (-1, 0, 1, 61, 62, 63, 64, 127, 2**32, 2**63-2)]
+    cases.extend([(-13, 63), (42, 2**32)])
     ref = [calc(*args) for args in cases]
     with installed(adapter.install_stencil(calc, *st.compile_stencil(calc))) as owner:
         assert owner.fusion[1] >= 4
         assert [calc(*args) for args in cases] == ref
-        assert calc(-13, 63) == -8
-        assert calc(42, 2**32) == 7
+        assert owner.hits == len(cases)
         with pytest.raises(ValueError, match="negative shift"):
             calc(1, -2)
+        with pytest.raises(ValueError, match="negative shift"):
+            calc(2, -(2**63))
+        # The count expression itself overflows a signed word. Replay it.
+        assert calc(-13, 2**63-1) == -8
         assert owner.hits == len(cases)
 
 
@@ -229,6 +304,76 @@ def test_field_forwarding_and_write_barrier(backend):
     with installed(adapter.install_stencil(move, *st.compile_stencil(move))) as owner:
         assert move([point]) == 6.25 and point.x == 0.0
         assert owner.hits == 0  # descriptor writes stay in Python
+
+
+@pytest.mark.parametrize("fusion", ["0", "1"])
+def test_record_writes_respect_executed_stores_and_identity(backend, monkeypatch, fusion):
+    adapter, st = backend
+    monkeypatch.setenv("RECOMPYLER_STENCIL_FUSION", fusion)
+
+    class Point:
+        def __init__(self, x, y):
+            self.x = x
+            self.y = y
+
+    def move(points):
+        for p in points:
+            if p.x > 0.0:
+                p.x = p.x + 0.0
+            else:
+                p.y = p.y + 2.0
+
+    values = [Point(float(i), float(i + 42)) for i in range(-7, 8)]
+    saved = [(p.x, p.y) for p in values]
+    spec = st.compile_stencil(move, require_loop=True, arg0=values)
+    assert spec is not None
+    with installed(adapter.install_stencil(move, *spec)) as owner:
+        move(values)
+        assert owner.hits == 1
+        for p, (x, y) in zip(values, saved):
+            assert p.x == x and p.y == (y if x > 0 else y + 2)
+            assert (p.x is x) == (x <= 0)
+            assert (p.y is y) == (x > 0)
+        move([values[0], values[0]])
+        assert owner.hits == 1 and values[0].y == saved[0][1] + 6
+    stale = list(spec[5])
+    stale[2] &= ~(1 << 31)
+    with pytest.raises(ValueError, match="store markers"):
+        adapter.install_stencil(move, *spec[:5], tuple(stale))
+
+
+def test_record_updates_restart_before_publishing_any_write(backend):
+    adapter, st = backend
+
+    class Point:
+        def __init__(self, y):
+            self.x = 12.0
+            self.y = y
+
+    def scale(points):
+        for p in points:
+            p.x = p.x / p.y
+
+    points = [Point(3.0), Point(2.0), Point(0.0)]
+    spec = st.compile_stencil(scale, require_loop=True, arg0=points)
+    with installed(adapter.install_stencil(scale, *spec)) as owner:
+        with pytest.raises(ZeroDivisionError):
+            scale(points)
+        assert owner.hits == 0
+        assert [p.x for p in points] == [4.0, 6.0, 12.0]
+        points[-1].y = 4.0
+        scale(points)
+        assert owner.hits == 1
+        assert [p.x for p in points] == [4.0 / 3.0, 3.0, 3.0]
+
+
+@pytest.mark.parametrize("statement", ["p.x = p.y", "p.x = 3", "p.x = 4.25",
+                                       "v = p.y + 1.0; p.x = v; p.y = v"])
+def test_unboxed_record_store_requires_fresh_float(backend, statement):
+    _, st = backend
+    ns = {}
+    exec(f"def update(points):\n    for p in points:\n        {statement}", ns)
+    assert st.compile_stencil(ns["update"], require_loop=True) is None
 
 
 def test_register_loop_entries_and_exit(backend):

@@ -492,6 +492,282 @@ def test_sync_points_match_cpython(call):
     assert call(sync_ns(True)) == call(sync_ns(False))
 
 
+def test_frame_writes_share_boxing_and_reload_changed_locals():
+    from recompyler.ir import typed
+
+    if not typed._on_fork():
+        pytest.skip("requires fork native frames")
+
+    def transform(x, y, text, observe):
+        a = x + 7
+        b = y * 2.5
+        label = text.strip()
+        observe()
+        a += 3
+        b -= 1.25
+        observe()
+        return a + b, label
+
+    def exercise(change):
+        seen = []
+
+        def observe():
+            frame = sys._getframe(1)
+            seen.append((frame.f_locals['a'], frame.f_locals['b'], frame.f_locals['label']))
+            if change and len(seen) == 1:
+                frame.f_locals[change] = {'a': -0.5, 'b': 9, 'label': 'Δ'}[change]
+
+        return transform(1000, 2.0, ' sample ', observe), seen
+
+    for _ in range(60):
+        exercise(None)
+    cases = (None, 'a', 'b', 'label')
+    expected = [exercise(change) for change in cases]
+    entries = typed.compile_typed(transform)
+    try:
+        assert [exercise(change) for change in cases] == expected
+        module = entries[0][2].module
+
+        def callees(name):
+            return [op.callee for block in module.globals[name].blocks
+                    for op in block.instructions if op.opname == 'call']
+
+        calls = callees('body')
+        for name in ('typed_publish_frame', 'typed_reload_frame'):
+            assert calls.count(module.globals[name]) >= 2
+            assert 'noinline' in module.globals[name].attributes
+        for name in ('typed_frame_i64', 'typed_frame_f64', 'typed_frame_vstr', 'typed_replace_local'):
+            assert module.globals[name] in callees('typed_publish_frame')
+        for name in ('typed_reload_i64', 'typed_take_local'):
+            assert module.globals[name] in callees('typed_reload_frame')
+        # Each generic call has one implementation, even when its arguments
+        # decide at run time whether a frame sync is necessary.
+        assert calls.count(module.globals['PyObject_Vectorcall']) == 2
+    finally:
+        typed._HANDLES.pop(transform).close()
+
+
+@pytest.mark.parametrize("width", [2, 66])
+def test_callback_frame_keeps_live_edits_across_two_sites(width):
+    from recompyler.ir import typed
+
+    if not typed._on_fork():
+        pytest.skip("requires fork native frames")
+    # Cross both the packed mask and private helper signature limits.
+    namespace = {}
+    fields = ''.join(f'    v{i} = n + {i}\n' for i in range(width))
+    exec("def apply(n, observer, token):\n" + fields + """
+    value = n * 3
+    saved = token
+    observer()
+    value += 2
+    observer()
+    return saved, value, v0
+""", namespace)
+    apply = namespace["apply"]
+    first, second = object(), object()
+
+    def run(change):
+        seen = []
+
+        def observer():
+            local = sys._getframe(1).f_locals
+            seen.append((local["saved"], local["value"], local["v0"]))
+            if len(seen) == 1:
+                local["saved"] = second
+                local["value"] = change
+            else:
+                local["v0"] = -1
+
+        return apply(900, observer, first), seen
+
+    for _ in range(50):
+        run(3000)
+    changes = (3000, 1 << 90, 0.25)
+    expected = [run(change) for change in changes]
+    entries = typed.compile_typed(apply)
+    try:
+        assert [run(change) for change in changes] == expected
+        module = entries[0][2].module
+        for name in ("typed_publish_frame", "typed_reload_frame"):
+            assert (name in module.globals) == (width == 2)
+    finally:
+        typed._HANDLES.pop(apply).close()
+
+
+def test_generic_lookup_resident_equality_runs_once_with_live_locals():
+    from collections import defaultdict
+    from recompyler.ir import typed
+
+    def lookup(items, x):
+        state = x + 70
+        value = items[3]
+        return state, value
+
+    def contains(items, x):
+        state = x + 70
+        value = 3 in items
+        return state, value
+
+    events = []
+
+    class Key:
+        def __hash__(self):
+            return 3
+
+        def __eq__(self, other):
+            frame = sys._getframe(1)
+            events.append(frame.f_locals.get('state'))
+            frame.f_locals['state'] = 333
+            return True
+
+    def factory():
+        events.append('missing')
+        return 12
+
+    for fn in (lookup, contains):
+        # Exercise generic C API lowering independently of adaptive opcodes.
+        typed.compile_typed(fn, _feedback={id(fn.__code__): {}})
+        try:
+            rows = [{Key(): 7}, defaultdict(factory, {Key(): 7})]
+            if fn is contains:
+                rows.extend(({Key()}, frozenset({Key()})))
+            for items in rows:
+                events.clear()
+                assert fn(items, 1000) == (333, 7 if fn is lookup else True)
+                assert events == [1070]
+            events.clear()
+            assert fn(defaultdict(factory), 1000) == (1070, 12 if fn is lookup else False)
+            assert events == (['missing'] if fn is lookup else [])
+        finally:
+            typed._HANDLES.pop(fn).close()
+
+
+def test_typed_callback_checks_share_arity_and_preserve_frame():
+    from recompyler.ir import typed
+
+    def request(first, second, third, x):
+        state = x + 70
+        a = first(3)
+        b = second(3)
+        c = third(3, 4)
+        return state, a, b, c
+
+    events = []
+
+    class Key:
+        def __eq__(self, other):
+            caller = sys._getframe(1)
+            events.append(caller.f_locals.get('state'))
+            caller.f_locals['state'] = 444
+            return True
+
+        def __hash__(self):
+            return 3
+
+    def exercise():
+        events.clear()
+        results = []
+        for method in ([Key()].count, (Key(),).index, {Key()}.add, {Key(): 7}.get):
+            results.append(request(abs, method, max, 1000))
+        return results, events.copy()
+
+    for _ in range(80):
+        request(abs, [4].count, max, 1000)
+    expected = exercise()
+    entries = typed.compile_typed(request)
+    try:
+        assert exercise() == expected
+        module = entries[0][2].module
+        calls = [op.callee for block in module.globals['body'].blocks
+                 for op in block.instructions if op.opname == 'call']
+        assert calls.count(module.globals['typed_callable_1']) == 2
+        assert calls.count(module.globals['typed_callable_2']) == 1
+    finally:
+        typed._HANDLES.pop(request).close()
+
+
+def test_typed_call_releases_last_bound_method_with_frame_visible():
+    import weakref
+    from recompyler.ir import typed
+
+    def invoke(factory, x):
+        state = x + 1
+        result = factory()(1)
+        return state, result
+
+    mapping = {1: 2}
+    refs = []
+    events = []
+
+    def make():
+        def released(ref):
+            frame = sys._getframe(1)
+            events.append(frame.f_locals.get('state'))
+            frame.f_locals['state'] = 777
+
+        method = mapping.get
+        refs.append(weakref.ref(method, released))
+        return method
+
+    for _ in range(80):
+        assert invoke(make, 1000) == (777, 2)
+    events.clear()
+    typed.compile_typed(invoke)
+    try:
+        assert invoke(make, 1000) == (777, 2)
+        assert events == [1001]
+        assert refs[-1]() is None
+    finally:
+        typed._HANDLES.pop(invoke).close()
+
+
+def test_generic_call_reloads_iterator_and_propagates_failure_once():
+    from recompyler.ir import typed
+
+    if not typed._on_fork():
+        pytest.skip("requires fork native frames")
+
+    def traverse(items, visit):
+        total = 0
+        for item in items:
+            total += visit(item)
+        return total
+
+    def exercise(mode):
+        events = []
+        it = iter([1001, 1002, 1003, 1004])
+
+        def visit(x):
+            frame = sys._getframe(1)
+            events.append((x, frame.f_locals['total']))
+            if x == 1002:
+                if mode == 'advance':
+                    events.append(next(it))
+                elif mode == 'raise':
+                    raise ValueError(x)
+                elif mode == 'replace':
+                    frame.f_locals['total'] = -(1 << 80)
+            return x
+
+        try:
+            result = traverse(it, visit)
+        except ValueError as exc:
+            result = exc.args
+        return result, events, list(it)
+
+    for _ in range(64):
+        exercise('normal')
+    modes = ('normal', 'advance', 'raise', 'replace', 'normal')
+    expected = [exercise(mode) for mode in modes]
+    entries = typed.compile_typed(traverse)
+    try:
+        assert [exercise(mode) for mode in modes] == expected
+        assert any('PyObject_Vectorcall' in entry.module.globals for _, _, entry in entries)
+    finally:
+        typed._HANDLES.pop(traverse).close()
+
+
 COVER = '''
 from fractions import Fraction
 

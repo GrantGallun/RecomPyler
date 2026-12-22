@@ -15,6 +15,7 @@ ROOT = Path(__file__).resolve().parents[1]
 @pytest.mark.parametrize("options", [
     ["--repeat", "2", "job.py", "--", "--stats", "--native"],
     ["--jobs", "-", "--native", "--arrays", "--stats", "job.py", "arg"],
+    ["--repeat", "3", "--native", "--library-package", "a.b", "--library-package", "c", "job.py"],
     ["--jobs", "jobs.txt", "--state", "local", "--preload-numpy", "job.py"],
     ["--repeat", "1", "--no-jit", "--state", "process", "job.py", "--help"],
     ["--state", "auto", "--repeat", "3", "a job.py", "-b"],
@@ -33,6 +34,8 @@ def test_quick_session_matches_parser(options, monkeypatch):
 @pytest.mark.parametrize("options", [
     "--help", "--repeat 0 job", "--repeat 2 --jobs - job", "--jobs",
     "--repeat=1 job", "--repeat 2 --native --no-jit job",
+    "--repeat 1 --library-package a job", "--repeat 1 --native --library-package a..b job",
+    "--repeat 1 --native --library-package recompyler.ir job",
     "--jobs - --state unknown job", "--jobs - --state process --native job",
     "--repeat 1 --arrays --no-jit job", "--jobs - -- -job", "job",
 ])
@@ -80,6 +83,61 @@ raise SystemExit(0)
     assert result.stdout.splitlines() == [b"1", b"2", b"3"]
 
 
+def test_session_skips_unchanged_environment_decoding(monkeypatch):
+    from recompyler._session import _run_one
+
+    if type(os.environ) is not getattr(os, "_Environ", None):
+        pytest.skip("requires CPython's environment mapping")
+    decoded = []
+    decode = os.environ.decodevalue
+    monkeypatch.setattr(os.environ, "decodevalue", lambda value: decoded.append(1) or decode(value))
+    _run_one(compile("pass", "app.py", "exec"), "app.py", [], False, False)
+    assert not decoded
+
+
+def test_session_restores_environment_on_exception(monkeypatch):
+    from recompyler._session import _run_one
+
+    monkeypatch.setenv("RP_KEEP", "previous-\u03bb")
+    monkeypatch.setenv("RP_REMOVE", "present")
+    monkeypatch.setenv("RP_EMPTY", "")
+    monkeypatch.delenv("RP_ADDED", raising=False)
+    original = os.environ
+    code = compile("""
+import os
+os.environ["RP_KEEP"] = "changed"
+del os.environ["RP_REMOVE"]
+del os.environ["RP_EMPTY"]
+os.environ["RP_ADDED"] = "new"
+os.environ = {}
+raise RuntimeError("job failed")
+""", "app.py", "exec")
+    with pytest.raises(RuntimeError, match="job failed"):
+        _run_one(code, "app.py", [], False, False)
+    assert os.environ is original
+    assert original["RP_KEEP"] == "previous-\u03bb"
+    assert original["RP_REMOVE"] == "present"
+    assert original["RP_EMPTY"] == ""
+    assert "RP_ADDED" not in original
+    # A child inherits the real process environment, not the mapping alone.
+    subprocess.run([sys.executable, "-I", "-S", "-c", """
+import os
+assert os.environ["RP_KEEP"] == "previous-\\u03bb"
+assert os.environ["RP_REMOVE"] == "present"
+assert "RP_ADDED" not in os.environ
+"""], check=True)
+
+
+def test_session_handles_replacement_environment_mapping(monkeypatch):
+    from recompyler._session import _run_one
+
+    replacement = {"RP_FIRST": "prior"}
+    monkeypatch.setattr(os, "environ", replacement)
+    code = compile("import os; os.environ.clear(); os.environ['RP_OTHER'] = 'x'", "app.py", "exec")
+    _run_one(code, "app.py", [], False, False)
+    assert os.environ is replacement and replacement == {"RP_FIRST": "prior"}
+
+
 def test_job_file_and_binary_output(tmp_path):
     jobs = tmp_path / "inputs.jsonl"
     jobs.write_bytes(b'["a b"]\n\n["\\u03bb"]\n[]')
@@ -89,6 +147,28 @@ sys.stdout.buffer.write(('|'.join(sys.argv[1:])).encode() + b'\\x00')
 """, "--jobs", str(jobs), arguments=("--flag",))
     assert result.returncode == 0, result.stderr
     assert result.stdout == b"--flag|a b\x00--flag|\xce\xbb\x00--flag\x00"
+
+
+@pytest.mark.parametrize("mode", ["--native", "--no-jit"])
+def test_fixed_repeat_only_collects_between_requests(tmp_path, mode):
+    result = invoke(tmp_path, """
+import gc
+gc.disable()
+def observe(phase, info):
+    if phase == 'start' and info['generation'] == 0:
+        print("collected")
+if not any(getattr(f, '__name__', None) == 'observe' for f in gc.callbacks):
+    gc.callbacks.append(observe)
+def add(items):
+    n = 0
+    for x in items:
+        if x is not None:
+            n += x
+    return n
+print(add([1, None, 2]))
+""", "--repeat", "2", mode)
+    assert result.returncode == 0, result.stderr
+    assert result.stdout.splitlines() == [b"3", b"collected", b"3"]
 
 
 def test_stream_input_reserved_and_compiled_once(tmp_path):

@@ -1,0 +1,66 @@
+{
+  "n091": {
+    "improvement": "nested captured ranges and helper predicate",
+    "repo": "nayuki/Project-Euler-solutions",
+    "commit": "12f3dbc66ab9b7905c6cfe6f2fb4810583307923",
+    "path": "python/p091.py",
+    "sha256": "1de93410f598addc76c4636b91b0e0cb41bbd4dd594c9d8c8845274d406b9125",
+    "entry": "compute"
+  },
+  "n120": {
+    "improvement": "conditional term in a reduction",
+    "repo": "nayuki/Project-Euler-solutions",
+    "commit": "12f3dbc66ab9b7905c6cfe6f2fb4810583307923",
+    "path": "python/p120.py",
+    "sha256": "0fa5031f60fc4762f771c11a6e71dcaa5805235349c348f33d7faecce6b4bc92",
+    "entry": "compute"
+  },
+  "n116": {
+    "improvement": "captured helper reduction over seeded arrays",
+    "repo": "nayuki/Project-Euler-solutions",
+    "commit": "12f3dbc66ab9b7905c6cfe6f2fb4810583307923",
+    "path": "python/p116.py",
+    "sha256": "708cee85914b505f4238389ac08622b46142dde28b75255ce725251ae4ca6925",
+    "entry": "compute"
+  },
+  "n117": {
+    "improvement": "seeded array with sliced reductions",
+    "repo": "nayuki/Project-Euler-solutions",
+    "commit": "12f3dbc66ab9b7905c6cfe6f2fb4810583307923",
+    "path": "python/p117.py",
+    "sha256": "095249fa8fc426d2fcf96863c655ff2a67b4e964fcf3840c39a2a723674bcb90",
+    "entry": "compute"
+  },
+  "a0731": {
+    "improvement": "imported binary gcd",
+    "repo": "TheAlgorithms/Python",
+    "commit": "9059f70e80e3be3c987b9e7c20d63f5053b0d440",
+    "path": "project_euler/problem_073/sol1.py",
+    "sha256": "be09bf561a28686a1b7e468ad3bca1a0296ec4afd228b898c5a17f44e6bd4e98",
+    "entry": "solution"
+  },
+  "n030": {
+    "improvement": "decimal digit powers",
+    "repo": "nayuki/Project-Euler-solutions",
+    "commit": "12f3dbc66ab9b7905c6cfe6f2fb4810583307923",
+    "path": "python/p030.py",
+    "sha256": "6d8d5d77d86295d79a3ca875c7d29546f4fb6cdd54bfc48d06eaef0caeadfd50",
+    "entry": "compute"
+  },
+  "a0301": {
+    "improvement": "decimal power lookup",
+    "repo": "TheAlgorithms/Python",
+    "commit": "9059f70e80e3be3c987b9e7c20d63f5053b0d440",
+    "path": "project_euler/problem_030/sol1.py",
+    "sha256": "0507c0e59a305c9c2f10eadfeff4c978b52311d0cbb3408920bd153fcc823c62",
+    "entry": "solution"
+  },
+  "a0341": {
+    "improvement": "imported factorial lookup",
+    "repo": "TheAlgorithms/Python",
+    "commit": "9059f70e80e3be3c987b9e7c20d63f5053b0d440",
+    "path": "project_euler/problem_034/sol1.py",
+    "sha256": "e904bb471d33e0930cb1fccdacb65e39988491353f84f678cb2bb7c91dd49fb6",
+    "entry": "solution"
+  }
+}

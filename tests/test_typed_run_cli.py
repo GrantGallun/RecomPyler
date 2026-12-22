@@ -44,6 +44,47 @@ def invoke(directory, script, *args, plain=False, flags=(), startup=None):
     )
 
 
+@pytest.mark.parametrize("reducer", ["any", "all"])
+def test_reference_scan_recipe_rebinds_fields_and_checks_reducer(tmp_path, monkeypatch, reducer):
+    script = tmp_path / "app.py"
+    script.write_text(f"""\
+import sys
+
+class Item:
+    def __init__(self, flag):
+        self.flag = flag
+
+class Scan:
+    def check(self, items):
+        return {reducer}(item.flag for item in items if item)
+
+scan = Scan()
+items = [None, Item(False), Item(True)]
+if 'shadow' in sys.argv:
+    {reducer} = lambda values: 'replacement'
+if 'descriptor' in sys.argv:
+    Item.flag = property(lambda self: False)
+for i in range(150):
+    result = scan.check(items)
+print(result)
+""")
+    monkeypatch.setenv("RECOMPYLER_ENTRY_STATS", "1")
+    monkeypatch.delenv("RECOMPYLER_STENCIL_CACHE", raising=False)
+    cold = invoke(tmp_path, script)
+    assert cold.returncode == 0, cold.stderr
+    # The recipe is published at exit even without a Tier-2 training job.
+    assert list((tmp_path / "cache").rglob("stencils/*"))
+    for option in ("normal", "shadow", "descriptor"):
+        expected = invoke(tmp_path, script, option, plain=True)
+        warm = invoke(tmp_path, script, option)
+        assert expected.returncode == warm.returncode == 0, warm.stderr
+        assert warm.stdout == expected.stdout
+        if option == "normal":
+            assert b"stencil_reused=1" in warm.stderr, warm.stderr
+        elif option == "shadow":
+            assert b"stencil_reused=" not in warm.stderr
+
+
 def test_private_list_recipe_checks_live_helper_code(tmp_path, monkeypatch):
     script = tmp_path / "app.py"
     script.write_text("""\
@@ -104,6 +145,52 @@ print(obj(), obj.__call__(), math.floor(1.5))
     assert not actual.stderr
 
 
+def test_typed_expanded_calls_preserve_iterable_semantics(tmp_path):
+    # Exercise a compiled entry in a child so a bad native call cannot take
+    # down the test runner. The first effect must survive a mid-call exit.
+    script = tmp_path / "expanded.py"
+    script.write_text("""
+import sys
+
+def dispatch(fn, values, seen):
+    seen.append("dispatch")
+    return fn(*values)
+
+def capture(*values):
+    return values
+
+class Custom(tuple):
+    def __iter__(self):
+        seen.append("custom")
+        return iter([42])
+
+def broken():
+    seen.append("broken")
+    raise ValueError("iteration failed")
+    yield
+
+seen = []
+for i in range(200):
+    dispatch(capture, (1, 2), seen)
+seen.clear()
+if sys.argv[1:]:
+    from recompyler.ir.typed import compile_typed
+    entries = compile_typed(dispatch)
+    assert entries
+for values in ((1, 2), [1, 2], Custom((2, 3)), iter([2, 4]), 5, broken()):
+    try:
+        print(dispatch(capture, values, seen))
+    except (TypeError, ValueError) as exc:
+        print(type(exc).__name__, str(exc))
+print(seen)
+""", encoding="utf-8")
+    plain = invoke(tmp_path, script, plain=True)
+    compiled = invoke(tmp_path, script, "compile", plain=True)
+    assert plain.returncode == 0, plain.stderr
+    assert compiled.returncode == 0, compiled.stderr
+    assert compiled.stdout == plain.stdout
+
+
 def wait_for_publication(directory, before=None):
     deadline = time.monotonic() + 30
     while time.monotonic() < deadline:
@@ -132,9 +219,9 @@ if sys.argv[1:] == ['check-reuse']:
         # Force Python to build the records so we still test the inner
         # two-layout stencil independently of whole-function fusion.
         source = source.replace("trace_rays(dirs, spheres)\n", "trace_rays(list(dirs), spheres)\n")
-    elif case == "10_ray_oop":
-        # Fusion consumes the old producer entry. Supply another hot function
-        # so the warm pack must coexist with the new whole-function stencil.
+    if case == "10_ray_oop":
+        # Both fusion and rejecting the constructor-only backedge can leave
+        # no LLVM entries. Exercise coexistence with a genuinely hot loop.
         source += WORK + RUN
     script.write_text(source + "\nprint(run())\n" + probe)
     monkeypatch.setenv("RECOMPYLER_STENCIL_CACHE", "1")
@@ -194,7 +281,8 @@ def test_packed_records_without_other_warm_entries(tmp_path, monkeypatch):
     # A layout-only application is ready when the foreground exits.
     # It has neither LLVM feedback nor a generation directory to populate.
     (ready,) = (tmp_path / "cache").rglob("ready")
-    _, generation, names, inputs, _ = marshal.loads(ready.read_bytes())
+    _, generation, names, inputs, _, watch, route = marshal.loads(ready.read_bytes())
+    assert not watch and route == "monitor"
     assert not names and not inputs
     assert not (ready.parent / generation).exists()
     monkeypatch.setenv("RECOMPYLER_ENTRY_STATS", "1")
@@ -208,6 +296,77 @@ def assert_hot_warm(tmp_path, output, module="__main__"):
     warm = invoke(tmp_path, "--stats", "app.py")
     assert (warm.returncode, warm.stdout) == (0, output)
     assert f"mode=warm-cache modules=[{module}] hits=1 ".encode() in warm.stderr
+
+
+def test_linked_walk_survives_discovery_and_second_launch(tmp_path):
+    script = tmp_path / "app.py"
+    script.write_text("""
+class Row:
+    def __init__(self, link):
+        self.link = link
+        self.hidden = True
+
+    def skip(self):
+        return self.hidden
+
+def first_visible(row):
+    while row is not None:
+        if row.skip():
+            row = row.link
+        else:
+            return row
+
+tail = Row(None)
+tail.hidden = False
+head = Row(Row(Row(tail)))
+# Give the predicate monitoring state before native installation.
+assert head.skip()
+print(first_visible(head) is tail)
+""")
+    for _ in range(2):
+        run = invoke(tmp_path, "--stats", script)
+        assert run.returncode == 0 and run.stdout.strip() == b"True", run.stderr
+        assert b"first_visible[indexed]" in run.stderr and b" hits=1 " in run.stderr, run.stderr
+
+
+def test_tuning_skips_inactive_layouts_but_still_reads_stdout():
+    from recompyler._run_tuning import _sample
+    import hashlib
+
+    for stat in ("", " layout_hits=0"):
+        command = [sys.executable, "-c", "import sys; print('ok', end=''); "
+                   f"print('[recompyler] mode=tier0 modules=[]{stat} wall=2ms', file=sys.stderr)"]
+        assert _sample(command, os.environ, "tier0") == (None, hashlib.sha256(b"ok").digest())
+
+
+def test_tuning_can_keep_layouts_without_trained_functions(tmp_path, monkeypatch):
+    from recompyler import _run_tuning
+
+    suite = runpy.run_path(str(ROOT.parent / "tools/bench_suite.py"))
+    script = tmp_path / "app.py"
+    script.write_text(suite["WORKLOADS"]["10_ray_oop"] + WORK + RUN + "\nprint(run())\n")
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setenv("PYTHONPATH", str(ROOT))
+    monkeypatch.setenv("RECOMPYLER_LIBRARY_CACHE", str(tmp_path / "cache"))
+    cold = invoke(tmp_path, script)
+    assert cold.returncode == 0
+    wait_for_publication(tmp_path)
+    sample = _run_tuning._sample
+    costs = {"layouts": 5, "native": 10, "bypass": 15}
+
+    def timed(command, env, expected_mode=None):
+        _, output = sample(command, env, expected_mode)
+        return costs[env["_RECOMPYLER_TUNE_TRIAL"].split(":")[0]], output
+
+    monkeypatch.setattr(_run_tuning, "_sample", timed)
+    _run_tuning.tune_script(script, [])
+    warm = invoke(tmp_path, "--stats", script)
+    assert (warm.returncode, warm.stdout) == (0, cold.stdout)
+    assert b"mode=tier0" in warm.stderr and b"layout_hits=1 " in warm.stderr
+    assert b"mode=warm-cache" in invoke(tmp_path, "--stats", script, "other").stderr
+    costs["native"] = 2
+    _run_tuning.tune_script(script, [])
+    assert b"mode=warm-cache" in invoke(tmp_path, "--stats", script).stderr
 
 
 def test_tuned_route_is_scoped_and_can_be_reversed(tmp_path, monkeypatch):
@@ -324,6 +483,38 @@ def test_run_trains_and_delivers_only_executed_functions(tmp_path, entry):
     assert_hot_warm(tmp_path, cold.stdout, module)
 
 
+def test_distinct_package_owners_share_compilation_and_rebind(tmp_path, monkeypatch):
+    monkeypatch.setenv("RECOMPYLER_STENCIL_CACHE", "1")
+    cache = tmp_path / "cache"
+    before = None
+    shared = {}
+    for package, function, bias in (("prices", "quote", 3), ("ledger", "amount", 3),
+                                    ("invoice", "bill", 7), ("reports", "charge", 3)):
+        folder = tmp_path / package
+        folder.mkdir()
+        (folder / "__init__.py").write_text("")
+        (folder / "util.py").write_text(
+            f"def {function}(x, y):\n    return (x + y) * y + {bias}\n")
+        script = tmp_path / (package + "_app.py")
+        script.write_text(f"from {package}.util import {function}\n"
+                          f"print(sum(map({function}, range(4000), range(4000))))\n")
+        expected = invoke(tmp_path, script, plain=True)
+        assert expected.returncode == 0
+        cold = invoke(tmp_path, script)
+        assert (cold.returncode, cold.stdout) == (0, expected.stdout)
+        before = wait_for_publication(tmp_path, before)
+        warm = invoke(tmp_path, "--stats", script)
+        assert (warm.returncode, warm.stdout) == (0, expected.stdout)
+        assert f"mode=warm-cache modules=[{package}.util] hits=4000 ".encode() in warm.stderr
+        records = {p: (p.stat().st_ino, p.stat().st_mtime_ns) for p in cache.rglob("*.rp*")
+                   if p.suffix in (".rpk", ".rpi", ".rpo")}
+        if package in ("prices", "invoice"):
+            assert sorted(p.suffix for p in records.keys() - shared.keys()) == [".rpi", ".rpk", ".rpo"]
+        else:
+            assert records == shared
+        shared = records
+
+
 @pytest.mark.parametrize("entry", [True, False], ids=["main", "import"])
 def test_source_edit_retrains(tmp_path, entry):
     script = tmp_path / "app.py"
@@ -397,17 +588,27 @@ print('application')
     assert (result.returncode, result.stdout, result.stderr) == (0, b"application\r\n", b"")
 
 
-def test_damaged_pack_retrains_silently(tmp_path):
-    (tmp_path / "app.py").write_text("import sys\n" + WORK + RUN)
+@pytest.mark.parametrize("module", ["__main__", "run_helper"])
+@pytest.mark.parametrize("damage", ["truncate", "remove"])
+def test_damaged_pack_retrains_silently(tmp_path, module, damage, monkeypatch):
+    monkeypatch.setenv("RECOMPYLER_STENCIL_CACHE", "1")
+    body = WORK
+    if module != "__main__":
+        (tmp_path / "run_helper.py").write_text(WORK)
+        body = "from run_helper import hot\n"
+    (tmp_path / "app.py").write_text("import sys\n" + body + RUN)
     assert invoke(tmp_path, "app.py").returncode == 0
     before = wait_for_publication(tmp_path)
 
     pack, = (tmp_path / "cache").rglob("*.typed-module")
-    pack.write_bytes(b"damaged")
+    if damage == "remove":
+        pack.unlink()
+    else:
+        pack.write_bytes(b"damaged")
     cold = invoke(tmp_path, "app.py")
     assert (cold.returncode, cold.stdout, cold.stderr) == (0, b"45935\r\n", b"")
     wait_for_publication(tmp_path, before)
-    assert_hot_warm(tmp_path, cold.stdout)
+    assert_hot_warm(tmp_path, cold.stdout, module)
 
 
 def test_concurrent_trainers_publish_complete_pack(tmp_path):
@@ -708,7 +909,7 @@ for finder in sys.meta_path:
 
 def test_lookup_uses_executing_globals_even_for_shared_code(monkeypatch):
     from types import FunctionType
-    import _recompyler_run as runner
+    from recompyler import _run_training as runner
 
     def probe():
         return sys._getframe()
@@ -1316,6 +1517,322 @@ def wrapper(n):
     assert b"hits=1 " in cold.stderr, cold.stderr
     wait_for_publication(tmp_path)
     assert_hot_warm(tmp_path, plain.stdout, module="kernels")
+
+
+@pytest.mark.parametrize("mixed,local", [(False, False), (True, False), (True, True)])
+def test_imported_wrapper_restores_row_layout(tmp_path, monkeypatch, mixed, local):
+    monkeypatch.setenv("RECOMPYLER_STENCIL_CACHE", "1")
+    monkeypatch.setenv("RECOMPYLER_ENTRY_STATS", "1")
+    lib = tmp_path / "readings.py"
+    source = """\
+def weighted(rows):
+    total = 0
+    for i in range(len(rows)):
+        row = rows[i]
+        for j in range(len(row)):
+            total += row[j] * (j + 1)
+    return total
+
+def report(rows):
+    return weighted(rows)
+"""
+    lib.write_text(source)
+    script = tmp_path / "app.py"
+    caller = ("from readings import report\ndef run(rows):\n    return report(rows)\n"
+              if local else "run = readings.report\n")
+    script.write_text("""\
+import readings, sys
+rows = [[2, 3], [], [4, 5, 6]]
+if 'shadow' in sys.argv:
+    readings.range = lambda n: [0]
+if 'wide' in sys.argv:
+    rows[0][0] = 1 << 90
+""" + caller + ("print(run(rows))\n" + WORK + RUN if mixed else
+                "for _ in range(20): print(run(rows))\n"))
+
+    def checked(*args):
+        plain = invoke(tmp_path, script, *args, plain=True)
+        result = invoke(tmp_path, script, *args)
+        assert result.returncode == plain.returncode == 0, result.stderr
+        assert result.stdout == plain.stdout
+        return result.stderr
+
+    cold = checked()
+    assert b"weighted" in cold, cold
+    before = wait_for_publication(tmp_path)
+    warm = checked()
+    hits = b"layout_hits=1 " if mixed else b"layout_hits=20 "
+    assert hits in warm and b"stencil_reused=1" in warm, warm
+    if mixed:
+        assert b"entry='hot'" in warm and b"entry='weighted'" not in warm, warm
+    for arg in ("shadow", "wide"):
+        fallback = checked(arg)
+        assert b"layout_hits=0 " in fallback, fallback
+    lib.write_text(source.replace("j + 1", "j + 17"))
+    assert b"mode=cold" in checked()
+    wait_for_publication(tmp_path, before)
+    assert hits in checked()
+
+
+@pytest.mark.parametrize("imported", [False, True])
+@pytest.mark.parametrize("sizes", [(500, 800), (500,), (3, 800), (500, 3)])
+def test_object_loop_survives_mixed_pack_before_call_limit(tmp_path, monkeypatch, imported, sizes):
+    monkeypatch.setenv("RECOMPYLER_STENCIL_CACHE", "1")
+    monkeypatch.setenv("RECOMPYLER_ENTRY_STATS", "1")
+    lib = tmp_path / "rates.py"
+    source = """\
+def cost(keys, prices):
+    amount = 0.0
+    seen = {}
+    for key in keys:
+        if key not in seen:
+            seen[key] = 1
+            amount += prices[key]
+    return amount
+
+def report(keys, prices):
+    return cost(keys, prices)
+"""
+    if imported:
+        lib.write_text(source)
+        source = "from rates import report\n"
+    script = tmp_path / "app.py"
+    script.write_text(source + f"sizes = {sizes!r}\n" + """\
+import sys
+class Prices(dict):
+    def __getitem__(self, key):
+        print('lookup', key)
+        return super().__getitem__(key) + 1.5
+
+prices = {'cat': 1.25, 'dog': 2.75}
+keys = ['cat', 'dog', 'dog']
+if 'override' in sys.argv:
+    prices = Prices(prices)
+if 'absent' in sys.argv:
+    keys.append('fish')
+try:
+    for size in sizes:
+        print(report(keys * size, prices))
+except KeyError as exc:
+    print('missing', exc.args)
+""" + WORK + RUN)
+
+    def checked(*args):
+        plain = invoke(tmp_path, script, *args, plain=True)
+        result = invoke(tmp_path, script, *args)
+        assert result.returncode == plain.returncode == 0, result.stderr
+        assert result.stdout == plain.stdout
+        return result.stderr
+
+    cold = checked()
+    assert b"cost" in cold, cold
+    wait_for_publication(tmp_path)
+    warm = checked()
+    assert b"entry='hot'" in warm, warm
+    if len(sizes) == 1 or min(sizes) < 500:
+        assert b"layout_hits=" not in warm, warm
+        return
+    assert b"layout_hits=2 " in warm and b"stencil_reused=1" in warm, warm
+    for arg in ("override", "absent"):
+        fallback = checked(arg)
+        assert b"layout_hits=0 " in fallback, fallback
+
+
+def test_imported_global_recipe_preserves_earlier_trained_loop(tmp_path, monkeypatch):
+    monkeypatch.setenv("RECOMPYLER_STENCIL_CACHE", "1")
+    monkeypatch.setenv("RECOMPYLER_ENTRY_STATS", "1")
+    lib = tmp_path / "billing.py"
+    lib.write_text("""\
+def charge(prices, keys):
+    seen = {}
+    total = 0.0
+    for key in keys:
+        if key not in seen:
+            seen[key] = 1
+            total += prices[key]
+    return total
+
+def report():
+    choices = [str(i) for i in range(80)]
+    prices = {key: i * 0.25 for i, key in enumerate(choices)}
+    batch = [choices[(i * 3 + 7) % len(choices)] for i in range(12000)]
+    total = 0.0
+    for i in range(3):
+        total += charge(prices, batch)
+    return f"{total:.2f}"
+""")
+    script = tmp_path / "app.py"
+    script.write_text("""\
+import billing, sys
+if 'replace' in sys.argv:
+    billing.charge = lambda prices, keys: len(keys)
+if 'dynamic' in sys.argv:
+    vars(billing)[1] = 0
+print(billing.report())
+""")
+
+    def checked(*args):
+        plain = invoke(tmp_path, script, *args, plain=True)
+        result = invoke(tmp_path, script, *args)
+        assert result.returncode == plain.returncode == 0, result.stderr
+        assert result.stdout == plain.stdout
+        return result.stderr
+
+    checked()
+    wait_for_publication(tmp_path)
+    warm = checked()
+    assert b"layout_hits=3 " in warm and b"hits=4 " in warm, warm
+    assert any(b"entry='report'" in line and b"attempts=1 " in line
+               for line in warm.splitlines()), warm
+    assert b"layout_hits=" not in checked("replace")
+    assert b"layout_hits=3 " in checked("dynamic")
+
+
+@pytest.mark.parametrize("exceptional", ["none", "tuple", "outer", "small"])
+def test_row_feedback_requires_consistent_completed_list_reads(tmp_path, monkeypatch, exceptional):
+    monkeypatch.setenv("RECOMPYLER_STENCIL_CACHE", "1")
+    monkeypatch.setenv("RECOMPYLER_ENTRY_STATS", "1")
+    (tmp_path / "matrix.py").write_text("""\
+def weighted(rows):
+    total = 0
+    for i in range(len(rows)):
+        row = rows[i]
+        for j in range(len(row)):
+            total += row[j] * (j + 1)
+    return total
+
+def report(rows):
+    return weighted(rows)
+""")
+    script = tmp_path / "app.py"
+    script.write_text("""\
+import matrix, sys
+class Read:
+    def __len__(self):
+        return 1
+    def __getitem__(self, index):
+        print("item", index)
+        return 123
+
+rows = [list(range(80))] * 240
+for i in range(20):
+    values = rows
+    if i == 4:
+        mode = sys.argv[1]
+        if mode == "tuple":
+            values = [tuple(rows[0]), *rows[1:]]
+        elif mode == "outer":
+            values = tuple(rows)
+        elif mode == "small":
+            values = rows[:1]
+        elif mode == "callback":
+            values = [Read(), *rows[1:]]
+        elif mode == "overflow":
+            values = [[1 << 100], *rows[1:]]
+    print(matrix.report(values))
+""")
+
+    def checked(mode):
+        plain = invoke(tmp_path, script, mode, plain=True)
+        result = invoke(tmp_path, script, mode)
+        assert plain.returncode == result.returncode == 0, result.stderr
+        assert result.stdout == plain.stdout
+        return result.stderr
+
+    cold = checked(exceptional)
+    assert b"hits=20 " in cold, cold
+    wait_for_publication(tmp_path)
+    warm = checked("none")
+    if exceptional == "none":
+        assert b"entry='weighted'" in warm and b"attempts=20 deopts=0" in warm, warm
+        assert b"layout_hits" not in warm
+    else:
+        assert b"layout_hits=20 " in warm and b"stencil_reused=1" in warm, warm
+    checked("callback")
+    checked("overflow")
+
+
+@pytest.mark.parametrize("container", ["list", "tuple"])
+def test_direct_numeric_iteration_survives_training(tmp_path, container, monkeypatch):
+    monkeypatch.setenv("RECOMPYLER_STENCIL_CACHE", "1")
+    script = tmp_path / "app.py"
+    script.write_text(f"""\
+import sys
+def weight(xs):
+    total = 0
+    for value in xs:
+        total += value * value
+    return total
+
+class Override({container}):
+    def __iter__(self):
+        print("override")
+        return iter((3, -4))
+
+if sys.argv[1] == "changed":
+    print(weight(Override([1, 2])))
+    print(weight({container}([1 << 62, 7])))
+    print(weight({container}([1.25, 2.5])))
+else:
+    print(weight({container}(range(int(sys.argv[1])))))
+""")
+    for size in ("5", "1300", "changed", "700"):
+        expected = invoke(tmp_path, script, size, plain=True)
+        actual = invoke(tmp_path, "--stats", script, size)
+        assert expected.returncode == actual.returncode == 0, actual.stderr
+        assert actual.stdout == expected.stdout
+        if size != "changed":
+            assert b" hits=1 " in actual.stderr or b" layout_hits=1 " in actual.stderr, actual.stderr
+            assert b"retired=" not in actual.stderr
+        if size == "5":
+            wait_for_publication(tmp_path)
+        elif size == "1300":
+            assert b"stencil_reused=1" in actual.stderr, actual.stderr
+
+
+@pytest.mark.parametrize("seed", ["empty", "none"])
+def test_object_loop_trains_after_numeric_layout_misses(tmp_path, monkeypatch, seed):
+    monkeypatch.setenv("RECOMPYLER_ENTRY_STATS", "1")
+    script = tmp_path / "app.py"
+    script.write_text("""\
+import sys
+class Item:
+    pass
+
+class Batch(list):
+    pass
+
+def score(rows, other):
+    n = len(rows)
+    for value in rows:
+        if value != other:
+            n += 2
+    return n
+
+items = [Item(), None, Item(), Item()]
+rows = Batch(items * 12)
+if sys.argv[1] == 'empty':
+    print(score([], 1.25))
+if sys.argv[1] == 'edit':
+    Item.__ne__ = lambda self, other: other is None
+print(sum(score(rows, items[i % 4]) for i in range(200)))
+""")
+
+    def checked(mode):
+        plain = invoke(tmp_path, script, mode, plain=True)
+        result = invoke(tmp_path, "--stats", script, mode)
+        assert plain.returncode == result.returncode == 0, result.stderr
+        assert plain.stdout == result.stdout
+        return result.stderr
+
+    cold = checked(seed)
+    assert b"stencils=1(score)" in cold, cold
+    if seed == "empty":
+        assert b" hits=1 " in cold, cold
+    wait_for_publication(tmp_path)
+    warm = checked("none")
+    assert b"entry='score'" in warm and b"attempts=200 deopts=0" in warm, warm
+    checked("edit")
 
 
 def test_warm_training_includes_late_sequence_feedback(tmp_path):
@@ -2487,6 +3004,43 @@ def test_filtered_dependency_invalidation_and_full_cache_separation(tmp_path, mo
     wait_for_publication(tmp_path, stamp)
 
 
+def test_retired_warm_entry_detaches_and_keeps_stats(tmp_path, monkeypatch):
+    script = tmp_path / "app.py"
+    script.write_text("""\
+import sys
+
+def plus_one(value):
+    return value + 1
+
+class Other:
+    def __add__(self, rhs):
+        return 2
+
+value = 1
+if 'miss' in sys.argv:
+    import gc
+    value = Other()
+    handles = [x for x in gc.get_objects() if type(x).__name__ == 'RPNativeHandle'
+               and type(x.owner).__name__ == 'ForkExecutionOwner' and x.active]
+    assert handles
+
+for i in range(200):
+    assert plus_one(value) == 2
+if 'miss' in sys.argv:
+    assert any(not h.active and h.owner is None for h in handles)
+print('ok')
+""")
+    monkeypatch.setenv("RECOMPYLER_ENTRY_STATS", "1")
+    cold = invoke(tmp_path, script)
+    assert cold.returncode == 0, cold.stderr
+    wait_for_publication(tmp_path)
+    warm = invoke(tmp_path, script, "miss")
+    assert warm.returncode == 0, warm.stderr
+    assert warm.stdout == cold.stdout
+    assert b"entry='plus_one'" in warm.stderr
+    assert b"attempts=16 deopts=16 retired=1" in warm.stderr
+
+
 def test_warm_entry_stats_are_opt_in_and_match_runtime(tmp_path, monkeypatch):
     import re
 
@@ -2497,11 +3051,18 @@ def test_warm_entry_stats_are_opt_in_and_match_runtime(tmp_path, monkeypatch):
     wait_for_publication(tmp_path)
     warm = invoke(tmp_path, "--stats", "app.py")
     assert b"[recompyler] entry=" not in warm.stderr
+    assert b"[recompyler] warm_phases " not in warm.stderr
     monkeypatch.setenv("RECOMPYLER_ENTRY_STATS", "1")
     detailed = invoke(tmp_path, "app.py")
     assert detailed.returncode == warm.returncode == 0
     assert detailed.stdout == warm.stdout == cold.stdout
     assert b"entry='hot'" in detailed.stderr
+    line, = (row for row in detailed.stderr.splitlines() if row.startswith(b"[recompyler] warm_phases "))
+    phases = {key: int(value) for key, value in re.findall(rb"(\w+)=(\d+)", line)}
+    assert phases[b"loaded"] > 0
+    assert phases[b"delivery_ns"] == sum(phases[k] for k in
+                                        (b"hook_ns", b"signature_ns", b"pack_ns", b"register_ns"))
+    assert phases[b"load_ns"] >= phases[b"resolve_ns"] + phases[b"map_ns"]
     rows = re.findall(rb"attempts=(\d+) deopts=(\d+) retired=(\d+)", detailed.stderr)
     hits = re.search(rb" hits=(\d+)", detailed.stderr)
     assert rows and hits and int(hits[1]) > 0, detailed.stderr
@@ -2809,6 +3370,501 @@ def test_call_monitor_bounded(tmp_path):
     assert "tier1_jit=" not in err, err
 
 
+@pytest.mark.parametrize("seed", ["wide", "small"])
+def test_wide_integer_profile_survives_input_changes(tmp_path, monkeypatch, seed):
+    monkeypatch.setenv("RECOMPYLER_ENTRY_STATS", "1")
+    script = tmp_path / "weighted.py"
+    script.write_text("""\
+import sys
+class Values(tuple):
+    pass
+
+def accumulate(values, exclude):
+    result = len(values)
+    for v in values:
+        if v != exclude:
+            result += v + exclude
+    return result
+
+calls = []
+class Changed(int):
+    def __add__(self, other):
+        calls.append(other)
+        if other == 2:
+            raise ValueError('changed')
+        return 73
+
+mode = sys.argv[1]
+step = 1 << 110 if mode == 'wide' else 1
+data = [step * i for i in range(1, 51)]
+if mode == 'callback':
+    data[7] = Changed(90)
+if mode == 'transient':
+    data[21] = 1 << 100
+items = Values(data)
+total = 0
+for i in range(200):
+    try:
+        total += accumulate(items, i % 4)
+    except ValueError as exc:
+        total -= len(str(exc))
+print(total, len(calls), sum(calls))
+""")
+
+    def checked(mode):
+        plain = invoke(tmp_path, script, mode, plain=True)
+        run = invoke(tmp_path, "--stats", script, mode)
+        assert plain.returncode == run.returncode == 0, run.stderr
+        assert run.stdout == plain.stdout
+        return run.stderr
+
+    checked(seed)
+    wait_for_publication(tmp_path)
+    for mode in (seed, 'callback', 'transient', 'small', 'wide', seed):
+        stats = checked(mode)
+        rows = [line for line in stats.splitlines() if b"entry='accumulate'" in line]
+        if mode == 'small':
+            assert any(b'event=start' in row and b'attempts=200 deopts=0' in row
+                       for row in rows), stats
+        elif mode == seed:
+            assert any(b'event=backedge' in row and b'deopts=0' in row
+                       and b'attempts=0 ' not in row for row in rows), stats
+
+
+@pytest.mark.parametrize('fail_sample', [False, True])
+def test_missed_stencil_observes_completed_accumulator(tmp_path, monkeypatch, fail_sample):
+    monkeypatch.setenv('RECOMPYLER_ENTRY_STATS', '1')
+    script = tmp_path / "changes.py"
+    script.write_text(f"""\
+import sys
+
+def differences(xs, unused):
+    n = 0
+    for i in range(1, len(xs)):
+        n += xs[i] - xs[i-1]
+    return n
+
+size = int(sys.argv[1])
+xs = [i << size for i in range(55)]
+bad = [0, None]
+total = 0
+for i in range(160):
+    try:
+        total += differences(bad if {fail_sample} and i == 16 else xs, [])
+    except TypeError:
+        total -= i
+print(total)
+""")
+
+    def check(shift):
+        expected = invoke(tmp_path, script, str(shift), plain=True)
+        result = invoke(tmp_path, '--stats', script, str(shift))
+        assert expected.returncode == result.returncode == 0, result.stderr
+        assert result.stdout == expected.stdout
+        return [line for line in result.stderr.splitlines() if b"entry='differences'" in line]
+
+    check(95)
+    wait_for_publication(tmp_path)
+    wide = check(95)
+    assert any(b'event=backedge' in line and b'retired=0' in line
+               and b'attempts=0 ' not in line for line in wide), wide
+    small = check(0)
+    assert any(b'event=start' in line and b'attempts=160 ' in line
+               and b'retired=0' in line for line in small), small
+
+
+@pytest.mark.parametrize('first', [True, False])
+def test_return_width_needs_a_taken_backedge(tmp_path, first):
+    (tmp_path / "sitecustomize.py").write_text("""\
+from recompyler import _run_training as training
+original = training._snapshot
+def capture(*args, **kwargs):
+    job = original(*args, **kwargs)
+    with open("width.txt", "w") as out:
+        for _, _, functions, _ in job.values():
+            for code, observations in functions.values():
+                if code.co_name == 'until':
+                    for row in observations:
+                        print(row[7] if len(row) > 7 else 0, file=out)
+    return job
+training._snapshot = capture
+""")
+    script = tmp_path / 'early.py'
+    script.write_text(f"""\
+def until(values, unused):
+    n = 0
+    for x in values:
+        n += x
+        if x > 10000000:
+            return n
+    return n
+
+values = ([] if {first} else [1, 2, 3]) + [1 << 98] * 160
+total = 0
+for j in range(160):
+    total += until(values, [])
+print(total)
+""")
+    result = invoke(tmp_path, script, startup=tmp_path)
+    assert result.returncode == 0, result.stderr
+    wait_for_publication(tmp_path)
+    assert bool(int((tmp_path / 'width.txt').read_text())) == (not first)
+
+
+@pytest.mark.parametrize("fail_sample", [False, True])
+def test_wide_loop_result_can_cancel_before_return(tmp_path, monkeypatch, fail_sample):
+    monkeypatch.setenv("RECOMPYLER_ENTRY_STATS", "1")
+    script = tmp_path / "cancel.py"
+    script.write_text(f"""\
+import sys
+
+def balance(left, right):
+    result = 0
+    i = 0
+    while i < len(left):
+        result += left[i]
+        i += 1
+    i = 0
+    while i < len(right):
+        result -= right[i]
+        i += 1
+    return result
+
+items = [j << int(sys.argv[1]) for j in range(1, 74)]
+totals = 0
+bad = [items[0], None]
+for call in range(160):
+    try:
+        left = [] if 'skip' in sys.argv else items
+        totals += balance(bad if {fail_sample} and call == 16 else left, items)
+    except TypeError:
+        totals -= call
+print(totals)
+""")
+
+    def check(*args):
+        reference = invoke(tmp_path, script, *args, plain=True)
+        run = invoke(tmp_path, "--stats", script, *args)
+        assert reference.returncode == run.returncode == 0, run.stderr
+        assert reference.stdout == run.stdout
+        return [row for row in run.stderr.splitlines() if b"entry='balance'" in row]
+
+    check("83")
+    wait_for_publication(tmp_path)
+    for skip in (False, True):
+        rows = check("83", "skip" if skip else "full")
+        loops = [line for line in rows if b"event=backedge" in line]
+        assert len(loops) == 2, rows
+        assert b"attempts=0 " not in loops[int(skip)]
+        assert b"retired=0" in loops[int(skip)]
+    assert any(b"event=start" in row and b"retired=0" in row and b"attempts=160 " in row
+               for row in check("0"))
+
+
+@pytest.mark.parametrize("skip", [False, True])
+def test_mixed_width_keeps_only_observed_recovery_loops(tmp_path, monkeypatch, skip):
+    monkeypatch.setenv("RECOMPYLER_ENTRY_STATS", "1")
+    script = tmp_path / "mixed.py"
+    script.write_text(f"""\
+import sys
+
+def balance(xs, ys):
+    total = 0
+    for i in range(len(xs)):
+        total += xs[i]
+    for i in range(len(ys)):
+        total -= ys[i]
+    return total
+
+large = [j << 92 for j in range(1, 81)]
+small = list(range(1, 81))
+out = 0
+for j in range(400):
+    wide = sys.argv[1] == 'large' or (sys.argv[1] == 'mix' and j < 60)
+    values = large if wide else small
+    out += balance([] if wide and {skip} else values, values[::-1])
+print(out)
+""")
+
+    def check(mode):
+        expected = invoke(tmp_path, script, mode, plain=True)
+        result = invoke(tmp_path, "--stats", script, mode)
+        assert result.returncode == expected.returncode == 0, result.stderr
+        assert result.stdout == expected.stdout
+        return result.stderr
+
+    # First-tier completions outnumber misses by exit. They must not
+    # discard an earlier observed jump or create one in a skipped loop.
+    cold = check("mix")
+    assert b"hits=340 " in cold, cold
+    wait_for_publication(tmp_path)
+    for mode in ("small", "large", "mix"):
+        rows = [row for row in check(mode).splitlines() if b"entry='balance'" in row]
+        loops = [row for row in rows if b"event=backedge" in row]
+        assert len(loops) == (1 if skip else 2), rows
+        if skip:
+            continue
+        if mode == "small":
+            assert any(b"event=start" in row and b"attempts=400 deopts=0" in row
+                       for row in rows), rows
+        elif mode == "large":
+            assert b"attempts=400 deopts=0" in loops[0], rows
+        else:
+            assert b"attempts=76 deopts=0" in loops[0], rows
+            assert any(b"event=start" in row and b"attempts=340 deopts=16 retired=0" in row
+                       for row in rows), rows
+
+
+@pytest.mark.parametrize('op', ['//', '%'])
+def test_wide_division_preserves_cached_guards(tmp_path, monkeypatch, op):
+    monkeypatch.setenv("RECOMPYLER_ENTRY_STATS", "1")
+    script = tmp_path / "divide.py"
+    script.write_text(f"""\
+import sys
+
+def reduce_values(xs, ys):
+    total = xs[0]
+    for i in range(len(xs)):
+        total += xs[i] {op} ys[i]
+    return total
+
+seen = []
+class Override(int):
+    def apply(self, x):
+        seen.append(x)
+        return 11
+    __rmod__ = __rfloordiv__ = apply
+
+mode = sys.argv[1]
+xs = [i << (0 if mode == 'small' else 110) for i in range(1, 98)]
+ys = list(range(-99, -2))
+if mode == 'miss':
+    ys[30] = Override(7)
+    ys[43] = 0
+if mode == 'large':
+    ys[37] = -(1 << 30)
+result = 0
+for j in range(180):
+    try:
+        result += reduce_values(xs, ys)
+    except ZeroDivisionError as exc:
+        seen.append(str(exc))
+print(result, len(seen), seen[:4])
+""")
+
+    def check(mode):
+        expected = invoke(tmp_path, script, mode, plain=True)
+        run = invoke(tmp_path, "--stats", script, mode)
+        assert run.returncode == expected.returncode == 0, run.stderr
+        assert run.stdout == expected.stdout
+        return [row for row in run.stderr.splitlines() if b"entry='reduce_values'" in row]
+
+    check("wide")
+    wait_for_publication(tmp_path)
+    for mode, event in (("wide", b"backedge"), ("small", b"start")):
+        rows = check(mode)
+        assert any(b"event=" + event in row and b"attempts=180 deopts=0" in row
+                   for row in rows), rows
+    check("miss")
+    check("large")
+
+
+def test_mixed_width_preserves_both_paths_to_one_loop_header(tmp_path, monkeypatch):
+    monkeypatch.setenv("RECOMPYLER_ENTRY_STATS", "1")
+    script = tmp_path / "paths.py"
+    script.write_text("""\
+import sys
+
+def count(xs, unused):
+    total = 0
+    high = 0
+    for i in range(len(xs)):
+        total += xs[i]
+        if total > 0:
+            high += 1
+    total = 0
+    return high
+
+wide = [j << 92 for j in range(1, 41)]
+small = list(range(1, 41))
+if sys.argv[1] == 'neg':
+    wide = [-x for x in wide]
+# The first trip and the final cancellation take different jumps.
+wide = wide + [-x for x in reversed(wide)]
+out = 0
+for j in range(400):
+    values = small if j >= 60 and sys.argv[1] == 'mix' else wide
+    out += count(values, [])
+print(out)
+""")
+
+    def check(mode):
+        reference = invoke(tmp_path, script, mode, plain=True)
+        run = invoke(tmp_path, "--stats", script, mode)
+        assert reference.returncode == run.returncode == 0, run.stderr
+        assert reference.stdout == run.stdout
+        return run.stderr
+
+    assert b"hits=340 " in check("mix")
+    wait_for_publication(tmp_path)
+    active = []
+    for mode in ("pos", "neg"):
+        rows = [r for r in check(mode).splitlines()
+                if b"entry='count'" in r and b"event=backedge" in r]
+        assert len(rows) == 2, rows
+        pc, = [r.split(b"pc=")[1].split()[0] for r in rows if b"attempts=400 deopts=0" in r]
+        active.append(pc)
+    assert active[0] != active[1]
+
+
+def test_wide_recovery_retries_start_only_after_sustained_small_values(tmp_path, monkeypatch):
+    import re
+
+    monkeypatch.setenv("RECOMPYLER_ENTRY_STATS", "1")
+    script = tmp_path / "phases.py"
+    script.write_text("""\
+import sys
+
+def accumulate(xs, box):
+    result = 0
+    for i in range(len(xs)):
+        box[0] += 1
+        result -= xs[i]
+    return result
+
+box = [0]
+wide = [j << 90 for j in range(1, 52)]
+small = [j for j in range(1, 52)]
+late = small[:3] + wide[3:]
+broken = small[:3] + [None]
+total = 0
+for letter in sys.argv[1]:
+    xs = wide if letter == "w" else late if letter == "l" else small
+    try:
+        total += accumulate(broken if letter == "b" else xs, box)
+    except TypeError:
+        total -= box[0]
+print(total, box)
+""")
+
+    def check(phases):
+        reference = invoke(tmp_path, script, phases, plain=True)
+        result = invoke(tmp_path, "--stats", script, phases)
+        assert reference.returncode == result.returncode == 0, result.stderr
+        assert result.stdout == reference.stdout
+        return {event: tuple(map(int, (tries, misses, retired)))
+                for event, tries, misses, retired in re.findall(
+                    rb"entry='accumulate' .*?event=(\w+) pc=\d+ attempts=(\d+) deopts=(\d+) retired=(\d+)",
+                    result.stderr)}
+
+    wide = "w" * 80
+    small = "s" * 160
+    check(wide)
+    wait_for_publication(tmp_path)
+    for phases in (wide * 6, wide + "sw" * 200, wide + "s" * 15):
+        rows = check(phases)
+        assert rows[b"start"] == (16, 16, 1), rows
+        assert rows[b"backedge"] == (len(phases), 0, 0), rows
+    # A small value at the jump followed by a failing operation must not
+    # count as a completed sixteenth small fallback.
+    rows = check(wide + ("s" * 15 + "b") * 12)
+    assert rows[b"start"] == (16, 16, 1), rows
+    assert rows[b"backedge"] == (272, 12, 0), rows
+    for count in (1, 3):
+        rows = check((wide + small) * count)
+        assert rows[b"start"] == (160 * count, 16 * count, 0), rows
+        assert rows[b"backedge"] == (96 * count, 0, 0), rows
+    # The first item fits again, but a later element still overflows.
+    # That misleading signal must not fund an unbounded series of retries.
+    rows = check((wide + "l" * 80) * 4)
+    assert rows[b"start"] == (32, 32, 1), rows
+    assert rows[b"backedge"] == (640, 0, 0), rows
+
+
+@pytest.mark.parametrize("aborts", [False, True])
+def test_latch_samples_are_bounded_and_wait_for_return(tmp_path, aborts):
+    (tmp_path / "sitecustomize.py").write_text("""\
+from _recompyler_adapter import adapter
+from recompyler import _run_training as training
+read_width = adapter.wide_locals
+snapshot = training._snapshot
+samples = []
+
+def measure(code):
+    mask = read_width(code)
+    if code.co_name == "cancel":
+        samples.append(mask or 0)
+    return mask
+
+def capture(*args, **kwargs):
+    job = snapshot(*args, **kwargs)
+    with open("samples.txt", "w") as out:
+        for _, _, functions, _ in job.values():
+            for code, rows in functions.values():
+                if code.co_name == "cancel":
+                    for row in rows:
+                        print(row[7] if len(row) > 7 else 0, *samples, file=out)
+    return job
+
+adapter.wide_locals = measure
+training._snapshot = capture
+""")
+    script = tmp_path / "events.py"
+    script.write_text(f"""\
+def cancel(xs, ys):
+    result = 0
+    for i in range(len(xs)):
+        result += xs[i]
+    for j in range(len(ys)):
+        result -= ys[j]
+    return result
+
+xs = [1 << 90] * 512
+ys = xs[:-1] + [None] if {aborts} else xs
+for call in range(120):
+    try:
+        cancel(xs, ys)
+    except TypeError:
+        pass
+""")
+    result = invoke(tmp_path, script, startup=tmp_path)
+    assert result.returncode == 0, result.stderr
+    wait_for_publication(tmp_path)
+    published, *samples = map(int, (tmp_path / "samples.txt").read_text().split())
+    # Two loop sites, hundreds of trips. Only a normal return commits
+    # their intermediate evidence, even though the final total is zero.
+    assert samples == ([4, 4] if aborts else [4, 4, 0])
+    assert published == (0 if aborts else 4)
+
+
+def test_real_jump_sample_preserves_side_effects_on_overflow(tmp_path, monkeypatch):
+    monkeypatch.setenv('RECOMPYLER_ENTRY_STATS', '1')
+    script = tmp_path / 'count.py'
+    script.write_text("""\
+def count(items, counter):
+    n = len(items)
+    for x in items:
+        counter[0] += 1
+        n -= x
+    return n
+
+items = [(i-8) << 89 for i in range(143)]
+counter = [0]
+total = 0
+for turn in range(200):
+    total += count(items, counter)
+print(total, counter)
+""")
+    plain = invoke(tmp_path, script, plain=True)
+    cold = invoke(tmp_path, '--stats', script)
+    assert cold.returncode == plain.returncode == 0 and cold.stdout == plain.stdout
+    wait_for_publication(tmp_path)
+    warm = invoke(tmp_path, '--stats', script)
+    assert warm.returncode == 0 and warm.stdout == plain.stdout
+    assert any(b"entry='count'" in row and b'event=backedge' in row
+               and b'attempts=200 deopts=0' in row for row in warm.stderr.splitlines()), warm.stderr
+
+
 def test_binary_slice_extend_and_bigint_count_warm_cache(tmp_path):
     from recompyler.ir import typed
 
@@ -2877,6 +3933,34 @@ def test_binary_slice_extend_and_bigint_count_warm_cache(tmp_path):
 
     replaced = invoke(tmp_path, "--stats", str(script), "replaced-defaultdict")
     assert (replaced.returncode, replaced.stdout) == (0, ref.stdout)
+    # Generic reads no longer probe a defaultdict, so a list-only reader
+    # must remain usable when the unrelated runtime binding changes.
+    assert b"mode=warm-cache modules=[__main__] hits=1 " in replaced.stderr
+
+
+def test_generic_store_rechecks_defaultdict_binding(tmp_path):
+    script = tmp_path / "write_mapping.py"
+    script.write_text("""\
+import sys
+import _collections
+if sys.argv[1:]:
+    _collections.defaultdict = type('defaultdict', (dict,), {'__module__': 'collections'})
+
+def fill(out, n):
+    for i in range(n):
+        out['last'] = i + 1
+    return out['last']
+
+print(fill(_collections.defaultdict(), 5000))
+""", encoding="utf-8")
+    cold = invoke(tmp_path, "--stats", str(script))
+    assert (cold.returncode, cold.stdout) == (0, b"5000\r\n")
+    wait_for_publication(tmp_path)
+    real = invoke(tmp_path, "--stats", str(script))
+    assert (real.returncode, real.stdout) == (0, cold.stdout)
+    assert b"mode=warm-cache modules=[__main__] hits=1 " in real.stderr
+    replaced = invoke(tmp_path, "--stats", str(script), "replace")
+    assert (replaced.returncode, replaced.stdout) == (0, cold.stdout)
     assert b"mode=warm-cache modules=[__main__] hits=0 " in replaced.stderr
 
 
@@ -3649,3 +4733,101 @@ print(sum(apply(50000) if sys.argv[1] == 'yes' else 7 for _ in range(4)))
     skipped = invoke(tmp_path, "--stats", path, "no")
     assert skipped.returncode == 0 and skipped.stdout.strip() == b"28"
     assert b"stencil_reused=" not in skipped.stderr and b"(apply)" not in skipped.stderr
+
+
+@pytest.mark.parametrize("sequence", ["list", "tuple"])
+def test_indexed_remainder_keeps_compact_start_and_recovers_wide_loop(tmp_path, monkeypatch, sequence):
+    monkeypatch.setenv("RECOMPYLER_ENTRY_STATS", "1")
+    script = tmp_path / "remainder.py"
+    script.write_text(f"""\
+import sys
+events = []
+
+def reduce_values(xs, ys):
+    result = 0
+    for i in range(len(xs)):
+        result += xs[i] % ys[i]
+    return result
+
+class Change(list):
+    def __getitem__(self, index):
+        if index == 17:
+            events.append(xs[index])
+            xs[index] = 0
+        return super().__getitem__(index)
+
+class Other(int):
+    def __rmod__(self, x):
+        events.append(x)
+        return 31
+
+mode = sys.argv[1]
+shift = 0 if mode == 'small' else 120
+values = [(i << shift) - 3 for i in range(1, 121)]
+ys = list(range(-123, -3))
+if mode == 'change':
+    ys = Change(ys)
+if mode == 'error':
+    ys[41] = Other(3)
+    ys[52] = 0
+if mode == 'boundary':
+    ys[33] = 1 << 30
+xs = {sequence}(values)
+result = 0
+for j in range(200):
+    if mode == 'change':
+        xs = list(values)
+    try:
+        result += reduce_values(xs, ys)
+    except ZeroDivisionError as exc:
+        events.append(str(exc))
+print(result, len(events), events[:4])
+""")
+
+    def run(mode):
+        plain = invoke(tmp_path, script, mode, plain=True)
+        result = invoke(tmp_path, "--stats", script, mode)
+        assert plain.returncode == result.returncode == 0, result.stderr
+        assert plain.stdout == result.stdout
+        return [row for row in result.stderr.splitlines() if b"entry='reduce_values'" in row]
+
+    run("wide")
+    wait_for_publication(tmp_path)
+    for mode, entry in (("small", b"start"), ("wide", b"backedge")):
+        rows = run(mode)
+        assert any(b"event=" + entry in row and b"attempts=200 deopts=0" in row
+                   for row in rows), rows
+    for mode in ("change", "error", "boundary"):
+        run(mode)
+
+
+@pytest.mark.parametrize("body", [
+    """    for x in range(n):
+        if x % mod == 0:
+            y = x * 2 + 1
+            z = y * y - x
+            v = (z ^ y) & 255
+            yield v + z + y + x""",
+    """    return (x*x + 2*x + 3 + (x*x - 1) for x in range(n) if x % mod == 0)""",
+], ids=["function", "expression"])
+def test_generator_jumps_leave_later_resume_training_open(tmp_path, monkeypatch, body):
+    monkeypatch.setenv("RECOMPYLER_ENTRY_STATS", "1")
+    script = tmp_path / "steps.py"
+    script.write_text(f"""import sys
+def steps(n, mod):
+{body}
+print(sum(steps(3200, int(sys.argv[1]))))
+""")
+    sparse = invoke(tmp_path, "--stats", script, "4000")
+    assert sparse.returncode == 0 and sparse.stdout == invoke(tmp_path, script, "4000", plain=True).stdout
+    assert not list((tmp_path / "cache").rglob("feedback"))
+    assert not list((tmp_path / "cache").rglob("ready"))
+    dense = invoke(tmp_path, "--stats", script, "1")
+    expected = invoke(tmp_path, script, "1", plain=True)
+    assert dense.returncode == expected.returncode == 0 and dense.stdout == expected.stdout
+    wait_for_publication(tmp_path)
+    warm = invoke(tmp_path, "--stats", script, "1")
+    assert warm.returncode == 0 and warm.stdout == expected.stdout
+    assert b"event=resume" in warm.stderr and b"attempts=3200 deopts=0" in warm.stderr, warm.stderr
+    changed = invoke(tmp_path, "--stats", script, "4000")
+    assert changed.returncode == 0 and changed.stdout == sparse.stdout

@@ -61,7 +61,7 @@ keys = ['a', 'c', 'b', 'a'] * 8192
         if x is not None:
             total += x
     return total
-""", "[1, 2, None, 2**90]", "result", 0),
+""", "[1, 2, None, 2**90]", "result", 48),
     ):
         yield f"ref_{name}", setup + f"""
 def kernel({params}):
@@ -74,6 +74,23 @@ print(outputs)
 """, expected
 
     yield from projection_cases()
+    for name, expression in (
+        ("any", "any(r.enabled and r.amount > 5 for r in rows if r)"),
+        ("all", "all(not r.enabled or r.amount <= 5 for r in rows if r)"),
+    ):
+        yield "ref_" + name, f"""
+class Record:
+    def __init__(self, enabled, amount):
+        self.enabled = enabled
+        self.amount = amount
+
+def kernel(rows):
+    return {expression}
+
+rows = [None, Record(False, object()), Record(True, 4), Record(True, 0.5)] * 8192
+rows.append(Record(True, 2**100))
+print([kernel(rows) for _ in range(48)])
+""", 48
 
 
 def projection_cases():
@@ -104,7 +121,7 @@ many = [cls(values[i]) for i, cls in enumerate(types)] * 4096
         ("indirect", "rows, ids", "rows[i].payload for i in ids", "rows, ids", 48),
         ("rows", "rows", "r[0] for r in rows", "items", 48),
         ("filtered", "rows", "r.payload for r in rows if r.payload is not None", "rows", 48),
-        ("sparse", "table, ids", "table[i] for i in ids", "table, [0, 10]", 0),
+        ("sparse", "table, ids", "table[i] for i in ids", "table, [0, 10]", 48),
     ):
         yield "ref_" + name, setup + f"""
 def kernel({params}):

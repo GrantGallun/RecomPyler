@@ -17,17 +17,29 @@ from tempfile import TemporaryDirectory
 from time import perf_counter_ns
 
 if __package__:
+    from . import work_profile
     from .reference_coverage import reference_cases, library_cases
     from .mixed_coverage import mixed_cases, mixed_checks, completion_checks
     from .entry_coverage import entry_cases, entry_checks, probe_stencils
     from .view_flow import matrix, check_flow
     from .bench_native_coverage import functions, native_counts
 else:
+    import work_profile
     from reference_coverage import reference_cases, library_cases
     from mixed_coverage import mixed_cases, mixed_checks, completion_checks
     from entry_coverage import entry_cases, entry_checks, probe_stencils
     from view_flow import matrix, check_flow
     from bench_native_coverage import functions, native_counts
+
+
+WORK_COUNTERS = ("folded_calls", "retained_calls", "reused_helper_calls", "view_reads", "reused_views", "repair_windows", "indexed_windows",
+                 "widened_hits", "projected_calls",
+                 "reused_calls", "materialized_pairs", "checked_pairs", "prefix_pairs",
+                 "dependency_hits", "dependency_invalidations", "dependency_slots",
+                 "dependency_epoch_hits", "dependency_epoch_slots",
+                 "dependency_repairs", "dependency_changed_slots", "dependency_recomputed",
+                 "dependency_dirty_spans", "dependency_dirty_slots", "dependency_skipped_slots",
+                 "dependency_vector_slots", "dependency_shared_slots")
 
 
 def shape(x):
@@ -149,6 +161,14 @@ def trace_decline(compiler, fn, arg0):
                          if offset is not None and start <= offset < end), None)
             site = dict(stage=where, compiler_line=frame.f_lineno,
                         opcode=local.get("op"), script_line=line)
+            # Use the compiler's decoded operands. Never repr script
+            # objects or invoke descriptors to explain a rejected plan.
+            op = site["opcode"]
+            if op in ("LOAD_GLOBAL", "LOAD_ATTR", "STORE_ATTR") and type(local.get("argval")) is str:
+                site["operand"] = local["argval"]
+            elif (op == "CALL" and local.get("callee_t") == compiler.T_EXACT_TYPE
+                  and type(local.get("callee_v")) is type):
+                site["constructor"] = local["callee_v"].__qualname__
             if owner is not source:
                 site["callee"] = owner.co_qualname
         elif where in ("_prepare_stencil", "_compile_stencil_impl", "_compile_stencil_auto"):
@@ -237,7 +257,9 @@ def worker(mode, result, filename, *arguments):
     def execute():
         _run_one(root, filename, arguments, False, False)
 
-    if mode == "profile":
+    if mode == "instructions":
+        data = work_profile.bytecodes(codes, execute)
+    elif mode == "profile":
         data = profile(codes, execute)
     elif mode == "admission":
         data = probe_stencils(codes, execute)
@@ -246,14 +268,18 @@ def worker(mode, result, filename, *arguments):
     elif mode == "native":
         fused, scans = Counter(), Counter()
         bound, steps = Counter(), Counter()
+        yields, resumes = Counter(), Counter()
         views, projections, shared = Counter(), Counter(), Counter()
         discovery = {}
-        hits, regions, tried = native_counts(root, execute, arguments, discovery=discovery,
-                                            fused=fused, scans=scans,
+        view_work = {key: Counter() for key in WORK_COUNTERS}
+        hits, regions, tried = native_counts(root, execute, arguments, discovery=discovery, view_work=view_work,
+                                            fused=fused, scans=scans, yields=yields, resumes=resumes,
                                             views=views, projections=projections, shared=shared, bound=bound, steps=steps)
         data = {codes[k]: dict(hits=hits[k], regions=regions[k], fused=fused[k], scan_steps=scans[k],
                                slice_views=views[k], projections=projections[k], shared_views=shared[k],
                                bound_views=bound[k], stream_steps=steps[k],
+                               native_yields=yields[k], native_resumes=resumes[k],
+                               **{field: totals[k] for field, totals in view_work.items()},
                                installed=k in hits or k in regions)
                 for k in tried.union(fused) if k in codes}
         entry_diagnostics(codes, discovery, tried, data)
@@ -267,8 +293,9 @@ def worker(mode, result, filename, *arguments):
 def attribute(trace, counters, elapsed_ms):
     """Allocate baseline time once. A region hit gives no whole-call credit.
 
-    Use outer entries as the denominator for recursion. For partially hit
-    functions, estimate a common hit fraction across the observed callers.
+    A native outer call may absorb a recursive subtree. If completions
+    exceed outer calls, they include nested calls. Estimate only the
+    function's own work in that case and leave children uncredited.
     """
     nodes = trace["nodes"]
     total = sum(n["ns"] for n in nodes)
@@ -276,7 +303,9 @@ def attribute(trace, counters, elapsed_ms):
         raise ValueError("empty timing trace")
     calls = Counter()
     recursive = set()
+    all_calls = Counter()
     for i, node in enumerate(nodes):
+        all_calls[node["name"]] += node["calls"]
         parent = node["parent"]
         while parent >= 0:
             if nodes[parent]["name"] == node["name"]:
@@ -290,20 +319,28 @@ def attribute(trace, counters, elapsed_ms):
         name, parent = node["name"], node["parent"]
         counter = counters.get(name, {})
         hits = counter.get("hits", 0)
-        fraction = 0 if i in recursive else min(1, hits / calls[name])
+        nested_hits = hits > calls[name] and all_calls[name] > calls[name]
+        denominator = all_calls[name] if nested_hits else calls[name]
+        fraction = 0 if i in recursive and not nested_hits else min(1, hits / denominator)
         incoming = 1 if parent < 0 else exposed[parent]
-        exposed.append(incoming * (1 - fraction))
-        row = rows.setdefault(name, dict(name=name, calls=calls[name], hits=hits,
+        remaining = incoming * (1 - fraction)
+        exposed.append(incoming if nested_hits else remaining)
+        row = rows.setdefault(name, dict(name=name, calls=denominator, observed_calls=all_calls[name], hits=hits,
                               regions=counter.get("regions", 0), self_ms=0., gap_ms=0.,
+                              under_caller_ms=0.,
                               shapes=trace["signatures"].get(name, [])))
         ms = elapsed_ms * node["ns"] / total
         row["self_ms"] += ms
-        row["gap_ms"] += ms * exposed[-1]
+        row["gap_ms"] += ms * remaining
+        # A completed parent may inline the child or call back into
+        # Python. The entry count alone cannot distinguish these cases.
+        row["under_caller_ms"] += ms * (1 - incoming) * (1 - fraction)
     for name, row in rows.items():
         counter = counters.get(name)
         for field in ("slice_views", "projections", "shared_views", "bound_views", "stream_steps"):
             row[field] = counter.get(field, 0) if counter else 0
-        row["scan_steps"] = counter.get("scan_steps", 0) if counter else 0
+        for field in ("scan_steps", "native_yields", "native_resumes", *WORK_COUNTERS):
+            row[field] = counter.get(field, 0) if counter else 0
         row["fused"] = counter.get("fused", 0) if counter else 0
         # Native generator reductions consume one start and a resume per
         # yielded item. Charge only the unfused remainder to the queue.
@@ -311,6 +348,7 @@ def attribute(trace, counters, elapsed_ms):
         if row["fused"] > row["calls"]:
             raise ValueError(f"more fused entries than baseline entries for {name}")
         row["remaining_ms"] = row["gap_ms"] * ((row["calls"] - row["fused"]) / row["calls"])
+        row["under_caller_ms"] *= (row["calls"] - row["fused"]) / row["calls"]
         if counter and "entry" in counter:
             row.update(entry=counter["entry"], candidate=counter["candidate"],
                        available_regions=counter.get("available_regions", 0))
@@ -321,7 +359,7 @@ def attribute(trace, counters, elapsed_ms):
         elif row["fused"]:
             reason = "fused generator"
         elif row["regions"]:
-            reason = "region only"
+            reason = "partial hits and regions" if row["hits"] else "region only"
         elif row["hits"]:
             reason = "partial hits"
         elif not counter or counter.get("entry", "probed") != "probed":
@@ -349,6 +387,36 @@ def check_run(command, env, timeout, expected=None):
     return proc, elapsed
 
 
+def execution_summary(records, side=-1):
+    """Partition cases by observed execution. Timing estimates can round to zero."""
+    counts = dict(whole=0, region_only=0, no_hits=0, errors=0)
+    for case in records.values():
+        if "error" in case:
+            counts["errors"] += 1
+            continue
+        rows = case["builds"][side]["rows"]
+        if any(row["hits"] for row in rows):
+            counts["whole"] += 1
+        elif any(row["regions"] for row in rows):
+            counts["region_only"] += 1
+        else:
+            counts["no_hits"] += 1
+    return counts
+
+
+def setup_time(stderr):
+    """A script without an eligible function never creates a native session."""
+    lines = [line for line in stderr.splitlines() if line.startswith(b"[recompyler] job=1 ")]
+    if len(lines) != 1:
+        raise ValueError("missing or ambiguous session diagnostics")
+    if b" native_hits=" not in lines[0] and b" stencil_hits=" not in lines[0]:
+        return 0.
+    values = re.findall(rb" compile_ms=([0-9.]+)", lines[0])
+    if len(values) != 1:
+        raise ValueError("missing or ambiguous native compilation diagnostics")
+    return float(values[0])
+
+
 def audit(script, launchers, args, tmp):
     env = {k: v for k, v in os.environ.items() if not k.startswith(("PYTHON", "RECOMPYLER_"))}
     env.update(PYTHONHASHSEED="0", PYTHON_JIT="0", PYTHONDONTWRITEBYTECODE="1")
@@ -356,21 +424,29 @@ def audit(script, launchers, args, tmp):
     reference = check_run([sys.executable, *argv], env, args.timeout)[0].stdout
     result = tmp / "worker.json"
 
-    def collect(launcher, mode):
+    candidate_env = dict(env, RECOMPYLER_LIST_EPOCHS="1") if args.list_epochs or args.compare_dirty_pages else env
+    previous_env = (dict(candidate_env, RECOMPYLER_LIST_DIRTY_PAGES="0")
+                    if args.compare_dirty_pages else env)
+
+    def collect(launcher, mode, run_env=candidate_env):
         result.unlink(missing_ok=True)
         python = launcher.parent / "runtime" / "python.exe"
         check_run([python, Path(__file__).resolve(), "--worker", mode, result, *argv],
-                  env, args.timeout, reference)
+                  run_env, args.timeout, reference)
         return json.loads(result.read_text(encoding="utf8"))
 
-    trace = collect(launchers[0], "profile")
-    elapsed = median(collect(launchers[0], "baseline") for _ in range(args.samples))
+    trace = collect(launchers[0], "profile", env)
+    elapsed = median(collect(launchers[0], "baseline", env) for _ in range(args.samples))
     builds = []
-    for launcher in launchers:
-        rows = attribute(trace, collect(launcher, "native"), elapsed)
+    for index, launcher in enumerate(launchers):
+        run_env = candidate_env if index == len(launchers) - 1 else previous_env
+        rows = attribute(trace, collect(launcher, "native", run_env), elapsed)
         gap = sum(r["gap_ms"] for r in rows)
         builds.append(dict(launcher=str(launcher), rows=rows, process=[], job=[],
-                           coverage=max(0., 1 - gap / elapsed) if elapsed else 0, gap_ms=gap))
+                           list_epochs_requested="RECOMPYLER_LIST_EPOCHS" in run_env,
+                           dirty_pages_requested=run_env is candidate_env and candidate_env is not env,
+                           coverage=max(0., 1 - gap / elapsed) if elapsed and any(r["hits"] for r in rows) else 0.,
+                           gap_ms=gap))
     if args.explain:
         missed = [r for r in builds[-1]["rows"] if r["reason"] == "not probed" and "entry" in r]
         if missed:
@@ -383,19 +459,39 @@ def audit(script, launchers, args, tmp):
             if row["reason"] == "no plan installed" and sites.get(row["name"]):
                 row["replay"] = sites[row["name"]]
     stock = []
+    if args.paired:
+        for build in builds:
+            build.update(plain_process=[], plain_job=[], compile_ms=[])
     for i in range(args.samples):
+        # Keep each session pair adjacent. Rotate the stock launch and
+        # builds independently of the order within each pair.
         order = list(range(len(builds)+1))
         order = order[i % len(order):] + order[:i % len(order)]
-        for side in (reversed(order) if i % 2 else order):
+        # Reverse a complete rotation, not every other round (two
+        # competitors would otherwise always run in the same order).
+        for side in (reversed(order) if (i // len(order)) % 2 and len(order) > 2 else order):
             if not side:
                 stock.append(check_run([sys.executable, *argv], env, args.timeout, reference)[1])
                 continue
             build = builds[side-1]
-            proc, ms = check_run([build["launcher"], "session", "--native", "--stats",
-                                  "--repeat", "1", *argv], env, args.timeout, reference)
-            stats = re.findall(rb"^\[recompyler\] job=1 .*wall_ms=([0-9.]+)", proc.stderr, re.M)
-            if len(stats) != 1:
-                raise ValueError("missing or ambiguous job diagnostics")
+            run_env = candidate_env if side == len(builds) else previous_env
+            modes = ("--native", "--no-jit") if args.paired else ("--native",)
+            for mode in (reversed(modes) if i % 2 else modes):
+                proc, ms = check_run([build["launcher"], "session", mode, "--stats",
+                                      "--repeat", "1", *argv], run_env, args.timeout, reference)
+                stats = re.findall(rb"^\[recompyler\] job=1 .*wall_ms=([0-9.]+)", proc.stderr, re.M)
+                if len(stats) != 1:
+                    raise ValueError("missing or ambiguous job diagnostics")
+                if mode == "--native":
+                    native = proc
+                    prefix = ""
+                else:
+                    prefix = "plain_"
+                build[prefix + "process"].append(ms)
+                build[prefix + "job"].append(float(stats[0]))
+            proc = native
+            if args.paired:
+                build["compile_ms"].append(setup_time(proc.stderr))
             # Fail closed if the instrument-free launcher and the separate
             # owner inspection disagree about whole-function completions.
             counts = re.findall(rb"^\[recompyler\] job=1 .*stencil_hits=(\d+)", proc.stderr, re.M)
@@ -405,11 +501,354 @@ def audit(script, launchers, args, tmp):
             regions = re.findall(rb"^\[recompyler\] job=1 .*region_hits=(\d+)", proc.stderr, re.M)
             if (int(regions[0]) if regions else 0) != sum(r["regions"] for r in build["rows"]):
                 raise ValueError("native region counts changed across launches")
-            build["process"].append(ms)
-            build["job"].append(float(stats[0]))
-    return dict(source_sha256=sha256(script.read_bytes()).hexdigest(),
-                stdout_sha256=sha256(reference).hexdigest(), baseline_ms=elapsed,
-                stock_process=stock, builds=builds)
+
+    record = dict(source_sha256=sha256(script.read_bytes()).hexdigest(),
+                  stdout_sha256=sha256(reference).hexdigest(), baseline_ms=elapsed,
+                  stock_process=stock, builds=builds)
+    if args.work_profile:
+        launcher = launchers[-1]
+        counts = collect(launcher, "instructions")
+        python = launcher.parent / "runtime" / "python.exe"
+        result.unlink(missing_ok=True)
+        sampled = work_profile.sample_worker(
+            [python, Path(__file__).resolve(), "--worker", "native", result, *argv],
+            str(script), candidate_env, args.timeout, reference)
+        observed = json.loads(result.read_text(encoding="utf8"))
+        for row in builds[-1]["rows"]:
+            for key in ("hits", "regions"):
+                if row[key] != observed.get(row["name"], {}).get(key, 0):
+                    raise ValueError("sampling changed native execution for " + row["name"])
+        record["work_profile"] = work_profile.summarize(builds[-1], counts, sampled)
+    return record
+
+
+def reuse_cases():
+    """Out-of-suite probes for reuse, conversion and their break-even cases."""
+    for name, expr, starts in (
+        ("overlap", "sum(values[pos:pos+span])", "list(range(12031)) * 5"),
+        ("reversed", "sum(values[pos:pos-span:-1])", "list(range(313, 12159, 3)) * 17"),
+        ("scattered", "min(values[pos:pos+span:2]) + max(values[pos:pos+span:2])",
+         "[(j*211) % 11917 for j in range(181)] * 311"),
+        ("unique", "min(values[pos:pos+span])", "list(range(12031))"),
+        ("tiny", "sum(values[pos:pos+span])", "[3, 12, 214, 502]"),
+    ):
+        yield "reuse_" + name, f"""
+def accumulate(values, offsets, span):
+    score = 13
+    for pos in offsets:
+        score -= {expr}
+    return score
+
+data = [(i * 17) % 239 - 113 for i in range(12347)]
+print(accumulate(data, {starts}, 233))
+"""
+    for name, replacement in (("bounded", ""), ("guard_miss", "b[-7] = 2**55+1")):
+        yield "reuse_" + name, f"""
+def reduce_columns(a, b, c):
+    score = 0
+    for x, y, z in zip(a, b, c):
+        score += (y-z)*x
+    return score
+
+a = [p/8 if p % 3 == 0 else p for p in range(18317)]
+b = [p/2 if p % 7 == 0 else -p for p in range(18317)]
+c = tuple(p/3 if p % 5 == 0 else p+1 for p in range(18317))
+{replacement}
+print([reduce_columns(a, b, c) for _ in range(29)])
+"""
+
+
+def dependency_cases():
+    """Independent stable inputs, sparse changes, aliases and churn."""
+    for name, change in (("stable", ""), ("sparse", "if t % 40 == 39: alias[-1] += 3"),
+                         ("churn", "alias[-1] += 3")):
+        yield "deps_windows_" + name, f"""
+def reduce_ranges(data, offsets, width):
+    acc = 17
+    for i in offsets:
+        acc -= max(data[i:i+width]) - min(data[i:i+width])
+    return acc
+
+values = [(j*17) % 91 for j in range(2048)]
+alias = values
+offsets = list(range(1952)) + [1953]
+answers = []
+for t in range(96):
+    {change}
+    answers.append(reduce_ranges(values, offsets, 95))
+print(answers)
+"""
+    for name, formula, change in (
+        ("integers", "i - 700", ""),
+        ("floats", "i * 0.125", ""),
+        ("write", "i - 700", "alias[-1] += 1"),
+    ):
+        program = f"""
+def weighted(a, b):
+    total = 0
+    for x, y in zip(a, b):
+        total += x*y
+    return total
+
+a = [{formula} for i in range(12041)]
+b = a[::-1]
+alias = a
+answers = []
+for t in range(150):
+    {change}
+    answers.append(weighted(a, b))
+print(answers)
+"""
+        yield "deps_zip_" + name, program
+        yield "deps_pack_" + name, program.replace(
+            "for x, y in zip(a, b):\n        total += x*y",
+            "for i in range(len(a)):\n        total += a[i]*b[i]")
+    yield "deps_nested", """
+def blend(rows):
+    score = 0
+    for row in rows:
+        score += sum(row[1:-1])
+    return score
+
+data = [list(range(start, start + 84)) for start in range(91)]
+alias = data[-1]
+output = []
+for t in range(650):
+    if t % 101 == 100:
+        alias[-2] += 1
+    output.append(blend(data))
+print(output)
+"""
+    # Same shape and loop, with independent changes to edit density and type.
+    for name, init, edit in (
+        ("overlap", "i % 271", "a[t] += 1; b[t] -= 3; b[-1-t] += 1"),
+        ("dense", "i % 271", "a.reverse()"),
+        ("float", "i * 0.25", "b[t] += 0.125"),
+    ):
+        yield "deps_edits_" + name, f"""
+def accumulate(a, b):
+    total = 7
+    for x, y in zip(a, b):
+        total -= x * y
+    return total
+
+a = [{init} for i in range(9000)]
+b = a[::-1]
+out = []
+for t in range(200):
+    if t >= 8:
+        {edit}
+    out.append(accumulate(a, b))
+print(out)
+"""
+    for name, distance in (("clustered", 1), ("scattered", 523)):
+        yield "deps_pages_" + name, f"""
+def accumulate(xs, ys):
+    total = 0
+    for x, y in zip(xs, ys):
+        total += x * y
+    return total
+
+values = list(range(15001))
+weights = values[::-1]
+out = []
+for t in range(260):
+    for j in range(6):
+        values[(t*179 + j*{distance}) % len(values)] += 2
+    out.append(accumulate(values, weights))
+print(out)
+"""
+    yield "deps_shared_rows", """
+def total(groups):
+    result = 0
+    for row in groups:
+        result += sum(row[1:-1])
+    return result
+
+source = list(range(5011))
+groups = [source, (), source.copy(), source]
+results = []
+for t in range(500):
+    if t % 120 == 119:
+        groups[-1][t] -= 123
+    results.append(total(groups))
+print(results)
+"""
+    # Same computation with shared, separate and intermittently joined
+    # storage. The same list can play two roles with different histories.
+    for name, right in (("shared", "a"), ("separate", "b"),
+                        ("rejoin", "a if (t // 11) % 2 else b")):
+        yield "deps_columns_" + name, f"""
+def product(xs, ys):
+    score = 3
+    for x, y in zip(xs, ys):
+        score += x * y
+    return score
+
+a = [i % 67 for i in range(7381)]
+b = a.copy()
+out = []
+for t in range(480):
+    if t >= 8:
+        a[-1] += 1
+        b[41] -= 2
+    out.append(product(a, {right}))
+print(out)
+"""
+    yield "deps_repeated_rows", """
+def combine(groups):
+    result = 0
+    for group in groups:
+        result -= sum(group[2:-1])
+    return result
+
+left = list(range(1823))
+right = left[::-1]
+groups = [left, (), right, left, right, left, left, right, left]
+results = []
+for t in range(700):
+    if t >= 8:
+        left[43] += 3
+        right[-8] -= 1
+    results.append(combine(groups))
+print(results)
+"""
+
+
+def call_cases():
+    """Compare a direct fold, a passed callback and a chain in separate processes."""
+    for name, expr, change in (
+        ("inline", "max(row[1:]) - min(row[1:])", "alias[10] += 97"),
+        ("global", "spread(row)", "alias[10] += 97"),
+        ("named", "spread(row)", "alias[10] += 97"),
+        ("passed", "op(row)", "alias[10] += 97"),
+        ("dense", "spread(row)", "alias[:] = [t] * len(alias)"),
+    ):
+        body = ("part = row[1:]\n    return max(part) - min(part)" if name == "named"
+                else "return max(row[1:]) - min(row[1:])")
+        yield "call_" + name, f"""
+def spread(row):
+    {body}
+
+def total({'op, ' if name == 'passed' else ''}rows):
+    result = 9
+    for row in rows:
+        result += {expr}
+    return result
+
+rows = [list(range(j, j+96)) for j in range(120)]
+alias = rows[4]
+rows[60] = alias
+answers = []
+for t in range(120):
+    {change}
+    answers.append(total({'spread, ' if name == 'passed' else ''}rows))
+print(answers)
+"""
+    for name, body, starts in (
+        ("forward", "return sum(data[index:index+width])", "list(range(1080))"),
+        ("reverse", "return sum(data[index:index+width:2])", "list(range(1079, -1, -1))"),
+        ("unordered", "return sum(data[index:index+width])", "[(i * 73) % 1080 for i in range(1080)]"),
+        ("linear", "return len(data[index:index+width]) - sum(data[index:index+width])", "list(range(1080))"),
+        ("named_linear", "part = data[index:index+width]\n    return len(part) - sum(part)", "list(range(1080))"),
+    ):
+        yield "call_" + name, f"""
+def band(data, index, width):
+    {body}
+
+def measure(width, data, index):
+    return band(data, index, width)
+
+def total(data, starts, n):
+    result = 3
+    for i in starts:
+        result -= measure(n, data, i)
+    return result
+
+values = list(range(1200))
+offsets = {starts}
+answers = []
+for t in range(90):
+    values[500] += 41
+    answers.append(total(values, offsets, 65))
+print(answers)
+"""
+
+
+def window_order_cases():
+    """Exercise locality, lifetime and edit density independently of helper syntax."""
+    from random import Random
+
+    rng = Random(391)
+    starts = list(range(80, 3470, 2))
+    rng.shuffle(starts)
+    duplicates = [rng.randrange(90, 3400) for _ in range(2517)]
+    sparse = "data[(t * 127) % len(data)] += 19"
+    for name, offsets, body, edit, runs in (
+        ("inline", starts, "sum(data[i:i+59])", sparse, 120),
+        ("duplicates", duplicates, "sum(data[i:i-83:-4])", sparse, 120),
+        ("extrema", starts, "max(data[i:i+37]) - min(data[i:i+37])", sparse, 120),
+        ("ragged", starts, "sum(data[i:3499:5])", "data[t % 300] -= 3", 90),
+        ("multi", starts, "sum(data[i:i+44])", "data[t] += 7\n    data[t+3] -= 5\n    data[3200-t] += 9", 120),
+        ("short", starts, "sum(data[i:i+59])", sparse, 5),
+        ("dense", starts, "sum(data[i:i+59])", "data[300:400] = [t] * 100", 90),
+        ("broad", starts, "sum(data[i:])", "data[-1] += 3", 90),
+        ("churn", starts, "sum(data[i:i+59])", sparse + "\n    offsets[t] = t", 90),
+    ):
+        yield "windows_" + name, f"""
+def total(data, offsets):
+    result = 2
+    for i in offsets:
+        result += {body}
+    return result
+
+data = list(range(3701))
+offsets = {offsets!r}
+answers = []
+for t in range({runs}):
+    {edit}
+    answers.append(total(data, offsets))
+print(answers)
+"""
+
+
+def demand_cases():
+    """Independent producers, immediate consumers, repeated and changing rows."""
+    streams = {
+        "stride": """        for pair in zip(row[::2], row[1::2]):
+            output.append(pair)""",
+        "anchor": """        for item in row[2:]:
+            output.append((row[1], item))""",
+    }
+    for name, source, body in (
+        ("length", "stride", "score += len(emit(rows))"),
+        ("field", "anchor", "score -= emit(rows)[-5][-1]"),
+        ("pair", "stride", "score += sum(emit(rows)[21])"),
+        ("private", "anchor", "values = emit(rows)\n        score -= len(values) * values[3][1]"),
+        ("changing", "stride", "values = emit(rows)\n        score += values[-1][1]"),
+        ("escape", "anchor", "values = emit(rows)\n        score += inspect_list(values)"),
+    ):
+        yield "demand_" + name, f"""
+def emit(groups):
+    output = []
+    for row in groups:
+{streams[source]}
+    return output
+
+def inspect_list(values):
+    values.reverse()
+    return values[2][0] + len(values)
+
+def consume(batches):
+    score = 17
+    for rows in batches:
+        {body}
+    return score
+
+rows = [tuple(range(i, i+72)) for i in range(57)]
+different = rows[:-1] + [rows[-1][:-1] + (123456,)]
+print(consume([rows, {"different" if name == "changing" else "rows"}] * 225))
+"""
 
 
 def slice_examples(corpus):
@@ -493,8 +932,8 @@ def score(rows):
     return total
 print(score([list(range(i, i + 128)) for i in range(96)] * 1400))
 """
-    # These controls must retain ordinary Python semantics. One window
-    # escapes into a list, one needs Python's floating point summation.
+    # Escaping windows require independent copies. Float windows need
+    # the interpreter's compensated summation order.
     yield "escaping_windows", """
 def collect(data, starts):
     out = []
@@ -518,17 +957,70 @@ print(score([0.1, 0.25, -0.4] * 130, list(range(256))*320))
 def consumer_checks(records):
     """Verify the current launcher's work independently of output and timing."""
     checks = {}
-    for case, _ in consumer_variants():
+
+    def check(case, expected, function=None):
         if case not in records or "error" in records[case]:
-            continue
+            return
         rows = records[case]["builds"][-1]["rows"]
-        iterations = 96 * 1400 if case in ("row_sum", "constant_slice") else 768 * 180
-        # The first iteration reaches the backedge through Python.
-        steps = 0 if case in ("escaping_windows", "float_windows") else iterations - 1
-        pairs = steps if case in ("window_span", "sum_length", "constant_slice") else 0
-        expected = dict(slice_views=steps + pairs, shared_views=pairs)
+        if function:
+            rows = [r for r in rows if r.get("name", "").partition("@")[0] == function]
         actual = {k: sum(row.get(k, 0) for row in rows) for k in expected}
         checks[case] = dict(expected=expected, actual=actual, passed=actual == expected)
+
+    # Only check the named function so an additional native caller or helper
+    # in an external benchmark cannot mask lost work in the consumer.
+    check("float", dict(hits=1, regions=0, slice_views=1, stream_steps=100000-1), "maximize")
+    check("scimark_mc", dict(hits=1, regions=0, stream_steps=120000), "MonteCarlo")
+    check("deltablue", dict(hits=700, regions=0, stream_steps=60800), "Plan.execute")
+    check("richards", dict(hits=1, regions=0, stream_steps=106604), "schedule")
+    check("barnes_hut", dict(hits=44011, regions=0), "QuadTree.calculate_force")
+    # Singleton splits bypass two empty recursive calls apiece.
+    check("tree", dict(hits=50001-2*17233, regions=50000, stream_steps=50000), "tree")
+    check("decimal_pi", dict(hits=10000, regions=0, stream_steps=195000), "pi_decimal")
+    check("nbody_pairs", dict(hits=480, regions=0, stream_steps=480*4950), "combinations")
+    for width in (3, 8, 32, 128):
+        orders = 128 * max(1, 2400000 // (128 * width))
+        check(f"gather_{width}", dict(hits=1, regions=0, projections=orders,
+                                       stream_steps=width*orders), "project")
+    for form in ("range", "tuple", "list", "comprehension"):
+        check(f"variant_gather_{form}", dict(hits=1, regions=0, stream_steps=32*64*600), "score")
+    for form in ("direct", "prefix", "middle", "reverse", "strided"):
+        check(f"view_{form}", dict(hits=1, regions=0, projections=128*1100,
+                                    stream_steps=16*128*1100), "select")
+    for order in ("forward", "reverse"):
+        for name, steps in (("rotate", 32*16001), ("scan_reset", 128*24000),
+                            ("scan_increment", 128*24000)):
+            check(f"{name}_{order}", dict(hits=1, regions=0, scan_steps=steps), "run")
+    # Count activations through the final return independently for the
+    # producer and its filtering consumer. A suspension alone is insufficient.
+    for case, count, matches in (("nqueens", 40320, 92), ("nqueens_9", 362880, 352)):
+        check(case, dict(hits=count+1, regions=0, native_yields=count, native_resumes=count,
+                         projections=count), "permutations")
+        producer = checks.get(case)
+        if producer:
+            check(case, dict(hits=matches+1, regions=0, native_yields=matches,
+                             native_resumes=matches, stream_steps=count), "n_queens")
+            checks[case]["producer"] = producer
+            checks[case]["passed"] &= producer["passed"]
+    check("scan_carry", dict(hits=1, regions=0, scan_steps=sum(500003 >> j for j in range(24))),
+          "advance")
+    check("ref_fallback", dict(hits=48, regions=0, stream_steps=48*4), "kernel")
+    check("ref_sparse", dict(hits=48, regions=0, stream_steps=48*2), "kernel")
+    check("bpe_pairs", dict(hits=1, regions=0, slice_views=2*64*240,
+                            stream_steps=31*64*240), "count")
+    for case, _ in consumer_variants():
+        iterations = 96 * 1400 if case in ("row_sum", "constant_slice") else 768 * 180
+        # A full entry includes the first iteration.
+        if case == "escaping_windows":
+            # Scalar observations need independent snapshot cells but no
+            # bound list. Require the full loop, including the first row.
+            n = 256 * 100
+            check(case, dict(hits=1, regions=0, slice_views=n, bound_views=0,
+                             shared_views=0, stream_steps=n), "collect")
+            continue
+        steps = 256*320 if case == "float_windows" else iterations
+        pairs = steps if case in ("window_span", "sum_length", "constant_slice") else 0
+        check(case, dict(hits=int(bool(steps)), regions=0, slice_views=steps + pairs, shared_views=pairs))
     return checks
 
 
@@ -702,6 +1194,16 @@ def score(rows, positions):
 data = [tuple(range(start, start + 32)) for start in range(-64, 64)]
 print(score(data * 800, range(31, -1, -2)))
 """
+        elif suite == "calls":
+            yield from call_cases()
+        elif suite == "window_order":
+            yield from window_order_cases()
+        elif suite == "dependencies":
+            yield from dependency_cases()
+        elif suite == "demand":
+            yield from demand_cases()
+        elif suite == "reuse":
+            yield from reuse_cases()
         elif suite == "slice_examples":
             yield from slice_examples(args.corpus)
         elif suite == "flow":
@@ -772,6 +1274,86 @@ def select_cases(candidates, names):
     return selected.items()
 
 
+def native_work(case):
+    """Keep counts per function so new hits cannot mask a lost entry."""
+    if "native" in case:  # Compact coverage snapshot.
+        return case["native"]
+    return {r["name"]: {key: r.get(key, 0) for key in ("hits", "regions", "stream_steps")}
+            for r in case["builds"][-1]["rows"] if r["hits"] or r["regions"]}
+
+
+def parity_checks(records, baseline, *, require_whole=False):
+    """Compare end-to-end medians. Require the same inputs, outputs and work."""
+    checks = {}
+    for name in sorted(records.keys() | baseline.keys()):
+        old, new = baseline.get(name), records.get(name)
+        failures = []
+        check = checks[name] = dict(failures=failures)
+        if not old or not new or "error" in old or "error" in new:
+            failures.append("missing or failed case")
+            continue
+        for key in ("source_sha256", "stdout_sha256"):
+            if new[key] != old[key]:
+                failures.append(key + " changed")
+        work = native_work(new)
+        if not work:
+            failures.append("no native execution")
+        calls = {r["name"]: r.get("calls") for r in new["builds"][-1]["rows"]}
+        for fn, required in native_work(old).items():
+            # Backedges disappear when every profiled call of this exact
+            # function returns at entry. Keep the stream-work floor too.
+            current = work.get(fn, {})
+            regional = required.get("regions", 0) > 0 and not required.get("hits")
+            promoted = (regional and current.get("regions") == 0 and
+                        current.get("hits", 0) > 0 and current["hits"] == calls.get(fn))
+            if require_whole and regional and not promoted:
+                failures.append(f"{fn} did not complete every profiled call at native entry")
+            for key, count in required.items():
+                if key == "regions" and promoted:
+                    continue
+                actual = work.get(fn, {}).get(key, 0)
+                if actual < count:
+                    failures.append(f"{fn} {key} dropped from {count} to {actual}")
+        stock, native = new["stock_process"], new["builds"][-1]["process"]
+        check.update(stock_ms=median(stock), native_ms=median(native), samples=len(stock),
+                     wins=sum(b < a for a, b in zip(stock, native, strict=True)))
+        if check["native_ms"] > check["stock_ms"]:
+            failures.append("slower than stock CPython")
+    return checks
+
+
+def session_comparisons(records):
+    """Measure the current launcher against its own interpreter, including setup."""
+    rows = []
+    for name, result in records.items():
+        if "error" in result:
+            continue
+        build = result["builds"][-1]
+        if not build.get("plain_job"):
+            continue
+        hits = sum(row["hits"] for row in build["rows"])
+        regions = sum(row["regions"] for row in build["rows"])
+        n = len(build["job"])
+        row = dict(case=name, hits=hits, regions=regions, samples=n)
+        for metric in ("job", "process"):
+            plain, native = build["plain_" + metric], build[metric]
+            delta = [b - a for a, b in zip(plain, native, strict=True)]
+            losses = sum(d > 0 for d in delta)
+            row[metric] = dict(plain_ms=median(plain), native_ms=median(native),
+                               delta_ms=median(delta), losses=losses,
+                               slowdown=n >= 4 and losses*4 >= 3*n and
+                               median(delta) >= max(0.1, 0.05*median(plain)))
+        # The timer includes discovery and installation. Subtract it
+        # within each pair, not from an unrelated aggregate. The remainder
+        # still includes dispatch, guards, fallback and Python work.
+        if build.get("compile_ms"):
+            residual = [native - plain - setup for native, plain, setup in
+                        zip(build["job"], build["plain_job"], build["compile_ms"], strict=True)]
+            row.update(compile_ms=median(build["compile_ms"]), residual_ms=median(residual))
+        rows.append(row)
+    return sorted(rows, key=lambda r: -r["job"]["delta_ms"])
+
+
 def performance_flags(records):
     """Identify new work without a win, or a repeatable process slowdown."""
     flags = []
@@ -786,7 +1368,7 @@ def performance_flags(records):
         wins = sum(x > y for x, y in zip(a["process"], b["process"]))
         losses = sum(x < y for x, y in zip(a["process"], b["process"]))
         added = [k for k in ("hits", "regions", "fused", "stream_steps", "slice_views",
-                             "shared_views", "scan_steps", "projections")
+                             "shared_views", "scan_steps", "projections", "native_yields", "native_resumes")
                  if sum(r.get(k, 0) for r in b["rows"]) > sum(r.get(k, 0) for r in a["rows"])]
         if after >= before * 1.05 and losses * 4 >= 3*n:
             reason = "possible regression"
@@ -842,6 +1424,12 @@ def report(records, limit):
             counts = [sum(r.get(field, 0) for r in b["rows"]) for b in builds]
             if any(counts):
                 delta += f"   {field} " + " -> ".join(map(str, counts))
+        # Previous launchers may not expose these counters. A zero in the
+        # prior build therefore cannot establish that more work was done.
+        work = {field: sum(r.get(field, 0) for r in current["rows"]) for field in WORK_COUNTERS}
+        for field, count in work.items():
+            if count or (field == "materialized_pairs" and work["projected_calls"]):
+                delta += f"   {field}={count}"
         if len(builds) == 2 and median(current["job"]) > 0:
             delta += f"   job vs previous {median(prev['job'])/median(current['job']):.3f}x"
         print(f"{case:<23} whole-call scope {scope}   process {process:.2f} ms"
@@ -893,7 +1481,9 @@ def report(records, limit):
 
         for site in r.get("replay", ()):
             where = f" at _stencil_compile.py:{site['compiler_line']}" if "compiler_line" in site else ""
-            op = f"  {site['opcode']} on script line {site['script_line']}" if site.get("opcode") else ""
+            operand = site.get("operand") or site.get("constructor")
+            detail = f" {operand}" if operand else ""
+            op = f"  {site['opcode']}{detail} on script line {site['script_line']}" if site.get("opcode") else ""
             callee = f" in {site['callee']}" if "callee" in site else ""
             print(f"           replay {site['stage']}{where}{op}{callee}")
 
@@ -902,22 +1492,34 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--launcher", type=Path, required=True)
     parser.add_argument("--previous", type=Path)
+    parser.add_argument("--compare-dirty-pages", action="store_true",
+                        help="enable list epochs on both builds and dirty-page checks only on --launcher")
+    parser.add_argument("--list-epochs", action="store_true",
+                        help="enable optional list write tracking for --launcher only")
     parser.add_argument("--suite", action="append", default=[],
-                        choices=["standard", "planner", "numeric", "external", "changing", "indexed", "gather", "variants", "scan", "views", "consumers", "slice_examples", "flow", "field", "entry", "mixed", "references", "ref_external"])
+                        choices=["standard", "planner", "numeric", "external", "changing", "indexed", "gather", "variants", "scan", "views", "consumers", "reuse", "demand", "dependencies", "calls", "window_order", "slice_examples", "flow", "field", "entry", "mixed", "references", "ref_external"])
     parser.add_argument("--case", action="append", default=[],
                         help="restrict suites to this case name, repeat for multiple cases")
     parser.add_argument("--corpus", type=Path, default=Path(__file__).resolve().parents[4]
                         / "recompyler-coverage/corpus/pyperformance-1.14.0/benchmarks")
     parser.add_argument("--samples", type=int, default=3)
+    parser.add_argument("--work-profile", action="store_true",
+                        help="pair sessions, count baseline Python instructions and sample native stacks")
+    parser.add_argument("--paired", action="store_true",
+                        help="alternate native and --no-jit sessions on each bundled interpreter")
     parser.add_argument("--limit", type=int, default=12)
     parser.add_argument("--explain", action="store_true",
                         help="replay compiler declines and try missed functions without requiring a loop")
+    parser.add_argument("--require-whole", action="store_true",
+                        help="require every region-only baseline function to complete all calls at entry")
+    parser.add_argument("--check-parity", type=Path, metavar="BASELINE",
+                        help="require stock process parity and preserve all work in a prior coverage JSON")
     parser.add_argument("--fail-regressions", action="store_true",
                         help="return failure on repeatable process slowdowns of at least five percent")
     parser.add_argument("--check-references", action="store_true",
                         help="require the expected hits on object and reference operations")
     parser.add_argument("--check-mixed", action="store_true",
-                        help="check mixed numeric layouts and integer fallback")
+                        help="check mixed numeric layouts and custom operator fallback")
     parser.add_argument("--check-entry", action="store_true",
                         help="require native execution across equivalent scopes and calling conventions")
     parser.add_argument("--check-flow", action="store_true",
@@ -929,8 +1531,24 @@ def main():
     parser.add_argument("scripts", type=Path, nargs="*")
     parser.add_argument("--args", nargs=argparse.REMAINDER, default=[])
     args = parser.parse_args()
+    if args.compare_dirty_pages and not args.previous:
+        parser.error("--compare-dirty-pages requires --previous (may be the same executable)")
     if args.samples < 1 or args.timeout <= 0 or args.limit < 1:
         parser.error("samples, timeout and limit must be positive")
+    if args.work_profile:
+        if sys.version_info < (3, 14):
+            parser.error("--work-profile needs a CPython 3.14 host with stack sampling")
+        args.paired = True
+    if args.require_whole and not args.check_parity:
+        parser.error("--require-whole needs --check-parity BASELINE")
+    if args.check_parity:
+        if args.samples < 4:
+            parser.error("--check-parity needs at least four samples")
+        if args.output and args.output.resolve() == args.check_parity.resolve():
+            parser.error("parity baseline and output must be separate")
+        baseline = json.loads(args.check_parity.read_text(encoding="utf8"))["cases"]
+        if not baseline:
+            parser.error("empty parity baseline")
     if args.fail_regressions and (not args.previous or args.samples < 4):
         parser.error("--fail-regressions requires --previous and at least four samples")
     if args.check_references and "references" not in args.suite:
@@ -1019,17 +1637,57 @@ def main():
         for form, item in forms.items():
             kind = "native" if item["hits"] else "region" if item["regions"] else "miss"
             print(f"  {form:16} {kind:6} {item['vs_stock']:.3f}x  {item['fused']} fused")
+    execution = [execution_summary(records, i) for i in range(len(launchers))]
+    for launcher, counts in zip(launchers, execution):
+        print(f"Cases for {launcher}: {counts['whole']} with whole calls, "
+              f"{counts['region_only']} region only, {counts['no_hits']} without hits, "
+              f"{counts['errors']} errors")
+    parity = parity_checks(records, baseline, require_whole=args.require_whole) if args.check_parity else {}
+    if parity:
+        failed = {n: row["failures"] for n, row in parity.items() if row["failures"]}
+        for name, reasons in failed.items():
+            print(f"Parity failed {name}  {', '.join(reasons)}", file=sys.stderr)
+        print(f"Stock parity with native work {len(parity)-len(failed)}/{len(parity)}")
+        mismatch |= bool(failed)
+    comparisons = session_comparisons(records)
+    for item in comparisons:
+        for metric in ("job", "process"):
+            times = item[metric]
+            if times["slowdown"]:
+                print(f"Slower {item['case']} {metric} {times['delta_ms']:+.2f} ms "
+                      f"{times['losses']}/{item['samples']} losses "
+                      f"({item['hits']} hits, {item['regions']} regions, "
+                      f"setup {item['compile_ms']:.2f} ms, job after setup {item['residual_ms']:+.2f} ms)")
     flags = performance_flags(records)
     if args.fail_regressions and any(f["reason"] == "possible regression" for f in flags):
         mismatch = True
     for flag in flags:
         print(f"Review {flag['case']}  {flag['reason']}  {flag['process_delta_ms']:+.2f} ms")
+    if args.work_profile:
+        print("Native job cost, baseline bytecodes and sampled frames")
+        for row in work_profile.ranked_work(records)[:args.limit]:
+            hot = row["hottest"]
+            where = "no script samples"
+            if hot:
+                where = f"{hot['function']} {hot['share']:.0%}"
+                if hot["external_callee"]:
+                    where += " in external calls"
+            print(f"{row['case']} {row['job_ms']:.3f} ms, saved {row['saved_ms']:+.3f} ms, "
+                  f"{row['baseline_instructions']:,} bytecodes, {row['samples']} samples, {where}")
+    priorities = work_profile.priorities(records)
+    print("\nCross-program priorities (baseline weights capped by job time, not savings)")
+    for group in priorities["groups"][:args.limit]:
+        print(f"{group['weight_ms']:9.3f} ms  {group['lane']}  {group['constraint']}  "
+              f"{group['sources']} sources, largest {group['largest_share']:.0%}")
     if args.output:
         args.output.parent.mkdir(exist_ok=True, parents=True)
-        args.output.write_text(json.dumps(dict(version=1, cases=records, variants=groups, entry_checks=entries, mixed_checks=mixed,
+        args.output.write_text(json.dumps(dict(version=1, cases=records, execution=execution, variants=groups,
+                                               entry_checks=entries, mixed_checks=mixed,
                                                reference_checks=references,
                                                consumer_checks=checks, flow_checks=flow,
-                                               performance_flags=flags, opportunities=opportunities(records)), indent=2) + "\n",
+                                               session_comparisons=comparisons, parity_checks=parity,
+                                               performance_flags=flags, priorities=priorities,
+                                               opportunities=opportunities(records)), indent=2) + "\n",
                                encoding="utf8")
     return int(mismatch or any("error" in r for r in records.values()))
 
