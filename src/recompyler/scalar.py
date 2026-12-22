@@ -37,7 +37,8 @@ class ScalarReplacer:
         self.p,self.h,self.classes=program,heap,set(classes)
         self.analysis=program.escape_analysis
         self.infos={i.name:i for i in program.order}
-        self.originals={n:ast.parse(f.source).body[0] for n,f in self.analysis.functions.items()}
+        # checked_lower copies the tree before transforming it.
+        self.originals=self.analysis.trees
         self.clones={};self.by_clone={};self.removed=[];self.blocked=[];self.final_locals=None;self.epoch=0;self.proof_reports={}
 
     def virtual(self,cls,token,prefix):
@@ -74,11 +75,9 @@ class ScalarReplacer:
         """
         blocked=[]
         for name,tree in self.originals.items():
-            for token,row in self.analysis.allocations.items():
-                if row['function']!=name or row['class'] not in self.classes or row['class'] not in ('a','b'):
-                    continue
+            for token,row,cls in self.analysis.local_records(name, self.classes):
                 try:
-                    self.virtual(self.analysis.functions[name].allocations[row['variable']],token,'_sr_'+row['variable'])
+                    self.virtual(cls,token,'_sr_'+row['variable'])
                 except CannotScalar as exc:
                     blocked.append({'site':token,'unknown':'F2/F5 '+str(exc)})
                 else:
@@ -109,11 +108,9 @@ class ScalarReplacer:
                     'field_clones':[],'fresh_return_clones':[],'classes_enabled':sorted(self.classes)}
         originals=list(self.p.order);selected={}
         for info in originals:
-            candidates=[(token,r) for token,r in self.analysis.allocations.items() if r['function']==info.name and r['class'] in self.classes and r['class'] in ('a','b')]
-            accepted={};tree=copy.deepcopy(self.originals[info.name])
-            for token,row in candidates:
+            accepted={};tree=self.originals[info.name]
+            for token,row,cls in self.analysis.local_records(info.name, self.classes):
                 try:
-                    cls=self.analysis.functions[info.name].allocations[row['variable']]
                     virtual=self.virtual(cls,token,'_sr_'+row['variable'])
                     proposed=dict(accepted);proposed[token]=virtual
                     transformed=self.lower(info.name,tree,proposed,{},None)
@@ -124,31 +121,32 @@ class ScalarReplacer:
                 accepted[token]=virtual
                 self.removed.append({'site':token,'class':row['class'],'record':row['record']})
             selected[info.name]=accepted
-            if accepted or 'c' in self.classes:
-                transformed=self.lower(info.name,tree,accepted,{},None)
-                info.source=self.analysis.functions[info.name].source.split('def ',1)[0]+ast.unparse(ast.fix_missing_locations(transformed))+'\n'
-        # Rebuild once with complete local selections. Otherwise a cloned
+        # Emit only after all selections are known. Otherwise a cloned
         # recursive consumer reintroduces its original local arena allocation
         # and calls back into the handle SCC, enlarging that dispatcher.
         self.final_locals=selected;self.clones={};self.by_clone={};self.epoch=1;self.proof_reports={}
+        edges = {}
         for info in originals:
+            transformed = self.originals[info.name]
             if selected[info.name] or 'c' in self.classes:
                 transformed=self.lower(info.name,self.originals[info.name],selected[info.name],{},None)
                 self.check_clones(transformed)
                 info.source=self.analysis.functions[info.name].source.split('def ',1)[0]+ast.unparse(ast.fix_missing_locations(transformed))+'\n'
+            edges[info.name] = self.calls(transformed)
         # Only emit clones reachable from accepted original bodies.
         wanted=set();pending=[]
-        for info in originals:pending += self.calls(ast.parse(info.source))
+        for info in originals:pending += edges[info.name]
         while pending:
             name=pending.pop()
             if name in wanted or name not in self.by_clone:continue
             clone=self.by_clone[name]
             if clone.get('failed'):raise CannotScalar('failed clone became reachable')
-            wanted.add(name);pending += self.calls(ast.parse(clone['info'].source))
+            edges[name] = clone['calls']
+            wanted.add(name);pending += edges[name]
         for name,clone in self.by_clone.items():
             if name in wanted:self.p.order.append(clone['info'])
         all_infos={i.name:i for i in self.p.order}
-        self.p.calls={i:{all_infos[n] for n in self.calls(ast.parse(i.source)) if n in all_infos} for i in self.p.order}
+        self.p.calls={i:{all_infos[n] for n in edges[i.name] if n in all_infos} for i in self.p.order}
         self.p.mark_recursive()
         contexts={i.name for i in originals}|wanted
         fresh_sites=[row for context,rows in self.proof_reports.items() if context in contexts for row in rows]
@@ -172,10 +170,8 @@ class ScalarReplacer:
 
     def fresh_class(self,name):
         if name not in self.infos:return None
-        old=self.infos[name];summary=self.analysis.summaries[name]
-        if not self.analysis.functions[name].object_return or getattr(old.ret,'nullable',False) or summary['return_unknown'] or summary['return_aliases'] or not summary['fresh_returns']:return None
-        classes={self.analysis.functions[t.rsplit(':',1)[0]].allocations[t.rsplit(':',1)[1]] for t in summary['fresh_returns']}
-        return next(iter(classes)) if len(classes)==1 else None
+        if getattr(self.infos[name].ret,'nullable',False):return None
+        return self.analysis.fresh_record(name)
 
     def lower(self,name,tree,locals,params,clone):
         locals=dict(locals);fresh={};choices={};reasons={}
@@ -223,7 +219,7 @@ class ScalarReplacer:
             if name in seen or name not in self.by_clone:continue
             seen.add(name);clone=self.by_clone[name]
             if clone.get('failed'):raise CannotScalar('callee clone has unsupported use')
-            if not clone.get('building'):pending+=self.calls(ast.parse(clone['info'].source))
+            if not clone.get('building'):pending+=clone['calls']
 
     def clone(self,name,actual,fresh=False):
         if name not in self.infos:raise CannotScalar('unknown callee')
@@ -231,8 +227,7 @@ class ScalarReplacer:
         canonical={};shape=[]
         for index,v in sorted(actual.items()):
             group=canonical.setdefault(v.token,len(canonical));shape.append((index,group,v.cls))
-            effect=summary['parameters'][index]
-            if not effect['object'] or effect['captured'] or effect['identity_observed']:raise CannotScalar('callee captures or observes virtual identity')
+            if not self.analysis.can_pass_fields(name,index):raise CannotScalar('callee captures or observes virtual identity')
         key=name,tuple(shape),fresh
         if key in self.clones:
             clone=self.clones[key]
@@ -293,6 +288,7 @@ class ScalarReplacer:
             body=self.lower(name,tree,accepted,params,clone)
             clone['local_sites']=sorted(accepted)
             body.name=clone_name;body.args.args=[ast.arg(arg=a) for a in new_args]
+            clone['calls'] = tuple(self.calls(body))
             info.source=self.analysis.functions[name].source.split('def ',1)[0]+ast.unparse(ast.fix_missing_locations(body))+'\n'
             clone['building']=False
         except CannotScalar:

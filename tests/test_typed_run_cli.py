@@ -73,11 +73,28 @@ def wait_for_publication(directory, before=None):
     pytest.fail("the detached compiler did not publish a cache")
 
 
-@pytest.mark.parametrize("case,hits", [("05_dijkstra", 10), ("10_ray_oop", 1)])
-def test_layout_stencils_survive_other_warm_entries(tmp_path, case, hits, monkeypatch):
+@pytest.mark.parametrize("case,hits,materialize", [
+    ("05_dijkstra", 10, False), ("10_ray_oop", 1, False), ("10_ray_oop", 1, True),
+])
+def test_layout_stencils_survive_other_warm_entries(tmp_path, case, hits, materialize, monkeypatch):
     suite = runpy.run_path(str(ROOT.parent / "tools/bench_suite.py"))
     script = tmp_path / "app.py"
-    script.write_text(suite["WORKLOADS"][case] + "\nprint(run())\n")
+    probe = """
+import sys
+if sys.argv[1:] == ['check-reuse']:
+    assert 'recompyler._stencil_compile' not in sys.modules
+"""
+    source = suite["WORKLOADS"][case]
+    if materialize:
+        # Force Python to build the records so we still test the inner
+        # two-layout stencil independently of whole-function fusion.
+        source = source.replace("trace_rays(dirs, spheres)\n", "trace_rays(list(dirs), spheres)\n")
+    elif case == "10_ray_oop":
+        # Fusion consumes the old producer entry. Supply another hot function
+        # so the warm pack must coexist with the new whole-function stencil.
+        source += WORK + RUN
+    script.write_text(source + "\nprint(run())\n" + probe)
+    monkeypatch.setenv("RECOMPYLER_STENCIL_CACHE", "1")
     expected = invoke(tmp_path, script, plain=True)
     assert expected.returncode == 0
     # Training must record completions even when stats were not requested.
@@ -89,16 +106,59 @@ def test_layout_stencils_survive_other_warm_entries(tmp_path, case, hits, monkey
     assert (warm.returncode, warm.stdout) == (0, expected.stdout)
     assert b"mode=warm-cache" in warm.stderr
     assert f" layout_hits={hits} ".encode() in warm.stderr
+    if case == "10_ray_oop" and not materialize:
+        assert b"entry='hot'" in warm.stderr
+        assert b"stencil_reused=1" in warm.stderr
+        restored = invoke(tmp_path, script, "check-reuse")
+        assert restored.returncode == 0, restored.stderr
+        assert restored.stdout == expected.stdout
+        assert b" layout_hits=1 " in restored.stderr
     if case == "05_dijkstra":
         assert b"entry='build_graph'" in warm.stderr
         assert b"entry='dijkstra'" not in warm.stderr
+        restored = invoke(tmp_path, script, "check-reuse")
+        assert restored.returncode == 0, restored.stderr
+        assert restored.stdout == expected.stdout
+        assert b"mode=warm-cache" in restored.stderr
+        assert f" layout_hits={hits} ".encode() in restored.stderr
+        assert b"stencil_reused=1" in restored.stderr
+        # A caller-only edit must not lose the site in the next generation.
+        before = wait_for_publication(tmp_path)
+        with script.open("a") as stream:
+            stream.write("\n# invalidate only the enclosing module\n")
+        assert invoke(tmp_path, script).stdout == expected.stdout
+        wait_for_publication(tmp_path, before)
+        retrained = invoke(tmp_path, script, "check-reuse")
+        assert retrained.returncode == 0, retrained.stderr
+        assert b"mode=warm-cache" in retrained.stderr
+        assert b"stencil_reused=1" in retrained.stderr
 
     # A broken optional hint must leave the ordinary warm pack usable.
-    hint, = (tmp_path / "cache").rglob("layouts")
-    hint.write_bytes(b"")
+    for hint in (tmp_path / "cache").rglob("layouts"):
+        hint.write_bytes(b"")
     fallback = invoke(tmp_path, script)
     assert (fallback.returncode, fallback.stdout) == (0, expected.stdout)
     assert b"mode=warm-cache" in fallback.stderr and b"layout_hits=" not in fallback.stderr
+
+
+def test_packed_records_without_other_warm_entries(tmp_path, monkeypatch):
+    suite = runpy.run_path(str(ROOT.parent / "tools/bench_suite.py"))
+    script = tmp_path / "app.py"
+    script.write_text(suite["WORKLOADS"]["10_ray_oop"] + "\nprint(run())\n")
+    expected = invoke(tmp_path, script, plain=True)
+    assert expected.returncode == 0
+    assert invoke(tmp_path, script).stdout == expected.stdout
+    # A layout-only application is ready when the foreground exits.
+    # It has neither LLVM feedback nor a generation directory to populate.
+    (ready,) = (tmp_path / "cache").rglob("ready")
+    _, generation, names, inputs, _ = marshal.loads(ready.read_bytes())
+    assert not names and not inputs
+    assert not (ready.parent / generation).exists()
+    monkeypatch.setenv("RECOMPYLER_ENTRY_STATS", "1")
+    warm = invoke(tmp_path, script)
+    assert (warm.returncode, warm.stdout) == (0, expected.stdout)
+    assert b"mode=tier0 stencils=1(run)" in warm.stderr
+    assert b" hits=1 " in warm.stderr
 
 
 def assert_hot_warm(tmp_path, output, module="__main__"):

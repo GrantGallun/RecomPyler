@@ -158,7 +158,7 @@ def test_session_simd_counts_completed_calls(tmp_path, monkeypatch):
     from array import array
     from _recompyler_adapter import adapter
 
-    if getattr(adapter, "STENCIL_SIMD_PLAN", None) != 1:
+    if getattr(adapter, "STENCIL_SIMD_PLAN", None) != 2:
         pytest.skip("requires SIMD-enabled adapter")
     probe = array("d", [1.0]) * 4
     if adapter.run_stencil_simd((("add", (2, 0), 0),), (probe, 1.0, probe)) is None:

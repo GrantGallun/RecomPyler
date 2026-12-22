@@ -43,6 +43,57 @@ class argparse_free:
         self.__dict__.update(values)
 
 
+def _session_error(args):
+    if args.native and (args.no_jit or args.state == "process"):
+        return "--native needs a persistent interpreter with compilation enabled"
+    if args.preload_numpy and args.state == "process":
+        return "--preload-numpy needs a persistent interpreter"
+    if args.arrays and args.no_jit:
+        return "--arrays and --no-jit are mutually exclusive"
+
+
+def quick_session(argv):
+    """Parse ordinary sessions without constructing every CLI subparser.
+
+    Help, errors, abbreviations and unusual spellings go to argparse.
+    Once the script is reached, all remaining switches belong to it.
+    """
+    args = argparse_free(version=False, command="session", repeat=None, jobs=None,
+                         state="shared", preload_numpy=False, native=False,
+                         arrays=False, no_jit=False, stats=False)
+    at = 1
+    while at < len(argv) and argv[at].startswith("-"):
+        flag = argv[at]
+        at += 1
+        if flag in ("--native", "--stats", "--arrays", "--no-jit", "--preload-numpy"):
+            setattr(args, flag[2:].replace("-", "_"), True)
+            continue
+        if flag not in ("--repeat", "--jobs", "--state") or at == len(argv):
+            return None
+        value = argv[at]
+        at += 1
+        if value.startswith("-") and value != "-":
+            return None
+        if flag == "--repeat":
+            if not value.isdecimal() or len(value) > 18 or int(value) < 1:
+                return None
+            args.repeat = int(value)
+        elif flag == "--jobs":
+            args.jobs = value
+        elif value in ("shared", "local", "auto", "process"):
+            args.state = value
+        else:
+            return None
+    if (at == len(argv) or (args.repeat is None) == (args.jobs is None)
+            or _session_error(args)):
+        return None
+    args.script = argv[at]
+    args.script_args = argv[at + 1:]
+    if args.script_args[:1] == ["--"]:
+        args.script_args = args.script_args[1:]
+    return args
+
+
 def report_conflict(output, script, plan=None):
     """Return the input label if the resolved report path would overwrite it."""
     if output is not None:
@@ -204,6 +255,11 @@ def library_exit_status(report):
 
 def main(argv=None):
     arguments = sys.argv[1:] if argv is None else list(argv)
+    if arguments[:1] == ["session"]:
+        session_args = quick_session(arguments)
+        if session_args is not None:
+            from ._session import run_session
+            return run_session(session_args)
     if arguments in (["--version"], ["-V"]):
         from . import __version__
         print(f"recompyler {__version__}")
@@ -352,10 +408,9 @@ def main(argv=None):
     bench.add_argument("--cpu-only", action="store_true")
     args = parser.parse_args(arguments)
     if args.command == "session":
-        if args.native and (args.no_jit or args.state == "process"):
-            parser.error("--native needs a persistent interpreter with compilation enabled")
-        if args.preload_numpy and args.state == "process":
-            parser.error("--preload-numpy needs a persistent interpreter")
+        error = _session_error(args)
+        if error:
+            parser.error(error)
         from ._session import run_session
         return run_session(args)
     if args.command == "doctor":

@@ -97,6 +97,7 @@ STENCIL_NAMES = [
     "ST_ISUB_MASK",
     "ST_IMUL_MASK",
     "ST_ILSHIFT_MASK",
+    "ST_RET_ARG",
 ]
 
 
@@ -1199,6 +1200,16 @@ entry:
   %psrc = getelementptr i8, ptr %slots, i64 1040
   store i64 {A}, ptr %psrc, align 8
   ret i64 6
+}}
+
+define ghccc i64 @ST_RET_ARG(ptr %slots, ptr %brk) {{
+  ; Native callers consume the scalar, the Python boundary retains its identity.
+  %pa = getelementptr i8, ptr %slots, i64 {A}
+  %v = load i64, ptr %pa, align 8
+  store i64 %v, ptr %slots, align 8
+  %idx = getelementptr i64, ptr %slots, i64 1
+  store i64 {IMM}, ptr %idx, align 8
+  ret i64 7
 }}
 
 !0 = distinct !{{!0, !1, !2}}

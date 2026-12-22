@@ -12,6 +12,8 @@ _COMPILER_FILES = (
     '_fork_entry_native.c', '_typed_warm.h', '_typed_warm_inputs.h',
     '_typed_warm_bindings.h', '_typed_run.h', '_typed_tier0.h',
     '_typed_stencils_gen.h', '_typed_stencil_rt.h', '_typed_stencil_fusion.h', '_typed_array_simd.h',
+    '../_stencil_compile.py', '../_stencil_graph.py', '../_stencil_ir.py', '../_element_graph.py',
+    '../_stencil_batch.py', '../_stencil_interchange.py', '../_instruction_stream.py',
 )
 _FRAME_MODULE = 'recompyler._source_frames_native'
 _WINDOWS_ADAPTER = '_recompyler_fork'
@@ -47,6 +49,18 @@ def frame_file_hashes():
 
 def adapter_stamp_path(extension):
     return Path(str(extension) + '.stamp')
+
+
+def guard_extensions():
+    """These extensions read interpreter internals only on a matching build."""
+    import json
+    from setuptools import Extension
+
+    return [Extension(
+        'recompyler.' + name, ['src/recompyler/' + name + '.c'],
+        depends=['src/recompyler/_guards.h', 'src/recompyler/ir/passive_audit.h'],
+        define_macros=[('RECOMPYLER_GUARD_BUILD_SIGNATURE', json.dumps(sys.version))],
+    ) for name in ('_flat_native', '_heap')]
 
 
 def frame_extension():
@@ -92,14 +106,26 @@ def write_build_header(directory, provider):
     name = '_source_frames_native' + sysconfig.get_config_var('EXT_SUFFIX')
     header = Path(directory).resolve() / 'recompyler_warm_build.h'
     header.parent.mkdir(parents=True, exist_ok=True)
-    names = ', '.join(f'L"{filename}"' for filename in _COMPILER_FILES)
+    # warm_directory_stamps compares basenames in one directory at a time.
+    # Group the planner inputs with the package-level frame extension.
+    ir_files, package_files = [], [name]
+    for filename in _COMPILER_FILES:
+        path = Path(filename)
+        if path.parent == Path('..'):
+            package_files.append(path.name)
+        elif path.parent == Path('.'):
+            ir_files.append(path.name)
+        else:
+            raise ValueError(f'Unsupported warm input directory: {path.parent}')
+    names = ', '.join(f'L"{filename}"' for filename in ir_files)
+    package_names = ', '.join(f'L"{filename}"' for filename in package_files)
     abi = sha256(b''.join(frame_inputs())).hexdigest()
     header.with_suffix('.sha256').write_text(
         '\n'.join(value.hex().upper() for value in frame_file_hashes()) + '\n', encoding='ascii')
     header.with_suffix('.stamp').write_text(f'{digest} {abi}\n', encoding='ascii')
     header.write_text(
         f'#define RC_WARM_COMPILER_FILES {{{names}}}\n'
-        f'#define RC_WARM_FRAME_FILE L"{name}"\n'
+        f'#define RC_WARM_PACKAGE_FILES {{{package_names}}}\n'
         f'#define RC_WARM_COMPILER_DIGEST "{digest}"\n'
         f'#define RC_WARM_FRAME_ABI "{abi}"\n'
         f'#define RC_WARM_ADAPTER_BUILD "{uuid4().hex}"\n',

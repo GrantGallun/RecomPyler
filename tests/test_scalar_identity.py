@@ -91,6 +91,20 @@ def checked_program(monkeypatch,fn):
         patch.setattr(scalar.ScalarReplacer,'run',lambda self:{})
         return prepare(fn,(7,))
 
+
+@pytest.mark.parametrize("fn", [local, fresh])
+def test_field_clones_preserve_original_trees_and_emitted_call_edges(monkeypatch, fn):
+    program = checked_program(monkeypatch, fn)
+    trees = program.escape_analysis.trees
+    before = {n: ast.dump(t, include_attributes=True) for n, t in trees.items()}
+    report = scalar.ScalarReplacer(program, heap, classes="abc").run()
+    assert report["field_clones"] or report["fresh_return_clones"]
+    assert before == {n: ast.dump(t, include_attributes=True) for n, t in trees.items()}
+    by_name = {info.name: info for info in program.order}
+    for info in program.order:
+        calls = scalar.ScalarReplacer.calls(ast.parse(info.source))
+        assert program.calls[info] == {by_name[n] for n in calls if n in by_name}
+
 @pytest.mark.parametrize('fn,classes,identity',[(local,('a',),True),(local,('b',),False),(fresh,('a','b'),True),(fresh,('c',),False)])
 def test_identity_proof_respects_enabled_allocation_classes(monkeypatch,fn,classes,identity):
     program=checked_program(monkeypatch,fn)

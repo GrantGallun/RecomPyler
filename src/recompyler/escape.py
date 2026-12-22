@@ -6,6 +6,7 @@ only explicit object parameters and generator-recorded object allocations
 seed the origin domain. Numeric expressions never inherit pointer taint.
 """
 import ast
+from collections import defaultdict
 from dataclasses import dataclass, field
 
 
@@ -44,15 +45,121 @@ class EscapeAnalysis:
         else:raise RuntimeError('escape summary fixed point did not settle')
         self.iterations=iteration
         self.allocations={}
+        self._local_records = defaultdict(list)
+        self._records = {}
+        by_origin = defaultdict(list)
+        for events in self.events.values():
+            for token, kind, conditional, detail in events:
+                if not token.startswith('@'):
+                    by_origin[token].append((kind, conditional, detail))
+        returned_tokens = {t for s in self.summaries.values() for t in s['fresh_returns']}
         for name,f in self.functions.items():
             for variable,cls in f.allocations.items():
                 token=name+':'+variable
-                ev=[(kind,conditional,detail) for events in self.events.values() for origin,kind,conditional,detail in events if origin==token]
+                ev=by_origin.get(token, ())
                 capture=[x for x in ev if x[0]=='captured'];observe=any(x[0]=='identity' for x in ev)
-                returned=any(token in s['fresh_returns'] for s in self.summaries.values())
+                returned=token in returned_tokens
                 passed=sorted({x[2] for x in ev if x[0]=='passed' and not self.functions[x[2].rsplit(':',1)[0]].constructor})
                 category=('d' if capture and all(x[1] for x in capture) and not observe else 'e') if capture or observe else 'c' if returned else 'b' if passed else 'a'
                 self.allocations[token]={'function':name,'variable':variable,'record':getattr(cls,'__qualname__',str(cls)), 'class':category,'captured':bool(capture),'identity_observed':observe,'returned_fresh':returned,'passed_to':passed, 'mutated':sorted({x[2] for x in ev if x[0]=='mutated'})}
+                self._records[token] = cls
+                if category in ('a', 'b'):
+                    self._local_records[name].append(token)
+
+    def local_records(self, name, enabled):
+        """Only local and noncapturing passed records can start as fields."""
+        for token in self._local_records.get(name, ()):
+            row = self.allocations[token]
+            if row['class'] in enabled:
+                yield token, row, self._records[token]
+
+    def fresh_record(self, name):
+        """One return layout, with neither a borrowed nor an unknown origin.
+
+        The caller still has to prove each use. A published instance from a
+        different invocation of the same factory must not veto a private one.
+        """
+        s = self.summaries[name]
+        if (not self.functions[name].object_return or s['return_unknown']
+                or s['return_aliases'] or not s['fresh_returns']):
+            return None
+        classes = {self._records[t] for t in s['fresh_returns']}
+        return next(iter(classes)) if len(classes) == 1 else None
+
+    def can_pass_fields(self, name, index):
+        effect = self.summaries[name]['parameters'][index]
+        return effect['object'] and not effect['captured'] and not effect['identity_observed']
+
+    def readonly_inputs(self, name):
+        summary = self.summaries.get(name)
+        return summary is not None and all(
+            self.can_pass_fields(name, i) and not effect['mutated']
+            for i, effect in enumerate(summary['parameters']) if effect['object'])
+
+    def fresh_receivers(self, entry, receiver_index):
+        """Follow only checked arguments that can feed a constructor receiver.
+
+        An external, missing or ambiguous actual blocks native writeback.
+        Recursion is valid only when the forwarding cycle has a fresh seed.
+        """
+        constructors = {n for n, f in self.functions.items() if f.constructor}
+        if not constructors:
+            return True
+        callers = defaultdict(list)
+        for name, nodes in self._nodes.items():
+            for node in nodes:
+                if isinstance(node, ast.Call) and self.callee(node) in self.functions:
+                    callers[self.callee(node)].append((name, node))
+
+        def actuals(name, arg):
+            if isinstance(arg, ast.Name):
+                return self.origins[name].get(arg.id, ())
+            if isinstance(arg, ast.IfExp):
+                left, right = actuals(name, arg.body), actuals(name, arg.orelse)
+                return set(left).union(right) if left and right else ()
+            if isinstance(arg, ast.Call) and self.callee(arg) in self.functions:
+                s = self.summaries[self.callee(arg)]
+                if s['return_unknown']:
+                    return ()
+                result = set(s['fresh_returns'])
+                for i in s['return_aliases']:
+                    origins = actuals(name, arg.args[i]) if i < len(arg.args) else ()
+                    if not origins:
+                        return ()
+                    result.update(origins)
+                return result
+            return ()
+
+        pending = [(n, receiver_index) for n in constructors if callers[n]]
+        visited, seeded = set(), set()
+        forwards = defaultdict(set)
+        while pending:
+            slot = pending.pop()
+            if slot in visited:
+                continue
+            visited.add(slot)
+            callee, i = slot
+            if callee == entry or not callers[callee]:
+                return False
+            for name, call in callers[callee]:
+                origins = actuals(name, call.args[i]) if i < len(call.args) else ()
+                if not origins:
+                    return False
+                for origin in origins:
+                    if origin in self._records:
+                        seeded.add(slot)
+                    elif origin.startswith('@'):
+                        source = (name, int(origin[1:]))
+                        forwards[source].add(slot)
+                        pending.append(source)
+                    else:
+                        return False
+        pending = list(seeded)
+        while pending:
+            for dest in forwards[pending.pop()] - seeded:
+                seeded.add(dest)
+                pending.append(dest)
+        return seeded == visited
 
     def empty(self,name):
         args=[a.arg for a in self.trees[name].args.args]
@@ -94,6 +201,10 @@ class EscapeAnalysis:
                     result.add('?')
                     for arg in node.args:result |= origin(arg)
                 return result
+            # An opaque return mixed with a fresh allocation must not
+            # disappear at a join simply because it lacks a tracked token.
+            if isinstance(node, ast.Call) and self.callee(node) != 'alloc':
+                return {'?'}
             return set()
 
         # Local names represent joins over all reaching definitions. These
@@ -156,6 +267,8 @@ class EscapeAnalysis:
                 callee=self.callee(x)
                 # Physical-index casts observe an address, not Python identity.
                 if isinstance(x.func,ast.Attribute) and self._text(x.func) in ('np.uint64','np.int64'):continue
+                for keyword in x.keywords:
+                    emit(origin(keyword.value), 'captured', x, 'unsupported keyword')
                 if callee in self.functions:
                     summary=self.summaries[callee]
                     for i,arg in enumerate(x.args):
@@ -166,6 +279,8 @@ class EscapeAnalysis:
                         if effect['identity_observed']:emit(sources,'identity',x,'callee '+callee)
                         for field in effect['mutated']:emit(sources,'mutated',x,field)
                 elif callee!='alloc':
+                    if isinstance(x.func, ast.Attribute):
+                        emit(origin(x.func.value), 'captured', x, 'unknown method')
                     for arg in x.args:emit(origin(arg),'captured',x,'unknown callee '+self._text(x.func))
             elif isinstance(x,ast.Compare):
                 # Compiler-inserted nullable/sentinel tests do not compare two

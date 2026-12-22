@@ -4,8 +4,13 @@ The fork targets CPython 3.14. Its public co_code is unquickened, so we can
 skip inline caches without resolving labels, formatting constants or building
 source positions. Keep dis as the reference on other runtimes.
 """
-import opcode
+import _imp
 import sys
+
+if _imp.is_frozen("_recompyler_opcodes"):
+    import _recompyler_opcodes as opcode
+else:
+    import opcode
 
 
 _FAST = sys.implementation.name == "cpython" and sys.version_info[:2] == (3, 14)

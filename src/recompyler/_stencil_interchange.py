@@ -87,23 +87,30 @@ def interchange_ranges(body, arg_specs, const_inits, budget, next_slot):
                           arrays | origin.keys())
     if graph is None:
         return 0
-    loads, operations, root = graph
-    if target not in loads or root >= 0 or not operations[~root][3]:
+    loads, values, root = graph
+    if target not in loads or root >= 0 or root not in values.carried:
         return 0
 
     # Independent expressions move before the step loop, dependent ones
     # retain their exact FP operand order, evaluation count and rounding.
-    used = len(loads) + len(operations)
+    used = len(loads) + len(values.nodes)
     if next_slot + used > st.STENCIL_MAX_SLOTS:
         return 0
     slots = {base: (next_slot + j) * 8 for j, base in enumerate(loads)}
     slots.update(scalars)
-    invariant, recurrence = [], []
-    for j, (op, left, right, depends) in enumerate(operations):
-        if op not in (st.ST_FADD, st.ST_FSUB, st.ST_FMUL):
+    once, repeat = values.phases()
+    rows = []
+    binary = {"add": st.ST_FADD, "subtract": st.ST_FSUB, "multiply": st.ST_FMUL}
+    unary = {"negative": st.ST_FNEG, "absolute": st.ST_FABS}
+    for j, (name, operands) in enumerate(values.nodes):
+        if name in binary:
+            op, right = binary[name], slots[operands[1]]
+        elif name in unary:
+            op, right = unary[name], 0
+        else:
             return 0
         dest = slots[~j] = (next_slot + len(loads) + j) * 8
-        (recurrence if depends else invariant).append([op, slots[left], slots[right], dest, 0, -1])
+        rows.append([op, slots[operands[0]], right, dest, 0, -1])
 
     # The old counters and induction variables are dead on return. The
     # predicate requires at least as many outer breaker polls as before.
@@ -121,11 +128,11 @@ def interchange_ranges(body, arg_specs, const_inits, budget, next_slot):
     outer = len(fast)
     fast.append([loop, cursor, length, element, 0, -1])
     fast.extend([st.ST_ARR_LOAD, base, element, slots[base], 0, -1] for base in loads)
-    fast.extend(invariant)
+    fast.extend(rows[j] for j in once)
     fast.append([mov, zero, 0, step, 0, -1])
     inner = len(fast)
     fast.append([loop, step, count, step_index, 0, -1])
-    fast.extend(recurrence)
+    fast.extend(rows[j] for j in repeat)
     fast.extend([[mov, slots[root], 0, slots[target], 0, -1],
                  [poll, 0, 0, 0, 0, -1], [jump, 0, 0, 0, 0, inner]])
     fast[inner][5] = len(fast)

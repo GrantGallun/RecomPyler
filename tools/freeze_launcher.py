@@ -5,11 +5,10 @@ from pathlib import Path
 import sys
 
 
-# Keep the encodings package itself on disk so all other codecs and custom
-# search functions still go through the normal package loader.
 MODULES = (
     "_recompyler_adapter", "_recompyler_run",
-    "encodings.aliases", "encodings.utf_8", "encodings._win_cp_codecs", "encodings.cp1252",
+    "encodings", "encodings.aliases", "encodings.utf_8", "encodings.utf_8_sig",
+    "encodings._win_cp_codecs", "encodings.cp1252",
 )
 
 
@@ -47,19 +46,44 @@ def numpy_pack(lib):
                    "exec", dont_inherit=True, optimize=0)
 
 
+def opcode_table():
+    """Snapshot only the decoder's inputs from the actual bundled interpreter."""
+    import builtins
+    import opcode
+
+    fields = ("opname", "cmp_op", "opmap", "_inline_cache_entries",
+              "hasarg", "hasname", "haslocal", "hasfree", "hasjump", "hasexc")
+    lines = [f"{name} = {getattr(opcode, name)!r}" for name in fields]
+    constants = []
+    for obj in opcode._common_constants:
+        if getattr(builtins, obj.__name__) is not obj:
+            raise ValueError("unexpected common constant in opcode metadata")
+        constants.append(obj.__name__)
+    lines.append("_common_constants = [" + ", ".join(constants) + "]")
+    return compile("\n".join(lines), "<frozen _recompyler_opcodes>", "exec",
+                   dont_inherit=True, optimize=0)
+
+
 def startup_code(lib):
     for name in MODULES:
-        relative = Path(*name.split(".")).with_suffix(".py")
+        relative = Path(*name.split("."))
+        relative = relative / "__init__.py" if name == "encodings" else relative.with_suffix(".py")
         private = name.startswith("_recompyler_")
         if private:
             relative = Path("site-packages") / relative
         source = (lib / relative).read_text(encoding="utf-8-sig")
+        if name == "encodings":
+            # Application-supplied frozen packages start with an empty
+            # search path. Keep every other codec discoverable after a move.
+            source += ("\n__path__[:] = [sys._stdlib_dir + '\\\\encodings']\n"
+                       "__file__ = __path__[0] + '\\\\__init__.py'\n")
         if private:
             # FrozenImporter assumes a stdlib location. Resolve relative
             # to the running copy, including after moving the bundle.
             suffix = "\\" + str(relative)
             source = f"import sys\n__file__ = sys._stdlib_dir + {suffix!r}\n" + source
         yield name, compile(source, f"<frozen {name}>", "exec", dont_inherit=True, optimize=0)
+    yield "_recompyler_opcodes", opcode_table()
     pack = numpy_pack(lib)
     if pack is not None:
         name = "_recompyler_imports"
@@ -77,7 +101,8 @@ def write_header(lib, destination):
             for start in range(0, len(data), 32):
                 print(",".join(map(str, data[start:start + 32])) + ",", file=out)
             print("};", file=out)
-            entries.append(f'    {{"{name}", module_{i}, sizeof(module_{i}), 0}},')
+            package = int(name == "encodings")
+            entries.append(f'    {{"{name}", module_{i}, sizeof(module_{i}), {package}}},')
         print("static const struct _frozen startup_modules[] = {", *entries,
               "    {NULL}\n};", sep="\n", file=out)
 

@@ -22,7 +22,7 @@ typedef struct {
     const double *data[RC_VEC_PTRS];
     double scalar[RC_VEC_FIRST_OUT];
     unsigned char broadcast[RC_VEC_FIRST_OUT];
-    unsigned extra;
+    unsigned extra, prefix;
     size_t size;
     RcVecKernel kernel;
     volatile LONG next, failed;
@@ -200,7 +200,28 @@ static unsigned rc_vec_reg(RcVecAllocation *a, const RcVecJob *job, unsigned slo
     return choice;
 }
 
+/* Validate the proposed loop boundary after lowering, including implicit
+   sign and reciprocal constants. Each prefix source must be immutable or
+   already defined by the prefix. Body writes cannot kill pinned values. */
+static int rc_vec_prefix_ok(const RcVecJob *job) {
+    if (!job->prefix) return 1;
+    if (job->prefix >= job->count || job->slots + job->extra > RC_VEC_REGS) return 0;
+    unsigned written = 0, initialized = 0;
+    for (unsigned i = 0; i < job->count; ++i)
+        written |= 1u << job->ops[i].dest;
+    for (unsigned i = 0; i < job->prefix; ++i) {
+        const RcVecOp *op = &job->ops[i];
+        unsigned reads = (1u << op->left) | (1u << op->right);
+        if (reads & written & ~initialized) return 0;
+        initialized |= 1u << op->dest;
+    }
+    for (unsigned i = job->prefix; i < job->count; ++i)
+        if (initialized & (1u << job->ops[i].dest)) return 0;
+    return 1;
+}
+
 static RcVecKernel rc_vec_compile(const RcVecJob *job) {
+    if (!rc_vec_prefix_ok(job)) return NULL;
     /* Each source may need a spill (9 bytes) plus a reload (12), and a
        destination at most one spill. Include the prologue and final stores. */
     const size_t capacity = RC_VEC_REGS * 12 + RC_VEC_OUTPUTS * 2 * 21 +
@@ -221,6 +242,7 @@ static RcVecKernel rc_vec_compile(const RcVecJob *job) {
     }
     unsigned char *body = alloc.p;
     for (unsigned i = 0; i < job->count; ++i) {
+        if (i == job->prefix) body = alloc.p;
         const RcVecOp *op = &job->ops[i];
         unsigned left = rc_vec_reg(&alloc, job, op->left, i, RC_VEC_REGS, 0);
         unsigned right = rc_vec_reg(&alloc, job, op->right, i, left, 0);
@@ -342,9 +364,9 @@ static int rc_vec_guarded_slice(RcVecJob *job, PyThreadState *thread) {
     int ok = 0;
     for (size_t start = 0; start < job->size; start += 4096) {
         size_t end = Py_MIN(start + 4096, job->size);
-        if (rc_vec_pending(thread) ||
-            !rc_vec_finite(job->data[0] + start, end - start) ||
-            !rc_vec_finite(job->data[2] + start, end - start)) goto done;
+        if (rc_vec_pending(thread)) goto done;
+        for (unsigned k = 0; k < job->inputs; ++k)
+            if (!job->broadcast[k] && !rc_vec_finite(job->data[k] + start, end - start)) goto done;
         size_t at = start;
         for (; at + 4 <= end; at += 4)
             job->kernel(job->data, at, 1, private_slots);
@@ -360,12 +382,14 @@ done:
 }
 
 static int rc_vec_stencil_lower(RcVecJob *job, PyObject *schedule) {
-    if (!rc_vec_lower(job, schedule) || job->extra) return 0;
+    if (!rc_vec_lower(job, schedule)) return 0;
     for (unsigned i = 0; i < job->count; ++i) {
         const RcVecOp *op = &job->ops[i];
         if (op->dest != (i + 1 == job->count ? 0 : job->inputs + i) ||
             (op->opcode != 0x58 && op->opcode != 0x59 &&
-             op->opcode != 0x5c && op->opcode != 0x5e)) return 0;
+             op->opcode != 0x5c && op->opcode != 0x5e &&
+             op->opcode != 0x57 && op->opcode != 0x55 && op->opcode != 0x51) ||
+            (op->opcode == 0x5e && op->left >= job->slots)) return 0;
     }
     return 1;
 }
@@ -375,8 +399,10 @@ static int rc_vec_stencil_lower(RcVecJob *job, PyObject *schedule) {
    kernel. All operand addresses and FP state are local to one call. */
 struct RcStencilSimd {
     RcVecKernel kernel;
-    unsigned count;
-    int order[3];
+    unsigned count, inputs, extra;
+    int order[RC_VEC_SLOTS]; /* state index, or -1 for a validated literal */
+    double literal[RC_VEC_SLOTS];
+    unsigned char broadcast[RC_VEC_SLOTS];
     RcVecOp ops[RC_VEC_OPS];
 };
 
@@ -386,84 +412,109 @@ static void rc_st_simd_free(RcStencilSimd *simd) {
     PyMem_Free(simd);
 }
 
-/* Prove the optional schedule describes this exact scalar program before
-   fusion. Negative symbols describe control/data pointers. Nonnegative
-   values are SIMD input or temporary numbers, including forwarded copies. */
+/* Derive each operand independently from the scalar program. A buffer
+   symbol encodes its input number, never an address supplied by the plan. */
 static RcStencilSimd *rc_st_simd_validate(const RcSimdCandidate *candidate,
                                           const RcStInst *v, int n) {
     PyObject *plan = candidate->plan;
     if (!PyTuple_CheckExact(plan) || PyTuple_GET_SIZE(plan) != 2 || n < 6) return NULL;
     PyObject *schedule = PyTuple_GET_ITEM(plan, 0), *order = PyTuple_GET_ITEM(plan, 1);
     if (!PyTuple_CheckExact(schedule) || PyTuple_GET_SIZE(schedule) < 1 ||
-        PyTuple_GET_SIZE(schedule) > RC_VEC_OPS ||
-        !PyTuple_CheckExact(order) || PyTuple_GET_SIZE(order) != 3) return NULL;
-
-    enum { UNKNOWN = -7, DST, SRC, LENGTH, ZERO, INDEX, SCALAR = 1 };
-    int symbol[STENCIL_MAX_SLOTS], positions[3];
-    for (int i = 0; i < STENCIL_MAX_SLOTS; ++i) symbol[i] = UNKNOWN;
-    const int kinds[] = {ST_ARG_F64_SEQ_RW, ST_ARG_F64, ST_ARG_F64_SEQ_RO};
-    unsigned seen = 0;
-    for (int k = 0; k < 3; ++k) {
-        int py_slot = rc_vec_slot(PyTuple_GET_ITEM(order, k), 3);
-        if (py_slot < 0 || (seen & (1u << py_slot))) return NULL;
-        seen |= 1u << py_slot;
-        int i = 0;
-        while (i < 3 && candidate->args[i].kind != kinds[k]) ++i;
-        if (i == 3 || candidate->args[i].py_slot != py_slot) return NULL;
-        positions[k] = i;
-        int slot = candidate->args[i].st_slot;
-        if (symbol[slot] != UNKNOWN) return NULL;
-        symbol[slot] = k == 0 ? DST : k == 2 ? SRC : SCALAR;
-        if (k != SCALAR) {
-            if (slot + 1 >= STENCIL_MAX_SLOTS || symbol[slot + 1] != UNKNOWN) return NULL;
-            symbol[slot + 1] = LENGTH;
-        }
-    }
+        PyTuple_GET_SIZE(schedule) > RC_VEC_OPS || !PyTuple_CheckExact(order) ||
+        PyTuple_GET_SIZE(order) < candidate->nargs || PyTuple_GET_SIZE(order) > RC_VEC_SLOTS)
+        return NULL;
     RcVecJob job = {0};
-    job.inputs = 3;
-    job.outputs = 1;
     job.count = (unsigned)PyTuple_GET_SIZE(schedule);
+    job.inputs = (unsigned)PyTuple_GET_SIZE(order);
+    job.outputs = 1;
     job.slots = job.inputs + job.count - 1;
-    job.broadcast[1] = 1;
-    for (int k = 0; k < 3; ++k) job.data[k] = &job.scalar[k];
-    if (!rc_vec_stencil_lower(&job, schedule)) return NULL;
+    if (job.slots > RC_VEC_SLOTS) return NULL;
 
-    int *scalar_slot = &symbol[candidate->args[positions[SCALAR]].st_slot];
+    enum { UNKNOWN = -1, LENGTH = -2, ZERO = -3, INDEX = -4, BUFFER = -5 };
+    int symbol[STENCIL_MAX_SLOTS], positions[RC_VEC_SLOTS];
+    unsigned char invariant[STENCIL_MAX_SLOTS] = {0};
+    for (int i = 0; i < STENCIL_MAX_SLOTS; ++i) symbol[i] = UNKNOWN;
+    unsigned seen = 0;
+    for (int k = 0; k < candidate->nargs; ++k) {
+        int py = rc_vec_slot(PyTuple_GET_ITEM(order, k), candidate->nargs);
+        if (py < 0 || (seen & (1u << py))) return NULL;
+        seen |= 1u << py;
+        int i = 0;
+        while (i < candidate->nargs && candidate->args[i].py_slot != py) ++i;
+        if (i == candidate->nargs) return NULL;
+        positions[k] = i;
+        int slot = candidate->args[i].st_slot, kind = candidate->args[i].kind;
+        if (slot >= STENCIL_MAX_SLOTS || symbol[slot] != UNKNOWN) return NULL;
+        if (k && kind == ST_ARG_F64) {
+            symbol[slot] = k;
+            job.broadcast[k] = 1;
+        } else {
+            if (kind != (k ? ST_ARG_F64_SEQ_RO : ST_ARG_F64_SEQ_RW) ||
+                slot + 1 >= STENCIL_MAX_SLOTS || symbol[slot + 1] != UNKNOWN) return NULL;
+            symbol[slot] = BUFFER - k;
+            symbol[slot + 1] = LENGTH;
+            invariant[slot + 1] = 1;
+        }
+        invariant[slot] = 1;
+    }
+
+    unsigned bound = (unsigned)candidate->nargs, op = 0;
     int loop = -1;
-    unsigned op = 0;
     for (int i = 0; i <= n - 4; ++i) {
         /* Some scalar templates ignore offsets. Check even those before
            indexing the symbolic table. */
         if ((unsigned)v[i].off_a >= sizeof(int64_t) * STENCIL_MAX_SLOTS ||
             (unsigned)v[i].off_b >= sizeof(int64_t) * STENCIL_MAX_SLOTS ||
-            (unsigned)v[i].off_d >= sizeof(int64_t) * STENCIL_MAX_SLOTS) return NULL;
+            (unsigned)v[i].off_d >= sizeof(int64_t) * STENCIL_MAX_SLOTS ||
+            ((v[i].off_a | v[i].off_b | v[i].off_d) & 7)) return NULL;
         int a = symbol[v[i].off_a / 8], b = symbol[v[i].off_b / 8];
-        int *d = &symbol[v[i].off_d / 8];
+        int slot = v[i].off_d / 8;
+        int *d = &symbol[slot];
         int id = v[i].st_id;
         if (i == n - 4) {
-            if (loop < 0 || id != ST_ARR_STORE || a != DST || b != INDEX ||
+            if (loop < 0 || id != ST_ARR_STORE || a != BUFFER || b != INDEX ||
                 op != job.count || *d != (int)job.slots) return NULL;
             break;
         }
         if (loop < 0) {
             if (*d != UNKNOWN) return NULL;
+            invariant[slot] = 1;
             if (id == ST_CONST_I64 && !v[i].imm64) *d = ZERO;
-            else if (id == ST_MOV && (a == ZERO || a == LENGTH)) *d = a;
+            else if (id == ST_CONST_F64) {
+                if (bound >= job.inputs) return NULL;
+                PyObject *ref = PyTuple_GET_ITEM(order, bound);
+                int overflow = 0;
+                if (!PyLong_CheckExact(ref) ||
+                    PyLong_AsLongAndOverflow(ref, &overflow) != ~slot || overflow) return NULL;
+                memcpy(&job.scalar[bound], &v[i].imm64, sizeof(double));
+                if (!isfinite(job.scalar[bound])) return NULL;
+                positions[bound] = -1;
+                job.broadcast[bound] = 1;
+                *d = (int)bound++;
+            } else if (id == ST_MOV && (a == ZERO || a == LENGTH || a >= 0)) *d = a;
             else if (id == ST_RANGE_NEXT && a == ZERO && b == LENGTH && v[i].target == n - 1) {
+                if (bound != job.inputs) return NULL;
+                for (unsigned k = 0; k < bound; ++k) job.data[k] = &job.scalar[k];
+                if (!rc_vec_stencil_lower(&job, schedule)) return NULL;
                 loop = i;
                 *d = INDEX;
             } else return NULL;
             continue;
         }
-        /* Never overwrite an invariant or an induction index. */
-        if (d == scalar_slot || (*d < 0 && *d != UNKNOWN)) return NULL;
+        if (invariant[slot] || *d == INDEX) return NULL;
         if (id == ST_MOV && (a == INDEX || a >= 0)) *d = a;
-        else if (id == ST_ARR_LOAD && (a == DST || a == SRC) && b == INDEX)
-            *d = a == DST ? 0 : 2;
+        else if (id == ST_ARR_LOAD && a <= BUFFER && b == INDEX) *d = BUFFER - a;
         else {
-            if ((id != ST_FADD && id != ST_FSUB && id != ST_FMUL && id != ST_FDIV) ||
-                op >= job.count || job.ops[op].opcode != rc_form(id).opcode ||
-                job.ops[op].left != a || job.ops[op].right != b) return NULL;
+            if (op >= job.count || a < 0) return NULL;
+            const RcVecOp *step = &job.ops[op];
+            if (id == ST_FNEG || id == ST_FABS) {
+                if (step->opcode != (id == ST_FNEG ? 0x57 : 0x55) ||
+                    step->left != job.slots || step->right != a) return NULL;
+            } else if (id == ST_FSQRT) {
+                if (step->opcode != 0x51 || step->right != a) return NULL;
+            } else if ((id != ST_FADD && id != ST_FSUB && id != ST_FMUL && id != ST_FDIV) ||
+                       b < 0 || step->opcode != rc_form(id).opcode ||
+                       step->left != a || step->right != b) return NULL;
             *d = (int)(job.inputs + op++);
         }
     }
@@ -473,7 +524,11 @@ static RcStencilSimd *rc_st_simd_validate(const RcSimdCandidate *candidate,
     RcStencilSimd *simd = PyMem_Calloc(1, sizeof(*simd));
     if (simd) {
         simd->count = job.count;
-        memcpy(simd->order, positions, sizeof(positions));
+        simd->inputs = job.inputs;
+        simd->extra = job.extra;
+        memcpy(simd->order, positions, job.inputs * sizeof(*positions));
+        memcpy(simd->literal, job.scalar, job.inputs * sizeof(double));
+        memcpy(simd->broadcast, job.broadcast, job.inputs);
         memcpy(simd->ops, job.ops, job.count * sizeof(*job.ops));
     }
     return simd;
@@ -482,27 +537,46 @@ static RcStencilSimd *rc_st_simd_validate(const RcSimdCandidate *candidate,
 /* 0 keeps the pristine scalar path. -1 discards speculation and resumes
    Python at entry. 1 commits the existing output shadow under the GIL. */
 static int rc_st_simd_run(RcStencilSimd *simd, StencilArgState *states, PyThreadState *thread) {
-    StencilArgState *y = states + simd->order[0], *x = states + simd->order[2];
-    PyObject *alpha = states[simd->order[1]].obj;
-    if (y->len < 8192 || x->len != y->len || !y->has_view || !y->shadow ||
-        (!x->has_view && x->obj != y->obj) || !Py_IS_TYPE(x->obj, Py_TYPE(y->obj)) ||
+    StencilArgState *y = states + simd->order[0];
+    if (y->len < 8192 || !y->has_view || !y->shadow ||
         !tier0_owns_storage(y->obj) || strcmp(Py_TYPE(y->obj)->tp_name, "array.array") ||
-        !PyFloat_CheckExact(alpha) || !rc_st_has_avx2() ||
-        (_mm_getcsr() & 0xffc0) != 0x1f80 || !isfinite(PyFloat_AS_DOUBLE(alpha))) return 0;
+        !rc_st_has_avx2() || (_mm_getcsr() & 0xffc0) != 0x1f80) return 0;
     if (rc_vec_pending(thread)) return -1;
     RcVecJob job = {0};
     job.size = (size_t)y->len;
-    job.data[0] = y->view.buf;
-    job.scalar[1] = PyFloat_AS_DOUBLE(alpha);
-    job.data[1] = &job.scalar[1];
-    job.data[2] = x->obj == y->obj ? y->view.buf : x->view.buf;
+    job.inputs = simd->inputs;
+    job.outputs = 1;
+    job.count = simd->count;
+    job.slots = job.inputs + job.count - 1;
     job.data[RC_VEC_FIRST_OUT] = y->shadow;
+    for (unsigned k = 0; k < job.inputs; ++k) {
+        int index = simd->order[k];
+        if (simd->broadcast[k]) {
+            double val = simd->literal[k];
+            if (index >= 0) {
+                PyObject *obj = states[index].obj;
+                if (!PyFloat_CheckExact(obj) || !isfinite(PyFloat_AS_DOUBLE(obj))) return 0;
+                val = PyFloat_AS_DOUBLE(obj);
+            }
+            job.scalar[k] = val;
+            job.data[k] = &job.scalar[k];
+            job.broadcast[k] = 1;
+        } else {
+            StencilArgState *x = states + index;
+            if (x->len != y->len || !Py_IS_TYPE(x->obj, Py_TYPE(y->obj))) return 0;
+            /* Repeated read operands may share an earlier export. Reads
+               through a destination alias must see the original input. */
+            job.data[k] = x->obj == y->obj ? y->view.buf : x->data_ptr;
+            if (!job.data[k]) return 0;
+        }
+    }
+    if (simd->extra) {
+        job.extra = 1;
+        job.scalar[job.slots] = -0.0;
+        job.data[job.slots] = &job.scalar[job.slots];
+        job.broadcast[job.slots] = 1;
+    }
     if (!simd->kernel) {
-        job.inputs = 3;
-        job.outputs = 1;
-        job.count = simd->count;
-        job.slots = job.inputs + job.count - 1;
-        job.broadcast[1] = 1;
         memcpy(job.ops, simd->ops, job.count * sizeof(*job.ops));
         simd->kernel = rc_vec_compile(&job);
         if (!simd->kernel) return 0;
@@ -585,17 +659,18 @@ done:
    Python loop to reproduce an FP exception. Success returns compilation ns. */
 static PyObject *rc_array_run(PyObject *module, PyObject *args) {
     PyObject *schedule, *inputs, *outputs;
-    int scratch, steps, workers, ignore_underflow = 0;
-    if (!PyArg_ParseTuple(args, "O!O!O!iii|p:run_array_simd", &PyTuple_Type, &schedule,
+    int scratch, steps, workers, ignore_underflow = 0, prefix = 0;
+    if (!PyArg_ParseTuple(args, "O!O!O!iii|pi:run_array_simd", &PyTuple_Type, &schedule,
             &PyTuple_Type, &inputs, &PyTuple_Type, &outputs, &scratch, &steps, &workers,
-            &ignore_underflow)) return NULL;
+            &ignore_underflow, &prefix)) return NULL;
     Py_ssize_t ni = PyTuple_GET_SIZE(inputs), no = PyTuple_GET_SIZE(outputs);
     Py_ssize_t count = PyTuple_GET_SIZE(schedule);
     if (no < 1 || no > RC_VEC_OUTPUTS || no > ni || ni > RC_VEC_SLOTS ||
-        scratch < 0 || scratch > RC_VEC_SLOTS - ni ||
+        scratch < 0 || scratch > RC_VEC_SLOTS - ni || prefix < 0 || prefix >= count ||
         count < 1 || count > RC_VEC_OPS || steps < 1 || steps > 4096 || workers < 1 || workers > 8 ||
         !rc_st_has_avx2() || (_mm_getcsr() & 0xffc0) != 0x1f80) Py_RETURN_NONE;
     RcVecJob job = {0};
+    job.prefix = (unsigned)prefix;
     /* Keep gradual underflow enabled. The caller can suppress only its
        replay bit, after checking the active NumPy warning policy. */
     job.exception_mask = ignore_underflow ? 0x0d : 0x1d;

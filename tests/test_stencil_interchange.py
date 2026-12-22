@@ -48,6 +48,35 @@ def test_copied_bounds_and_values_match_python():
 
 
 ARGS = [(0, st.ST_ARG_I64, 0), (1, st.ST_ARG_F64, 1), (2, st.ST_ARG_F64_SEQ_RW, 2)]
+
+
+@pytest.mark.skipif(not hasattr(ctypes.pythonapi, "PyUnstable_RPCode_SetNative"),
+                    reason="requires patched CPython")
+def test_unary_interchange_keeps_recurrence_and_declines_alias():
+    from _recompyler_adapter import adapter
+
+    def update(n, x, y):
+        for j in range(n):
+            for i in range(len(x)):
+                y[i] = -abs(y[i]) + abs(x[i])
+
+    def evaluate(alias):
+        x = array("d", [-0.0, 0.0, -0.2, 1e-310] * 10)
+        y = x if alias else array("d", [0.0, -0.0, 0.3, -1e-310] * 10)
+        update(23, x, y)
+        return x.tobytes(), y.tobytes()
+
+    expected = [evaluate(alias) for alias in (False, True)]
+    spec = st.compile_stencil(update, require_loop=True)
+    assert spec and spec[3] & st.ST_GUARD_DISJOINT
+    handle = adapter.install_stencil(update, *spec)
+    try:
+        assert [evaluate(alias) for alias in (False, True)] == expected
+        assert handle.owner.hits == 1
+    finally:
+        handle.close()
+
+
 CONSTS = [(st.ST_CONST_I64, 4, 0)]
 
 

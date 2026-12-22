@@ -12,6 +12,36 @@ import pytest
 ROOT = Path(__file__).resolve().parents[1]
 
 
+@pytest.mark.parametrize("options", [
+    ["--repeat", "2", "job.py", "--", "--stats", "--native"],
+    ["--jobs", "-", "--native", "--arrays", "--stats", "job.py", "arg"],
+    ["--jobs", "jobs.txt", "--state", "local", "--preload-numpy", "job.py"],
+    ["--repeat", "1", "--no-jit", "--state", "process", "job.py", "--help"],
+    ["--state", "auto", "--repeat", "3", "a job.py", "-b"],
+])
+def test_quick_session_matches_parser(options, monkeypatch):
+    from recompyler import __main__ as cli, _session
+
+    argv = ["session", *options]
+    monkeypatch.setattr(_session, "run_session", vars)
+    fast = cli.quick_session(argv)
+    assert fast is not None
+    monkeypatch.setattr(cli, "quick_session", lambda argv: None)
+    assert cli.main(argv) == vars(fast)
+
+
+@pytest.mark.parametrize("options", [
+    "--help", "--repeat 0 job", "--repeat 2 --jobs - job", "--jobs",
+    "--repeat=1 job", "--repeat 2 --native --no-jit job",
+    "--jobs - --state unknown job", "--jobs - --state process --native job",
+    "--repeat 1 --arrays --no-jit job", "--jobs - -- -job", "job",
+])
+def test_session_defers_nonstandard_and_invalid_arguments(options):
+    from recompyler.__main__ import quick_session
+
+    assert quick_session(["session", *options.split()]) is None
+
+
 def invoke(tmp_path, source, *options, stdin=b"", arguments=()):
     script = tmp_path / "job with spaces.py"
     script.write_bytes(source if isinstance(source, bytes) else source.encode())

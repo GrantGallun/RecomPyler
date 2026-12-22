@@ -12,14 +12,18 @@ Strict CPython 3.14 exactness:
   or unmatched arg type) returns Py_RP_DECLINE with zero observable side effects.
 - IEEE-754 bit-identical floats (stencils compiled with -fma, NaN-exact branches).
 """
-import opcode
 import math
-import struct
+import _struct as struct
 import sys
 from _weakref import ref
-from types import BuiltinFunctionType, CodeType, FunctionType
 
-from ._instruction_stream import instructions
+from ._instruction_stream import instructions, opcode
+
+# Avoid importing types just to identify these four exact CPython types.
+BuiltinFunctionType = type(len)
+FunctionType = type(instructions)
+CodeType = type(instructions.__code__)
+MemberDescriptorType = type(CodeType.co_argcount)
 
 # Must stay in sync with enum in src/recompyler/ir/_typed_stencils_gen.h
 ST_CONST_I64 = 0
@@ -101,6 +105,7 @@ ST_IADD_MASK = 75
 ST_ISUB_MASK = 76
 ST_IMUL_MASK = 77
 ST_ILSHIFT_MASK = 78
+ST_RET_ARG = 79
 
 # (producer, consumer, truncation) -> (native template, commutative consumer).
 _MASKED_RULES = {
@@ -130,6 +135,7 @@ def _hoist_range_invariants(body, budget):
     if budget <= 0 or not any(row[0] == ST_RANGE_NEXT for row in body):
         return
     from ._stencil_graph import reads as inputs_of
+    from ._element_graph import LoopGraph
     targets = {row[5] for row in body if row[5] >= 0}
     # Visit from the end so an insertion never shifts an unvisited header.
     for i in range(len(body) - 1, -1, -1):
@@ -141,33 +147,24 @@ def _hoist_range_invariants(body, budget):
             continue
         # All accepted instructions write exactly one slot. No intervening
         # store, helper, control transfer or other visible effect is allowed.
-        writes = {cur, index}
-        seen = {cur, stop, index}
-        candidates = {}
-        for row in body[i + 1:end - 2]:
+        rows = body[i + 1:end - 2]
+        operations = []
+        for row in rows:
             kind, a, b, d, _, _ = row
             reads = inputs_of(row)
             if reads is None or kind == ST_FIELD_LOAD:
                 break
-            seen.update(reads)
-            if d not in seen:
-                candidates[d] = (row, reads)
-            seen.add(d)
-            if d in writes:
-                # A reused temporary must retain all its definitions.
-                candidates.pop(d, None)
-            writes.add(d)
+            operations.append((kind, reads, d))
         else:
-            lifted = []
-            for row, reads in candidates.values():
-                if writes.isdisjoint(reads):
-                    lifted.append(row)
-                    writes.remove(row[3])
+            changing = (cur, index, stop) if any(d == stop for _, _, d in operations) else (cur, index)
+            graph, _ = LoopGraph.from_slots(operations, changing=changing, preserve_slots=True)
+            once, repeat = graph.phases()
+            lifted = [rows[j] for j in once]
             if not any(row[0] != ST_MOV for row in lifted):
                 continue
             # Skip all speculative work for an empty range (invalid index,
             # divide by zero, etc.). External entries still visit this guard.
-            kept = [row for row in body[i + 1:end - 2] if row[3] in writes]
+            kept = [rows[j] for j in repeat]
             body[i:end - 2] = [[ST_BR_IGE, cur, stop, 0, 0, end], *lifted, body[i], *kept]
             for row in body:
                 if row[5] > i:
@@ -357,6 +354,7 @@ ST_GUARD_SET = 32768
 ST_GUARD_DICT = 65536
 ST_GUARD_BATCH_BUFFERS = 131072
 ST_GUARD_DISJOINT = 262144
+ST_RESUME_PAIR = 524288
 
 # C math table IDs (sync with _typed_stencil_rt.h)
 _MATH_1_IDS = {
@@ -399,6 +397,8 @@ T_RANGE = "range"
 T_STR_ITER = "str_iter"
 T_SEQ_ITER = "seq_iter"
 T_OBJ_ITER = "obj_iter"
+T_RECORDS = "records"
+T_RECORD_ITER = "record_iter"
 T_F64_ARR_RO = "f64_arr_ro"
 T_F64_ARR_RW = "f64_arr_rw"
 T_F64_ARR_LOCAL = "f64_arr_local"
@@ -440,6 +440,10 @@ T_EXACT_TYPE_SLOT = "exact_type_slot"
 T_PY_LIST = "py_list"
 T_PY_DICT = "py_dict"
 T_PY_SET = "py_set"
+
+_OSR_VALUES = {T_I64: ST_OSR_I64, T_F64: ST_OSR_F64, T_BOOL: ST_OSR_BOOL,
+               T_PYOBJ: ST_OSR_PYOBJ, T_PY_LIST: ST_OSR_PYOBJ,
+               T_PY_DICT: ST_OSR_PYOBJ, T_PY_SET: ST_OSR_PYOBJ}
 T_BOUND_METHOD = "bound_method"
 T_COMPLEX = "complex"
 T_CONST_SLICE = "const_slice"
@@ -472,10 +476,10 @@ def _len_local(ops, pos):
     return None
 
 
-def _is_inlineable_fn(obj):
+def _is_inlineable_fn(obj, limit=256):
     return (
         type(obj) is FunctionType
-        and len(obj.__code__.co_code) <= 256
+        and len(obj.__code__.co_code) <= limit
         and not (obj.__code__.co_flags & 0x2AC)
         and not obj.__code__.co_kwonlyargcount
         and not obj.__code__.co_cellvars
@@ -485,64 +489,203 @@ def _is_inlineable_fn(obj):
 
 
 def _inspect_vobj_class_stencil(cls):
-    """Return positional slot names if `cls` is a pure slotted class with simple __init__."""
-    if not isinstance(cls, type):
+    """Map simple field assignments to parameters or binary numeric expressions."""
+    if type(cls) is not type or len(cls.__bases__) != 1 or cls.__base__ is not object:
         return None
-    if (cls.__new__ is not object.__new__
-            or "__new__" in cls.__dict__
-            or cls.__getattribute__ is not object.__getattribute__
-            or hasattr(cls, "__del__")
-            or getattr(cls, "__dictoffset__", 1) != 0
-            or getattr(cls, "__weakrefoffset__", 1) != 0):
+    namespace = cls.__dict__
+    if any(name in namespace for name in (
+            "__new__", "__getattribute__", "__getattr__", "__setattr__", "__del__",
+            "__abstractmethods__")):
         return None
-    init = cls.__dict__.get("__init__")
-    if type(init) is not FunctionType:
+    slotted = "__slots__" in namespace
+    if slotted and (cls.__dictoffset__ or cls.__weakrefoffset__):
+        return None
+    init = namespace.get("__init__")
+    if not _is_inlineable_fn(init):
         return None
     code = init.__code__
     nargs = code.co_argcount - 1
-    if (not (1 <= nargs <= 4)
-            or (code.co_flags & 0x2AC)
-            or code.co_kwonlyargcount or code.co_cellvars or code.co_freevars):
+    if not 1 <= nargs <= 4 or code.co_posonlyargcount > 1:
         return None
-    import dis  # Only class constructors need indexed instruction records.
-    ins = [i for i in dis.get_instructions(init) if i.opname != "RESUME"]
-    pos_to_attr = {}
-    idx = 0
-    n = len(ins)
-    while idx < n:
-        op = ins[idx]
-        if op.opname == "RETURN_CONST" and op.argval is None and idx == n - 1:
-            break
-        if (op.opname == "LOAD_CONST" and op.argval is None
-                and idx + 1 == n - 1 and ins[idx + 1].opname == "RETURN_VALUE"):
-            break
-        if op.opname in ("LOAD_FAST_BORROW_LOAD_FAST_BORROW", "LOAD_FAST_LOAD_FAST"):
-            val_slot, self_slot = op.arg >> 4, op.arg & 0xF
-            if self_slot != 0 or not (1 <= val_slot <= nargs):
-                return None
-            if idx + 1 >= n or ins[idx + 1].opname != "STORE_ATTR":
-                return None
-            attr = ins[idx + 1].argval
-            idx += 2
-        elif op.opname in ("LOAD_FAST", "LOAD_FAST_BORROW"):
-            val_slot = op.arg
-            if not (1 <= val_slot <= nargs):
-                return None
-            if (idx + 2 >= n or ins[idx + 1].opname not in ("LOAD_FAST", "LOAD_FAST_BORROW")
-                    or ins[idx + 1].arg != 0 or ins[idx + 2].opname != "STORE_ATTR"):
-                return None
-            attr = ins[idx + 2].argval
-            idx += 3
-        else:
-            return None
-        if val_slot in pos_to_attr or attr in pos_to_attr.values():
-            return None
-        if type(getattr(cls, attr, None)).__name__ != "member_descriptor":
-            return None
-        pos_to_attr[val_slot] = attr
-    if len(pos_to_attr) != nargs:
+    # Use the planner's normalized instructions, including fused fast loads.
+    ops, _, _ = _expand_bytecode(code)
+    if not ops:
         return None
-    return tuple(pos_to_attr[k] for k in range(1, nargs + 1))
+    body = [(op, value) for _, op, _, value in ops if op != "NOP"]
+    if (len(body) < 5 or body[-2][0] != "LOAD_CONST"
+            or body[-2][1] is not None or body[-1][0] != "RETURN_VALUE"):
+        return None
+    params = code.co_varnames[1:nargs + 1]
+    fields = {}
+    i = 0
+    while i < len(body) - 2:
+        if i + 3 > len(body) - 2 or len(fields) >= 4:
+            return None
+        load, param = body[i]
+        if load != "LOAD_FAST" or param not in params:
+            return None
+        value = (params.index(param),)
+        if not slotted and body[i + 2][0] == "BINARY_OP":
+            rhs, op = body[i + 1], body[i + 2][1]
+            if (i + 5 > len(body) - 2 or rhs[0] != "LOAD_FAST" or rhs[1] not in params
+                    or op not in (0, 5, 10)):
+                return None
+            value = (params.index(param), op, params.index(rhs[1]))
+            i += 2
+        receiver, (store, attr) = body[i + 1:i + 3]
+        i += 3
+        if (receiver != ("LOAD_FAST", code.co_varnames[0]) or store != "STORE_ATTR"
+                or attr in fields or attr.startswith("__")):
+            return None
+        if slotted:
+            desc = namespace.get(attr)
+            if (type(desc) is not MemberDescriptorType or desc.__objclass__ is not cls
+                    or desc.__name__ != attr):
+                return None
+        elif attr in namespace or attr in object.__dict__:
+            return None
+        fields[attr] = value
+    if slotted:
+        # Escaping slotted records are reconstructed in constructor order.
+        ordered = {expr[0]: name for name, expr in fields.items()}
+        if len(ordered) != nargs or len(fields) != nargs:
+            return None
+        return params, tuple(ordered[j] for j in range(nargs)), tuple((j,) for j in range(nargs))
+    return params, tuple(fields), tuple(fields.values())
+
+
+class _ListComprehension:
+    """A deferred producer may be lowered once, with its original locals."""
+
+    __slots__ = ("source", "ops", "indices", "start", "end", "header", "slots", "types",
+                 "freevars", "consumed")
+
+    def __init__(self, source, ops, indices, header, end, slots, types, freevars):
+        self.source, self.ops, self.indices = source, ops, indices
+        self.start, self.end, self.header = header + 1, end, header
+        self.slots, self.types = dict(slots), dict(types)
+        self.freevars = freevars
+        self.consumed = False
+
+
+def _formatted_pair_tail(ops, index):
+    """Only the two newly unpacked scalars may be live in the Python tail."""
+    if index + 3 >= len(ops) or ops[index - 1][1] != "CALL":
+        return False
+    # Every successful return in the stencil shares one resume PC.
+    if any(op == "RETURN_VALUE" or ("JUMP" in op and op != "JUMP_BACKWARD")
+           for _, op, _, _ in ops[:index]):
+        return False
+    outputs = ops[index + 1:index + 3]
+    if any(op != "STORE_FAST" for _, op, _, _ in outputs):
+        return False
+    names = {row[3] for row in outputs}
+    formatted = False
+    for _, op, _, value in ops[index + 3:]:
+        if op == "RETURN_VALUE":
+            return formatted
+        if op == "LOAD_FAST" and value in names:
+            continue
+        if op in ("FORMAT_SIMPLE", "FORMAT_WITH_SPEC"):
+            formatted = True
+        elif op not in ("LOAD_CONST", "BUILD_STRING", "NOP"):
+            return False
+    return False
+
+
+def _straight_line_consumer(ops, start):
+    """Do not delay an eager producer across a branch or partial traversal."""
+    loop = None
+    for offset, op, _, value in ops[start:]:
+        if op == "RETURN_VALUE":
+            return loop is None
+        if op == "FOR_ITER" and loop is None:
+            loop = offset
+        elif op == "JUMP_BACKWARD" and value == loop:
+            loop = None
+        elif "JUMP" in op or op in ("FOR_ITER", "RAISE_VARARGS", "RERAISE"):
+            return False
+    return False
+
+
+def _single_stream_loop(ops, param, *, nested_indices=None):
+    """The helper must consume the list once in an unconditional for loop."""
+    uses = [i for i, (_, op, _, name) in enumerate(ops)
+            if op in ("LOAD_FAST", "STORE_FAST", "LOAD_FAST_AND_CLEAR") and name == param]
+    if len(uses) != 1:
+        return False
+    start = uses[0]
+    if [row[1] for row in ops[start:start + 3]] != ["LOAD_FAST", "GET_ITER", "FOR_ITER"]:
+        return False
+    if any(op not in ("NOP", "LOAD_CONST", "STORE_FAST") for _, op, _, _ in ops[:start]):
+        return False
+    if nested_indices is not None:
+        # Branches and inner loops are fine if no edge can skip the
+        # remaining outer iterations, even when the inner list is empty.
+        head = start + 2
+        end = nested_indices[ops[head][3]]
+        backedge = False
+        for _, op, _, value in ops[head + 1:end]:
+            if op in ("RETURN_VALUE", "RAISE_VARARGS", "RERAISE", "STORE_ATTR", "STORE_SUBSCR"):
+                return False
+            target = nested_indices.get(value, -1) if "JUMP" in op or op == "FOR_ITER" else None
+            if target is not None and not head <= target < end:
+                return False
+            backedge = op == "JUMP_BACKWARD" and target == head
+        return backedge
+    return _straight_line_consumer(ops, start)
+
+
+def _record_columns(ops, indices, namespace):
+    """Select eager storage only for wrappers with reusable record lists."""
+    producers = {}
+    for i, (offset, op, _, end) in enumerate(ops):
+        if op != "FOR_ITER":
+            continue
+        stop = indices.get(end)
+        if stop is None or stop < i + 5 or ops[stop - 2][1] != "LIST_APPEND":
+            continue
+        if (ops[i + 2][1] != "LOAD_GLOBAL" or type(namespace.get(ops[i + 2][3])) is not type
+                or stop + 2 >= len(ops) or ops[stop + 2][1] != "STORE_FAST"
+                or any(kind == "FOR_ITER" and target > offset for _, kind, _, target in ops[:i])
+                or any("JUMP" in kind and target <= offset for _, kind, _, target in ops[stop:])):
+            return ()
+        name = ops[stop + 2][3]
+        uses = [j for j in range(stop + 3, len(ops)) if ops[j][1] == "LOAD_FAST" and ops[j][3] == name]
+        if not uses:
+            return ()
+        producers[i] = uses
+    if not producers:
+        return ()
+    # Preserve the single-pass path for a producer feeding a helper's
+    # outermost loop. Only the repeatedly visited inputs need storage.
+    packed = set(producers)
+    for header, uses in producers.items():
+        if len(uses) != 1:
+            continue
+        pos = uses[0]
+        start = pos - 1
+        while start >= 0 and ops[start][1] == "LOAD_FAST":
+            start -= 1
+        if start < 0 or ops[start][1] != "LOAD_GLOBAL":
+            continue
+        helper = namespace.get(ops[start][3])
+        if not _is_inlineable_fn(helper, 1024):
+            continue
+        code = helper.__code__
+        arg = pos - start - 1
+        inner, jumps, _ = _expand_bytecode(code)
+        if not inner or arg >= code.co_argcount:
+            continue
+        if len(packed) > 1 and _single_stream_loop(inner, code.co_varnames[arg], nested_indices=jumps):
+            packed.remove(header)
+            break
+        if sum(kind == "FOR_ITER" for _, kind, _, _ in inner) > 1:
+            return packed
+    if (len(producers) == 1 and len(next(iter(producers.values()))) == 1
+            and sum(kind == "FOR_ITER" for _, kind, _, _ in ops) < 3):
+        return ()
+    return packed
 
 _STREAM_TYPES = (
     T_GENEXPR, T_LISTCOMP_STREAM, T_ZIP_STREAM,
@@ -633,7 +776,9 @@ def _expand_bytecode(code, *, is_genexpr=False):
             s1, s2 = argval
             ops.append((off, "STORE_FAST", 0, s1))
             ops.append((off, "STORE_FAST", 0, s2))
-        elif op in ("LOAD_FAST", "LOAD_FAST_BORROW", "LOAD_FAST_CHECK"):
+        # LOAD_FAST_CHECK can raise on a path that skipped the assignment.
+        # Keep it distinct until native slots carry a definite-initialization proof.
+        elif op in ("LOAD_FAST", "LOAD_FAST_BORROW"):
             ops.append((off, "LOAD_FAST", 0, argval))
         elif op == "LOAD_SMALL_INT":
             ops.append((off, "LOAD_CONST", 0, argval))
@@ -1124,7 +1269,7 @@ def _prepare_stencil(code, require_loop, plan):
     return ops, offset_to_idx, ret_pc
 
 
-def _compile_stencil_impl(fn, code, decoded, frame, signature, allow_vdict, batch=None):
+def _compile_stencil_impl(fn, code, decoded, frame, signature, allow_vdict, batch=None, *, pack_records=()):
     """Each attempt owns its type information and emitted instructions."""
     ops, offset_to_idx, ret_pc = decoded
     nargs = code.co_argcount
@@ -1295,6 +1440,34 @@ def _compile_stencil_impl(fn, code, decoded, frame, signature, allow_vdict, batc
         return None
     var_to_py_slot = {nm: idx for idx, nm in enumerate(code.co_varnames)}
     init_arg_slots = dict(local_slot)
+    scalar_origins = None
+    borrowed_scalars = {}
+
+    def original_scalar(slot):
+        """A scalar slot alone is insufficient evidence of Python identity.
+
+        STORE_FAST can reuse the argument's slot, even for an equal value.
+        Only rely on the original object when no path rebinds the name.
+        """
+        nonlocal scalar_origins
+        if scalar_origins is None:
+            rebound = {name for _, op, _, name in ops
+                       if op in ("STORE_FAST", "DELETE_FAST", "LOAD_FAST_AND_CLEAR")}
+            scalar_origins = {s: py for py, kind, s in arg_specs
+                              if kind in (ST_ARG_I64, ST_ARG_F64)
+                              and code.co_varnames[py] not in rebound}
+        return scalar_origins.get(slot)
+
+    def borrow_scalar(slot, py):
+        # A separate read-only binding is needed only on a resume stack.
+        if slot not in borrowed_scalars:
+            obj = alloc_slot()
+            if obj is None or len(arg_specs) >= 16:
+                return None
+            arg_specs.append((py, ST_ARG_PYOBJ, obj))
+            borrowed_scalars[slot] = obj
+        return borrowed_scalars[slot]
+
     deopts = []  # (pc, locs_tuple, stks_tuple)
     loop_hdr_osr = {}  # for_iter_idx -> deopt_id
     all_args_i64 = (nargs in (1, 2) and all(k == ST_ARG_I64 for k in arg_kinds))
@@ -1317,6 +1490,10 @@ def _compile_stencil_impl(fn, code, decoded, frame, signature, allow_vdict, batc
     f64_const_val = {}
     i64_const_val = {}
     vlit_slots = {}
+    # Observation byte 1 certifies that no constant embeds an address.
+    # This is opt-in and independent of per-call result feedback.
+    obs_buf = bytearray(8)
+    obs_buf[1] = 1
 
     def get_vlit_slot(obj):
         key = (type(obj), id(obj))
@@ -1326,6 +1503,7 @@ def _compile_stencil_impl(fn, code, decoded, frame, signature, allow_vdict, batc
         s = alloc_slot(2)
         if s is None:
             return None
+        obs_buf[1] = 0
         ptr = id(obj) + (40 if type(obj) is str else 32)
         const_inits.append((ST_CONST_I64, s, _i64_bits(ptr)))
         const_inits.append((ST_CONST_I64, s + 1, _i64_bits(len(obj))))
@@ -1391,6 +1569,9 @@ def _compile_stencil_impl(fn, code, decoded, frame, signature, allow_vdict, batc
     guard_flags = ST_GUARD_BATCH_BUFFERS if batch is not None else 0
     global_guards = {}  # name -> expected obj
     mguards = {}        # (mod, attr_name) -> expected obj
+    constructor_guards = {}
+    plain_records = set()
+    deferred_lists = []
     dirty_field_mask = 0
     local_arr_slots = []
     synth_fb = {}
@@ -1416,28 +1597,24 @@ def _compile_stencil_impl(fn, code, decoded, frame, signature, allow_vdict, batc
             ):
                 continue
             lt = c_ltype.get(nm)
-            if lt == T_I64:
-                locs.append((py_s, st_s, ST_OSR_I64))
-            elif lt == T_F64:
-                locs.append((py_s, st_s, ST_OSR_F64))
-            elif lt == T_BOOL:
-                locs.append((py_s, st_s, ST_OSR_BOOL))
-            elif lt in (T_PYOBJ, T_PY_LIST, T_PY_DICT, T_PY_SET):
-                locs.append((py_s, st_s, ST_OSR_PYOBJ))
-            else:
+            if lt in (T_I64, T_F64) and original_scalar(st_s) == py_s:
+                continue
+            if lt not in _OSR_VALUES:
                 return None
+            locs.append((py_s, st_s, _OSR_VALUES[lt]))
         if len(locs) > 16:
             return None
         stks = []
         for st_t, st_v in stk_items:
-            if st_t == T_I64:
-                stks.append((ST_OSR_I64, st_v, 0, 0))
-            elif st_t == T_F64:
-                stks.append((ST_OSR_F64, st_v, 0, 0))
-            elif st_t == T_BOOL:
-                stks.append((ST_OSR_BOOL, st_v, 0, 0))
-            elif st_t in (T_PYOBJ, T_PY_LIST, T_PY_DICT, T_PY_SET):
-                stks.append((ST_OSR_PYOBJ, st_v, 0, 0))
+            if st_t in _OSR_VALUES:
+                kind = _OSR_VALUES[st_t]
+                py = original_scalar(st_v) if st_t in (T_I64, T_F64) else None
+                if py is not None:
+                    st_v = borrow_scalar(st_v, py)
+                    if st_v is None:
+                        return None
+                    kind = ST_OSR_PYOBJ
+                stks.append((kind, st_v, 0, 0))
             elif st_t == T_RANGE:
                 s_cur, s_stop, _ = st_v
                 stks.append((ST_OSR_RANGE_ITER, s_cur, s_stop, 255))
@@ -1539,13 +1716,14 @@ def _compile_stencil_impl(fn, code, decoded, frame, signature, allow_vdict, batc
                      idx_start=0, idx_end=None, init_stack=(),
                      continue_op=None, outer_jump_cb=None,
                      is_genexpr=False):
-        nonlocal guard_flags, dirty_field_mask
+        nonlocal guard_flags, dirty_field_mask, ret_pc
         if idx_end is None:
             idx_end = len(c_ops)
         range_alloc = {}
         iter_alloc = {}
         for_item_slot = {}
         for_idx_slot = {}
+        record_loop_locals = {}
         ephemeral_vstr_slots = set()
         op_to_ir_start = {}
         entry_stacks = {idx_start: tuple(init_stack)}
@@ -1763,6 +1941,33 @@ def _compile_stencil_impl(fn, code, decoded, frame, signature, allow_vdict, batc
                 return (rtype, ret_slot)
             return None
 
+        def pack_comprehension(producer):
+            # A new cursor for each traversal reads a fixed snapshot. Only
+            # the producer can write these columns, and a miss restarts
+            # before the wrapper has published any observable state.
+            columns = []
+
+            def append_record(kind, record):
+                if kind != T_VOBJ or columns:
+                    return False
+                cls, fields, values = record
+                if cls not in plain_records or len(local_arr_slots) + len(fields) > STENCIL_MAX_LOCAL_ARRS:
+                    return False
+                arrays = []
+                for typ, value in values:
+                    base = alloc_slot(2)
+                    if base is None:
+                        return False
+                    local_arr_slots.append(base)
+                    arrays.append((typ, base))
+                    emit(ST_CALL_HELPER, sa=base, sb=value, imm=ST_HELPER_LOCAL_APPEND)
+                columns.append((cls, fields, tuple(arrays)))
+                return True
+
+            if not emit_iterable_reduce((T_LISTCOMP_STREAM, producer), append_record) or not columns:
+                return None
+            return T_RECORDS, columns[0]
+
         def emit_iterable_reduce(iter_item, on_elem):
             if depth >= 8:
                 return False
@@ -1770,26 +1975,23 @@ def _compile_stencil_impl(fn, code, decoded, frame, signature, allow_vdict, batc
             if it_t == T_GENEXPR:
                 return run_genexpr(it_v, on_elem)
             if it_t == T_LISTCOMP_STREAM:
-                if it_v[6]:  # already consumed
+                if it_v.consumed:
                     return False
-                it_v[6] = True
-                src_iter, lc_ops, lc_o2i, lc_start, lc_end, lc_hdr, _, lc_lslot, lc_ltype, lc_fvs = it_v
+                it_v.consumed = True
 
                 def _on_lc_elem(et, es):
-                    sub_lslot = dict(lc_lslot)
-                    sub_ltype = dict(lc_ltype)
                     ok_lc, _ = compile_body(
-                        lc_ops, lc_o2i, sub_lslot, sub_ltype,
+                        it_v.ops, it_v.indices, dict(it_v.slots), dict(it_v.types),
                         depth=depth + 1, fb_dict=None, record_be=False,
                         inline_ret_slot=inline_ret_slot,
-                        yield_cb=on_elem, freevars=lc_fvs,
-                        idx_start=lc_start, idx_end=lc_end,
+                        yield_cb=on_elem, freevars=it_v.freevars,
+                        idx_start=it_v.start, idx_end=it_v.end,
                         init_stack=((T_LISTCOMP_BUILD, None), (T_NONE, -1), (et, es)),
-                        continue_op=lc_hdr,
+                        continue_op=it_v.header,
                     )
                     return ok_lc
 
-                return emit_iterable_reduce(src_iter, _on_lc_elem)
+                return emit_iterable_reduce(it_v.source, _on_lc_elem)
             if it_t == T_ENUM_STREAM:
                 inner_iter, start_s = it_v
                 idx_s = alloc_slot(1)
@@ -2116,7 +2318,7 @@ def _compile_stencil_impl(fn, code, decoded, frame, signature, allow_vdict, batc
                     emit(ST_MOV, sa=val + 1, sd=dst + 1)
                     c_local_slot[nm] = dst
                     c_local_type[nm] = typ
-                elif typ in _LOCAL_ARRS or typ in _STREAM_TYPES:
+                elif typ in _LOCAL_ARRS or typ in _STREAM_TYPES or typ == T_RECORDS:
                     if nm in c_local_slot:
                         return False, None
                     c_local_slot[nm] = val
@@ -2207,7 +2409,7 @@ def _compile_stencil_impl(fn, code, decoded, frame, signature, allow_vdict, batc
                         for k in c_local_slot
                     )
                     if nm in c_local_slot:
-                        if c_local_type[nm] != T_VOBJ:
+                        if c_local_type[nm] != T_VOBJ or cls_o in plain_records:
                             return False, None
                         d_cls, d_flds, d_elems = c_local_slot[nm]
                         if d_cls is not cls_o or d_flds != flds_o or any(d[0] != v[0] for d, v in zip(d_elems, elems_o)):
@@ -2302,7 +2504,8 @@ def _compile_stencil_impl(fn, code, decoded, frame, signature, allow_vdict, batc
                     stack.append((T_GLOBAL, name))
                 else:
                     cand = fn_globals.get(name)
-                    if depth < 2 and cand is not fn and _is_inlineable_fn(cand) and cand.__globals__ is fn_globals:
+                    budget = 1024 if pack_records and not depth else 256
+                    if depth < 2 and cand is not fn and _is_inlineable_fn(cand, budget) and cand.__globals__ is fn_globals:
                         stack.append((T_USER_FN, (name, cand)))
                     elif type(cand) is type:
                         if not add_gguard(name, cand):
@@ -2448,6 +2651,16 @@ def _compile_stencil_impl(fn, code, decoded, frame, signature, allow_vdict, batc
                     return False, None
                 if len(elems) != cnt:
                     return False, None
+                if (pack_records and not depth and cnt == 2 and not stack
+                        and all(t in (T_I64, T_F64) for t, _ in elems)
+                        and _formatted_pair_tail(c_ops, idx)
+                        and getattr(_native_planner_adapter(), "STENCIL_RESUME_PAIR", None) == ST_RESUME_PAIR):
+                    ret_pc = off
+                    guard_flags |= ST_RESUME_PAIR
+                    pair_masks.add(sum(1 << k for k, (t, _) in enumerate(elems) if t == T_F64))
+                    emit(ST_RET_I64_PAIR, sa=elems[0][1], sb=elems[1][1])
+                    stack = None
+                    continue
                 # CPython UNPACK_SEQUENCE pushes elems in reverse so elems[0] is TOS
                 stack.extend(reversed(elems))
 
@@ -2523,7 +2736,8 @@ def _compile_stencil_impl(fn, code, decoded, frame, signature, allow_vdict, batc
                         stack.append(velems[vflds.index(argval)])
                         continue
                     mfn = _vcls.__dict__.get(argval)
-                    if depth < 2 and _is_inlineable_fn(mfn) and mfn.__globals__ is fn_globals:
+                    if (depth < 3 and _is_inlineable_fn(mfn) and mfn.__globals__ is fn_globals
+                            and mfn.__builtins__ is fn.__builtins__):
                         if not add_mguard(_vcls, argval, mfn):
                             return False, None
                         stack.append((T_BOUND_METHOD, (T_VOBJ, os, mfn)))
@@ -2586,7 +2800,7 @@ def _compile_stencil_impl(fn, code, decoded, frame, signature, allow_vdict, batc
                 vt, vs = stack.pop()
                 if ot == T_VOBJ:
                     _vcls, vflds, velems = os
-                    if argval not in vflds:
+                    if _vcls in plain_records or argval not in vflds:
                         return False, None
                     ft, fs = velems[vflds.index(argval)]
                     if vt != ft:
@@ -3556,16 +3770,44 @@ def _compile_stencil_impl(fn, code, decoded, frame, signature, allow_vdict, batc
                     continue
 
                 if callee_t == T_EXACT_TYPE:
-                    vfields = _inspect_vobj_class_stencil(callee_v)
-                    if vfields is not None:
+                    adapter = _native_planner_adapter()
+                    get_version = getattr(adapter, "stencil_type_version", None)
+                    version = get_version(callee_v) if get_version else None
+                    if get_version is not None and not version:
+                        return False, None
+                    plain = "__slots__" not in callee_v.__dict__
+                    if plain and (not version or has_caller_mut or has_heap_writes
+                                  or any(k not in (ST_ARG_I64, ST_ARG_F64) for k in arg_kinds)):
+                        return False, None
+                    constructor = _inspect_vobj_class_stencil(callee_v)
+                    if constructor is not None:
+                        init_pnames, vfields, expressions = constructor
                         init_fn = callee_v.__dict__.get("__init__")
                         init_defs = getattr(init_fn, "__defaults__", None) or ()
-                        init_pnames = init_fn.__code__.co_varnames[1:1 + len(vfields)]
                         full_args = _bind_args(init_pnames, init_defs, call_args, kw_names)
                         if (full_args is not None
                                 and all(t in (T_I64, T_F64, T_BOOL) for t, _ in full_args)
                                 and add_mguard(callee_v, "__init__", init_fn)):
-                            stack.append((T_VOBJ, (callee_v, vfields, tuple(full_args))))
+                            if version:
+                                constructor_guards[callee_v, "__init__"] = version, init_fn.__code__
+                            if plain:
+                                plain_records.add(callee_v)
+                            values = []
+                            for expr in expressions:
+                                typ, slot = full_args[expr[0]]
+                                if len(expr) == 3:
+                                    other, rhs = full_args[expr[2]]
+                                    if typ != other or typ not in (T_I64, T_F64):
+                                        return False, None
+                                    ops_by_kind = ({0: ST_IADD, 5: ST_IMUL, 10: ST_ISUB} if typ == T_I64
+                                                   else {0: ST_FADD, 5: ST_FMUL, 10: ST_FSUB})
+                                    out = alloc_slot()
+                                    if out is None:
+                                        return False, None
+                                    emit(ops_by_kind[expr[1]], sa=slot, sb=rhs, sd=out)
+                                    slot = out
+                                values.append((typ, slot))
+                            stack.append((T_VOBJ, (callee_v, vfields, tuple(values))))
                             continue
                     return False, None
 
@@ -3590,11 +3832,22 @@ def _compile_stencil_impl(fn, code, decoded, frame, signature, allow_vdict, batc
                     if bound_args is None:
                         return False, None
                     call_args = bound_args
+                    has_records = any(t == T_RECORDS for t, _ in call_args)
+                    if not has_records and len(ccode.co_code) > 256:
+                        return False, None
                     borrowed = (T_I64_ARR_RO, T_F64_ARR_RO, T_OBJ_PTR)
+                    streams = [p for p, (t, _) in zip(c_pnames, call_args) if t == T_LISTCOMP_STREAM]
+                    if (streams or has_records) and (len(streams) > 1 or depth or has_heap_writes or has_caller_mut
+                                    or cfn.__builtins__ is not fn.__builtins__
+                                    or any(v.source[0] != T_RANGE or not _straight_line_consumer(v.ops, v.end)
+                                           for t, v in call_args if t == T_LISTCOMP_STREAM)
+                                    or any(t not in (T_I64, T_F64, T_BOOL, T_LISTCOMP_STREAM, T_RECORDS)
+                                           for t, _ in call_args)):
+                        return False, None
                     batch_call = depth == 0 and batch is ccode
                     if batch_call:
                         borrowed += (T_I64_ARR_RW, T_F64_ARR_RW)
-                    if any(t not in (T_I64, T_F64, T_BOOL, T_COMPLEX, T_VOBJ) + borrowed
+                    if any(t not in (T_I64, T_F64, T_BOOL, T_COMPLEX, T_VOBJ, T_LISTCOMP_STREAM, T_RECORDS) + borrowed
                            for t, _ in call_args):
                         return False, None
                     seen_vobj_slots = set()
@@ -3606,6 +3859,9 @@ def _compile_stencil_impl(fn, code, decoded, frame, signature, allow_vdict, batc
                                 seen_vobj_slots.add(es)
                     in_ops, in_o2i, in_ret = _expand_bytecode(ccode)
                     if not in_ops or in_ret is None:
+                        return False, None
+                    if streams and not _single_stream_loop(in_ops, streams[0],
+                                                           nested_indices=in_o2i if has_records else None):
                         return False, None
                     if not batch_call and any(t in borrowed for t, _ in call_args):
                         # No stores or escaping aliases through a borrowed view.
@@ -3625,7 +3881,10 @@ def _compile_stencil_impl(fn, code, decoded, frame, signature, allow_vdict, batc
                     in_ltype = {}
                     for k, (at, av) in enumerate(call_args):
                         anm = ccode.co_varnames[k]
-                        if at in borrowed:
+                        if at in (T_LISTCOMP_STREAM, T_RECORDS):
+                            in_lslot[anm] = av
+                            in_ltype[anm] = at
+                        elif at in borrowed:
                             # Preserve the adjacent pointer/length slots. The
                             # parent owns all buffer lifetimes and type checks.
                             in_lslot[anm] = av
@@ -3999,6 +4258,7 @@ def _compile_stencil_impl(fn, code, decoded, frame, signature, allow_vdict, batc
                     ct, cv = call_args[1]
                     if xt != T_PYOBJ or ct not in (T_EXACT_TYPE, T_EXACT_TYPE_SLOT):
                         return False, None
+                    obs_buf[1] = 0
                     cls_slot = cv if ct == T_EXACT_TYPE_SLOT else get_const_slot(T_I64, id(cv))
                     dst = get_temp_slot(("ii", depth, len(stack)), stack)
                     if cls_slot is None or dst is None:
@@ -4293,7 +4553,7 @@ def _compile_stencil_impl(fn, code, decoded, frame, signature, allow_vdict, batc
                         iter_alloc[idx] = state_s
                     emit(ST_CALL_HELPER, sa=it_v, sd=state_s, imm=ST_HELPER_SET_ITER_INIT)
                     stack.append((T_SET_ITER, state_s))
-                elif it_t == T_OBJ_LIST:
+                elif it_t in (T_OBJ_LIST, T_RECORDS):
                     cur_s = iter_alloc.get(idx)
                     if cur_s is None:
                         cur_s = alloc_slot(1)
@@ -4304,7 +4564,7 @@ def _compile_stencil_impl(fn, code, decoded, frame, signature, allow_vdict, batc
                     if zero_s is None:
                         return False, None
                     emit(ST_MOV, sa=zero_s, sd=cur_s)
-                    stack.append((T_OBJ_ITER, (it_v, cur_s)))
+                    stack.append((T_RECORD_ITER if it_t == T_RECORDS else T_OBJ_ITER, (it_v, cur_s)))
                 else:
                     return False, None
 
@@ -4340,17 +4600,27 @@ def _compile_stencil_impl(fn, code, decoded, frame, signature, allow_vdict, batc
                                 lc_ok = False
                                 break
                     if has_append and lc_ok:
-                        # Freeze any outer locals read inside the deferred comprehension against later mutation.
-                        for sub_i in range(idx + 1, target_idx):
-                            _, sop, _, sav = c_ops[sub_i]
-                            if sop == "LOAD_FAST" and sav in c_local_slot:
-                                frozen_lc_vars.add(sav)
+                        if (not pack_records and any(sop == "LOAD_GLOBAL" and type(fn_globals.get(sav)) is type
+                                for _, sop, _, sav in c_ops[idx + 1:target_idx])
+                                and not _straight_line_consumer(c_ops, target_idx)):
+                            return False, None
                         src_iter = stack.pop()
                         stack.pop()  # T_LISTCOMP_BUILD
-                        lc_stream = (T_LISTCOMP_STREAM, [
-                            src_iter, c_ops, c_off_to_idx, idx + 1, target_idx, idx,
-                            False, dict(c_local_slot), dict(c_local_type), freevars,
-                        ])
+                        producer = _ListComprehension(src_iter, c_ops, c_off_to_idx, idx, target_idx,
+                                                      c_local_slot, c_local_type, freevars)
+                        if pack_records and not depth and idx in pack_records:
+                            if it_t != T_RANGE:
+                                return False, None
+                            lc_stream = pack_comprehension(producer)
+                            if lc_stream is None:
+                                return False, None
+                        else:
+                            # A deferred producer must keep the original values.
+                            for _, sop, _, sav in c_ops[idx + 1:target_idx]:
+                                if sop == "LOAD_FAST" and sav in c_local_slot:
+                                    frozen_lc_vars.add(sav)
+                            deferred_lists.append(producer)
+                            lc_stream = (T_LISTCOMP_STREAM, producer)
                         # At L5 (`END_FOR; POP_ITER`), stack expects [..., listcomp_val, dummy_iter]
                         if not record_target_stack(target_idx, tuple(stack) + (lc_stream, (T_NONE, -1))):
                             return False, None
@@ -4417,7 +4687,19 @@ def _compile_stencil_impl(fn, code, decoded, frame, signature, allow_vdict, batc
                     if item_s is None:
                         return False, None
                     for_item_slot[idx] = item_s
-                if it_t == T_RANGE:
+                if it_t == T_RECORD_ITER:
+                    (cls, fields, arrays), cur_s = it_v
+                    record_loop_locals[cur_s] = set(c_local_slot)
+                    emit(ST_RANGE_NEXT, sa=cur_s, sb=arrays[0][1] + 1, sd=item_s, target_op=target_idx)
+                    values = []
+                    for typ, base in arrays:
+                        value = alloc_slot()
+                        if value is None:
+                            return False, None
+                        emit(ST_ARR_LOAD, sa=base, sb=item_s, sd=value)
+                        values.append((typ, value))
+                    stack.append((T_VOBJ, (cls, fields, tuple(values))))
+                elif it_t == T_RANGE:
                     s_cur, s_stop, _ = it_v
                     if fb_dict is not None:
                         fb_dict[off] = "FOR_ITER_RANGE"
@@ -4545,9 +4827,15 @@ def _compile_stencil_impl(fn, code, decoded, frame, signature, allow_vdict, batc
                     return False, None
 
             elif op == "POP_ITER":
-                if not stack or stack[-1][0] not in ((T_RANGE, T_RANGE_STEP, T_STR_ITER, T_SEQ_ITER, T_SEQ_SLICE_ITER, T_VSTR_SPLIT_ITER, T_DICT_ITER, T_VDICT_ITER, T_SET_ITER, T_PYOBJ_ITER, T_OBJ_ITER, T_NONE) + _STREAM_TYPES):
+                if not stack or stack[-1][0] not in ((T_RANGE, T_RANGE_STEP, T_STR_ITER, T_SEQ_ITER, T_SEQ_SLICE_ITER, T_VSTR_SPLIT_ITER, T_DICT_ITER, T_VDICT_ITER, T_SET_ITER, T_PYOBJ_ITER, T_OBJ_ITER, T_RECORD_ITER, T_NONE) + _STREAM_TYPES):
                     return False, None
-                stack.pop()
+                kind, state = stack.pop()
+                if kind == T_RECORD_ITER:
+                    # A new loop variable has no value on an empty traversal.
+                    # Allow a later loop to bind the same name independently.
+                    for name in c_local_slot.keys() - record_loop_locals[state[1]]:
+                        del c_local_slot[name]
+                        del c_local_type[name]
                 if has_caller_mut and depth == 0 and idx + 1 < idx_end:
                     dp_post = add_deopt(resume_pc(idx + 1), c_local_slot, c_local_type, stack)
                     if dp_post is None:
@@ -4606,7 +4894,13 @@ def _compile_stencil_impl(fn, code, decoded, frame, signature, allow_vdict, batc
                     else:
                         return False, None
                 else:
-                    if rt == T_I64:
+                    py = (original_scalar(rv) if rt in (T_I64, T_F64) and idx
+                          and c_ops[idx - 1][1] == "LOAD_FAST"
+                          and init_arg_slots.get(c_ops[idx - 1][3]) == rv else None)
+                    if py is not None and c_ops[idx - 1][3] == code.co_varnames[py]:
+                        arg_index = next(i for i, (_, _, s) in enumerate(arg_specs) if s == rv)
+                        emit(ST_RET_ARG, sa=rv, imm=arg_index)
+                    elif rt == T_I64:
                         emit(ST_RET_I64, sa=rv)
                     elif rt == T_F64:
                         emit(ST_RET_F64, sa=rv)
@@ -4624,9 +4918,12 @@ def _compile_stencil_impl(fn, code, decoded, frame, signature, allow_vdict, batc
                         emit(ST_RET_PYOBJ, sa=rv)
                     elif rt == T_VOBJ:
                         vcls, _vflds, velems = rv
+                        if vcls in plain_records:
+                            return False, None
                         nv = len(velems)
                         base = alloc_slot(nv + 1)
                         out_s = alloc_slot(1)
+                        obs_buf[1] = 0
                         cls_cs = get_const_slot(T_I64, _i64_bits(id(vcls)))
                         desc_val = nv << 8
                         for fi, (ft, _fs) in enumerate(velems):
@@ -4665,6 +4962,9 @@ def _compile_stencil_impl(fn, code, decoded, frame, signature, allow_vdict, batc
         return True, inline_ret_type
 
     ok, _ = compile_body(ops, offset_to_idx, local_slot, local_type, depth=0, fb_dict=synth_fb, record_be=True)
+    if any(not stream.consumed for stream in deferred_lists):
+        # A discarded eager comprehension can still raise or run user code.
+        return None
     if local_arr_slots and any(op == ST_CALL_HELPER and imm in (
         ST_HELPER_SELF_CALL_I64_1, ST_HELPER_SELF_CALL_I64_2
     ) for op, _, _, _, imm, _ in body_ir):
@@ -4705,14 +5005,13 @@ def _compile_stencil_impl(fn, code, decoded, frame, signature, allow_vdict, batc
         if item[5] >= 0:
             item[5] += shift
 
-    if body_ir[-1][0] not in (ST_RET_I64, ST_RET_F64, ST_RET_NONE, ST_RET_I64_PAIR, ST_RET_BOOL, ST_RET_PYOBJ, ST_DEOPT, ST_JMP):
+    if body_ir[-1][0] not in (ST_RET_I64, ST_RET_F64, ST_RET_NONE, ST_RET_I64_PAIR, ST_RET_BOOL, ST_RET_PYOBJ, ST_RET_ARG, ST_DEOPT, ST_JMP):
         body_ir.append([ST_DEOPT, 0, 0, 0, 0, 0])
 
     final_instrs = tuple(prologue) + tuple(
         (it[0], it[1], it[2], it[3], it[4], it[5] if it[5] >= 0 else 0)
         for it in body_ir
     )
-    obs_buf = bytearray(8)
     extra = (
         tuple(global_guards.items()),
         tuple(field_names),
@@ -4720,7 +5019,7 @@ def _compile_stencil_impl(fn, code, decoded, frame, signature, allow_vdict, batc
         tuple(local_arr_slots),
         obs_buf,
         tuple(arg_guards),
-        tuple((m, n, o) for (m, n), o in mguards.items()),
+        tuple((m, n, o, *constructor_guards.get((m, n), ())) for (m, n), o in mguards.items()),
         tuple(deopts),
     )
     if layouts or any(pair_masks):
@@ -4737,7 +5036,7 @@ def _compile_stencil_impl(fn, code, decoded, frame, signature, allow_vdict, batc
             extra += ((), 0)
         extra += ((code, batch),)
     spec = (tuple(arg_specs), max(next_slot, 1), final_instrs, guard_flags, ret_pc, extra)
-    if (len(arg_specs) == 3 and guard_flags == (ST_GUARD_RANGE | ST_GUARD_LEN)
+    if ((guard_flags & ~ST_GUARD_ABS) == (ST_GUARD_RANGE | ST_GUARD_LEN)
             and ST_ARG_F64_SEQ_RW in arg_kinds and len(extra) == 8 and not deopts):
         spec = _with_vector_plan(spec)
     extra_fb_items = {cid: tuple(fb.items()) for cid, fb in extra_fbs.items() if fb}
@@ -4759,7 +5058,7 @@ def _native_planner_adapter():
 
 def _with_vector_plan(spec):
     # Keep scalar specs usable with older portable runtimes.
-    if getattr(_native_planner_adapter(), "STENCIL_SIMD_PLAN", None) != 1:
+    if getattr(_native_planner_adapter(), "STENCIL_SIMD_PLAN", None) != 2:
         return spec
     import os
     if os.environ.get("RECOMPYLER_STENCIL_SIMD") == "0":
@@ -4780,7 +5079,8 @@ def _supports_reordering():
 def _batch_update(fn, ops):
     # Batchable wrappers discard the result of their only helper call.
     # Avoid importing the bytecode analyzer for unrelated loop bodies.
-    if ("range" not in fn.__code__.co_names or len(ops) < 13 or
+    # At least one argument must supply the target buffer.
+    if (not fn.__code__.co_argcount or "range" not in fn.__code__.co_names or len(ops) < 13 or
             not any(row[1] == "POP_TOP" for row in ops)):
         return None
     from ._stencil_batch import batch_update
@@ -4920,6 +5220,13 @@ def _compile_stencil_auto(fn, frame=None, arg_kinds=None, *, require_loop=False,
         res = _compile_stencil_impl(fn, code, decoded, frame, signature, use_vd)
         if res is not None:
             return res
+    if (all(k in (ST_ARG_I64, ST_ARG_F64) for k in kinds)
+            and any(op == "LIST_APPEND" for _, op, _, _ in ops)
+            and any(type(fn.__globals__.get(name)) is type for name in code.co_names)
+            and not any(op in ("STORE_ATTR", "STORE_SUBSCR") for _, op, _, _ in ops)):
+        headers = _record_columns(ops, decoded[1], fn.__globals__)
+        if headers:
+            return _compile_stencil_impl(fn, code, decoded, frame, signature, False, pack_records=headers)
     row_candidates = (ST_ARG_I64_SEQ_RO, ST_ARG_F64_SEQ_RO, ST_ARG_PYOBJ_LIST)
     if arg_kinds is None and any(k in row_candidates for k in kinds):
         # Retry only after flat lowering fails. An assigned row that is

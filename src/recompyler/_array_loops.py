@@ -163,7 +163,7 @@ def _chunk(np, core, program, values, instructions, steps, start, stop):
     return slots[:nout]
 
 
-def _native(core, program, values, shape, steps, workers):
+def _native(core, program, values, shape, steps, workers, split=None):
     """Use independent destinations so an FP failure can replay in Python."""
     if (len(values) + program.buffers > 64
             or any(name not in _SIMD_OPS for name, _, _ in program.operations)
@@ -174,11 +174,60 @@ def _native(core, program, values, shape, steps, workers):
     if execute is None:
         return
     results = tuple(core.empty(shape, dtype="float64") for _ in program.outputs)
-    elapsed = execute(program.operations, tuple(values), results, program.buffers, steps, workers, True)
+    prefix = 0
+    ops = program.operations
+    if split is not None and split.register_ops and getattr(adapter, "ARRAY_SIMD_PREFIX", 0):
+        # The x64 emitter has six volatile registers. Wider schedules may
+        # reload spilled values and cannot keep the prefix live for free.
+        names = {op[0] for op in ops}
+        masks = bool(names & {"absolute", "negative", "fabs"}) + ("reciprocal" in names)
+        # A single cheap, independent instruction can overlap the recurrence.
+        # Extending its live range slowed the arithmetic control in paired runs.
+        costly = len(split.once) > 1 or split.register_ops[0][0] in ("sqrt", "divide", "reciprocal")
+        if costly and len(values) + program.buffers + masks <= 6:
+            prefix = len(split.once)
+            ops = split.register_ops
+    args = (ops, tuple(values), results, program.buffers, steps, workers, True)
+    elapsed = execute(*args, prefix) if prefix else execute(*args)
     if elapsed is False:
         raise FloatingPointError("replay array loop")
     if elapsed is not None:
-        return results, workers, steps, elapsed
+        return results, workers, steps, elapsed, prefix
+
+
+def _split_run(np, core, program, values, instructions, shape, steps, workers, split):
+    """Pay for invariant NumPy calls once, then retry SIMD on the recurrence."""
+    body = split.repeat
+    # Keep extra full-size arrays bounded. Charge only materialized edges
+    # into the repeat loop, not named results already required at exit.
+    extra = sum(ref < 0 and ref not in split.finals for ref in body.inputs)
+    if extra + body.buffers > program.buffers + 1:
+        return
+    data = dict(enumerate(values))
+    keep = set(body.inputs) | set(split.finals)
+    named = {}
+    with np.errstate(all="raise", under="ignore"):
+        for i, args in split.once:
+            # Allocate the original shape for named outputs so they own
+            # their data. All internal buffers and input views are flat.
+            result = core.empty(shape, dtype="float64")
+            instructions[i][0](*(data[a] for a in args), out=result.reshape(-1))
+            if ~i in split.finals:
+                named[~i] = result
+            if ~i in keep or ~i in split.free_after:
+                data[~i] = result.reshape(-1)
+            for a in set(args):
+                if split.free_after.get(a) == i:
+                    del data[a]
+            del result
+    inputs = [data[ref] for ref in body.inputs]
+    ops = [(vars(core)[name], args, dest) for name, args, dest in body.operations]
+    run = _native(core, body, inputs, shape, steps, workers)
+    if run is None:
+        run = _numpy(np, core, body, inputs, ops, shape, steps, workers)
+    outputs, workers, steps, elapsed, _ = run
+    named.update((split.finals[k], array) for k, array in zip(body.outputs, outputs))
+    return [named[ref] for ref in split.finals], workers, steps, elapsed, len(split.once)
 
 
 def _evaluate(frame, plan):
@@ -215,9 +264,20 @@ def _evaluate(frame, plan):
     shape, values, instructions = binding
     n = next(v.size for v in values if type(v) is core.ndarray)
     workers = min(os.process_cpu_count() or 1, 8, n // 24576)
-    native = _native(core, program, values, shape, steps, workers)
+    from ._array_program import split_steps
+    split = split_steps(program) if len(instructions) > 1 else None
+    native = _native(core, program, values, shape, steps, workers, split)
     if native is not None:
         return native
+    if split is not None:
+        result = _split_run(np, core, program, values, instructions, shape, steps, workers, split)
+        if result is not None:
+            return result
+    return _numpy(np, core, program, values, instructions, shape, steps, workers)
+
+
+def _numpy(np, core, program, values, instructions, shape, steps, workers):
+    n = next(v.size for v in values if type(v) is core.ndarray)
     # Each NumPy operation reacquires the GIL. As the number of workers
     # grows, give each worker a larger slice to amortize contention. Count
     # transcendental passes as additional work per slice.
@@ -241,14 +301,14 @@ def _evaluate(frame, plan):
             array = core.empty(shape, dtype="float64")
             core.concatenate(parts, out=array.reshape(-1))
         arrays.append(array)
-    return arrays, workers, steps, None
+    return arrays, workers, steps, None, 0
 
 
 def _enter(frame, plan):
     result = _evaluate(frame, plan)
     if result is None:
         return
-    arrays, workers, steps, compile_ns = result
+    arrays, workers, steps, compile_ns, hoisted = result
     line, _, index, program = plan
     local = frame.f_locals
     # At module scope, globals() exposes the insertion order of new names.
@@ -267,7 +327,7 @@ def _enter(frame, plan):
             else:
                 local[key] = value
         raise
-    return workers, steps, compile_ns
+    return workers, steps, compile_ns, hoisted
 
 
 def arm_script(script, stats, *, compiled=None):
@@ -291,7 +351,7 @@ def arm_script(script, stats, *, compiled=None):
         except Exception:
             return
         if entry:
-            workers, steps, compile_ns = entry
+            workers, steps, compile_ns, hoisted = entry
             hits[0] += 1
             if stats and hits[0] == 1:
                 program = plan[3]
@@ -299,7 +359,7 @@ def arm_script(script, stats, *, compiled=None):
                            f"backend=avx2 native_compile_us={compile_ns / 1000:.1f}")
                 print(f"[recompyler] numpy_loop={program.operations[0][0]} steps={steps} workers={workers} "
                       f"ops={len(program.operations)} buffers={len(program.outputs)+program.buffers} "
-                      f"{backend}",
+                      f"{backend} hoisted={hoisted}",
                       file=sys.stderr)
 
     def start(code, offset):

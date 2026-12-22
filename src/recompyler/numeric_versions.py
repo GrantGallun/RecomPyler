@@ -152,50 +152,14 @@ class NumericVersions:
             if info and info.params:
                 receiver=info.params[0]
                 if any(isinstance(x,ast.Name) and isinstance(x.ctx,ast.Store) and x.id==receiver for x in ast.walk(info.node)):return False
-        # Expand formal origins across the actual checked call graph. A base
-        # constructor forwarding its fresh self is safe; a region input or
-        # uncertain field receiver is not fresh.
-        passed=defaultdict(set)
-        entry=self.p.entry.name
-        for index,item in enumerate(ea.summaries[entry]['parameters']):
-            if item['object']:passed[entry,index].add('external')
-        def origins(name,node):
-            if isinstance(node,ast.Name):values=ea.origins[name].get(node.id,set())
-            elif isinstance(node,ast.Call) and isinstance(node.func,ast.Name) and node.func.id in ea.summaries:
-                summary=ea.summaries[node.func.id];values=set(summary['fresh_returns'])
-                if summary['return_unknown']:values.add('?')
-                for index in summary['return_aliases']:
-                    if index<len(node.args):values.update(origins(name,node.args[index]))
-            else:return {'?'} if isinstance(node,ast.Subscript) else set()
-            out=set()
-            for value in values:
-                if value.startswith('@'):out.update(passed[name,int(value[1:])])
-                else:out.add(value)
-            return out
-        for _ in range(len(ea.functions)*10+1):
-            changed=False
-            for name,tree in ea.trees.items():
-                for call in ast.walk(tree):
-                    if not(isinstance(call,ast.Call) and isinstance(call.func,ast.Name) and call.func.id in ea.functions):continue
-                    for index,arg in enumerate(call.args):
-                        before=len(passed[call.func.id,index]);passed[call.func.id,index].update(origins(name,arg))
-                        changed|=len(passed[call.func.id,index])!=before
-            if not changed:break
-        else:return False
-        for name,tree in ea.trees.items():
-            for call in ast.walk(tree):
-                if not(isinstance(call,ast.Call) and isinstance(call.func,ast.Name) and call.func.id in ctors):continue
-                if len(call.args)<=4:return False
-                values=origins(name,call.args[4])
-                if not values or any(value not in ea.allocations for value in values):return False
-        return True
+        # The first four checked ABI parameters are the heap and status.
+        return ea.fresh_receivers(self.p.entry.name, receiver_index=4)
 
     def readonly(self,info):
         origin=getattr(info,'scalar_origin',info.name)
         def compute():
-            summary=self.p.escape_analysis.summaries.get(origin)
-            good=summary is not None and not any(x['object'] and (x['mutated'] or x['identity_observed']) for x in summary['parameters'])
-            return Fact.proven(True) if good else Fact.unknown('F5 input mutation or identity effect')
+            good = self.p.escape_analysis.readonly_inputs(origin)
+            return Fact.proven(True) if good else Fact.unknown('F5 input capture, mutation or identity effect')
         return self.p.facts.query('F5',('numeric-readonly',origin),compute).state=='proven'
 
     def valid_offsets(self,info):

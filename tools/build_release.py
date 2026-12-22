@@ -216,7 +216,8 @@ def _copy_pkg_from_site(pkg_name: str, dest_site: Path, py_exe: Path):
     target = dest_site / pkg_dir.name
     shutil.copytree(
         pkg_dir, target,
-        ignore=shutil.ignore_patterns("__pycache__", "*.pyc", "*.pyo", "tests", "testing"),
+        # numpy.testing is a public module used by downstream programs.
+        ignore=shutil.ignore_patterns("__pycache__", "*.pyc", "*.pyo", "tests"),
     )
     # Also copy companion `.libs` directory if present (e.g. numpy.libs on Windows!)
     libs_dir = pkg_dir.parent / f"{pkg_dir.name}.libs"
@@ -238,7 +239,8 @@ def build_release(fork_dir: Path, out_dir: Path, *, minimal=False, make_zip=True
     # 1. Ensure _recompyler_fork extension is freshly built against the PGO fork
     print("[1/6] Ensuring _recompyler_fork native adapter is up to date...")
     env = dict(os.environ, PYTHONPATH=str(ROOT / "src"), PYTHON_JIT="0")
-    subprocess.run([str(py_exe), str(ROOT / "tools" / "build_ir_fork_entry.py")], cwd=ROOT, env=env, check=True)
+    subprocess.run([str(py_exe), str(ROOT / "tools" / "build_ir_fork_entry.py"),
+                    "--portable-guards"], cwd=ROOT, env=env, check=True)
     pyd_src = ROOT / ".cache" / "ir-fork-entry" / "lib" / "_recompyler_fork.cp314-win_amd64.pyd"
     stamp_src = pyd_src.with_name(pyd_src.name + ".stamp")
     if not pyd_src.is_file():
@@ -306,12 +308,15 @@ def build_release(fork_dir: Path, out_dir: Path, *, minimal=False, make_zip=True
         check=True,
     )
 
-    # Copy any optional compiled C extensions from src/recompyler if present
-    for sub_pyd in (ROOT / "src" / "recompyler").rglob("*.pyd"):
-        rel = sub_pyd.relative_to(ROOT / "src")
-        dst = site_dir / rel
-        dst.parent.mkdir(parents=True, exist_ok=True)
-        shutil.copy2(sub_pyd, dst)
+    # copytree includes the developer's optional extensions. Override the
+    # two tied to the interpreter signature without changing the checkout.
+    for name in ("_heap", "_flat_native"):
+        guard = pyd_src.parent / "recompyler" / (name + ".cp314-win_amd64.pyd")
+        shutil.copy2(guard, site_dir / "recompyler" / guard.name)
+    subprocess.run([str(runtime_dir / "python.exe"), "-I", "-B", "-c",
+                    "from recompyler import _heap, _flat_native\n"
+                    "assert _heap._canonical_builtin('len') is len\n"
+                    "assert _heap._canonical_builtin('float') is float"], check=True)
 
     if not minimal:
         for pkg in ("llvmlite", "numpy"):
@@ -389,10 +394,17 @@ def build_release(fork_dir: Path, out_dir: Path, *, minimal=False, make_zip=True
         if has_exe:
             check = Path(tmp) / "check_imports.py"
             check.write_text(
-                "import os, sys, encodings.utf_8, _recompyler_run as runner\n"
+                "import os, sys, encodings.utf_8, encodings.utf_8_sig, _recompyler_run as runner\n"
                 "assert os.path.isfile(runner.__file__) and os.path.isfile(runner._WORKER)\n"
                 "assert '日本'.encode('shift_jis').decode('shift_jis') == '日本'\n"
-                "for mod in (runner, encodings.utf_8):\n"
+                "assert os.path.isfile(encodings.__file__)\n"
+                "assert os.path.dirname(encodings.__file__) in encodings.__path__\n"
+                "from recompyler._instruction_stream import opcode as decoder\n"
+                "import opcode\n"
+                "assert (decoder is opcode) == (sys.argv[1] == 'disk')\n"
+                "for key, value in vars(decoder).items():\n"
+                "    if not key.startswith('__'): assert value == getattr(opcode, key), key\n"
+                "for mod in (runner, encodings, encodings.utf_8, encodings.utf_8_sig):\n"
                 "    assert (mod.__spec__.origin == 'frozen') == (sys.argv[1] == 'embedded')\n",
                 encoding="utf-8",
             )
@@ -403,6 +415,7 @@ def build_release(fork_dir: Path, out_dir: Path, *, minimal=False, make_zip=True
                     "import numpy as np, sys, os\n"
                     "assert os.path.isfile(np.version.__file__)\n"
                     "assert np.arange(5).sum() == 10\n"
+                    "np.testing.assert_array_equal(np.arange(3), [0, 1, 2])\n"
                     "print(np.__version__)\n", encoding="utf-8")
                 for enabled in ("0", "1"):
                     settings = dict(clean_env, RECOMPYLER_ARRAY_LOOPS="1",

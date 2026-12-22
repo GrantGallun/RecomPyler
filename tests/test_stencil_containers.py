@@ -120,6 +120,90 @@ def test_multiple_layouts_and_method_invalidation():
         assert owner.hits == 3
 
 
+@pytest.mark.parametrize("slotted", [False, True])
+def test_read_only_pack_resolves_current_layout_and_values(slotted):
+    class Point:
+        if slotted:
+            __slots__ = ("x", "y")
+
+        def __init__(self, x, y):
+            self.y = y
+            self.x = x
+
+    class Other:
+        __slots__ = ("a", "x", "y")
+
+        def __init__(self, x, y):
+            self.x = y
+            self.y = x
+
+    def project(points):
+        total = 0.0
+        for p in points:
+            total += p.x - p.y
+        return total
+
+    points = [Point(float(i), 1.0) for i in range(16)]
+    others = [Other(float(i), 1.0) for i in range(16)]
+    with native(project, arg0=points) as owner:
+        assert project(points[:7]) == 14.0 and owner.field_packs == 0
+        assert project(points) == 104.0 and owner.field_packs == 1
+        assert project(others) == -104.0 and owner.field_packs == 2
+        points[-1].x = 25.0
+        assert project(points) == 114.0 and owner.field_packs == 3
+        assert project([points[0]] * 16) == -16.0 and owner.field_packs == 4
+        assert project(points[:-1] + [others[-1]]) == 76.0
+        points[-1].x = 25
+        assert project(points) == 114.0
+        del points[-1].x
+        with pytest.raises(AttributeError):
+            project(points)
+        assert owner.field_packs == 4
+
+
+def test_inline_pack_rechecks_dictionaries_and_descriptors():
+    class Record:
+        def __init__(self, x):
+            self.x = x
+
+    def total(records):
+        s = 0.0
+        for r in records:
+            s += r.x
+        return s
+
+    rows = [Record(float(i)) for i in range(32)]
+    with native(total, arg0=rows) as owner:
+        assert total(rows) == 496.0 and owner.field_packs == 1
+        vars(rows[-1])["x"] = 32.0
+        assert total(rows) == 497.0 and owner.field_packs == 2
+        rows[-1].__dict__ = {"x": 100.0}
+        assert total(rows) == 565.0 and owner.field_packs == 2
+        assert owner.hits == 3  # Ordinary attribute packing still works.
+        visits = []
+        Record.x = property(lambda obj: visits.append(obj) or 2.0)
+        assert total(rows) == 64.0 and visits == rows
+        assert owner.hits == 3 and owner.field_packs == 2
+
+
+def test_inline_method_pack_checks_late_instance_shadows():
+    ns = workload("10_ray_oop")
+    fn, vec = ns["trace_rays"], ns["Vec3"]
+    points = [vec(0.5, 0.25, 1.0) for _ in range(64)]
+    with native(fn, arg0=points) as owner:
+        assert fn(points, []) == (0, 0.0) and owner.field_packs == 1
+        calls = []
+        name = "".join(("norm", "2"))
+        setattr(points[-1], name, lambda: calls.append(1) or 1.0)
+        fn(points, [])
+        assert calls == [1] and owner.field_packs == 1
+        delattr(points[-1], name)
+        assert fn(points, []) == (0, 0.0) and owner.field_packs == 2
+        points[-1].__dict__ = dict(vars(points[-1]), norm2=lambda: calls.append(2) or 1.0)
+        fn(points, [])
+        assert calls == [1, 2] and owner.field_packs == 2
+
+
 def test_per_argument_offsets_and_descriptor_fallback():
     class First:
         __slots__ = ("value",)

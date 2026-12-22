@@ -13,6 +13,8 @@ from setuptools.command.build_ext import build_ext
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument('--portable-guards', action='store_true',
+                        help='build runtime-specific heap and flat guards in the staging directory')
     parser.add_argument('-b', '--build-lib', default='.cache/ir-fork-entry/lib')
     parser.add_argument('-t', '--build-temp', default='.cache/ir-fork-entry/obj')
     parser.add_argument('--builtin-header', metavar='DIRECTORY',
@@ -33,11 +35,16 @@ def main():
         adapter = fork_build['fork_extension']()
         adapter.optional = False
         extensions.append(adapter)
+    staged = fork_build['guard_extensions']() if args.portable_guards else []
+    for extension in staged:
+        extension.include_dirs.insert(0, str(Path(sys.base_prefix) / 'PC'))
+        extension.library_dirs.insert(0, str(Path(sys.executable).parent))
     distribution = setup(
         name='recompyler-ir-fork-entry-local',
-        ext_modules=extensions,
+        ext_modules=extensions + staged,
         cmdclass={'build_ext': fork_build['fork_build_class'](build_ext)},
-        script_args=['build_ext', '--build-lib', args.build_lib, '--build-temp', args.build_temp],
+        script_args=['build_ext', '--build-lib', args.build_lib, '--build-temp', args.build_temp]
+                    + (['--force'] if staged else []),
     )
     command = distribution.get_command_obj('build_ext')
     for extension in extensions:

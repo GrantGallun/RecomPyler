@@ -37,12 +37,25 @@ CASES.update({
     x = np.reciprocal(1.0 + np.abs(x * 0.8 - 0.1))""", "x"),
 })
 WIDE_NATIVE = NATIVE_CASES | {"polynomial", "filter", "quantize"}
+WIDE_CASES = list(CASES)
+PHASES = {
+    "forcing": (524291, 64, "x = 0.9*x + np.sin(y)*0.1", "x"),
+    "named": (524291, 64, """z = np.tanh(y + 0.25)
+    x = np.maximum(x * 0.8, z)""", "x, z"),
+    "mixed": (524291, 64, "x = np.tanh(x) + np.cos(y)*0.1", "x"),
+    "short": (524291, 8, "x = 0.9*x + np.sin(y)*0.1", "x"),
+    "arithmetic": (524291, 64, "x = 0.9*x + y*0.1", "x"),
+    "wide_root": (524291, 64, "x = 0.9*x + np.sqrt(np.sqrt(y + 1.0))*0.1", "x"),
+}
+CASES.update(PHASES)
 
 
 def driver(case):
     size, steps, body, outputs = CASES[case]
     setup = ""
-    if case == "coupled":
+    if case in PHASES:
+        setup = "y = x"
+    elif case == "coupled":
         setup = """x = x.reshape(512, 1024)
 y = x
 bias = x * 0.1"""
@@ -83,7 +96,7 @@ def compare(root, args, name):
     _, expected, _ = launch(commands[0], script, env)
     samples = [[], [], []]
     compile_us = []
-    check_stats = args.compare_simd or args.compare_wide or args.compare_startup
+    check_stats = args.compare_simd or args.compare_wide or args.compare_startup or args.compare_phases
     if check_stats:
         for command in commands[1:]:
             command.append("--stats")
@@ -104,6 +117,13 @@ def compare(root, args, name):
                 if ("numpy_loop=" in stderr) != expected_loop:
                     raise RuntimeError(f"unexpected array loop on side {side}: {stderr}")
                 native = side == 2 and name in NATIVE_CASES
+                if args.compare_phases:
+                    native = (name in WIDE_NATIVE or name in ("arithmetic", "wide_root")
+                              or (side == 2 and name in ("forcing", "named", "short")))
+                    lifted = {"forcing": 2, "named": 2, "short": 2, "mixed": 2,
+                              "wide_root": 4}.get(name, 0)
+                    if side == 2 and expected_loop and f"hoisted={lifted}" not in stderr:
+                        raise RuntimeError(f"expected {lifted} invariant ops: {stderr}")
                 if args.compare_wide:
                     native = name in (WIDE_NATIVE if side == 2 else NATIVE_CASES)
                 if args.compare_startup:
@@ -141,6 +161,8 @@ if __name__ == "__main__":
     parser.add_argument("--launcher", type=Path, required=True)
     parser.add_argument("--pairs", type=int, default=6)
     modes = parser.add_mutually_exclusive_group()
+    modes.add_argument("--compare-phases", action="store_true",
+                       help="compare split invariant work, repeated math and controls")
     modes.add_argument("--compare-simd", action="store_true",
                        help="compare the schedule runner to the SIMD build with stats enabled")
     modes.add_argument("--compare-wide", action="store_true",
@@ -152,7 +174,10 @@ if __name__ == "__main__":
     parser.add_argument("--cases", nargs="+", choices=CASES)
     args = parser.parse_args()
     if args.cases is None:
-        args.cases = list(CASES) if args.compare_wide or args.compare_startup else SIMD_CASES if args.compare_simd else BASE_CASES
+        if args.compare_phases:
+            args.cases = list(PHASES) + ["original", "logistic", "coupled"]
+        else:
+            args.cases = WIDE_CASES if args.compare_wide or args.compare_startup else SIMD_CASES if args.compare_simd else BASE_CASES
     if args.pairs < 1 or len(set(args.cases)) != len(args.cases):
         parser.error("use a positive pair count and distinct cases")
     print("case       timer     stock previous      new vs_old  vs_py wins")

@@ -73,7 +73,8 @@ def test_uneven_chunks_match_full_array(name):
         assert np.concatenate(chunks).tobytes() == reference.tobytes()
 
 
-def check(tmp_path, text, *, hit, repeat=False, options=(), enabled=True, backend=None, workers=None):
+def check(tmp_path, text, *, hit, repeat=False, options=(), enabled=True, backend=None, workers=None,
+          hoisted=None):
     pytest.importorskip("numpy")
     script = tmp_path / "program.py"
     script.write_text(text, encoding="utf-8")
@@ -94,6 +95,8 @@ def check(tmp_path, text, *, hit, repeat=False, options=(), enabled=True, backen
         assert (b"numpy_loop=" in run.stderr) == hit, run.stderr
         if backend:
             assert f"backend={backend}".encode() in run.stderr, run.stderr
+        if hoisted is not None:
+            assert f"hoisted={hoisted}".encode() in run.stderr, run.stderr
         if workers is not None:
             assert f"workers={min(os.process_cpu_count() or 1, workers)} ".encode() in run.stderr
         assert [line for line in run.stderr.splitlines() if not line.startswith(b"[recompyler]")] == (
@@ -334,6 +337,127 @@ print(i, x.shape, y.shape, x.tobytes().hex(), y.tobytes().hex(), original.tobyte
     check(tmp_path, text, hit=True, backend="avx2", repeat=True)
     monkeypatch.setenv("RECOMPYLER_ARRAY_SIMD", "0")
     check(tmp_path, text, hit=True, backend="numpy")
+
+
+@pytest.mark.parametrize("native", [False, True])
+def test_hoisted_named_values_keep_shape_and_storage(tmp_path, simd, monkeypatch, native):
+    monkeypatch.setenv("RECOMPYLER_ARRAY_SIMD", str(int(native)))
+    check(tmp_path, """\
+import numpy as np
+data = np.linspace(-1, 1, 257 * 401).reshape(257, 401)
+data.flags.writeable = False
+x = y = data
+for i in range(48):
+    z = np.tanh(y + 0.25)
+    w = np.cos(z)
+    x = 0.8 * x + z - w
+print(i, np.shares_memory(z, w), np.shares_memory(x, data))
+for a in (data, x, z, w):
+    print(a.shape, a.flags.owndata, a.flags.writeable, a.tobytes().hex())
+""", hit=True, backend="avx2" if native else "numpy", hoisted=3)
+
+
+@pytest.mark.parametrize("expression,backend,hoisted", [
+    ("0.9 * x + y * 0.1", "avx2", 0),
+    ("0.9 * x + np.sqrt(y + 1.0)", "avx2", 2),
+    ("0.9 * x + np.sqrt(y)", "avx2", 1),
+    ("0.9 * x + np.sin(y) * 0.1", "avx2", 2),
+    ("np.tanh(x) + np.sin(y) * 0.1", "numpy", 2),
+    ("0.9 * x + np.sqrt(np.sqrt(y + 1.0)) * 0.1", "avx2", 4),
+    ("np.sin(x) + np.cos(x) * 0.1", "numpy", 0),
+])
+def test_select_recurrence_kernel(tmp_path, simd, expression, backend, hoisted):
+    check(tmp_path, f"""\
+import numpy as np
+x = y = np.linspace(0.1, 0.9, 65539)
+for i in range(64):
+    x = {expression}
+print(i, x.tobytes().hex(), y.tobytes().hex())
+""", hit=True, backend=backend, hoisted=hoisted)
+
+
+@pytest.mark.parametrize("body", [
+    "x = x * 0.25 + np.log(y)",
+    "x = x * 1e50 + np.sin(y)",
+    "x = x * 0.25 + np.sqrt(y)",
+])
+def test_hoist_failure_replays_original_warnings(tmp_path, simd, body):
+    check(tmp_path, f"""\
+import numpy as np
+x = y = np.linspace(-0.9, 0.9, 65539)
+for i in range(64):
+    {body}
+print(i, x.tobytes().hex(), y.tobytes().hex())
+""", hit=False)
+
+
+def test_randomized_phase_boundaries(simd):
+    import numpy as np
+    from recompyler._array_program import split_steps
+    from recompyler._array_loops import plans, _bind, _split_run, _native
+
+    rng = random.Random(1214)
+    core = np._core._multiarray_umath
+    src = np.linspace(-0.98, 0.98, 65539)
+    src[1] = -0.0
+    env = dict(x=src, y=src, np=np)
+    frame = SimpleNamespace(f_locals=env, f_globals=env)
+    counts = [0, 0]
+    unhoisted = 0
+    for case in range(300):
+        # Retain the original cheap controls and cover prefixes that still
+        # qualify under the register cost rule, including a single division.
+        if case < 180:
+            fixed = rng.choice(("np.abs(y)", "np.square(y)", "np.sin(y)", "y * 0.2"))
+        else:
+            fixed = rng.choice(("y / 2.0", "np.sqrt(np.square(y))", "np.square(y) + 0.125"))
+        moving = rng.choice(("x * 0.5", "np.abs(x)", "np.tanh(x)", "-x"))
+        expr = rng.choice((f"{moving} - {fixed}", f"{fixed} + {moving}",
+                           f"({moving} + {fixed}) * 0.5 - {fixed}"))
+        source = f"for i in range(64):\n    x = {expr}\nresult = x"
+        code = compile(source, "random.py", "exec")
+        plan, = plans(code).values()
+        program = plan[3]
+        _, values, instructions = _bind(frame, np, core, program, 64)
+        split = split_steps(program)
+        assert split is not None
+        shape = (11, 13)
+        inputs = [x[:143] if type(x) is np.ndarray else x for x in values]
+        small = dict(x=src[:143], y=src[:143], np=np)
+        exec(code, small)
+        for side, result in enumerate((
+            _native(core, program, inputs, shape, 64, 3, split),
+            _split_run(np, core, program, inputs, instructions, shape, 64, 1, split),
+        )):
+            if result is not None:
+                assert result[0][0].tobytes() == small["result"].tobytes(), source
+                counts[side] += int(result[-1] > 0)
+                unhoisted += int(side == 0 and result[-1] == 0)
+    assert unhoisted >= 30
+    assert counts[0] >= 30 and counts[1] >= 120, counts
+
+
+def test_native_prefix_requires_proven_independence_and_pinned_storage(simd):
+    import numpy as np
+    x = np.arange(1, 38, dtype="float64")
+    out = np.full_like(x, -1)
+    ops = (("sqrt", (1,), 2), ("add", (0, 2), 0))
+    for count in (-1, 2, 10):
+        assert simd(ops, (x, x), (out,), 1, 9, 1, True, count) is None
+    invalid = [
+        (("sqrt", (0,), 2), ("add", (0, 2), 0)),  # reads changing output
+        (("sqrt", (1,), 0), ("add", (0, 1), 0)),  # overwritten by body
+        (("sqrt", (0,), 0), ("add", (0, 1), 2)),  # self-dependence
+    ]
+    for schedule in invalid:
+        assert simd(schedule, (x, x), (out,), 1, 9, 1, True, 1) is None
+    assert simd(ops, (x, x), (out,), 5, 9, 1, True, 1) is None
+    assert (out == -1).all()
+    assert type(simd(ops, (x, x), (out,), 1, 9, 2, True, 1)) is int
+    expected = x
+    for _ in range(9):
+        expected = expected + np.sqrt(x)
+    assert out.tobytes() == expected.tobytes()
 
 
 def test_simd_wide_arithmetic_and_transcendental_fallback(tmp_path, simd):

@@ -691,9 +691,9 @@ def test_compiler_digest_ignores_line_endings(tmp_path):
     from recompyler.ir import _fork_entry_build as build
 
     source = Path(build.__file__).resolve().parent
-    lf, crlf = tmp_path / 'lf', tmp_path / 'crlf'
-    lf.mkdir()
-    crlf.mkdir()
+    lf, crlf = tmp_path / 'lf' / 'ir', tmp_path / 'crlf' / 'ir'
+    lf.mkdir(parents=True)
+    crlf.mkdir(parents=True)
     for name in build._COMPILER_FILES:
         text = (source / name).read_bytes().replace(b'\r\n', b'\n')
         (lf / name).write_bytes(text)
@@ -701,6 +701,12 @@ def test_compiler_digest_ignores_line_endings(tmp_path):
     provider = tmp_path / 'provider.pyd'
     provider.write_bytes(b'provider\r\nbytes')
     assert build.compiler_digest(lf, provider) == build.compiler_digest(crlf, provider)
+    for module in ('_stencil_compile.py', '_element_graph.py'):
+        planner = crlf.parent / module
+        original = planner.read_bytes()
+        planner.write_bytes(original + b'\r\n# edit\r\n')
+        assert build.compiler_digest(lf, provider) != build.compiler_digest(crlf, provider)
+        planner.write_bytes(original)
     (crlf / 'typed.py').write_bytes((crlf / 'typed.py').read_bytes() + b'\r\n# edit\r\n')
     assert build.compiler_digest(lf, provider) != build.compiler_digest(crlf, provider)
 

@@ -5,7 +5,7 @@
 
 enum { WARM_FORMAT = 3 };
 static const wchar_t *const warm_compiler_files[] = RC_WARM_COMPILER_FILES;
-static const wchar_t *const warm_frame_files[] = {RC_WARM_FRAME_FILE};
+static const wchar_t *const warm_package_files[] = RC_WARM_PACKAGE_FILES;
 
 typedef struct {
     uint64_t id, change, write, size;
@@ -28,6 +28,10 @@ static int warm_directory_stamps(wchar_t *path, const wchar_t *const *names,
        order. This also rejects missing, redirected and duplicate inputs. */
     union { FILE_ID_BOTH_DIR_INFO align; char data[16384]; } buffer;
     FILE_INFO_BY_HANDLE_CLASS type = FileIdBothDirectoryRestartInfo;
+    if (count >= 32) {
+        CloseHandle(directory);
+        return 0;
+    }
     unsigned int found = 0;
     unsigned int expected = (1u << count) - 1;
     while (GetFileInformationByHandleEx(directory, type, buffer.data, sizeof(buffer.data))) {
@@ -64,7 +68,7 @@ static PyObject *warm_stamps_at(PyObject *root, int *present) {
     const wchar_t package[] = L"\\recompyler";
     const wchar_t ir[] = L"\\ir";
     PyObject *result = NULL;
-    WarmFileStamp stamps[Py_ARRAY_LENGTH(warm_compiler_files) + Py_ARRAY_LENGTH(warm_frame_files)];
+    WarmFileStamp stamps[Py_ARRAY_LENGTH(warm_compiler_files) + Py_ARRAY_LENGTH(warm_package_files)];
     if (wcslen(path) != (size_t)length) goto done;
     const wchar_t *prefix = length ? path : L".";
     if (!length) length = 1;
@@ -75,7 +79,7 @@ static PyObject *warm_stamps_at(PyObject *root, int *present) {
     }
     wmemcpy(directory, prefix, length);
     wcscpy(directory + length, package);
-    if (warm_directory_stamps(directory, warm_frame_files, Py_ARRAY_LENGTH(warm_frame_files),
+    if (warm_directory_stamps(directory, warm_package_files, Py_ARRAY_LENGTH(warm_package_files),
                               stamps + Py_ARRAY_LENGTH(warm_compiler_files), present)) {
         wcscpy(directory + length + Py_ARRAY_LENGTH(package) - 1, ir);
         int ir_present;

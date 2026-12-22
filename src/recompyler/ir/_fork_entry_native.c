@@ -5,6 +5,8 @@
 #include <stdint.h>
 #ifdef MS_WINDOWS
 #include <windows.h>
+#include <wincrypt.h>
+#include <dpapi.h>
 #include <bcrypt.h>
 #include <marshal.h>
 #ifdef _M_X64
@@ -604,6 +606,39 @@ fail:
 #include "_typed_tier0.h"
 #include "_typed_stencil_rt.h"
 #include "_typed_array_simd.h"
+
+/* Stencil recipes control native code generation. Authenticate before
+   decoding, including on a shared or explicitly selected cache path.
+   Resolve DPAPI only for applications that actually use these recipes. */
+static PyObject *stencil_recipe(PyObject *module, PyObject *args) {
+    PyObject *payload, *identity;
+    int writing;
+    if (!PyArg_ParseTuple(args, "SSp", &payload, &identity, &writing)) return NULL;
+    if (PyBytes_GET_SIZE(identity) != 32 || PyBytes_GET_SIZE(payload) <= 0 ||
+        PyBytes_GET_SIZE(payload) > 1024 * 1024) Py_RETURN_NONE;
+    static HMODULE crypt;
+    if (!crypt) crypt = LoadLibraryExW(L"crypt32.dll", NULL, LOAD_LIBRARY_SEARCH_SYSTEM32);
+    if (!crypt) Py_RETURN_NONE;
+    DATA_BLOB input = {(DWORD)PyBytes_GET_SIZE(payload), (BYTE *)PyBytes_AS_STRING(payload)};
+    DATA_BLOB entropy = {32, (BYTE *)PyBytes_AS_STRING(identity)};
+    DATA_BLOB out = {0};
+    BOOL ok;
+    if (writing) {
+        typedef BOOL (WINAPI *Seal)(DATA_BLOB *, LPCWSTR, DATA_BLOB *, PVOID,
+                                    CRYPTPROTECT_PROMPTSTRUCT *, DWORD, DATA_BLOB *);
+        Seal seal = (Seal)GetProcAddress(crypt, "CryptProtectData");
+        ok = seal && seal(&input, NULL, &entropy, NULL, NULL, CRYPTPROTECT_UI_FORBIDDEN, &out);
+    } else {
+        typedef BOOL (WINAPI *Open)(DATA_BLOB *, LPWSTR *, DATA_BLOB *, PVOID,
+                                    CRYPTPROTECT_PROMPTSTRUCT *, DWORD, DATA_BLOB *);
+        Open unseal = (Open)GetProcAddress(crypt, "CryptUnprotectData");
+        ok = unseal && unseal(&input, NULL, &entropy, NULL, NULL, CRYPTPROTECT_UI_FORBIDDEN, &out);
+    }
+    if (!ok) Py_RETURN_NONE;
+    PyObject *result = PyBytes_FromStringAndSize((char *)out.pbData, out.cbData);
+    LocalFree(out.pbData);
+    return result;
+}
 #endif
 
 static PyObject *runtime_stats(PyObject *module, PyObject *Py_UNUSED(ignored)) {
@@ -619,6 +654,8 @@ static PyMethodDef methods[]={
     {"runtime_stats",runtime_stats,METH_NOARGS,NULL},
 #ifdef MS_WINDOWS
     {"open_warm_cache",warm_open,METH_VARARGS,NULL},
+    {"stencil_recipe",stencil_recipe,METH_VARARGS,NULL},
+    {"stencil_type_version",stencil_type_version,METH_O,NULL},
     {"run_file",typed_run_file,METH_VARARGS,NULL},
     {"run_cache_build",typed_run_build,METH_NOARGS,NULL},
     {"spawn_run_compiler",typed_run_spawn,METH_VARARGS,NULL},
@@ -649,7 +686,9 @@ PyMODINIT_FUNC PyInit__fork_entry_native(void) {
     PyObject *result = PyModule_Create(&module);
 #ifdef MS_WINDOWS
     if (result && (warm_init_types(result) < 0 ||
-                   PyModule_AddIntConstant(result, "STENCIL_SIMD_PLAN", 1) < 0 ||
+                   PyModule_AddIntConstant(result, "STENCIL_SIMD_PLAN", 2) < 0 ||
+                   PyModule_AddIntConstant(result, "ARRAY_SIMD_PREFIX", 1) < 0 ||
+                   PyModule_AddIntConstant(result, "STENCIL_RESUME_PAIR", ST_RESUME_PAIR) < 0 ||
                    PyModule_AddIntConstant(result, "STENCIL_GUARDED_UPDATES",
                                           ST_GUARD_DISJOINT | ST_GUARD_BATCH_BUFFERS) < 0 ||
                    PyModule_AddStringConstant(result, "FRAME_CACHE_ABI", RC_WARM_FRAME_ABI) < 0 ||

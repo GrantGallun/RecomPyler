@@ -97,7 +97,7 @@ def automatic(execute, monkeypatch):
     from _recompyler_adapter import adapter
     from recompyler import _stencil_compile as st
 
-    if getattr(adapter, "STENCIL_SIMD_PLAN", None) != 1:
+    if getattr(adapter, "STENCIL_SIMD_PLAN", None) != 2:
         pytest.skip("requires the stencil owner SIMD ABI")
     monkeypatch.delenv("RECOMPYLER_STENCIL_SIMD", raising=False)
     handles = []
@@ -225,3 +225,108 @@ def test_owner_wide_expression_and_writable_first_alias(automatic, alias):
     step(y, x, 0.35)
     assert y.tobytes() == expected.tobytes()
     assert owner.hits == owner.simd_hits == 1
+
+
+@pytest.mark.parametrize("parameters,expr", [
+    ("x,y", "0.25 * x[i] + y[i]"),
+    ("a,x,y,b", "a * x[i] + b * y[i]"),
+    ("a,x,y,z", "a * x[i] + y[i] + z[i]"),
+    ("a,x,y", "-x[i] * a + y[i]"),
+    ("y", "-y[i]"),
+    ("x,y", "abs(x[i])"),
+    ("y", "y[i] * -0.0"),
+    ("x,y", "math.sqrt(abs(x[i]))"),
+    ("x,y", "x[i] * x[i] + y[i]"),
+    ("x,y", "(x[i] * 0.25 - 0.125) / (abs(y[i]) + 1.0)"),
+    ("y,x,z,t,a,b", "(a*x[i]+b*z[i]) * (t[i]-y[i]) + abs(x[i]-t[i])"),
+])
+def test_generalized_bindings_bitwise(automatic, parameters, expr):
+    ns = {"math": math}
+    exec(f"def step({parameters}):\n    for i in range(len(y)):\n        y[i] = {expr}", ns)
+    step = ns["step"]
+    inputs = []
+    for n, a in ((8191, 0.25), (8192, -0.25), (8195, 0.375), (20481, -0.0)):
+        data = {"a": a, "b": -0.5}
+        for j, name in enumerate("xyzt"):
+            values = [-0.0, 0.0, 1.25, -2.5, j + 0.125]
+            data[name] = array("d", (values[(i+j) % 5] for i in range(n)))
+        args = [data[key] for key in parameters.split(",")]
+        original = [v[:] if isinstance(v, array) else v for v in args]
+        step(*args)
+        inputs.append((original, data["y"].tobytes()))
+    owner, _ = automatic(step)
+    for i, (args, expected) in enumerate(inputs):
+        step(*args)
+        assert args[parameters.split(",").index("y")].tobytes() == expected
+        assert owner.simd_hits == i
+
+
+def test_multiple_aliases_and_unequal_lengths(automatic):
+    def step(y, x, z):
+        for i in range(len(y)):
+            y[i] = (x[i] + z[i]) * 0.5 - y[i]
+
+    n = 8195
+    y = array("d", [0.25]) * n
+    x = array("d", [1.5]) * n
+    owner, _ = automatic(step)
+    step(y, x, x)
+    assert y == array("d", [1.25]) * n
+    step(y, y, x)
+    assert y == array("d", [0.125]) * n
+    step(y, y, y)
+    assert y == array("d", [0.0]) * n
+    assert owner.simd_hits == 3
+    with pytest.raises(IndexError):
+        step(y, x, x[:-1])
+    assert y[:-1] == x[:-1] and y[-1] == 0.0 and owner.simd_hits == 3
+
+
+def test_wide_late_exception_restarts_before_committing(automatic):
+    def step(y, x, z):
+        for i in range(len(y)):
+            y[i] = math.sqrt(abs(x[i]) + z[i]) + y[i]
+
+    owner, feedback = automatic(step)
+    x = array("d", [-2.0]) * 8195
+    y = array("d", [3.0]) * len(x)
+    z = array("d", [2.0]) * len(x)
+    z[-1] = -3.0
+    with pytest.raises(ValueError) as reference:
+        math.sqrt(-1.0)
+    with pytest.raises(ValueError) as error:
+        step(y, x, z)
+    assert error.value.args == reference.value.args
+    assert y[:-1] == array("d", [5.0]) * (len(x)-1) and y[-1] == 3.0
+    assert owner.hits == owner.simd_hits == feedback[0] == 0
+    z[-1] = 2.0
+    step(y, x, z)
+    assert y[0] == 7.0 and y[-1] == 5.0 and owner.simd_hits == 1
+
+
+@pytest.mark.parametrize("change", ["literal", "huge", "swapped", "duplicate", "operator", "arity"])
+def test_rejects_forged_bindings_and_unary_operations(automatic, change):
+    from recompyler import _stencil_compile as st
+
+    def step(y, x, z):
+        for i in range(len(y)):
+            y[i] = -x[i] + z[i] * 0.25
+
+    schedule, order = st.compile_stencil(step, require_loop=True)[5][-1]
+    if change == "operator":
+        schedule = (("absolute", *schedule[0][1:]), *schedule[1:])
+    elif change == "literal":
+        order = (*order[:-1], order[-1] - 1)
+    elif change == "huge":
+        order = (*order[:-1], -(2**80))
+    elif change == "swapped":
+        order = (0, 2, 1, order[-1])
+    elif change == "duplicate":
+        order = (0, 1, 1, order[-1])
+    else:
+        order = order[:-1]
+    owner, _ = automatic(step, plan=(schedule, order))
+    y = array("d", [0.0]) * 8192
+    step(y, array("d", [1.5]) * len(y), array("d", [1.0]) * len(y))
+    assert y == array("d", [-1.25]) * len(y)
+    assert owner.simd_hits == 0 and owner.hits == 1

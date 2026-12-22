@@ -334,6 +334,25 @@ def _ready(directory, source_stamp):
     return None
 
 
+def _publish_tier0_only(directory, source_stamp, generation):
+    """No LLVM inputs or generation files. Publish just the empty manifest."""
+    os.makedirs(directory, exist_ok=True)
+    lease = _build_lease(directory, create=True)
+    if not lease:
+        return
+    with lease:
+        if _ready(directory, source_stamp) is not None:
+            return
+        open(os.path.join(directory, "use-tier0"), "wb").close()
+        tmp = os.path.join(directory, f"ready.{generation}.tmp")
+        with open(tmp, "xb") as stream:
+            marshal.dump((source_stamp, generation, (), (), 0), stream)
+        try:
+            os.replace(tmp, os.path.join(directory, "ready"))
+        except OSError:
+            os.unlink(tmp)
+
+
 def _find_function(code, cache, frame):
     # A hot callback already has the executing frame. Looking through every
     # loaded module on misses is expensive for closures and can select another
@@ -439,8 +458,177 @@ def _layout_key(code):
     return code.co_filename, code.co_qualname, code.co_firstlineno
 
 
-def _restore_layouts(adapter, pack, script):
-    """Recompile successful layout stencils with this process's own classes."""
+def _recipe_path(directory, code):
+    name = sha256(marshal.dumps((code.co_qualname, code.co_firstlineno), 2)).hexdigest()
+    return os.path.join(directory, "stencils", name)
+
+
+def _recipe_key(adapter, directory, code):
+    # The filename is stable across edits. The protected record is bound
+    # to the actual bytecode (including literals), ABI and compiler inputs.
+    return sha256(marshal.dumps(("stencil-2", adapter.COMPILER_DIGEST,
+                                 sys.implementation.cache_tag, directory, code), 2)).digest()
+
+
+def _has_cached_callee(directory, fn):
+    code = fn.__code__
+    if type(fn.__globals__) is dict:
+        for name in code.co_names:
+            other = fn.__globals__.get(name)
+            if (type(other) is FunctionType and other.__code__ is not code
+                    and other.__code__.co_filename == code.co_filename
+                    and os.path.isfile(_recipe_path(directory, other.__code__))):
+                return True
+    return False
+
+
+def _portable_stencil(spec):
+    # No borrowed objects, class layouts, Python helpers or process pointers.
+    # Range and len retain the adapter's normal per-entry guards.
+    extra = spec[5]
+    allowed_guards = 1 | 8  # ST_GUARD_RANGE | ST_GUARD_LEN
+    return (len(extra) == 8 and not spec[3] & ~allowed_guards and extra[4][1] == 1
+            and not any(extra[i] for i in (0, 1, 2, 5, 6)))
+
+
+def _record_bindings(adapter, fn, names, methods):
+    """Resolve a recipe using this interpreter's objects and type versions."""
+    namespace = fn.__globals__
+    if type(namespace) is not dict:
+        return None
+    globals_now = tuple((name, namespace.get(name)) for name in names)
+    guards = []
+    identity = []
+    versions = {}
+
+    def helper(obj):
+        if (type(obj) is not FunctionType or obj.__globals__ is not namespace
+                or obj.__builtins__ is not fn.__builtins__ or obj.__closure__ is not None):
+            return False
+        defaults = obj.__defaults__
+        if defaults is not None and (type(defaults) is not tuple or any(
+                type(v) is not int and type(v) is not float and type(v) is not bool for v in defaults)):
+            return False
+        identity.append((obj.__code__, defaults))
+        return True
+
+    for name, obj in globals_now:
+        if type(obj) is type:
+            version = adapter.stencil_type_version(obj)
+            # The constructor code fingerprint covers the assignments. Check
+            # the class-level assumptions of _inspect_vobj_class_stencil too.
+            attrs = obj.__dict__
+            if (not version or obj.__base__ is not object or len(obj.__bases__) != 1
+                    or obj in versions or any(attr in attrs for attr in (
+                        "__slots__", "__new__", "__getattribute__", "__getattr__",
+                        "__setattr__", "__del__", "__abstractmethods__"))):
+                return None
+            versions[obj] = version
+            identity.append("record")
+        elif type(obj) is BuiltinFunctionType:
+            # Direct math imports only. A rebound math.sqrt could itself
+            # be a different builtin, so checking the global is insufficient.
+            mod = sys.modules.get("math")
+            if (type(mod) is not ModuleType or obj.__self__ is not mod
+                    or obj.__name__ != name or vars(mod).get(name) is not obj):
+                return None
+            identity.append(("math", name))
+        elif not helper(obj):
+            return None
+
+    for index, name in methods:
+        cls = globals_now[index][1]
+        if type(cls) is not type:
+            return None
+        method = cls.__dict__.get(name)
+        if not helper(method):
+            return None
+        if name == "__init__":
+            code = method.__code__
+            # Eligible constructors use co_names only for field stores.
+            if any(field in cls.__dict__ for field in code.co_names):
+                return None
+            guards.append((cls, name, method, versions.pop(cls), code))
+        else:
+            guards.append((cls, name, method))
+    if versions:
+        return None
+    return globals_now, tuple(guards), sha256(marshal.dumps(identity, 2)).digest()
+
+
+def _record_recipe(adapter, fn, spec):
+    args, _, _, flags, _, extra = spec
+    allowed = 1 | 8 | getattr(adapter, "STENCIL_RESUME_PAIR", 0)  # range, len, pair continuation
+    if (len(extra) not in (8, 10) or flags & ~allowed or extra[4][1] != 1
+            or not extra[6] or any(extra[i] for i in (1, 2, 5, 7))
+            or any(kind not in (0, 1) for _, kind, _ in args)  # scalar i64 or f64
+            or (len(extra) == 10 and extra[8])):
+        return None
+    # Snapshot dependencies at installation. User code may replace a
+    # method or its defaults before the exit hook publishes this recipe.
+    names = tuple(name for name, _ in extra[0])
+    classes = {obj: i for i, (_, obj) in enumerate(extra[0]) if type(obj) is type}
+    if not classes or any(type(g[0]) is not type or g[0] not in classes for g in extra[6]):
+        return None
+    methods = tuple((classes[g[0]], g[1]) for g in extra[6])
+    bindings = _record_bindings(adapter, fn, names, methods)
+    if bindings is None:
+        return None
+    globals_now, guards, digest = bindings
+    if (any(a[1] is not b[1] for a, b in zip(globals_now, extra[0]))
+            or any(a[2] is not b[2] or a[3:] != b[3:] for a, b in zip(guards, extra[6]))):
+        return None
+    return names, methods, digest, extra[8:]
+
+
+def _publish_stencil(adapter, directory, code, spec, record):
+    path = _recipe_path(directory, code)
+    key = _recipe_key(adapter, directory, code)
+    extra = spec[5]
+    # Feedback is local to an installation. Only store relocatable operands.
+    payload = marshal.dumps((*spec[:5], extra[3], extra[7], record))
+    blob = adapter.stencil_recipe(sha256(payload).digest() + payload, key, True)
+    if blob is None:
+        return
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    tmp = f"{path}.{os.getpid()}.{time_ns()}"
+    stream = open(tmp, "xb")
+    try:
+        with stream:
+            stream.write(blob)
+        os.replace(tmp, path)
+    except OSError:
+        os.unlink(tmp)
+
+
+def _load_stencil(adapter, directory, fn):
+    try:
+        code = fn.__code__
+        with open(_recipe_path(directory, code), "rb") as stream:
+            blob = stream.read(1024 * 1024 + 1)
+        key = _recipe_key(adapter, directory, code)
+        payload = adapter.stencil_recipe(blob, key, False)
+        if payload is None or sha256(payload[32:]).digest() != payload[:32]:
+            return None
+        args, slots, rows, flags, pc, arrays, exits, record = marshal.loads(payload[32:], allow_code=False)
+        globals_now = guards = tail = ()
+        if record is not None:
+            names, methods, digest, tail = record
+            bindings = _record_bindings(adapter, fn, names, methods)
+            if bindings is None or bindings[2] != digest:
+                return None
+            globals_now, guards, _ = bindings
+        if fn.__code__ is not code:
+            return None
+        extra = (globals_now, (), 0, arrays, bytearray(8), (), guards, exits, *tail)
+        return adapter.install_stencil(fn, args, slots, rows, flags, pc, extra)
+    except Exception:
+        # Cache availability never changes the result of the Python call.
+        return None
+
+
+def _restore_layouts(adapter, pack, script, *, use_recipes=True):
+    """Restore portable stencils or recompile using this process's classes."""
     try:
         with open(os.path.join(pack, "layouts"), "rb") as stream:
             sites = marshal.load(stream, allow_code=False)
@@ -478,12 +666,16 @@ def _restore_layouts(adapter, pack, script):
             for caller in watched:
                 monitor.set_local_events(tool, caller, 0)
         try:
+            handle = _load_stencil(adapter, os.path.dirname(pack), fn) if use_recipes else None
+            if handle is not None:
+                handles.append((handle, True))
+                return
             from recompyler._stencil_compile import compile_stencil
             spec = compile_stencil(fn, require_loop=True, arg0=None if arg0 is monitor.MISSING else arg0)
             if spec is not None:
                 handle = adapter.install_stencil(fn, *spec)
                 if handle is not None:
-                    handles.append(handle)
+                    handles.append((handle, False))
         except Exception:
             pass
 
@@ -491,7 +683,7 @@ def _restore_layouts(adapter, pack, script):
         if monitor.get_tool(tool) == "recompyler layouts":
             monitor.clear_tool_id(tool)
             monitor.free_tool_id(tool)
-        for handle in handles:
+        for handle, _ in handles:
             handle.close()
 
     monitor.use_tool_id(tool, "recompyler layouts")
@@ -534,6 +726,8 @@ def arm(adapter, script, cache_dir, paths, *, jit="auto", stats=False):
             array_hits = arm_script(script, show_stats)
         except Exception:
             pass
+    use_recipes = (hasattr(adapter, "stencil_recipe")
+                   and os.environ.get("RECOMPYLER_STENCIL_CACHE") != "0")
     ready = _ready(directory, source_stamp)
     tier0_only = False
     if ready is not None:
@@ -558,7 +752,7 @@ def arm(adapter, script, cache_dir, paths, *, jit="auto", stats=False):
                        else adapter.open_warm_cache(names, pack))
             if "__main__" in names:
                 session.watch_main()
-            restored = _restore_layouts(adapter, pack, script)
+            restored = _restore_layouts(adapter, pack, script, use_recipes=use_recipes)
             if show_stats:
                 from atexit import register as _reg
                 def _print_warm_stats():
@@ -579,7 +773,10 @@ def arm(adapter, script, cache_dir, paths, *, jit="auto", stats=False):
                     if excluded:
                         extra += f" excluded={len(excluded)}"
                     if restored:
-                        extra += f" layout_hits={sum(h.owner.hits for h in restored)}"
+                        extra += f" layout_hits={sum(h.owner.hits for h, _ in restored)}"
+                        reused = sum(cached for _, cached in restored)
+                        if reused:
+                            extra += f" stencil_reused={reused}"
                     if show_entries and hasattr(session, "entry_stats"):
                         events = {1: "start", 2: "resume", 4: "backedge"}
                         for path, name, line, event, pc, calls, deopts, retired in session.entry_stats():
@@ -637,6 +834,9 @@ def arm(adapter, script, cache_dir, paths, *, jit="auto", stats=False):
     tier0_handles = []
     object_bound = set()
     layout_stencils = {}
+    recipes = []
+    recipe_hits = 0
+    recipe_dir = use_recipes and os.path.isdir(os.path.join(directory, "stencils"))
     tier0_names = []
     stencil_names = []
     np_fused_names = []
@@ -705,9 +905,14 @@ def arm(adapter, script, cache_dir, paths, *, jit="auto", stats=False):
         except ValueError:
             pass
 
+    def _remember_layout(code, handle, caller_code, frame):
+        caller = caller_code or (frame.f_back.f_code if frame and frame.f_back else None)
+        if caller is not None and caller.co_filename == script and not caller.co_flags & 0x180:
+            layout_stencils[id(code)] = handle, (_layout_key(caller), _layout_key(code))
+
     def _try_tier0_fn(fn, *, frame=None, caller_code=None, allow_retry=False, arg0=None,
                       loop_candidate=False):
-        nonlocal compiling, compile_ns, has_training_candidates
+        nonlocal compiling, compile_ns, has_training_candidates, recipe_hits
         if not has_fast_tier0 or compiling or finished:
             return False
         code = getattr(fn, "__code__", None)
@@ -745,6 +950,21 @@ def arm(adapter, script, cache_dir, paths, *, jit="auto", stats=False):
                     if handle is not None:
                         tier0_names.append(code.co_name)
             try_stencil = handle is None and has_stencil and (loop_candidate or _may_have_stencil_loop(code))
+            if try_stencil and recipe_dir and code.co_filename == script:
+                handle = _load_stencil(adapter, directory, fn)
+                if handle is not None:
+                    object_bound.add(key)
+                    # A changed caller can train a new warm pack around
+                    # the same cached loop. Keep its restoration site.
+                    _remember_layout(code, handle, caller_code, frame)
+                    stencil_names.append(code.co_name)
+                    recipe_hits += 1
+                    try_stencil = False
+                elif (not allow_retry and not code.co_argcount and not code.co_kwonlyargcount
+                      and _has_cached_callee(directory, fn)):
+                    # Let start() probe the known callee before paying for
+                    # speculative wrapper analysis. Hot retries still run.
+                    return False
             if try_stencil:
                 from recompyler._stencil_compile import (_StencilPlan, compile_stencil_with_feedback,
                                                          compile_range_regions, prefer_closed_form,
@@ -769,13 +989,26 @@ def arm(adapter, script, cache_dir, paths, *, jit="auto", stats=False):
                                                   or 45 <= ins[4] <= 56 or 64 <= ins[4] <= 78)
                                for ins in sspec[2]):
                             object_bound.add(key)
-                        # Single-layout methods already have warm bindings.
+                        # Packed constructors depend on live classes, even when
+                        # their producer takes no object arguments. Replan them
+                        # alongside other warm entries using this process's types.
                         if (any(kind == ST_ARG_I64_ROWS for _, kind, _ in sspec[0])
+                                or (sspec[5][3] and any(g[1] == "__init__" for g in sspec[5][6]))
                                 or (len(sspec[-1]) == 10 and len(sspec[-1][8]) > 1)):
-                            caller = caller_code or (frame.f_back.f_code if frame and frame.f_back else None)
-                            if (caller is not None and caller.co_filename == script
-                                    and not caller.co_flags & 0x180):
-                                layout_stencils[key] = handle, (_layout_key(caller), _layout_key(code))
+                            _remember_layout(code, handle, caller_code, frame)
+                        if use_recipes and code.co_filename == script and len(recipes) < 16:
+                            record = None
+                            if sspec[5][6]:
+                                try:
+                                    record = _record_recipe(adapter, fn, sspec)
+                                except Exception:
+                                    # An optional recipe cannot invalidate an installed handle.
+                                    pass
+                            if record is not None:
+                                _remember_layout(code, handle, caller_code, frame)
+                                recipes.append((code, sspec, record))
+                            elif (key in object_bound or key in layout_stencils) and _portable_stencil(sspec):
+                                recipes.append((code, sspec, None))
                         if seq_subscrs:
                             tier0_obs.append((key, obs_buf, seq_subscrs))
                         if synth_calls:
@@ -1263,6 +1496,13 @@ def arm(adapter, script, cache_dir, paths, *, jit="auto", stats=False):
                 counts.pop(cid, None)
                 layouts.append(key)
         layout_stencils.clear()
+        for code, spec, record in recipes:
+            if spec[5][4][0]:
+                try:
+                    _publish_stencil(adapter, directory, code, spec, record)
+                except Exception:
+                    pass
+        recipes.clear()
         while tier0_handles:
             handle = tier0_handles.pop()
             try:
@@ -1300,6 +1540,8 @@ def arm(adapter, script, cache_dir, paths, *, jit="auto", stats=False):
                 parts.append(f"tier0_c={len(tier0_names)}({','.join(tier0_names)})")
             if stencil_names:
                 parts.append(f"stencils={len(stencil_names)}({','.join(stencil_names)})")
+            if recipe_hits:
+                parts.append(f"stencil_reused={recipe_hits}")
             if np_fused_names:
                 parts.append(f"numpy_fused={len(np_fused_names)}({','.join(np_fused_names)})")
             if jit_names:
@@ -1354,7 +1596,11 @@ def arm(adapter, script, cache_dir, paths, *, jit="auto", stats=False):
             if adapter.run_cache_build() is None or file_stamp(script) != source_stamp:
                 return
             job = _snapshot(counts, limit, script, tier0_feedback, call_targets, loop_starts)
+            # A whole-function stencil may consume the last training
+            # candidate. Publish the empty pack with its Tier-0 marker.
             if not job:
+                if layouts:
+                    _publish_tier0_only(directory, source_stamp, generation)
                 return
             if _build_in_progress(directory) or _ready(directory, source_stamp) is not None:
                 return
