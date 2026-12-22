@@ -1254,7 +1254,7 @@ def arm(adapter, script, cache_dir, paths, *, jit="auto", stats=False):
         monitor.clear_tool_id(tool)
         monitor.free_tool_id(tool)
         fusion_groups = fused_ops = loads_saved = stores_saved = 0
-        carried_loops = 0
+        carried_loops = simd_hits = 0
         # A start entry trained from bytecode feedback cannot recover the
         # packed layout. Keep real completions, not speculative installs.
         layouts = []
@@ -1269,6 +1269,7 @@ def arm(adapter, script, cache_dir, paths, *, jit="auto", stats=False):
                 if show_stats:
                     owner = getattr(handle, "owner", None)
                     carried_loops += getattr(owner, "carried_loops", 0)
+                    simd_hits += getattr(owner, "simd_hits", 0)
                     fusion = getattr(owner, "fusion", None)
                     if fusion:
                         fusion_groups += fusion[0]
@@ -1324,6 +1325,8 @@ def arm(adapter, script, cache_dir, paths, *, jit="auto", stats=False):
                 except Exception:
                     pass
             parts.append(f"wall={ms:.1f}ms")
+            if simd_hits:
+                parts.append(f"simd_hits={simd_hits}")
             if fusion_groups:
                 parts.append(f"fusion_groups={fusion_groups} fused_ops={fused_ops}"
                              f" slot_loads_saved={loads_saved} slot_stores_saved={stores_saved}"

@@ -628,6 +628,7 @@ static PyMethodDef methods[]={
     {"install_fused_np",install_fused_np,METH_VARARGS,NULL},
 #ifdef RC_ST_HAS_X64_INTRIN
     {"run_array_simd",rc_array_run,METH_VARARGS,NULL},
+    {"run_stencil_simd",rc_stencil_simd,METH_VARARGS,NULL},
 #endif
     {"python_image",python_image,METH_NOARGS,NULL},
     {"cache_signature",warm_cache_signature,METH_VARARGS,NULL},
@@ -648,6 +649,9 @@ PyMODINIT_FUNC PyInit__fork_entry_native(void) {
     PyObject *result = PyModule_Create(&module);
 #ifdef MS_WINDOWS
     if (result && (warm_init_types(result) < 0 ||
+                   PyModule_AddIntConstant(result, "STENCIL_SIMD_PLAN", 1) < 0 ||
+                   PyModule_AddIntConstant(result, "STENCIL_GUARDED_UPDATES",
+                                          ST_GUARD_DISJOINT | ST_GUARD_BATCH_BUFFERS) < 0 ||
                    PyModule_AddStringConstant(result, "FRAME_CACHE_ABI", RC_WARM_FRAME_ABI) < 0 ||
                    PyModule_AddStringConstant(result, "COMPILER_DIGEST", RC_WARM_COMPILER_DIGEST) < 0))
         Py_CLEAR(result);

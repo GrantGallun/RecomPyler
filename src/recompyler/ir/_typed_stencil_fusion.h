@@ -64,13 +64,65 @@ static RcForm rc_form(int op) {
 static int rc_f_reads(const RcStInst *v, int slot) {
     int flags = rc_form(v->st_id).flags;
     return v->off_a == slot || (!(flags & RC_F_UNARY) && v->off_b == slot) ||
-        (v->st_id == ST_ARR_LOAD && v->off_a + 8 == slot) ||
+        ((v->st_id == ST_ARR_LOAD || v->st_id == ST_ARR_STORE) && v->off_a + 8 == slot) ||
+        (v->st_id == ST_ARR_STORE && v->off_d == slot) ||
         ((flags & RC_F_ADDEND) && (int32_t)v->imm64 == slot) ||
         ((flags & RC_F_MASK) && (int32_t)(v->imm64 >> 32) == slot);
 }
 
 #define RC_F_REGS 4
-#define RC_F_WINDOW 24
+#define RC_F_RELOADS 2
+#define RC_F_BASE 24
+#define RC_F_LIMIT 64
+
+typedef struct {
+    unsigned char last, store;
+} RcFUse;
+
+static RcFUse rc_f_use(const RcStInst *v, int i, int n) {
+    RcFUse use = {(unsigned char)i, 1};
+    int d = v[i].off_d;
+    for (int j = i+1; j < n; ++j) {
+        if (rc_f_reads(&v[j], d)) use.last = (unsigned char)j;
+        if (v[j].st_id != ST_ARR_STORE && v[j].off_d == d) {
+            use.store = 0;
+            break;
+        }
+    }
+    return use;
+}
+
+/* Extend a window while its definitions feed later instructions. An edge
+   crossing a cut needs a register. An overwritten slot saves a writeback.
+   Ordinary groups can stop at a cheap cut, but a range needs its full body.
+   These are admission estimates only: the allocator also checks scratch and
+   carry requirements, and the emitter measures exact code size. */
+static int rc_f_width(const RcStInst *v, int n, int loop, RcFUse *uses) {
+    int delta[RC_F_LIMIT] = {0}, savings = 0, live = 0, excess = 0;
+    int limit = n - (v[n-1].st_id == ST_ARR_STORE);
+    for (int j = 0; j < limit; ++j) {
+        RcFUse use = rc_f_use(v, j, n);
+        uses[j] = use;
+        if (use.last > j) {
+            ++delta[j];
+            --delta[use.last];
+            ++savings;
+        }
+        savings += !use.store;
+        live += delta[j];
+        /* Each excess live range must cost at least one reload. The
+           allocator below verifies that a clean victim actually exists. */
+        if (live - RC_F_REGS > excess) excess = live - RC_F_REGS;
+        if (excess > RC_F_RELOADS) return RC_F_BASE;
+        if (!loop && j+1 >= RC_F_BASE && !live) {
+            n = j+1;
+            break;
+        }
+    }
+    /* Require at least one projected slot saving per two operations to
+       justify the longer live-range scan. Sparse regions retain short groups. */
+    return (savings - excess) * 2 >= n ? n : RC_F_BASE;
+}
 /* ghccc trampoline: r13 = slot base, rbp = breaker. Only r8..r11 or
    xmm0..xmm3 are live between the scalar stencils in one group. */
 static unsigned char *rc_f_emit(unsigned char *p, int fp, unsigned char opcode,
@@ -144,7 +196,7 @@ static unsigned char *rc_f_bits(unsigned char *p, int fp, int reg, int slot) {
 /* Preserve Python negative indexing. An unsigned comparison after adding
    length rejects both positive overflow and indices below -len. */
 static unsigned char *rc_f_index(unsigned char *p, RcStInst *ins, size_t offset,
-                                 int fp, int dst, int index) {
+                                 int fp, int reg, int index) {
     p = rc_f_bits(p, fp, index, ins->off_b);
     p = rc_f_scratch(p, 1, ins->off_a + 8);             /* rcx = length */
     *p++ = 0x48; *p++ = 0x8d; *p++ = 0x14; *p++ = 0x08; /* lea rdx,[rax+rcx] */
@@ -153,9 +205,10 @@ static unsigned char *rc_f_index(unsigned char *p, RcStInst *ins, size_t offset,
     *p++ = 0x48; *p++ = 0x39; *p++ = 0xc8;             /* cmp rax,rcx */
     p = rc_f_branch(p, ins->bytes, offset, 0x83);        /* jae decline */
     p = rc_f_scratch(p, 2, ins->off_a);                 /* rdx = data */
-    if (fp) { *p++ = 0xf2; *p++ = 0x0f; *p++ = 0x10; }
-    else { *p++ = 0x4c; *p++ = 0x8b; }
-    *p++ = (unsigned char)(0x04 | (dst << 3));
+    int store = ins->st_id == ST_ARR_STORE;
+    if (fp) { *p++ = 0xf2; *p++ = 0x0f; *p++ = store ? 0x11 : 0x10; }
+    else { *p++ = 0x4c; *p++ = store ? 0x89 : 0x8b; }
+    *p++ = (unsigned char)(0x04 | (reg << 3));
     *p++ = 0xc2;                                        /* [rdx+rax*8] */
     return p;
 }
@@ -164,17 +217,18 @@ static unsigned char *rc_f_index(unsigned char *p, RcStInst *ins, size_t offset,
    exit. The bounded window keeps the planner linear in program length.
    Never drop a potentially visible slot merely because it looks temporary. */
 static int rc_f_group(RcStInst *v, int count, int fp, size_t offset, RcFusionStats *stats,
-                      int carry) {
+                      const int *carry, int lanes, const RcFUse *uses) {
     int value[RC_F_REGS] = {-1,-1,-1,-1}, until[RC_F_REGS] = {-1,-1,-1,-1};
+    int clean[RC_F_REGS] = {0}, reloads = 0;
     unsigned saved_loads = 0, saved_stores = 0, original = 0, size = 0;
-    if (carry >= 0) {
-        /* The preheader loads the incoming value into r8/xmm0. */
-        value[0] = carry;
+    for (int r = 0; r < lanes; ++r) {
+        /* Each incoming value is live up to its last read before redefinition. */
+        value[r] = carry[r];
         for (int j = 0; j < count; ++j) {
-            if (rc_f_reads(&v[j], carry)) until[0] = j;
-            if (v[j].off_d == carry) break;
+            if (rc_f_reads(&v[j], carry[r])) until[r] = j;
+            if (v[j].off_d == carry[r]) break;
         }
-        if (until[0] < 0) return 0;
+        if (until[r] < 0) return 0;
     }
     for (int i = 0; i < count; ++i) {
         RcStInst *ins = &v[i];
@@ -183,17 +237,29 @@ static int rc_f_group(RcStInst *v, int count, int fp, size_t offset, RcFusionSta
         int a = ins->off_a, b = ins->off_b, d = ins->off_d;
         int binary = !(form.flags & RC_F_UNARY);
         int c = (int32_t)ins->imm64, m = (int32_t)(ins->imm64 >> 32);
-        int left = -1, right = -1, addend = -1, mask = -1, free_reg = -1;
+        int left = -1, right = -1, addend = -1, mask = -1, free_reg = -1, source = -1;
         for (int r = 0; r < RC_F_REGS; ++r) {
             if (until[r] < i) { free_reg = r; continue; }
             /* The pointer and length are read together from the frame.
-               Split before the load if either was just computed. */
-            if (ins->st_id == ST_ARR_LOAD && (value[r] == a || value[r] == a + 8))
+               Split before the access if either was just computed. */
+            if ((ins->st_id == ST_ARR_LOAD || ins->st_id == ST_ARR_STORE) &&
+                    (value[r] == a || value[r] == a + 8))
                 return -1;
+            if (value[r] == d) source = r;
             if (value[r] == a) left = r;
             if (binary && value[r] == b) right = r;
             if ((form.flags & RC_F_ADDEND) && value[r] == c) addend = r;
             if ((form.flags & RC_F_MASK) && value[r] == m) mask = r;
+        }
+        /* A terminal store consumes D without overwriting its slot. Keep
+           the ordinary writeback so later groups can still read D. */
+        if (ins->st_id == ST_ARR_STORE) {
+            if (source < 0 || i != count - 1) return -1;
+            unsigned char *p = rc_f_index(ins->bytes, ins, offset + size, fp, source, right);
+            saved_loads += 1 + (right >= 0);
+            ins->size = (unsigned char)(p - ins->bytes);
+            size += ins->size;
+            continue;
         }
         if ((form.flags & RC_F_COMMUTE) && right >= 0 && until[right] == i &&
                 (left < 0 || until[left] > i)) {
@@ -202,12 +268,22 @@ static int rc_f_group(RcStInst *v, int count, int fp, size_t offset, RcFusionSta
         }
         int dst = left >= 0 && until[left] == i && left != addend && left != mask ? left : free_reg;
         if (ins->st_id == ST_ARR_LOAD && right >= 0 && until[right] == i) dst = right;
-        if (dst < 0) return -1;  /* retry a shorter prefix under pressure */
-        int last = i, store = 1;
-        for (int j = i + 1; j < count; ++j) {
-            if (rc_f_reads(&v[j], d)) last = j;
-            if (v[j].off_d == d) { store = 0; break; }
+        /* A slot already written back can be read from the frame later.
+           Prefer the most distant single remaining consumer. Never evict
+           an input, an unmaterialized definition or either end of a carry. */
+        if (dst < 0 && reloads < RC_F_RELOADS) {
+            for (int r = 0; r < RC_F_REGS; ++r) {
+                if (!clean[r] || until[r] <= i || (dst >= 0 && until[r] <= until[dst]))
+                    continue;
+                int j = i;
+                while (j < until[r] && !rc_f_reads(&v[j], value[r])) ++j;
+                if (j == until[r]) dst = r;
+            }
+            if (dst >= 0) ++reloads;
         }
+        if (dst < 0) return -1;  /* retry a shorter prefix under pressure */
+        RcFUse use = uses ? uses[i] : rc_f_use(v, i, count);
+        int last = use.last, store = use.store;
         unsigned char *p = ins->bytes;
         if (ins->st_id == ST_ARR_LOAD) {
             p = rc_f_index(p, ins, offset + size, fp, dst, right);
@@ -254,9 +330,22 @@ static int rc_f_group(RcStInst *v, int count, int fp, size_t offset, RcFusionSta
             p = rc_f_emit(p, 0, (form.flags & RC_F_SUB) ? 0x2b : 0x03, dst, addend, c);
         if (form.flags & RC_F_MASK)
             p = rc_f_emit(p, 0, 0x23, dst, mask, m);
-        if (carry >= 0 && i == count - 1) {
-            if (dst != 0) p = rc_f_emit(p, fp, fp ? 0x10 : 0x8b, 0, dst, 0);
-        } else if (store)
+        /* Put each final definition back in its designated backedge lane.
+           The value may still feed later instructions this iteration. Never
+           evict an unrelated temporary whose last use is still ahead. */
+        for (int r = 0; store && r < lanes; ++r) {
+            if (d != carry[r]) continue;
+            if (dst != r) {
+                if (until[r] > i) return -1;
+                p = rc_f_emit(p, fp, fp ? 0x10 : 0x8b, r, dst, 0);
+                until[dst] = i;
+                dst = r;
+            }
+            last = count;
+            break;
+        }
+        clean[dst] = store && last != count;
+        if (clean[dst])
             p = rc_f_emit(p, fp, fp ? 0x11 : 0x89, dst, -1, d);
         value[dst] = d;
         until[dst] = last;
@@ -266,10 +355,9 @@ static int rc_f_group(RcStInst *v, int count, int fp, size_t offset, RcFusionSta
         ins->size = (unsigned char)(p - ins->bytes);
         size += ins->size;
     }
-    if (carry >= 0) {
-        if (!saved_loads) return 0;
-        --saved_loads;  /* one static load in the preheader */
-    }
+    if (saved_loads < (unsigned)lanes) return 0;
+    saved_loads -= lanes;  /* one static load per lane in the preheader */
+    if (saved_loads + saved_stores < 2u * reloads) return -1;
     if (!saved_loads || size > original) return 0;
     stats->groups++;
     stats->ops += count;
@@ -287,18 +375,19 @@ static int rc_f_loop(RcStInst *v, int i, size_t *offsets, size_t *offset,
                      RcFusionStats *stats) {
     RcStInst *head = &v[i];
     int end = head->target, n = end - i - 3;
-    if (n < 2 || n > RC_F_WINDOW || v[end-2].st_id != ST_POLL_BREAKER ||
+    if (n < 2 || n > RC_F_LIMIT || v[end-2].st_id != ST_POLL_BREAKER ||
         v[end-1].st_id != ST_JMP || v[end-1].target != i ||
         v[end-1].entry || v[end-2].entry) return 0;
     int cur = head->off_a, stop = head->off_b, index = head->off_d;
-    int carry = v[end-3].off_d, bank = 0;
-    if (cur == stop || cur == index || stop == index || carry == index) return 0;
+    int bank = 0;
+    if (cur == stop || cur == index || stop == index) return 0;
     unsigned original = 0;
     for (int k = i; k < end; ++k) {
         original += STENCIL_DESCS[v[k].st_id].code_len;
         if (k == i || k >= end-2) continue;
         int next = rc_form(v[k].st_id).bank;
-        if (v[k].entry || next == RC_F_BARRIER || rc_f_reads(&v[k], cur) ||
+        if (v[k].entry || next == RC_F_BARRIER || v[k].st_id == ST_ARR_STORE ||
+            rc_f_reads(&v[k], cur) ||
             v[k].off_d == cur || v[k].off_d == stop) return 0;
         if (next != RC_F_COPY) {
             if (bank && next != bank) return 0;
@@ -306,6 +395,24 @@ static int rc_f_loop(RcStInst *v, int i, size_t *offsets, size_t *offset,
         }
     }
     if (!bank) return 0;
+    RcFUse uses[RC_F_LIMIT];
+    if (n > RC_F_BASE && rc_f_width(v+i+1, n, 1, uses) != n) return 0;
+    /* A register is worth carrying only if the slot is both written and
+       read before its first definition. Prefer the last reduction so the
+       one-lane fallback retains the original allocation under pressure. */
+    int carry[2], lanes = 0;
+    for (int k = end-3; k > i && lanes < 2; --k) {
+        int slot = v[k].off_d;
+        if (slot == index || (lanes && slot == carry[0])) continue;
+        for (int j = i+1; j <= k; ++j) {
+            if (rc_f_reads(&v[j], slot)) {
+                carry[lanes++] = slot;
+                break;
+            }
+            if (v[j].off_d == slot) break;
+        }
+    }
+    if (!lanes) return 0;
     int fp = bank == RC_F_DOUBLE;
     unsigned char *p = rc_f_scratch(head->bytes, 6, cur); /* rsi */
     p = rc_f_scratch(p, 7, stop);                          /* rdi */
@@ -313,14 +420,23 @@ static int rc_f_loop(RcStInst *v, int i, size_t *offsets, size_t *offset,
     *p++ = 0x0f; *p++ = 0x8d;                             /* jge exit */
     unsigned char *skip = p;
     p += 4;
-    p = rc_f_emit(p, fp, fp ? 0x10 : 0x8b, 0, -1, carry);
-    size_t top = *offset + (p - head->bytes);
-    *p++ = 0x49; *p++ = 0x89; *p++ = 0xb5;               /* [r13+index] = rsi */
-    memcpy(p, &index, 4); p += 4;
-    *p++ = 0x48; *p++ = 0xff; *p++ = 0xc6;               /* inc rsi */
-    head->size = (unsigned char)(p - head->bytes);
-    RcFusionStats trial = *stats;
-    if (rc_f_group(v+i+1, n, fp, *offset + head->size, &trial, carry) != 1) return 0;
+    unsigned char *preheader = p;
+    RcFusionStats trial;
+    size_t top;
+    for (;;) {
+        p = preheader;
+        for (int r = 0; r < lanes; ++r)
+            p = rc_f_emit(p, fp, fp ? 0x10 : 0x8b, r, -1, carry[r]);
+        top = *offset + (p - head->bytes);
+        *p++ = 0x49; *p++ = 0x89; *p++ = 0xb5;           /* [r13+index] = rsi */
+        memcpy(p, &index, 4); p += 4;
+        *p++ = 0x48; *p++ = 0xff; *p++ = 0xc6;           /* inc rsi */
+        head->size = (unsigned char)(p - head->bytes);
+        trial = *stats;
+        if (rc_f_group(v+i+1, n, fp, *offset + head->size, &trial, carry, lanes,
+                       n > RC_F_BASE ? uses : NULL) == 1) break;
+        if (--lanes == 0) return 0;
+    }
 
     size_t pos = *offset;
     for (int k = i; k < end-2; ++k) {
@@ -345,7 +461,8 @@ static int rc_f_loop(RcStInst *v, int i, size_t *offsets, size_t *offset,
     memcpy(p, &back, 4); p += 4;
     *p++ = 0x49; *p++ = 0x89; *p++ = 0xb5;               /* [r13+cur] = rsi */
     memcpy(p, &cur, 4); p += 4;
-    p = rc_f_emit(p, fp, fp ? 0x11 : 0x89, 0, -1, carry);
+    for (int r = 0; r < lanes; ++r)
+        p = rc_f_emit(p, fp, fp ? 0x11 : 0x89, r, -1, carry[r]);
     tail->size = (unsigned char)(p - tail->bytes);
     pos += tail->size;
     if (pos - *offset > original) return 0;
@@ -374,9 +491,17 @@ static size_t rc_f_layout(RcStInst *v, int n, size_t *offsets, int allow,
             i = v[i].target;
             continue;
         }
-        int end = i, bank = 0;
+        int end = i, bank = 0, base_bank = 0;
         if (allow) {
-            while (end < n && end - i < RC_F_WINDOW && (end == i || !v[end].entry)) {
+            while (end < n && end - i < RC_F_LIMIT && (end == i || !v[end].entry)) {
+                if (end - i == RC_F_BASE) base_bank = bank;
+                /* Keep stores as loop barriers and never move a later
+                   access ahead of a potentially aliasing write. */
+                if (v[end].st_id == ST_ARR_STORE && end > i) {
+                    if (!bank) bank = RC_F_INT;  /* raw 64-bit copies */
+                    ++end;
+                    break;
+                }
                 int next = rc_form(v[end].st_id).bank;
                 if (next == RC_F_BARRIER) break;
                 if (next != RC_F_COPY) {
@@ -387,12 +512,32 @@ static size_t rc_f_layout(RcStInst *v, int n, size_t *offsets, int allow,
             }
         }
         if (end == i) ++end;
+        RcFUse uses[RC_F_LIMIT];
+        int planned = end - i;
+        if (end - i > RC_F_BASE) {
+            end = i + (bank ? rc_f_width(v+i, planned, 0, uses) : RC_F_BASE);
+            if (end - i == RC_F_BASE) bank = base_bank;
+        }
         int fused = 0;
         while (end - i >= 2 && bank) {
-            int result = rc_f_group(v + i, end - i, bank == RC_F_DOUBLE, offset, stats, -1);
+            /* A shorter prefix needs fresh writeback decisions, even at a
+               cut with zero live registers: later overwrites no longer count. */
+            int result = rc_f_group(v + i, end - i, bank == RC_F_DOUBLE, offset, stats, NULL, 0,
+                                    planned > RC_F_BASE && end - i == planned ? uses : NULL);
+            if (result != 1 && end - i > RC_F_BASE) {
+                end = i + RC_F_BASE;
+                bank = base_bank;
+                continue;
+            }
             if (result >= 0) {
                 fused = result;
                 break;
+            }
+            /* A store with no forwarded value must not split an otherwise
+               profitable arithmetic group. */
+            if (v[end-1].st_id == ST_ARR_STORE) {
+                --end;
+                continue;
             }
             /* Shorten live ranges by spilling at a group boundary. The
                next group starts with a clean register file. */

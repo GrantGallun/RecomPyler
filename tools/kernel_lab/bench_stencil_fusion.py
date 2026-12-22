@@ -102,15 +102,20 @@ def session(script, launcher, count, require_fusion, previous=None):
             raise RuntimeError((script.name, side, run.stderr[:600]))
         hits = re.findall(rb"native_hits=(\d+)", run.stderr)
         loops = re.findall(rb"carried_loops=(\d+)", run.stderr)
+        vectors = re.findall(rb"simd_hits=(\d+)", run.stderr)
         return elapsed / 1e6, sum(map(float, jobs)), (sum(map(int, groups)),
-                                                      sum(map(int, hits)), sum(map(int, loops)))
+                                                      sum(map(int, hits)), sum(map(int, loops)),
+                                                      sum(map(int, vectors)))
 
     return measure
 
 
 def suite(root, args):
     sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-    from bench_suite import WORKLOADS
+    if args.planner:
+        from _planner_cases import WORKLOADS
+    else:
+        from bench_suite import WORKLOADS
 
     process, job = [], []
     for name in (args.cases or WORKLOADS):
@@ -182,8 +187,13 @@ def main():
     parser.add_argument("--settled", action="store_true", help="reuse one trained cache per launcher in --runs")
     mode = parser.add_mutually_exclusive_group()
     mode.add_argument("--suite", action="store_true", help="compare bench_suite session workloads")
+    mode.add_argument("--planner", action="store_true", help="compare focused planner workloads")
     mode.add_argument("--runs", nargs="+", metavar="NAME", help="compare first and repeat run by workload")
     args = parser.parse_args()
+    if args.planner:
+        if not args.previous:
+            parser.error("--planner requires --previous and --launcher")
+        args.suite = True
     if args.cases and not args.suite:
         parser.error("--cases requires --suite")
     if args.settled and not args.runs:

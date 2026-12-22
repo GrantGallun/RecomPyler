@@ -119,6 +119,66 @@ def _other_operand(inst, result, commutative):
     return None
 
 
+_PURE_UNARY = frozenset((ST_MOV, ST_I64_TO_F64, ST_I64_TO_F64_EXACT, ST_INEG, ST_IABS,
+                         ST_FNEG, ST_FABS, ST_FSQRT))
+_PURE_BINARY = frozenset((ST_IADD, ST_ISUB, ST_IMUL, ST_IFLOORDIV, ST_IMOD, ST_IAND, ST_IOR,
+                          ST_IXOR, ST_ILSHIFT, ST_IRSHIFT, ST_FADD, ST_FSUB, ST_FMUL, ST_FDIV))
+
+
+def _hoist_range_invariants(body, budget):
+    """Move stable guarded reads and arithmetic out of simple counted loops."""
+    if budget <= 0 or not any(row[0] == ST_RANGE_NEXT for row in body):
+        return
+    from ._stencil_graph import reads as inputs_of
+    targets = {row[5] for row in body if row[5] >= 0}
+    # Visit from the end so an insertion never shifts an unvisited header.
+    for i in range(len(body) - 1, -1, -1):
+        op, cur, stop, index, _, end = body[i]
+        if (op != ST_RANGE_NEXT or not i + 4 <= end <= len(body)
+                or body[end - 2][0] != ST_POLL_BREAKER
+                or body[end - 1][0] != ST_JMP or body[end - 1][5] != i
+                or any(j in targets for j in range(i + 1, end))):
+            continue
+        # All accepted instructions write exactly one slot. No intervening
+        # store, helper, control transfer or other visible effect is allowed.
+        writes = {cur, index}
+        seen = {cur, stop, index}
+        candidates = {}
+        for row in body[i + 1:end - 2]:
+            kind, a, b, d, _, _ = row
+            reads = inputs_of(row)
+            if reads is None or kind == ST_FIELD_LOAD:
+                break
+            seen.update(reads)
+            if d not in seen:
+                candidates[d] = (row, reads)
+            seen.add(d)
+            if d in writes:
+                # A reused temporary must retain all its definitions.
+                candidates.pop(d, None)
+            writes.add(d)
+        else:
+            lifted = []
+            for row, reads in candidates.values():
+                if writes.isdisjoint(reads):
+                    lifted.append(row)
+                    writes.remove(row[3])
+            if not any(row[0] != ST_MOV for row in lifted):
+                continue
+            # Skip all speculative work for an empty range (invalid index,
+            # divide by zero, etc.). External entries still visit this guard.
+            kept = [row for row in body[i + 1:end - 2] if row[3] in writes]
+            body[i:end - 2] = [[ST_BR_IGE, cur, stop, 0, 0, end], *lifted, body[i], *kept]
+            for row in body:
+                if row[5] > i:
+                    row[5] += 1
+            body[end][5] = i + 1 + len(lifted)
+            budget -= 1
+            if not budget:
+                return
+            targets = {row[5] for row in body if row[5] >= 0}
+
+
 def _fuse_masked_arithmetic(body, nonnegative_constants):
     if not nonnegative_constants or not any(inst[0] == ST_IAND for inst in body):
         return body
@@ -295,6 +355,8 @@ ST_GUARD_FILTER = 8192
 ST_GUARD_ISINSTANCE = 16384
 ST_GUARD_SET = 32768
 ST_GUARD_DICT = 65536
+ST_GUARD_BATCH_BUFFERS = 131072
+ST_GUARD_DISJOINT = 262144
 
 # C math table IDs (sync with _typed_stencil_rt.h)
 _MATH_1_IDS = {
@@ -400,6 +462,14 @@ T_CONST_KWNAMES = "const_kwnames"
 T_VOBJ_CLS = "vobj_cls"
 T_VOBJ = "vobj"
 T_SELF_FN = "self_fn"
+
+
+def _len_local(ops, pos):
+    """Return the local in a direct len(local) expression at a CALL site."""
+    if (pos >= 2 and ops[pos][2] == 1 and ops[pos-2][1] == "LOAD_GLOBAL"
+            and ops[pos-2][3] == "len" and ops[pos-1][1] == "LOAD_FAST"):
+        return ops[pos-1][3]
+    return None
 
 
 def _is_inlineable_fn(obj):
@@ -1054,7 +1124,7 @@ def _prepare_stencil(code, require_loop, plan):
     return ops, offset_to_idx, ret_pc
 
 
-def _compile_stencil_impl(fn, code, decoded, frame, signature, allow_vdict):
+def _compile_stencil_impl(fn, code, decoded, frame, signature, allow_vdict, batch=None):
     """Each attempt owns its type information and emitted instructions."""
     ops, offset_to_idx, ret_pc = decoded
     nargs = code.co_argcount
@@ -1318,7 +1388,7 @@ def _compile_stencil_impl(fn, code, decoded, frame, signature, allow_vdict):
             n += 1
             k = (key, n)
 
-    guard_flags = 0
+    guard_flags = ST_GUARD_BATCH_BUFFERS if batch is not None else 0
     global_guards = {}  # name -> expected obj
     mguards = {}        # (mod, attr_name) -> expected obj
     dirty_field_mask = 0
@@ -3512,12 +3582,18 @@ def _compile_stencil_impl(fn, code, decoded, frame, signature, allow_vdict):
                     if cfn.__globals__ is not fn_globals:
                         return False, None
                     c_pnames = ccode.co_varnames[:ccode.co_argcount]
+                    if kw_names and ccode.co_posonlyargcount and any(
+                            name in c_pnames[:ccode.co_posonlyargcount] for name in kw_names):
+                        return False, None
                     c_defs = getattr(cfn, "__defaults__", None) or ()
                     bound_args = _bind_args(c_pnames, c_defs, call_args, kw_names)
                     if bound_args is None:
                         return False, None
                     call_args = bound_args
                     borrowed = (T_I64_ARR_RO, T_F64_ARR_RO, T_OBJ_PTR)
+                    batch_call = depth == 0 and batch is ccode
+                    if batch_call:
+                        borrowed += (T_I64_ARR_RW, T_F64_ARR_RW)
                     if any(t not in (T_I64, T_F64, T_BOOL, T_COMPLEX, T_VOBJ) + borrowed
                            for t, _ in call_args):
                         return False, None
@@ -3531,12 +3607,20 @@ def _compile_stencil_impl(fn, code, decoded, frame, signature, allow_vdict):
                     in_ops, in_o2i, in_ret = _expand_bytecode(ccode)
                     if not in_ops or in_ret is None:
                         return False, None
-                    if any(t in borrowed for t, _ in call_args):
+                    if not batch_call and any(t in borrowed for t, _ in call_args):
                         # No stores or escaping aliases through a borrowed view.
-                        if any(op in ("STORE_ATTR", "STORE_SUBSCR", "CALL", "CALL_KW")
-                               or (op == "STORE_FAST" and name in c_pnames)
-                               for _, op, _, name in in_ops):
-                            return False, None
+                        views = {p for p, (t, _) in zip(c_pnames, call_args)
+                                 if t in (T_I64_ARR_RO, T_F64_ARR_RO)}
+                        for pos, (_, op, _, name) in enumerate(in_ops):
+                            if (op in ("STORE_ATTR", "STORE_SUBSCR", "CALL_KW")
+                                    or (op == "STORE_FAST" and name in c_pnames)):
+                                return False, None
+                            if op == "CALL":
+                                # Guarded len(view) reads the adjacent length
+                                # slot without calling Python or exposing it.
+                                if (cfn.__builtins__ is not fn.__builtins__
+                                        or _len_local(in_ops, pos) not in views):
+                                    return False, None
                     in_lslot = {}
                     in_ltype = {}
                     for k, (at, av) in enumerate(call_args):
@@ -4599,7 +4683,20 @@ def _compile_stencil_impl(fn, code, decoded, frame, signature, allow_vdict):
     if not deopts:
         nonnegative_constants = {slot * 8: bits for kind, slot, bits in const_inits
                                  if kind == ST_CONST_I64 and 0 <= bits < (1 << 63)}
+        if (not local_arr_slots and ST_ARG_F64_SEQ_RW in arg_kinds
+                and len(body_ir) >= 18
+                and _supports_reordering()):
+            from ._stencil_interchange import interchange_ranges
+            added = interchange_ranges(body_ir, arg_specs, const_inits,
+                                       STENCIL_MAX_INSTS - len(prologue), next_slot)
+            if added:
+                next_slot += added
+                guard_flags |= ST_GUARD_DISJOINT
+        _hoist_range_invariants(body_ir, STENCIL_MAX_INSTS - len(prologue) - len(body_ir))
         body_ir = _fuse_masked_arithmetic(body_ir, nonnegative_constants)
+        if len(body_ir) >= 3:
+            from ._stencil_graph import optimize
+            optimize(body_ir)
     shift = len(prologue)
     if shift + len(body_ir) > STENCIL_MAX_INSTS:
         return None
@@ -4635,9 +4732,59 @@ def _compile_stencil_impl(fn, code, decoded, frame, signature, allow_vdict):
             ranges.append((arg, base, len(fields), guards))
             base += len(fields)
         extra += (tuple(ranges), next(iter(pair_masks), 0))
+    if guard_flags & (ST_GUARD_BATCH_BUFFERS | ST_GUARD_DISJOINT):
+        if len(extra) == 8:
+            extra += ((), 0)
+        extra += ((code, batch),)
     spec = (tuple(arg_specs), max(next_slot, 1), final_instrs, guard_flags, ret_pc, extra)
+    if (len(arg_specs) == 3 and guard_flags == (ST_GUARD_RANGE | ST_GUARD_LEN)
+            and ST_ARG_F64_SEQ_RW in arg_kinds and len(extra) == 8 and not deopts):
+        spec = _with_vector_plan(spec)
     extra_fb_items = {cid: tuple(fb.items()) for cid, fb in extra_fbs.items() if fb}
     return spec, tuple(synth_fb.items()), tuple(backedges), extra_fb_items, obs_buf, tuple(seq_subscrs), synth_calls
+
+
+def _native_planner_adapter():
+    # Pure planning can run on stock Python. Loading a Windows extension
+    # linked against the patched interpreter there triggers a loader error.
+    if ("_recompyler_fork" not in sys.modules and
+            "_recompyler_fork" not in sys.builtin_module_names):
+        return None
+    try:
+        from _recompyler_adapter import adapter
+    except ImportError:
+        return None
+    return adapter
+
+
+def _with_vector_plan(spec):
+    # Keep scalar specs usable with older portable runtimes.
+    if getattr(_native_planner_adapter(), "STENCIL_SIMD_PLAN", None) != 1:
+        return spec
+    import os
+    if os.environ.get("RECOMPYLER_STENCIL_SIMD") == "0":
+        return spec
+    from ._stencil_ir import vector_plan
+    plan = vector_plan(spec)
+    if plan is None:
+        return spec
+    return (*spec[:-1], spec[-1] + ((), 0, None, plan))
+
+
+def _supports_reordering():
+    # Older adapters would silently ignore the extra safety flags.
+    mask = ST_GUARD_DISJOINT | ST_GUARD_BATCH_BUFFERS
+    return getattr(_native_planner_adapter(), "STENCIL_GUARDED_UPDATES", None) == mask
+
+
+def _batch_update(fn, ops):
+    # Batchable wrappers discard the result of their only helper call.
+    # Avoid importing the bytecode analyzer for unrelated loop bodies.
+    if ("range" not in fn.__code__.co_names or len(ops) < 13 or
+            not any(row[1] == "POP_TOP" for row in ops)):
+        return None
+    from ._stencil_batch import batch_update
+    return batch_update(fn, ops)
 
 
 def _helper_inputs(fn, ops, usage, arg0):
@@ -4678,8 +4825,9 @@ def _helper_inputs(fn, ops, usage, arg0):
                 source = elements.get(mapping.get(inner[j-1][3]))
                 if source is not None:
                     fields.setdefault(source, set()).add(attr)
-            elif kind == "BINARY_OP" and operand == 26 and j >= 2 and inner[j-2][1] == "LOAD_FAST":
-                source = mapping.get(inner[j-2][3])
+            elif (kind == "CALL" or
+                  (kind == "BINARY_OP" and operand == 26 and j >= 2 and inner[j-2][1] == "LOAD_FAST")):
+                source = mapping.get(_len_local(inner, j) if kind == "CALL" else inner[j-2][3])
                 if source in args:
                     reads.add(source)
                     if source == args[0] and sample is int:
@@ -4741,6 +4889,10 @@ def _compile_stencil_auto(fn, frame=None, arg_kinds=None, *, require_loop=False,
     if arg_kinds is None:
         if type(fn) is FunctionType and type(fn.__globals__) is dict and code.co_names and any(
                 type(fn.__globals__.get(name)) is FunctionType for name in code.co_names):
+            batch = _batch_update(fn, ops)
+            if batch is not None:
+                kinds, child = batch
+                return _compile_stencil_impl(fn, code, decoded, frame, (kinds, (), {}), False, batch=child)
             usage = _helper_inputs(fn, ops, usage, arg0)
         signature = _extract_live_arg_types(code, usage, frame) if frame is not None else None
         if signature is None or signature[0] is None:

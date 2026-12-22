@@ -74,10 +74,14 @@ static int tier0_builtins_ok(Tier0Owner *self, _PyInterpreterFrame *frame) {
    Python subclasses may override indexing or run code in __buffer__. NumPy
    scalars have their own precision, overflow and result types. Explicit
    memoryviews of these exporters still have memoryview indexing semantics. */
+static int tier0_owns_storage(PyObject *obj) {
+    return obj && (PyBytes_CheckExact(obj) || PyByteArray_CheckExact(obj) ||
+        (PyType_HasFeature(Py_TYPE(obj), Py_TPFLAGS_IMMUTABLETYPE) &&
+         strcmp(Py_TYPE(obj)->tp_name, "array.array") == 0));
+}
+
 static int tier0_get_1d_buf(PyObject *obj, Py_buffer *view, int writable, char *fmt_out, Py_ssize_t *n_out) {
-    if (!PyMemoryView_Check(obj) && !PyBytes_CheckExact(obj) && !PyByteArray_CheckExact(obj) &&
-        (!PyType_HasFeature(Py_TYPE(obj), Py_TPFLAGS_IMMUTABLETYPE) ||
-         strcmp(Py_TYPE(obj)->tp_name, "array.array") != 0)) return 0;
+    if (!PyMemoryView_Check(obj) && !tier0_owns_storage(obj)) return 0;
     int flags = PyBUF_STRIDES | PyBUF_FORMAT | (writable ? PyBUF_WRITABLE : 0);
     if (PyObject_GetBuffer(obj, view, flags) < 0) {
         PyErr_Clear();

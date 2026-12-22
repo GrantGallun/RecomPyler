@@ -3,6 +3,7 @@ import ctypes
 import os
 from pathlib import Path
 import random
+import runpy
 import subprocess
 import sys
 
@@ -81,6 +82,57 @@ print(work(50000))
 
 
 @fork
+@pytest.mark.parametrize("case,hits", [("12_array_math", 155), ("09_recursion", 1)])
+def test_setup_comprehension_does_not_hide_workload(tmp_path, case, hits):
+    suite = runpy.run_path(str(Path(__file__).resolve().parents[1] / "tools/bench_suite.py"))
+    source = suite["WORKLOADS"][case] + "\nprint(run())\n"
+    ref = run(tmp_path, source, "--no-jit", "--repeat", "1")
+    got = run(tmp_path, source, "--native", "--repeat", "1")
+    assert got.stdout == ref.stdout
+    assert f"stencil_hits={hits} region_hits=0".encode() in got.stderr, got.stderr
+
+
+@fork
+def test_region_wrapper_discovers_live_kernels_each_job(tmp_path):
+    source = """
+def kernel(n):
+    x = 0.125
+    for i in range(n):
+        x = 3.72 * x * (1.0 - x)
+    return x
+alias = kernel
+def outer(n):
+    setup = [i * 3 for i in range(n)]
+    result = 0.0
+    for j in range(5):
+        result += alias(setup[-1] + j)
+    return result, setup[7]
+print(outer(1000))
+"""
+    ref = run(tmp_path, source, "--no-jit", "--repeat", "4")
+    got = run(tmp_path, source, "--native", "--repeat", "4")
+    assert got.stdout == ref.stdout
+    assert got.stderr.count(b"stencils=1 ") == 4, got.stderr
+    assert got.stderr.count(b"stencil_hits=5 region_hits=0") == 4, got.stderr
+
+
+@fork
+def test_standalone_region_keeps_native_entry(tmp_path):
+    source = """
+def unrelated(n):
+    return n + 1
+def setup(n):
+    values = [i * 3 for i in range(n)]
+    return values[-1]
+print(setup(10000))
+"""
+    result = run(tmp_path, source, "--native", "--repeat", "3")
+    assert result.stdout.splitlines() == [b"29997"] * 3
+    assert result.stderr.count(b"native_hits=1 ") == 3, result.stderr
+    assert result.stderr.count(b"stencil_hits=0 region_hits=1") == 3, result.stderr
+
+
+@fork
 def test_session_fusion_counters(tmp_path, monkeypatch):
     source = """
 def work(n):
@@ -99,6 +151,35 @@ print(work(50000))
     assert b"carried_loops=0" in plain.stderr and b"carried_loops=1" in fused.stderr
     assert b"native_hits=1" in fused.stderr and b"fusion_groups=1" in fused.stderr
     assert b"slot_loads_saved=0" not in fused.stderr
+
+
+@fork
+def test_session_simd_counts_completed_calls(tmp_path, monkeypatch):
+    from array import array
+    from _recompyler_adapter import adapter
+
+    if getattr(adapter, "STENCIL_SIMD_PLAN", None) != 1:
+        pytest.skip("requires SIMD-enabled adapter")
+    probe = array("d", [1.0]) * 4
+    if adapter.run_stencil_simd((("add", (2, 0), 0),), (probe, 1.0, probe)) is None:
+        pytest.skip("requires AVX2 with standard FP environment")
+    source = """
+from array import array
+def apply(alpha, x, y):
+    for i in range(len(x)):
+        y[i] = alpha * x[i] + y[i]
+x = array('d', [1.]) * 20000
+y = array('d', [2.]) * 20000
+apply(0.5, x, y)
+print(y[-1])
+"""
+    monkeypatch.setenv("RECOMPYLER_STENCIL_SIMD", "0")
+    scalar = run(tmp_path, source, "--native", "--repeat", "1")
+    monkeypatch.delenv("RECOMPYLER_STENCIL_SIMD")
+    vector = run(tmp_path, source, "--native", "--repeat", "1")
+    assert scalar.stdout == vector.stdout and vector.stdout.strip() == b"2.5"
+    assert b"simd_hits=0 " in scalar.stderr
+    assert b"simd_hits=1 " in vector.stderr, vector.stderr
 
 
 @fork

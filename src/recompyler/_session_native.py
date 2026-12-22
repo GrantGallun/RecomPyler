@@ -95,8 +95,10 @@ class NativeSession:
         self.baseline = None
         self.compile_ns = self.installed = self.regions = 0
         self.hits = self.closed_forms = self.skipped = 0
+        self.region_hits = 0
+        self.region_trials = set()
         self.fusion_groups = self.fused_ops = self.loads_saved = self.stores_saved = 0
-        self.carried_loops = 0
+        self.carried_loops = self.simd_hits = 0
         self.remaining = 64
 
     def call(self, caller, offset, fn, arg):
@@ -142,23 +144,49 @@ class NativeSession:
                 plan = self.plans[key]
                 loops = self.regional.get(key)
                 result = None
-                if not prefer_closed_form(code, loops):
+                closed_form = prefer_closed_form(code, loops)
+                if not closed_form:
                     result = compile_stencil_with_feedback(
                         fn, require_loop=True, arg0=None if arg is mon.MISSING else arg, _plan=plan)
                 if result is not None:
-                    self.trials[profile] = self.adapter.install_stencil(fn, *result[0])
-                    self.installed += 1
-                    return
+                    handle = self.adapter.install_stencil(fn, *result[0])
+                    if handle is not None:
+                        self.trials[profile] = handle
+                        self.installed += 1
+                        return
                 if loops:
-                    self.trials[profile] = self.adapter.install_listcomp_loops(fn, loops)
-                    self.regions += len(loops)
-                    return
+                    # A regional entry only covers some backedges. A local
+                    # CALL hook inhibits that entry, so choose one path per
+                    # wrapper. Prefer live callees over setup comprehensions
+                    # while retaining proven closed-form reductions.
+                    if not closed_form and self.has_callee(fn, arg):
+                        self.watch_wrapper(code)
+                        return
+                    handle = self.adapter.install_listcomp_loops(fn, loops)
+                    if handle is not None:
+                        self.trials[profile] = handle
+                        self.region_trials.add(profile)
+                        self.regions += len(loops)
+                        return
             self.watch_wrapper(code)
         except Exception:
             # A declined compilation must leave the original call untouched.
             return
         finally:
             self.compile_ns += perf_counter_ns() - start
+
+    def has_callee(self, fn, arg):
+        # Resolve aliases in this job's globals. Do not invoke descriptors,
+        # retain user functions, or specialize untaken branches.
+        def candidate(value):
+            if type(value) is not FunctionType:
+                return False
+            key = id(value.__code__)
+            return key in self.codes and key not in self.attempted
+
+        namespace = fn.__globals__
+        return candidate(arg) or (type(namespace) is dict and any(
+            candidate(namespace.get(name)) for name in fn.__code__.co_names))
 
     def watch_wrapper(self, code):
         # Global events would prevent native function entry.
@@ -177,8 +205,11 @@ class NativeSession:
                 owner = handle.owner
                 hits = getattr(owner, "hits", 0)
                 self.hits += hits
+                if profile in self.region_trials:
+                    self.region_hits += hits
                 self.closed_forms += getattr(owner, "closed_forms", 0)
                 self.carried_loops += getattr(owner, "carried_loops", 0)
+                self.simd_hits += getattr(owner, "simd_hits", 0)
                 fusion = getattr(owner, "fusion", None)
                 if fusion:
                     self.fusion_groups += fusion[0]
@@ -213,7 +244,8 @@ class NativeSession:
                 f" compile_ms={self.compile_ns / 1e6:.3f}"
                 f" fusion_groups={self.fusion_groups} fused_ops={self.fused_ops}"
                 f" slot_loads_saved={self.loads_saved} slot_stores_saved={self.stores_saved}"
-                f" carried_loops={self.carried_loops}")
+                f" carried_loops={self.carried_loops} simd_hits={self.simd_hits}"
+                f" stencil_hits={self.hits - self.region_hits} region_hits={self.region_hits}")
 
     def close(self):
         sys.monitoring.clear_tool_id(4)

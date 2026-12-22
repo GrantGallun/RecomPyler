@@ -99,9 +99,16 @@ integer sums of polynomials up to degree two, the compiler can evaluate the
 remaining sum exactly using Python integers. This also works for descending
 ranges. Floating-point sums never use this algebraic shortcut.
 
-Session statistics include `native_hits` (completed entries), `stencils`,
-`regions`, `closed_forms`, `compile_ms` and `deferred`. Two unsuccessful
-jobs trigger a pause of four matching jobs, increasing to 64 after repeated
+When only part of a wrapper can compile, the session checks for other
+script functions referenced by the wrapper or passed as its first argument.
+It can watch their actual calls instead of installing setup loops that
+would block discovery. Proven closed-form reductions retain priority.
+
+Session statistics split `native_hits` into `stencil_hits` (whole-function
+completions) and `region_hits` (loop-region completions). A setup loop can
+complete even when the expensive calls run in Python. The report also
+includes `stencils`, `regions`, `closed_forms`, `compile_ms` and `deferred`.
+Two unsuccessful jobs trigger a pause of four matching jobs, increasing to 64 after repeated
 misses. When compilation dominates short single-kernel jobs with small inputs,
 `baseline=1` marks one requested job run without that compilation. A clear
 interpreter win pauses compilation for 32 matching jobs. Profiles are bounded
@@ -112,10 +119,13 @@ and local to the session.
 The Windows x64 stitcher forwards intermediate scalar values in registers by
 default for eligible functions and loop regions. The same operation templates
 compose across different expressions, including bounds-checked indexed loads
-and reads of guarded numeric fields. Calls and memory writes end a group.
-Straight-line, unit-step range loops can keep their cursor, bound and one
-accumulator in registers across the per-iteration poll. Other branches and
-polls end a group. Programs with partial resume maps use the original stencils.
+and reads of guarded numeric fields. A final checked array store can consume
+the value and index from registers. Calls and memory writes end a group.
+Straight-line, unit-step range loops can keep their cursor, bound and up to
+two accumulators in registers across the per-iteration poll. Stable reads
+and arithmetic can move outside eligible loops behind an empty-range check.
+Other branches and polls end a group. Programs with partial resume maps use
+the original stencils.
 Integer overflow and division by either sign of zero retain the Python fallback.
 Floating-point operations keep their order and individual rounding steps.
 
@@ -125,7 +135,23 @@ arithmetic optimization, NumPy kernels and higher tiers alone. In `--stats`,
 `fusion_groups`, `fused_ops`, `slot_loads_saved` and `slot_stores_saved`
 describe installed code. They count each instruction once, regardless of how
 many times the loop executes. `carried_loops` counts installed loops with a
-register accumulator. Use `native_hits` in a session to check completions.
+register accumulator. See the [paired runtime measurements](docs/DISCOVERY-2026-12-14.md)
+for the effect on complete jobs and process time.
+
+The scalar planner now tracks implicit length reads, removes redundant
+copies and dead nontrapping writes, and can reload up to two values already
+saved in the frame to keep a loop fused. Repeated buffer updates can use
+local scalar temporaries and copied indices. Loop interchange and the SIMD
+planner share the same ordered element expressions.
+
+On Windows x64 with AVX2, eligible same-index loops over two equal-length
+`array('d')` operands and a float scalar can run a cached four-lane kernel
+starting at 8,192 elements. Each installed stencil owns its generated code.
+The native adapter verifies the plan and keeps output private until the
+entire loop succeeds. Set `RECOMPYLER_STENCIL_SIMD=0` before compiling to
+disable this path independently of register fusion. With `--stats`,
+`simd_hits` counts completed vector calls. See the
+[shared planner measurements](docs/SHARED-2026-12-14.md) for limits and costs.
 
 Tier-0 also supports local integer-key dictionary literals with homogeneous
 integer or float values, and guarded numeric reads using exact string or

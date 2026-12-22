@@ -306,6 +306,281 @@ static int rc_vec_view(PyObject *obj, Py_buffer *view, int writable, size_t *siz
     return 1;
 }
 
+/* Internal one-step lowering for same-index stencil experiments. The two
+   exact array('d') operands may alias. Hold the GIL through the entire
+   transaction, never call Python to service an event with a live snapshot,
+   and publish a single private output only on success. */
+static int rc_vec_pending(PyThreadState *thread) {
+    return (_Py_atomic_load_uintptr_relaxed(&thread->eval_breaker) & _PY_EVAL_EVENTS_MASK) != 0;
+}
+
+/* Screen inputs before arithmetic. In particular quiet NaNs may propagate
+   through AVX without setting invalid. Compare exponent bits as integers. */
+static int rc_vec_finite(const double *data, size_t n) {
+    const __m256i exponent = _mm256_set1_epi64x(0x7ff0000000000000LL);
+    __m256i bad = _mm256_setzero_si256();
+    size_t i = 0;
+    for (; i + 4 <= n; i += 4) {
+        __m256i bits = _mm256_loadu_si256((const __m256i *)(data + i));
+        bad = _mm256_or_si256(bad, _mm256_cmpeq_epi64(_mm256_and_si256(bits, exponent), exponent));
+    }
+    int reject = !_mm256_testz_si256(bad, bad);
+    _mm256_zeroupper();
+    if (reject) return 0;
+    for (; i < n; ++i) {
+        uint64_t bits;
+        memcpy(&bits, data + i, sizeof(bits));
+        if ((bits & 0x7ff0000000000000ULL) == 0x7ff0000000000000ULL) return 0;
+    }
+    return 1;
+}
+
+static int rc_vec_guarded_slice(RcVecJob *job, PyThreadState *thread) {
+    unsigned saved = _mm_getcsr();
+    _mm_setcsr(0x1f80);
+    double private_slots[RC_VEC_SLOTS * 4];
+    int ok = 0;
+    for (size_t start = 0; start < job->size; start += 4096) {
+        size_t end = Py_MIN(start + 4096, job->size);
+        if (rc_vec_pending(thread) ||
+            !rc_vec_finite(job->data[0] + start, end - start) ||
+            !rc_vec_finite(job->data[2] + start, end - start)) goto done;
+        size_t at = start;
+        for (; at + 4 <= end; at += 4)
+            job->kernel(job->data, at, 1, private_slots);
+        /* A short final block can overlap the previous block. Re-reading
+           inputs is safe because all writes target the private buffer. */
+        if (at < end) job->kernel(job->data, end - 4, 1, private_slots);
+        if (_mm_getcsr() & 0x1d) goto done;
+    }
+    ok = 1;
+done:
+    _mm_setcsr(saved);
+    return ok;
+}
+
+static int rc_vec_stencil_lower(RcVecJob *job, PyObject *schedule) {
+    if (!rc_vec_lower(job, schedule) || job->extra) return 0;
+    for (unsigned i = 0; i < job->count; ++i) {
+        const RcVecOp *op = &job->ops[i];
+        if (op->dest != (i + 1 == job->count ? 0 : job->inputs + i) ||
+            (op->opcode != 0x58 && op->opcode != 0x59 &&
+             op->opcode != 0x5c && op->opcode != 0x5e)) return 0;
+    }
+    return 1;
+}
+
+#ifdef RC_ST_AUTO_SIMD
+/* The owner retains only the checked operations and the lazily compiled
+   kernel. All operand addresses and FP state are local to one call. */
+struct RcStencilSimd {
+    RcVecKernel kernel;
+    unsigned count;
+    int order[3];
+    RcVecOp ops[RC_VEC_OPS];
+};
+
+static void rc_st_simd_free(RcStencilSimd *simd) {
+    if (!simd) return;
+    if (simd->kernel) VirtualFree((void *)simd->kernel, 0, MEM_RELEASE);
+    PyMem_Free(simd);
+}
+
+/* Prove the optional schedule describes this exact scalar program before
+   fusion. Negative symbols describe control/data pointers. Nonnegative
+   values are SIMD input or temporary numbers, including forwarded copies. */
+static RcStencilSimd *rc_st_simd_validate(const RcSimdCandidate *candidate,
+                                          const RcStInst *v, int n) {
+    PyObject *plan = candidate->plan;
+    if (!PyTuple_CheckExact(plan) || PyTuple_GET_SIZE(plan) != 2 || n < 6) return NULL;
+    PyObject *schedule = PyTuple_GET_ITEM(plan, 0), *order = PyTuple_GET_ITEM(plan, 1);
+    if (!PyTuple_CheckExact(schedule) || PyTuple_GET_SIZE(schedule) < 1 ||
+        PyTuple_GET_SIZE(schedule) > RC_VEC_OPS ||
+        !PyTuple_CheckExact(order) || PyTuple_GET_SIZE(order) != 3) return NULL;
+
+    enum { UNKNOWN = -7, DST, SRC, LENGTH, ZERO, INDEX, SCALAR = 1 };
+    int symbol[STENCIL_MAX_SLOTS], positions[3];
+    for (int i = 0; i < STENCIL_MAX_SLOTS; ++i) symbol[i] = UNKNOWN;
+    const int kinds[] = {ST_ARG_F64_SEQ_RW, ST_ARG_F64, ST_ARG_F64_SEQ_RO};
+    unsigned seen = 0;
+    for (int k = 0; k < 3; ++k) {
+        int py_slot = rc_vec_slot(PyTuple_GET_ITEM(order, k), 3);
+        if (py_slot < 0 || (seen & (1u << py_slot))) return NULL;
+        seen |= 1u << py_slot;
+        int i = 0;
+        while (i < 3 && candidate->args[i].kind != kinds[k]) ++i;
+        if (i == 3 || candidate->args[i].py_slot != py_slot) return NULL;
+        positions[k] = i;
+        int slot = candidate->args[i].st_slot;
+        if (symbol[slot] != UNKNOWN) return NULL;
+        symbol[slot] = k == 0 ? DST : k == 2 ? SRC : SCALAR;
+        if (k != SCALAR) {
+            if (slot + 1 >= STENCIL_MAX_SLOTS || symbol[slot + 1] != UNKNOWN) return NULL;
+            symbol[slot + 1] = LENGTH;
+        }
+    }
+    RcVecJob job = {0};
+    job.inputs = 3;
+    job.outputs = 1;
+    job.count = (unsigned)PyTuple_GET_SIZE(schedule);
+    job.slots = job.inputs + job.count - 1;
+    job.broadcast[1] = 1;
+    for (int k = 0; k < 3; ++k) job.data[k] = &job.scalar[k];
+    if (!rc_vec_stencil_lower(&job, schedule)) return NULL;
+
+    int *scalar_slot = &symbol[candidate->args[positions[SCALAR]].st_slot];
+    int loop = -1;
+    unsigned op = 0;
+    for (int i = 0; i <= n - 4; ++i) {
+        /* Some scalar templates ignore offsets. Check even those before
+           indexing the symbolic table. */
+        if ((unsigned)v[i].off_a >= sizeof(int64_t) * STENCIL_MAX_SLOTS ||
+            (unsigned)v[i].off_b >= sizeof(int64_t) * STENCIL_MAX_SLOTS ||
+            (unsigned)v[i].off_d >= sizeof(int64_t) * STENCIL_MAX_SLOTS) return NULL;
+        int a = symbol[v[i].off_a / 8], b = symbol[v[i].off_b / 8];
+        int *d = &symbol[v[i].off_d / 8];
+        int id = v[i].st_id;
+        if (i == n - 4) {
+            if (loop < 0 || id != ST_ARR_STORE || a != DST || b != INDEX ||
+                op != job.count || *d != (int)job.slots) return NULL;
+            break;
+        }
+        if (loop < 0) {
+            if (*d != UNKNOWN) return NULL;
+            if (id == ST_CONST_I64 && !v[i].imm64) *d = ZERO;
+            else if (id == ST_MOV && (a == ZERO || a == LENGTH)) *d = a;
+            else if (id == ST_RANGE_NEXT && a == ZERO && b == LENGTH && v[i].target == n - 1) {
+                loop = i;
+                *d = INDEX;
+            } else return NULL;
+            continue;
+        }
+        /* Never overwrite an invariant or an induction index. */
+        if (d == scalar_slot || (*d < 0 && *d != UNKNOWN)) return NULL;
+        if (id == ST_MOV && (a == INDEX || a >= 0)) *d = a;
+        else if (id == ST_ARR_LOAD && (a == DST || a == SRC) && b == INDEX)
+            *d = a == DST ? 0 : 2;
+        else {
+            if ((id != ST_FADD && id != ST_FSUB && id != ST_FMUL && id != ST_FDIV) ||
+                op >= job.count || job.ops[op].opcode != rc_form(id).opcode ||
+                job.ops[op].left != a || job.ops[op].right != b) return NULL;
+            *d = (int)(job.inputs + op++);
+        }
+    }
+    if (v[n - 3].st_id != ST_POLL_BREAKER || v[n - 2].st_id != ST_JMP ||
+        v[n - 2].target != loop || v[n - 1].st_id != ST_RET_NONE) return NULL;
+
+    RcStencilSimd *simd = PyMem_Calloc(1, sizeof(*simd));
+    if (simd) {
+        simd->count = job.count;
+        memcpy(simd->order, positions, sizeof(positions));
+        memcpy(simd->ops, job.ops, job.count * sizeof(*job.ops));
+    }
+    return simd;
+}
+
+/* 0 keeps the pristine scalar path. -1 discards speculation and resumes
+   Python at entry. 1 commits the existing output shadow under the GIL. */
+static int rc_st_simd_run(RcStencilSimd *simd, StencilArgState *states, PyThreadState *thread) {
+    StencilArgState *y = states + simd->order[0], *x = states + simd->order[2];
+    PyObject *alpha = states[simd->order[1]].obj;
+    if (y->len < 8192 || x->len != y->len || !y->has_view || !y->shadow ||
+        (!x->has_view && x->obj != y->obj) || !Py_IS_TYPE(x->obj, Py_TYPE(y->obj)) ||
+        !tier0_owns_storage(y->obj) || strcmp(Py_TYPE(y->obj)->tp_name, "array.array") ||
+        !PyFloat_CheckExact(alpha) || !rc_st_has_avx2() ||
+        (_mm_getcsr() & 0xffc0) != 0x1f80 || !isfinite(PyFloat_AS_DOUBLE(alpha))) return 0;
+    if (rc_vec_pending(thread)) return -1;
+    RcVecJob job = {0};
+    job.size = (size_t)y->len;
+    job.data[0] = y->view.buf;
+    job.scalar[1] = PyFloat_AS_DOUBLE(alpha);
+    job.data[1] = &job.scalar[1];
+    job.data[2] = x->obj == y->obj ? y->view.buf : x->view.buf;
+    job.data[RC_VEC_FIRST_OUT] = y->shadow;
+    if (!simd->kernel) {
+        job.inputs = 3;
+        job.outputs = 1;
+        job.count = simd->count;
+        job.slots = job.inputs + job.count - 1;
+        job.broadcast[1] = 1;
+        memcpy(job.ops, simd->ops, job.count * sizeof(*job.ops));
+        simd->kernel = rc_vec_compile(&job);
+        if (!simd->kernel) return 0;
+    }
+    job.kernel = simd->kernel;
+    return rc_vec_guarded_slice(&job, thread) && !rc_vec_pending(thread) ? 1 : -1;
+}
+#endif
+
+/* None means unsupported, False requests scalar replay, an exact int gives
+   compile time in ns. Never inspect a speculative result by truthiness. */
+static PyObject *rc_stencil_simd(PyObject *module, PyObject *args) {
+#ifdef Py_GIL_DISABLED
+    Py_RETURN_NONE;
+#else
+    PyObject *schedule, *inputs;
+    if (!PyArg_UnpackTuple(args, "run_stencil_simd", 2, 2, &schedule, &inputs)) return NULL;
+    if (!PyTuple_CheckExact(schedule) || !PyTuple_CheckExact(inputs) ||
+        PyTuple_GET_SIZE(inputs) != 3 || PyTuple_GET_SIZE(schedule) < 1 ||
+        PyTuple_GET_SIZE(schedule) > RC_VEC_OPS || !rc_st_has_avx2() ||
+        (_mm_getcsr() & 0xffc0) != 0x1f80) Py_RETURN_NONE;
+    PyObject *y = PyTuple_GET_ITEM(inputs, 0);
+    PyObject *alpha = PyTuple_GET_ITEM(inputs, 1);
+    PyObject *x = PyTuple_GET_ITEM(inputs, 2);
+    PyTypeObject *tp = Py_TYPE(y);
+    if (!Py_IS_TYPE(x, tp) || !(tp->tp_flags & Py_TPFLAGS_IMMUTABLETYPE) ||
+        strcmp(tp->tp_name, "array.array") != 0 || !PyFloat_CheckExact(alpha) ||
+        !isfinite(PyFloat_AS_DOUBLE(alpha))) Py_RETURN_NONE;
+    PyThreadState *thread = PyThreadState_Get();
+    if (rc_vec_pending(thread)) Py_RETURN_FALSE;
+
+    RcVecJob job = {0};
+    job.count = (unsigned)PyTuple_GET_SIZE(schedule);
+    job.inputs = 3;
+    job.outputs = 1;
+    job.slots = job.inputs + job.count - 1;
+    job.steps = job.workers = 1;
+    job.scalar[1] = PyFloat_AS_DOUBLE(alpha);
+    job.data[1] = &job.scalar[1];
+    job.broadcast[1] = 1;
+    Py_buffer dst = {0}, src = {0};
+    double *out = NULL;
+    PyObject *result = NULL;
+    LARGE_INTEGER freq, begin, end;
+    if (!rc_vec_view(y, &dst, 1, &job.size) ||
+        !rc_vec_view(x, &src, 0, &job.size)) goto done;
+    job.data[0] = dst.buf;
+    job.data[2] = src.buf;
+    QueryPerformanceFrequency(&freq);
+    QueryPerformanceCounter(&begin);
+    if (!rc_vec_stencil_lower(&job, schedule)) goto done;
+    job.kernel = rc_vec_compile(&job);
+    if (!job.kernel) goto done;
+    QueryPerformanceCounter(&end);
+    out = PyMem_Malloc((size_t)dst.len);
+    if (!out) goto done;
+    job.data[RC_VEC_FIRST_OUT] = out;
+    if (!rc_vec_guarded_slice(&job, thread)) {
+        result = Py_NewRef(Py_False);
+        goto done;
+    }
+    result = PyLong_FromLongLong((end.QuadPart - begin.QuadPart) * 1000000000LL / freq.QuadPart);
+    if (!result) goto done;
+    if (rc_vec_pending(thread)) {
+        Py_SETREF(result, Py_NewRef(Py_False));
+    } else {
+        memcpy(dst.buf, out, (size_t)dst.len);
+    }
+done:
+    PyMem_Free(out);
+    if (job.kernel) VirtualFree((void *)job.kernel, 0, MEM_RELEASE);
+    if (dst.obj) PyBuffer_Release(&dst);
+    if (src.obj) PyBuffer_Release(&src);
+    if (!result && !PyErr_Occurred()) Py_RETURN_NONE;
+    return result;
+#endif
+}
+
 /* None means unsupported (use the NumPy scheduler), False asks the original
    Python loop to reproduce an FP exception. Success returns compilation ns. */
 static PyObject *rc_array_run(PyObject *module, PyObject *args) {
