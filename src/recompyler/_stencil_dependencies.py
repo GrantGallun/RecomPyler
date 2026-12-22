@@ -31,12 +31,16 @@ _LIST_MUTATORS = {
     st.ST_LOCAL_POP: st.ST_HELPER_LOCAL_POP,
     st.ST_LOCAL_CLEAR: st.ST_HELPER_LOCAL_CLEAR,
     st.ST_LOCAL_REVERSE: st.ST_HELPER_LOCAL_REVERSE,
+    st.ST_LOCAL_INSERT: st.ST_HELPER_LOCAL_INSERT,
+    st.ST_LOCAL_COPY: st.ST_HELPER_LOCAL_COPY,
+    st.ST_LOCAL_REVERSE_PREFIX: st.ST_HELPER_LOCAL_REVERSE_PREFIX,
 }
 _RETURNS = {op for op in _SCALAR_OPS if _NAMES[op].startswith('ST_RET_')}
 _BRANCHES = {op for op in _SCALAR_OPS if _NAMES[op].startswith('ST_BR_')}
 _NO_DESTINATION = _RETURNS | _BRANCHES
 _NO_DESTINATION.update((st.ST_POLL_BREAKER, st.ST_JMP, st.ST_DEOPT, st.ST_ARR_STORE,
-                        st.ST_LOCAL_APPEND, st.ST_LOCAL_CLEAR, st.ST_LOCAL_REVERSE, *_LIST_INITIALIZERS))
+                        st.ST_LOCAL_APPEND, st.ST_LOCAL_CLEAR, st.ST_LOCAL_REVERSE, st.ST_LOCAL_INSERT,
+                        st.ST_LOCAL_COPY, st.ST_LOCAL_REVERSE_PREFIX, *_LIST_INITIALIZERS))
 
 
 def _initialized_on_all_paths(instructions, owned):
@@ -51,7 +55,9 @@ def _initialized_on_all_paths(instructions, owned):
         if not missing:
             continue
         seen[pc].update(missing)
-        op, a, _, _, imm, target = instructions[pc]
+        op, a, b, _, imm, target = instructions[pc]
+        if op == st.ST_LOCAL_COPY and b in missing:
+            return False
         if op in _LIST_INITIALIZERS:
             missing.discard(a)
         elif op in (*_ARRAY_READS, st.ST_ARR_STORE, *_LIST_MUTATORS) and a in missing:
@@ -147,6 +153,8 @@ def runtime_dependencies(spec, *, linked=(), copy_patch=False, private_maps=Fals
                 needs.add('private list method')
             if a not in owned:
                 needs.add('resize of borrowed array')
+            if op == st.ST_LOCAL_COPY and (b not in owned or owned.get(a) != owned.get(b) or a == b):
+                needs.add('invalid private copy')
         elif op in _LIST_INITIALIZERS:
             if op == st.ST_LOCAL_RANGE and not copy_patch:
                 needs.add('dynamic range initializer')
@@ -201,9 +209,9 @@ def _may_rebox_original(args, instructions):
         elif op in (st.ST_MOV, st.ST_ARR_LOAD, st.ST_SEQ_NEXT, st.ST_LOCAL_POP, st.ST_IABS):
             # abs(nonnegative_int) can return its operand unchanged.
             edges.setdefault(a, set()).add(dst)
-        elif op in (st.ST_INIT_FILL, st.ST_ARR_STORE):
+        elif op in (st.ST_INIT_FILL, st.ST_ARR_STORE, st.ST_LOCAL_INSERT):
             edges.setdefault(dst, set()).add(a)
-        elif op == st.ST_LOCAL_APPEND:
+        elif op in (st.ST_LOCAL_APPEND, st.ST_LOCAL_COPY):
             edges.setdefault(b, set()).add(a)
     pending = list(origins)
     while pending:
@@ -320,7 +328,11 @@ def hosted_list_spec(spec, code, inline_codes, *, standalone=False):
             return None
     args, count, instructions, flags, pc, extra = spec
     guards = extra[0]
-    if ((not standalone and (not extra[3] or not inline_codes))
+    if (not standalone and adapter is not None and not hasattr(adapter, "STENCIL_LIST_SLICES")
+            and (not inline_codes or any(row[0] in (st.ST_LOCAL_INSERT, st.ST_LOCAL_COPY,
+                                                     st.ST_LOCAL_REVERSE_PREFIX) for row in instructions))):
+        return None
+    if ((not standalone and not extra[3])
             or not extra[4][1] or len(guards) != len(inline_codes)
             or any(name not in inline_codes or type(fn) is not st.FunctionType
                    or inline_codes[name] is not fn.__code__ for name, fn in guards)):

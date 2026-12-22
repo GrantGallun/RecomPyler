@@ -605,6 +605,8 @@ fail:
 #include "_typed_run.h"
 #include "_typed_tier0.h"
 #include "_typed_stencil_rt.h"
+#include "_indexed_reduction.h"
+#include "_indexed_gather.h"
 #include "_typed_array_simd.h"
 
 /* Stencil recipes control native code generation. Authenticate before
@@ -683,6 +685,9 @@ static PyMethodDef methods[]={
     {"install_tier0",install_tier0,METH_VARARGS,NULL},
     {"install_stencil",install_stencil,METH_VARARGS,NULL},
     {"install_stencil_pair",install_stencil_pair,METH_VARARGS,NULL},
+    {"install_stencil_variants",install_stencil_variants,METH_VARARGS,NULL},
+    {"install_indexed_gather",install_indexed_gather,METH_O,NULL},
+    {"install_indexed_reduction",install_indexed_reduction,METH_O,NULL},
     {"install_listcomp_loops",install_listcomp_loops,METH_VARARGS,NULL},
     {"install_fused_np",install_fused_np,METH_VARARGS,NULL},
 #ifdef RC_ST_HAS_X64_INTRIN
@@ -712,6 +717,7 @@ PyMODINIT_FUNC PyInit__fork_entry_native(void) {
                    PyModule_AddIntConstant(result, "ARRAY_SIMD_PREFIX", 1) < 0 ||
                    PyModule_AddIntConstant(result, "STENCIL_RESUME_PAIR", ST_RESUME_PAIR) < 0 ||
                    PyModule_AddIntConstant(result, "STENCIL_PRIVATE_LISTS", ST_GUARD_PRIVATE_LISTS) < 0 ||
+                   PyModule_AddIntConstant(result, "STENCIL_LIST_SLICES", 1) < 0 ||
                    PyModule_AddIntConstant(result, "STENCIL_GUARDED_UPDATES",
                                           ST_GUARD_DISJOINT | ST_GUARD_BATCH_BUFFERS) < 0 ||
                    PyModule_AddStringConstant(result, "FRAME_CACHE_ABI", RC_WARM_FRAME_ABI) < 0 ||

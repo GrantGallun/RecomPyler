@@ -47,6 +47,8 @@ enum {
     ST_ARG_PYOBJ        = 14,
     ST_ARG_I64_ROWS     = 15,
     ST_ARG_NUMERIC_SEQ_RO = 16,
+    ST_ARG_REF_SEQ_RO     = 17,
+    ST_ARG_REF_INDEX_RO   = 18,
 };
 
 enum {
@@ -146,7 +148,21 @@ enum {
     ST_HELPER_CHECK_WINDOW         = 89,
     ST_HELPER_BOX_INTS             = 90,
     ST_HELPER_BOX_FLOATS           = 91,
-    ST_HELPER_COUNT                = ST_HELPER_BOX_FLOATS + 1,
+    ST_HELPER_LOCAL_INSERT         = 92,
+    ST_HELPER_LOCAL_COPY           = 93,
+    ST_HELPER_LOCAL_REVERSE_PREFIX = 94,
+    ST_HELPER_REF_I64              = 95,
+    ST_HELPER_REF_F64              = 96,
+    ST_HELPER_BOX_REFS             = 97,
+    ST_HELPER_REF_GET              = 98,
+    ST_HELPER_REF_GATHER           = 99,
+    ST_HELPER_REF_FIELD            = 100,
+    ST_HELPER_REF_INDIRECT         = 101,
+    ST_HELPER_REF_ITEM             = 102,
+    ST_HELPER_BATCH_GET            = 103,
+    ST_HELPER_BATCH_FIELD          = 104,
+    ST_HELPER_BATCH_ITEM           = 105,
+    ST_HELPER_COUNT                = ST_HELPER_BATCH_ITEM + 1,
 };
 
 enum {
@@ -293,7 +309,7 @@ typedef struct {
     RcStencilSimd *simd;
     StencilTuplePack packs[STENCIL_PACK_SLOTS];
     RcFusionStats fusion;
-    PyObject *alternate;  /* owned, bounded to one other numeric layout */
+    PyObject *alternate;  /* owned next numeric layout, bounded at installation */
 } StencilOwner;
 
 #if defined(RC_ST_HAS_X64_INTRIN) && !defined(Py_GIL_DISABLED)
@@ -372,16 +388,18 @@ static void stencil_owner_dealloc(StencilOwner *self) {
 }
 
 static PyObject *stencil_hit_count(StencilOwner *self, void *closure) {
-    StencilOwner *other = (StencilOwner *)self->alternate;
-    return PyLong_FromUnsignedLongLong(self->hits + (other ? other->hits : 0));
+    unsigned long long total = 0;
+    for (; self; self = (StencilOwner *)self->alternate) total += self->hits;
+    return PyLong_FromUnsignedLongLong(total);
 }
 static PyObject *stencil_alternate_hits(StencilOwner *self, void *closure) {
     if (!self->alternate) Py_RETURN_NONE;
-    return PyLong_FromUnsignedLongLong(((StencilOwner *)self->alternate)->hits);
+    return stencil_hit_count((StencilOwner *)self->alternate, closure);
 }
 static PyObject *stencil_pack_hits(StencilOwner *self, void *closure) {
-    StencilOwner *other = (StencilOwner *)self->alternate;
-    return PyLong_FromUnsignedLongLong(self->pack_hits + (other ? other->pack_hits : 0));
+    unsigned long long total = 0;
+    for (; self; self = (StencilOwner *)self->alternate) total += self->pack_hits;
+    return PyLong_FromUnsignedLongLong(total);
 }
 static PyObject *stencil_field_packs(StencilOwner *self, void *closure) {
     return PyLong_FromUnsignedLongLong(self->field_packs);
@@ -522,6 +540,7 @@ static int stencil_guards_ok(StencilOwner *self, _PyInterpreterFrame *frame) {
         PyObject *owner = self->mguard_mods[i];
         if (self->mguard_versions[i] &&
             ((PyTypeObject *)owner)->tp_version_tag != self->mguard_versions[i]) return 0;
+        if (PyModule_Check(owner) && !PyModule_CheckExact(owner)) return 0;
         PyObject *md = PyModule_Check(owner)
             ? PyModule_GetDict(owner)
             : (PyType_Check(owner) ? ((PyTypeObject *)owner)->tp_dict : NULL);
@@ -580,6 +599,11 @@ static void stencil_release_args(StencilOwner *self, StencilArgState *states, in
 #undef RC_MAP_ALLOC
 
 typedef struct {
+    PyTypeObject *type;
+    Py_ssize_t offset;  /* positive byte offset or -(inline index + 1) */
+} RcRefField;
+
+typedef struct {
     RcMapStorage maps;  /* shared helper context prefix */
     StencilOwner *self;
     PyThreadState *thread;
@@ -587,6 +611,11 @@ typedef struct {
     int rec_depth;
     int max_depth;
     RcListStorage lists;
+    RcRefField fields[STENCIL_MAX_FIELDS][2];
+    /* Less frequent receiver types share a bounded table across fields. */
+    RcRefField overflow[32];
+    uint8_t overflow_field[32];
+    uint32_t occupied;
 } StencilExecCtx;
 
 static RcListStorage *rc_st_storage(int64_t *slots) {
@@ -595,7 +624,9 @@ static RcListStorage *rc_st_storage(int64_t *slots) {
 }
 
 #define RC_ST_REALLOC PyMem_Realloc
+#define RC_ST_HOSTED_SLICES
 #include "_typed_stencil_lists.h"
+#undef RC_ST_HOSTED_SLICES
 #undef RC_ST_REALLOC
 
 static inline int rc_st_unbox_i64(PyObject *obj, int64_t *out) {
@@ -631,6 +662,17 @@ static int rc_st_split_index(PyDictKeysObject *keys, PyObject *name) {
     return -1;
 }
 
+static Py_ssize_t rc_st_member_offset(PyTypeObject *tp, PyObject *desc) {
+    if (!desc || !Py_IS_TYPE(desc, &PyMemberDescr_Type) ||
+        !PyType_IsSubtype(tp, PyDescr_TYPE(desc))) return 0;
+    const PyMemberDef *member = ((PyMemberDescrObject *)desc)->d_member;
+    if (member->type != Py_T_OBJECT_EX || member->flags ||
+        member->offset < (Py_ssize_t)sizeof(PyObject) ||
+        member->offset > tp->tp_basicsize - (Py_ssize_t)sizeof(PyObject *) ||
+        member->offset % sizeof(PyObject *)) return 0;
+    return member->offset;
+}
+
 /* Read-only layouts only. No retained instance, dictionary or offset
    survives this GIL-held pass. On any miss the ordinary packer rechecks
    the whole list, including members backed by materialized dictionaries. */
@@ -662,14 +704,8 @@ static int rc_st_pack_fields(StencilOwner *self, const StencilArgSpec *layout,
             if (idx > max_index) max_index = idx;
             offsets[f] = tp->tp_basicsize + offsetof(PyDictValues, values) + idx * sizeof(PyObject *);
         } else {
-            if (!desc || !Py_IS_TYPE(desc, &PyMemberDescr_Type) ||
-                !PyType_IsSubtype(tp, PyDescr_TYPE(desc))) return 0;
-            const PyMemberDef *member = ((PyMemberDescrObject *)desc)->d_member;
-            if (member->type != Py_T_OBJECT_EX || member->flags ||
-                member->offset < (Py_ssize_t)sizeof(PyObject) ||
-                member->offset > tp->tp_basicsize - (Py_ssize_t)sizeof(PyObject *) ||
-                member->offset % sizeof(PyObject *)) return 0;
-            offsets[f] = member->offset;
+            offsets[f] = rc_st_member_offset(tp, desc);
+            if (!offsets[f]) return 0;
         }
     }
     for (int g = 0; g < self->n_mguards; ++g) {
@@ -2118,7 +2154,7 @@ static int64_t rc_st_check_size(int64_t *slots, int64_t a, int64_t b, int64_t d)
 
 /* Only a proven full traversal reaches this boundary. Keep the output
    private until all items have been allocated successfully. */
-static int64_t rc_st_box_list(int64_t *slots, int64_t a, int64_t d, int floats) {
+static int64_t rc_st_box_list(int64_t *slots, int64_t a, int64_t d, int kind) {
     RcListStorage *ctx = rc_st_storage(slots);
     int st = (int)(a >> 3);
     if (!ctx) return -1;
@@ -2127,11 +2163,26 @@ static int64_t rc_st_box_list(int64_t *slots, int64_t a, int64_t d, int floats) 
         int64_t n = slots[st + 1];
         int64_t *data = ctx->grown[k] ? ctx->grown[k] : ctx->scratch + k * STENCIL_LOCAL_ARR_CAP;
         if (n < 0 || n > ctx->capacity[k] || data != (int64_t *)(uintptr_t)slots[st]) return -1;
+        /* The list allocation may run GC. Pin each borrowed reference
+           before allocating, then transfer those references to the list. */
+        if (kind == ST_HELPER_BOX_REFS)
+            for (Py_ssize_t i = 0; i < n; ++i) Py_INCREF((PyObject *)(uintptr_t)data[i]);
         PyObject *out = PyList_New((Py_ssize_t)n);
-        if (!out) { PyErr_Clear(); return -1; }
+        if (!out) {
+            if (kind == ST_HELPER_BOX_REFS)
+                for (Py_ssize_t i = 0; i < n; ++i) Py_DECREF((PyObject *)(uintptr_t)data[i]);
+            PyErr_Clear();
+            return -1;
+        }
+        if (kind == ST_HELPER_BOX_REFS) {
+            /* The pinned words already have the list's pointer layout. */
+            if (n) memcpy(((PyListObject *)out)->ob_item, data, (size_t)n * sizeof(PyObject *));
+            rc_st_store_owned(slots, (int)(d >> 3), out);
+            return 0;
+        }
         for (Py_ssize_t i = 0; i < n; ++i) {
             PyObject *item;
-            if (floats) {
+            if (kind == ST_HELPER_BOX_FLOATS) {
                 double value;
                 memcpy(&value, data + i, sizeof(value));
                 item = PyFloat_FromDouble(value);
@@ -2149,12 +2200,254 @@ static int64_t rc_st_box_list(int64_t *slots, int64_t a, int64_t d, int floats) 
 
 static int64_t rc_st_box_ints(int64_t *slots, int64_t a, int64_t b, int64_t d) {
     (void)b;
-    return rc_st_box_list(slots, a, d, 0);
+    return rc_st_box_list(slots, a, d, ST_HELPER_BOX_INTS);
 }
 
 static int64_t rc_st_box_floats(int64_t *slots, int64_t a, int64_t b, int64_t d) {
     (void)b;
-    return rc_st_box_list(slots, a, d, 1);
+    return rc_st_box_list(slots, a, d, ST_HELPER_BOX_FLOATS);
+}
+
+static int64_t rc_st_box_refs(int64_t *slots, int64_t a, int64_t b, int64_t d) {
+    (void)b;
+    return rc_st_box_list(slots, a, d, ST_HELPER_BOX_REFS);
+}
+
+/* These guards read a borrowed word. A failed guard restarts Python
+   before any visible effect. Never invoke user conversion methods. */
+static int64_t rc_st_ref_i64(int64_t *slots, int64_t a, int64_t b, int64_t d) {
+    (void)b;
+    PyObject *obj = (PyObject *)(uintptr_t)slots[a >> 3];
+    return obj && rc_st_unbox_i64(obj, &slots[d >> 3]) ? 0 : -1;
+}
+
+static int64_t rc_st_ref_f64(int64_t *slots, int64_t a, int64_t b, int64_t d) {
+    (void)b;
+    PyObject *obj = (PyObject *)(uintptr_t)slots[a >> 3];
+    if (!obj) return -1;
+    double value;
+    if (PyFloat_CheckExact(obj)) value = PyFloat_AS_DOUBLE(obj);
+    else {
+        int64_t integer;
+        if (!rc_st_unbox_i64(obj, &integer)) return -1;
+        value = (double)integer;
+    }
+    memcpy(&slots[d >> 3], &value, sizeof(value));
+    return 0;
+}
+
+/* A dictionary lookup must not call user hash/equality code. The
+   unicode-only key table already certifies its stored keys. */
+static int rc_st_ref_key(PyObject *key) {
+    return PyLong_CheckExact(key) || PyFloat_CheckExact(key) || PyBool_Check(key) ||
+           PyUnicode_CheckExact(key) || key == Py_None;
+}
+
+static int rc_st_readable_dict(PyObject *dict) {
+    if (((PyDictObject *)dict)->ma_keys->dk_kind != DICT_KEYS_GENERAL) return 1;
+    Py_ssize_t pos = 0;
+    PyObject *key, *value;
+    while (PyDict_Next(dict, &pos, &key, &value))
+        if (!rc_st_ref_key(key)) return 0;
+    return 1;
+}
+
+static inline PyObject *rc_st_ref_at(PyObject *owner, int64_t index) {
+    Py_ssize_t n = Py_SIZE(owner);
+    if (index < 0) index += n;
+    if (index < 0 || index >= n) return NULL;
+    return PySequence_Fast_GET_ITEM(owner, index);
+}
+
+static inline PyObject *rc_st_lookup_item(PyObject *owner, PyObject *key) {
+    if (!owner || !key) return NULL;
+    PyObject *value;
+    if (PyDict_CheckExact(owner)) {
+        if (!rc_st_ref_key(key)) return NULL;
+        value = PyDict_GetItemWithError(owner, key);
+        if (!value) { PyErr_Clear(); return NULL; }
+    } else {
+        int64_t index;
+        if ((!PyList_CheckExact(owner) && !PyTuple_CheckExact(owner)) ||
+            !rc_st_unbox_i64(key, &index)) return NULL;
+        value = rc_st_ref_at(owner, index);
+    }
+    return value;
+}
+
+static inline PyObject *rc_st_lookup_ref(int64_t *slots, int64_t a, int64_t b) {
+    return rc_st_lookup_item((PyObject *)(uintptr_t)slots[a >> 3],
+                             (PyObject *)(uintptr_t)slots[b >> 3]);
+}
+
+static int64_t rc_st_ref_get(int64_t *slots, int64_t a, int64_t b, int64_t d) {
+    PyObject *value = rc_st_lookup_ref(slots, a, b);
+    if (!value) return -1;
+    slots[d >> 3] = (int64_t)(uintptr_t)value;
+    return 0;
+}
+
+static int64_t rc_st_ref_gather(int64_t *slots, int64_t a, int64_t b, int64_t d) {
+    PyObject *value = rc_st_lookup_ref(slots, a, b);
+    if (!value) return -1;
+    return rc_st_append_word(slots, d, (int64_t)(uintptr_t)value);
+}
+
+/* Resolve a field once per type during this read-only, GIL-held pass.
+   Check the class dictionaries directly so no descriptor, hash override
+   or lookup hook can run while the program holds borrowed pointers. */
+static Py_ssize_t rc_st_ref_offset(PyTypeObject *tp, PyObject *name) {
+    if (!(tp->tp_flags & Py_TPFLAGS_HEAPTYPE) ||
+        tp->tp_getattro != PyObject_GenericGetAttr || !tp->tp_mro ||
+        !PyUnicode_CheckExact(name)) return 0;
+    for (Py_ssize_t i = 0; i < PyTuple_GET_SIZE(tp->tp_mro); ++i) {
+        PyTypeObject *base = (PyTypeObject *)PyTuple_GET_ITEM(tp->tp_mro, i);
+        PyObject *dict = PyType_GetDict(base);
+        if (!dict || ((PyDictObject *)dict)->ma_keys->dk_kind == DICT_KEYS_GENERAL) return 0;
+        PyObject *desc = PyDict_GetItemWithError(dict, name);
+        if (desc) return rc_st_member_offset(tp, desc);
+        if (PyErr_Occurred()) { PyErr_Clear(); return 0; }
+    }
+    if (!(tp->tp_flags & Py_TPFLAGS_INLINE_VALUES)) return 0;
+    PyDictKeysObject *keys = ((PyHeapTypeObject *)tp)->ht_cached_keys;
+    if (!keys || keys->dk_kind != DICT_KEYS_SPLIT ||
+        keys->dk_nentries > SHARED_KEYS_MAX_SIZE) return 0;
+    int index = rc_st_split_index(keys, name);
+    return index < 0 ? 0 : -(index + 1);
+}
+
+static Py_ssize_t rc_st_more_types(StencilExecCtx *ctx, PyTypeObject *tp, int64_t field) {
+    uintptr_t bits = (uintptr_t)tp;
+    unsigned start = (unsigned)((bits >> 4) ^ (bits >> 10) ^ (bits >> 16) ^ field);
+    for (unsigned j = 0; j < 32; ++j) {
+        unsigned pos = (start + j) & 31;
+        uint32_t bit = 1u << pos;
+        RcRefField *entry = &ctx->overflow[pos];
+        if (!(ctx->occupied & bit)) {
+            Py_ssize_t offset = rc_st_ref_offset(tp, ctx->self->field_names[field]);
+            if (!offset) return 0;
+            entry->type = tp;
+            entry->offset = offset;
+            ctx->overflow_field[pos] = (uint8_t)field;
+            ctx->occupied |= bit;
+            return offset;
+        }
+        if (entry->type == tp && ctx->overflow_field[pos] == field) return entry->offset;
+    }
+    /* Restart instead of resolving the same class on every iteration. */
+    return 0;
+}
+
+static inline PyObject *rc_st_read_field(StencilExecCtx *ctx, PyObject *obj, int64_t field) {
+    RcRefField *ways = ctx->fields[field];
+    PyTypeObject *tp = Py_TYPE(obj);
+    Py_ssize_t offset;
+    if (ways[0].type == tp) offset = ways[0].offset;
+    else if (ways[1].type == tp) offset = ways[1].offset;
+    else if (ways[1].type) {
+        offset = rc_st_more_types(ctx, tp, field);
+        if (!offset) return NULL;
+    }
+    else {
+        offset = rc_st_ref_offset(tp, ctx->self->field_names[field]);
+        if (!offset) return NULL;
+        ways[1] = ways[0];
+        ways[0].type = tp;
+        ways[0].offset = offset;
+    }
+    PyObject *value;
+    if (offset < 0) {
+        PyDictValues *values = _PyObject_InlineValues(obj);
+        Py_ssize_t index = -offset - 1;
+        if (!values->valid || index >= values->capacity) return NULL;
+        value = values->values[index];
+    } else {
+        value = *(PyObject **)((char *)obj + offset);
+    }
+    return value;
+}
+
+static int64_t rc_st_ref_field(int64_t *slots, int64_t a, int64_t b, int64_t d) {
+    StencilExecCtx *ctx = (StencilExecCtx *)(uintptr_t)slots[ST_SLOT_EXEC_CTX];
+    PyObject *obj = (PyObject *)(uintptr_t)slots[a >> 3];
+    int64_t field = slots[b >> 3];
+    if (!ctx || !obj || field < 0 || field >= ctx->self->n_fields) return -1;
+    PyObject *value = rc_st_read_field(ctx, obj, field);
+    if (!value) return -1;
+    slots[d >> 3] = (int64_t)(uintptr_t)value;
+    return 0;
+}
+
+/* A nested owner has no entry guard. Validate it at the point of use.
+   Only unicode tables certify their keys in constant time here. */
+static int64_t rc_st_ref_indirect(int64_t *slots, int64_t a, int64_t b, int64_t d) {
+    PyObject *owner = (PyObject *)(uintptr_t)slots[a >> 3];
+    if (!owner || (PyDict_CheckExact(owner) &&
+        ((PyDictObject *)owner)->ma_keys->dk_kind == DICT_KEYS_GENERAL)) return -1;
+    return rc_st_ref_get(slots, a, b, d);
+}
+
+static int64_t rc_st_ref_item(int64_t *slots, int64_t a, int64_t b, int64_t d) {
+    PyObject *owner = (PyObject *)(uintptr_t)slots[a >> 3];
+    if (!owner || (!PyList_CheckExact(owner) && !PyTuple_CheckExact(owner))) return -1;
+    PyObject *value = rc_st_ref_at(owner, slots[b >> 3]);
+    if (!value) return -1;
+    slots[d >> 3] = (int64_t)(uintptr_t)value;
+    return 0;
+}
+
+/* A complete projection has known length and exactly one write per
+   iteration. Reserve once and leave result ownership to BOX_REFS. */
+static inline int64_t rc_st_batch_refs(int64_t *slots, int64_t a, int64_t b, int64_t d, int op) {
+    StencilExecCtx *ctx = (StencilExecCtx *)(uintptr_t)slots[ST_SLOT_EXEC_CTX];
+    PyObject **src = (PyObject **)(uintptr_t)slots[a >> 3];
+    int64_t n = slots[(a >> 3) + 1], selector = slots[b >> 3];
+    if (!ctx || n < 0 || (n && !src)) return -1;
+    PyObject *owner = (PyObject *)(uintptr_t)selector;
+    if (op == ST_HELPER_BATCH_GET) {
+        if (!owner) return -1;
+        if (PyDict_CheckExact(owner)) {
+            PyDictKeysObject *keys = ((PyDictObject *)owner)->ma_keys;
+            /* Count tombstones too. Avoid linear validation for sparse reads. */
+            if (keys->dk_kind == DICT_KEYS_GENERAL &&
+                (keys->dk_nentries > 16 && keys->dk_nentries > n)) return -1;
+            if (!rc_st_readable_dict(owner)) return -1;
+        } else if (!PyList_CheckExact(owner) && !PyTuple_CheckExact(owner)) return -1;
+    }
+    if (op == ST_HELPER_BATCH_FIELD &&
+        (selector < 0 || selector >= ctx->self->n_fields)) return -1;
+    int st = (int)(d >> 3);
+    int64_t *dst = rc_st_reserve(slots, st, n, 0);
+    if (!dst) return -1;
+    for (int64_t i = 0; i < n; ++i) {
+        if ((i & 255) == 0 && (_Py_atomic_load_uintptr_relaxed(ctx->brk) & RC_ST_POLL_MASK))
+            return -1;
+        PyObject *value;
+        if (op == ST_HELPER_BATCH_GET) {
+            value = rc_st_lookup_item(owner, src[i]);
+        } else if (op == ST_HELPER_BATCH_FIELD) {
+            value = rc_st_read_field(ctx, src[i], selector);
+        } else {
+            if (!PyList_CheckExact(src[i]) && !PyTuple_CheckExact(src[i])) return -1;
+            value = rc_st_ref_at(src[i], selector);
+        }
+        if (!value) return -1;
+        dst[i] = (int64_t)(uintptr_t)value;
+    }
+    slots[st + 1] = n;
+    return 0;
+}
+
+static int64_t rc_st_batch_get(int64_t *slots, int64_t a, int64_t b, int64_t d) {
+    return rc_st_batch_refs(slots, a, b, d, ST_HELPER_BATCH_GET);
+}
+
+static int64_t rc_st_batch_field(int64_t *slots, int64_t a, int64_t b, int64_t d) {
+    return rc_st_batch_refs(slots, a, b, d, ST_HELPER_BATCH_FIELD);
+}
+
+static int64_t rc_st_batch_item(int64_t *slots, int64_t a, int64_t b, int64_t d) {
+    return rc_st_batch_refs(slots, a, b, d, ST_HELPER_BATCH_ITEM);
 }
 
 static const StencilHelperFn STENCIL_HELPERS[ST_HELPER_COUNT] = {
@@ -2237,6 +2530,20 @@ static const StencilHelperFn STENCIL_HELPERS[ST_HELPER_COUNT] = {
     rc_st_check_size,
     rc_st_box_ints,
     rc_st_box_floats,
+    rc_st_local_insert,
+    rc_st_local_copy,
+    rc_st_local_reverse_prefix,
+    rc_st_ref_i64,
+    rc_st_ref_f64,
+    rc_st_box_refs,
+    rc_st_ref_get,
+    rc_st_ref_gather,
+    rc_st_ref_field,
+    rc_st_ref_indirect,
+    rc_st_ref_item,
+    rc_st_batch_get,
+    rc_st_batch_field,
+    rc_st_batch_item,
 };
 
 /* Locals, evaluation stack entries and normal numeric results share the
@@ -2337,28 +2644,58 @@ static int stencil_dispatch(PyThreadState *thread, _PyInterpreterFrame *frame, i
         return Py_RP_DECLINE;
     /* A sample selects a candidate only. Its normal guards still check
        every element and every binding. Never replay after running a body. */
+    unsigned mixed = 0;
+select_layout:
+    self = (StencilOwner *)object;
+    unsigned retryable = 0;
     if (self->alternate) {
+        /* A bit per argument, independent of the number of compiled layouts.
+           A mixed sample needs a proven conversion for that column. */
+        unsigned ints = mixed, floats = mixed, buffers = 0;
         for (int i = 0; i < self->n_args; ++i) {
+            if (self->args[i].kind == ST_ARG_PYOBJ) continue;
             _PyStackRef ref = frame->localsplus[self->args[i].py_slot];
             if (PyStackRef_IsNull(ref)) return Py_RP_DECLINE;
-            PyObject *seq = PyStackRef_AsPyObjectBorrow(ref), *item;
-            if (PyList_CheckExact(seq)) {
-                if (!PyList_GET_SIZE(seq)) continue;
-                item = PyList_GET_ITEM(seq, 0);
-            } else if (PyTuple_CheckExact(seq)) {
-                if (!PyTuple_GET_SIZE(seq)) continue;
-                item = PyTuple_GET_ITEM(seq, 0);
-            } else break;
-            if ((PyFloat_CheckExact(item) && self->args[i].kind == ST_ARG_I64_SEQ_RO) ||
-                (PyLong_CheckExact(item) && self->args[i].kind == ST_ARG_F64_SEQ_RO))
-                self = (StencilOwner *)self->alternate;
-            break;
+            PyObject *obj = PyStackRef_AsPyObjectBorrow(ref);
+            unsigned bit = 1u << i;
+            if (PyLong_CheckExact(obj)) ints |= bit;
+            else if (PyFloat_CheckExact(obj)) floats |= bit;
+            else if (PyList_CheckExact(obj) || PyTuple_CheckExact(obj)) {
+                Py_ssize_t n = Py_SIZE(obj);
+                if (!n) continue;
+                PyObject **items = PySequence_Fast_ITEMS(obj);
+                PyObject *sample[3] = {items[0], items[n / 2], items[n - 1]};
+                for (int j = 0; j < 3; j++) {
+                    if (PyLong_CheckExact(sample[j])) ints |= bit;
+                    else if (PyFloat_CheckExact(sample[j])) floats |= bit;
+                    else return Py_RP_DECLINE;
+                }
+            } else buffers |= bit;
         }
+        StencilOwner *chosen = NULL;
+        if (!buffers) retryable = ~(ints & floats);
+        for (StencilOwner *p = self; p; p = (StencilOwner *)p->alternate) {
+            int i;
+            for (i = 0; i < p->n_args; ++i) {
+                unsigned bit = 1u << i;
+                int k = p->args[i].kind;
+                if (k == ST_ARG_I64_SEQ_RW || k == ST_ARG_F64_SEQ_RW) continue;
+                if (k == ST_ARG_NUMERIC_SEQ_RO) {
+                    if (buffers & bit) break;
+                } else if (k == ST_ARG_I64 || k == ST_ARG_I64_SEQ_RO) {
+                    if (floats & bit) break;
+                } else if (ints & bit) break;
+            }
+            if (i == p->n_args) { chosen = p; break; }
+        }
+        if (!chosen) return Py_RP_DECLINE;
+        self = chosen;
     }
     if (thread->current_frame != frame || !tier0_unobserved(thread, code) ||
         !stencil_guards_ok(self, frame))
         return Py_RP_DECLINE;
-    if (self->guard_flags & ST_GUARD_PRIVATE_LISTS) {
+    if (self->n_helpers && (self->guard_flags &
+            (ST_GUARD_PRIVATE_LISTS | ST_GUARD_BATCH_BUFFERS | ST_GUARD_DISJOINT))) {
         if (thread->py_recursion_remaining <= 1) return Py_RP_DECLINE;
         for (int i = 0; i < self->n_helpers; ++i) {
             PyFunctionObject *fn = (PyFunctionObject *)self->helpers[i].function;
@@ -2367,22 +2704,19 @@ static int stencil_dispatch(PyThreadState *thread, _PyInterpreterFrame *frame, i
                 return Py_RP_DECLINE;
         }
     }
-    if (self->guard_flags & ST_GUARD_BATCH_BUFFERS) {
-        if (thread->py_recursion_remaining <= 1 || self->n_helpers != 1 ||
-            !self->orig_len || !PyCFunction_Check(self->orig_len) ||
-            strcmp(((PyCFunctionObject *)self->orig_len)->m_ml->ml_name, "len") != 0)
-            return Py_RP_DECLINE;
-        PyFunctionObject *helper = (PyFunctionObject *)self->helpers[0].function;
-        if (helper->func_globals != frame->f_globals || helper->func_builtins != frame->f_builtins ||
-            !tier0_unobserved(thread, (PyCodeObject *)helper->func_code))
-            return Py_RP_DECLINE;
-    }
+    if ((self->guard_flags & ST_GUARD_BATCH_BUFFERS) &&
+        (!self->orig_len || !PyCFunction_Check(self->orig_len) ||
+         strcmp(((PyCFunctionObject *)self->orig_len)->m_ml->ml_name, "len") != 0))
+        return Py_RP_DECLINE;
 
     int64_t slots[STENCIL_MAX_SLOTS + 4];
     memset(slots, 0, sizeof(slots));
     slots[ST_SLOT_OSR_ID] = -1;
     StencilExecCtx exec_ctx;
     exec_ctx.self = self;
+    exec_ctx.occupied = 0;
+    if (self->n_fields)
+        memset(exec_ctx.fields, 0, self->n_fields * sizeof(exec_ctx.fields[0]));
     exec_ctx.lists.count = self->n_local_arrs;
     exec_ctx.lists.indices = self->local_arr_slots;
     exec_ctx.thread = thread;
@@ -2535,14 +2869,26 @@ static int stencil_dispatch(PyThreadState *thread, _PyInterpreterFrame *frame, i
                 astate[i].data_ptr = sh;
                 PyObject **items = is_lst ? ((PyListObject *)obj)->ob_item : ((PyTupleObject *)obj)->ob_item;
                 if (want_i64) {
-                    if (!rc_st_pack_ints(items, n, (int64_t *)sh)) goto cleanup;
+                    if (!rc_st_pack_ints(items, n, (int64_t *)sh)) {
+                        if (retryable & (1u << i)) {
+                            mixed |= 1u << i;
+                            goto refine_layout;
+                        }
+                        goto cleanup;
+                    }
                     if (immutable && n >= STENCIL_PACK_MIN_WORDS && n <= STENCIL_PACK_MAX_WORDS)
                         astate[i].pack_key = Py_NewRef(obj);
                 } else {
                     double *dst = (double *)sh;
                     for (Py_ssize_t k = 0; k < n; k++) {
                         PyObject *it = items[k];
-                        if (!PyFloat_CheckExact(it)) goto cleanup;
+                        if (!PyFloat_CheckExact(it)) {
+                            if (PyLong_CheckExact(it) && (retryable & (1u << i))) {
+                                mixed |= 1u << i;
+                                goto refine_layout;
+                            }
+                            goto cleanup;
+                        }
                         dst[k] = PyFloat_AS_DOUBLE(it);
                     }
                 }
@@ -2666,6 +3012,22 @@ static int stencil_dispatch(PyThreadState *thread, _PyInterpreterFrame *frame, i
             slots[st]     = (int64_t)(uintptr_t)so->table;
             slots[st + 1] = (int64_t)so->mask;
             slots[st + 2] = (int64_t)so->used;
+        }
+        else if (kind == ST_ARG_REF_SEQ_RO || kind == ST_ARG_REF_INDEX_RO) {
+            /* The frame owns the sequence. Its borrowed words stay valid
+               under the GIL throughout an effect-free kernel. Resolve
+               singleton and owner addresses here, never in cached code. */
+            if (kind == ST_ARG_REF_INDEX_RO && PyDict_CheckExact(obj)) {
+                if (!rc_st_readable_dict(obj)) goto cleanup;
+                slots[st] = 0;  /* no direct element loads in this layout */
+                slots[st + 1] = PyDict_GET_SIZE(obj);
+            } else {
+                if (!PyList_CheckExact(obj) && !PyTuple_CheckExact(obj)) goto cleanup;
+                slots[st] = (int64_t)(uintptr_t)PySequence_Fast_ITEMS(obj);
+                slots[st + 1] = Py_SIZE(obj);
+            }
+            slots[st + 2] = (int64_t)(uintptr_t)obj;
+            slots[st + 3] = (int64_t)(uintptr_t)Py_None;
         }
         else if (kind == ST_ARG_PYOBJ_LIST) {
             if (!PyList_CheckExact(obj))
@@ -2908,6 +3270,12 @@ cleanup:
     }
     stencil_release_args(self, astate, status == Py_RP_RETURN);
     return status;
+
+refine_layout:
+    /* Only during packing exact builtins, before executing a single row.
+       Each failure adds one required mixed column, bounding restarts. */
+    stencil_release_args(self, astate, 0);
+    goto select_layout;
 }
 
 /* One validator, layout and relocation path for whole functions and
@@ -2954,7 +3322,13 @@ static unsigned char *rc_st_stitch(PyObject *instrs_obj, int n_slots, int restar
                 (off_a > max_off - 8 || (imm64 == ST_HELPER_I64_ROW && off_d > max_off - 8) ||
                  (imm64 == ST_HELPER_LOCAL_RANGE && off_b > max_off - 8))) ||
             (st_id == ST_CALL_HELPER && (imm64 >= ST_HELPER_COUNT ||
-                ((imm64 == ST_HELPER_BOX_INTS || imm64 == ST_HELPER_BOX_FLOATS) && off_a > max_off - 8) ||
+                (imm64 >= ST_HELPER_LOCAL_INSERT && imm64 <= ST_HELPER_LOCAL_REVERSE_PREFIX && (off_a > max_off - 8 ||
+                    (imm64 == ST_HELPER_LOCAL_COPY && off_b > max_off - 8))) ||
+                ((imm64 == ST_HELPER_BOX_INTS || imm64 == ST_HELPER_BOX_FLOATS ||
+                  imm64 == ST_HELPER_BOX_REFS) && off_a > max_off - 8) ||
+                (imm64 == ST_HELPER_REF_GATHER && off_d > max_off - 8) ||
+                (imm64 >= ST_HELPER_BATCH_GET && imm64 <= ST_HELPER_BATCH_ITEM &&
+                 (off_a > max_off - 8 || off_d > max_off - 8)) ||
                 !rc_st_map_span_ok(imm64, off_a, off_d, max_off)))) {
             PyErr_SetString(PyExc_ValueError, "stencil operand out of bounds");
             goto fail_parse;
@@ -3103,6 +3477,7 @@ static PyObject *prepare_stencil(PyObject *args) {
                            (kind != ST_ARG_I64 && kind != ST_ARG_F64 && kind != ST_ARG_I64_SEQ_RO &&
                             kind != ST_ARG_F64_SEQ_RO && kind != ST_ARG_NUMERIC_SEQ_RO))) ||
             st_slot < 0 || st_slot >= n_slots ||
+            ((kind == ST_ARG_REF_SEQ_RO || kind == ST_ARG_REF_INDEX_RO) && st_slot + 3 >= n_slots) ||
             ((kind == ST_ARG_ASCII_STR || kind == ST_ARG_INT_SET) && st_slot + 2 >= n_slots) ||
             (((kind >= ST_ARG_F64_SEQ_RO && kind <= ST_ARG_OBJ_F64_LIST) ||
               kind == ST_ARG_PYOBJ_LIST || kind == ST_ARG_I64_ROWS ||
@@ -3219,7 +3594,9 @@ static PyObject *prepare_stencil(PyObject *args) {
                 (parsed_args[i].kind == ST_ARG_I64_SEQ_RO || parsed_args[i].kind == ST_ARG_I64_ROWS))
             self->args[i].pack_slot = (uint8_t)++pack_slots;
         self->arg_guard_objs[i] = NULL;
-        if (parsed_args[i].kind == ST_ARG_INT_SET || parsed_args[i].kind == ST_ARG_PYOBJ_LIST ||
+        if (parsed_args[i].kind == ST_ARG_REF_SEQ_RO || parsed_args[i].kind == ST_ARG_REF_INDEX_RO ||
+            parsed_args[i].kind == ST_ARG_INT_SET ||
+            parsed_args[i].kind == ST_ARG_PYOBJ_LIST ||
             parsed_args[i].kind == ST_ARG_EXACT_TYPE || parsed_args[i].kind == ST_ARG_DICT ||
             parsed_args[i].kind == ST_ARG_PY_LIST || parsed_args[i].kind == ST_ARG_PYOBJ) {
             self->needs_gil = 1;
@@ -3393,27 +3770,28 @@ static PyObject *prepare_stencil(PyObject *args) {
     for (int i = 0; i < self->n_args; i++) stencil_guard_helper(self, self->arg_guard_objs[i]);
     /* Installation can happen after a Python function has changed its
        __code__. The dispatch guards only cover changes after installation. */
-    if (guard_flags & ST_GUARD_PRIVATE_LISTS) {
-        int valid = self->n_helpers > 0 && self->n_helpers == self->n_gguards &&
-            PyTuple_CheckExact(update_codes) && PyTuple_GET_SIZE(update_codes) == self->n_helpers + 1 &&
+    if (guard_flags & (ST_GUARD_PRIVATE_LISTS | ST_GUARD_BATCH_BUFFERS | ST_GUARD_DISJOINT)) {
+        int private_lists = guard_flags & ST_GUARD_PRIVATE_LISTS;
+        int batch = guard_flags & ST_GUARD_BATCH_BUFFERS;
+        int valid = PyTuple_CheckExact(update_codes) && PyTuple_GET_SIZE(update_codes) >= 1 &&
             PyTuple_GET_ITEM(update_codes, 0) == (PyObject *)code;
-        for (int i = 0; valid && i < self->n_helpers; ++i) {
-            valid = PyTuple_GET_ITEM(update_codes, i + 1) == self->helpers[i].code &&
-                    self->helpers[i].defaults == NULL;
+        if (private_lists && (!self->n_local_arrs || self->n_helpers != self->n_gguards)) valid = 0;
+        if (batch && self->n_helpers != 1) valid = 0;
+        /* A plain disjoint buffer plan has no inlined update. */
+        if (valid && !private_lists && !batch && PyTuple_GET_SIZE(update_codes) == 2 &&
+            PyTuple_GET_ITEM(update_codes, 1) == Py_None) {
+            valid = self->n_helpers == 0;
+        } else {
+            valid = valid && PyTuple_GET_SIZE(update_codes) == self->n_helpers + 1;
+            for (int i = 0; valid && i < self->n_helpers; ++i) {
+                valid = PyTuple_GET_ITEM(update_codes, i + 1) == self->helpers[i].code &&
+                        (!private_lists || self->helpers[i].defaults == NULL);
+            }
         }
         if (!valid) {
             Py_DECREF(self);
-            PyErr_SetString(PyExc_ValueError, "stale private list stencil code");
-            return NULL;
-        }
-    }
-    if (guard_flags & (ST_GUARD_BATCH_BUFFERS | ST_GUARD_DISJOINT)) {
-        if (!PyTuple_CheckExact(update_codes) || PyTuple_GET_SIZE(update_codes) != 2 ||
-            PyTuple_GET_ITEM(update_codes, 0) != (PyObject *)code ||
-            ((guard_flags & ST_GUARD_BATCH_BUFFERS) &&
-             (self->n_helpers != 1 || PyTuple_GET_ITEM(update_codes, 1) != self->helpers[0].code))) {
-            Py_DECREF(self);
-            PyErr_SetString(PyExc_ValueError, "stale stencil update code");
+            PyErr_SetString(PyExc_ValueError, private_lists ?
+                            "stale private list stencil code" : "stale stencil update code");
             return NULL;
         }
     }
@@ -3547,6 +3925,63 @@ static PyObject *install_stencil(PyObject *module, PyObject *args) {
     StencilOwner *self = (StencilOwner *)prepare_stencil(args);
     if (!self) return NULL;
     return publish_stencil(PyTuple_GET_ITEM(args, 0), self);
+}
+
+/* Numeric layouts share a function, argument roles and continuation.
+   Publish only after every independent body has been validated. */
+static PyObject *install_stencil_variants(PyObject *module, PyObject *args) {
+    (void)module;
+    Py_ssize_t n = PyTuple_GET_SIZE(args);
+    StencilOwner *head = NULL, *last = NULL;
+    PyObject *function = NULL;
+    if (n < 2 || n > 8) goto invalid;
+    for (Py_ssize_t j = 0; j < n; j++) {
+        PyObject *spec = PyTuple_GET_ITEM(args, j);
+        if (!PyTuple_CheckExact(spec)) goto invalid;
+        StencilOwner *p = (StencilOwner *)prepare_stencil(spec);
+        if (!p) { Py_XDECREF(head); return NULL; }
+        if (last) last->alternate = (PyObject *)p;
+        else {
+            head = p;
+            function = PyTuple_GET_ITEM(spec, 0);
+        }
+        last = p;
+        if (function != PyTuple_GET_ITEM(spec, 0) || !p->n_args || p->n_args > 4 ||
+            p->n_args != head->n_args || p->n_deopts || p->guard_flags != head->guard_flags ||
+            p->ret_pc != head->ret_pc ||
+            p->n_args != ((PyCodeObject *)PyFunction_GET_CODE(function))->co_argcount)
+            goto invalid;
+        int sequences = 0;
+        for (int i = 0; i < p->n_args; i++) {
+            StencilArgSpec *a = &p->args[i];
+            int k = a->kind;
+            int seq = (k == ST_ARG_I64_SEQ_RO || k == ST_ARG_F64_SEQ_RO || k == ST_ARG_NUMERIC_SEQ_RO);
+            int primary = head->args[i].kind;
+            if (a->tuple_width || a->py_slot != i) goto invalid;
+            if (primary == ST_ARG_PYOBJ && k == ST_ARG_PYOBJ) continue;
+            if (primary == ST_ARG_I64_SEQ_RW || primary == ST_ARG_F64_SEQ_RW) {
+                if (!(head->guard_flags & ST_GUARD_DISJOINT) || primary != k) goto invalid;
+                sequences++;
+                continue;
+            }
+            if (primary == ST_ARG_PYOBJ || (!seq && k != ST_ARG_I64 && k != ST_ARG_F64) ||
+                seq != (primary == ST_ARG_I64_SEQ_RO || primary == ST_ARG_F64_SEQ_RO ||
+                        primary == ST_ARG_NUMERIC_SEQ_RO)) goto invalid;
+            sequences += seq;
+        }
+        if (!sequences) goto invalid;
+        for (StencilOwner *q = head; q != p; q = (StencilOwner *)q->alternate) {
+            int i;
+            for (i = 0; i < p->n_args; i++)
+                if (q->args[i].kind != p->args[i].kind) break;
+            if (i == p->n_args) goto invalid;
+        }
+    }
+    return publish_stencil(function, head);
+invalid:
+    Py_XDECREF(head);
+    PyErr_SetString(PyExc_ValueError, "incompatible numeric stencil variants");
+    return NULL;
 }
 
 static PyObject *install_stencil_pair(PyObject *module, PyObject *args) {
@@ -4275,7 +4710,8 @@ static int listcomp_dispatch(PyThreadState *thread, _PyInterpreterFrame *frame, 
         _PyStackRef acc = frame->localsplus[lp->acc_local];
         if (PyStackRef_IsNull(ix) || PyStackRef_IsNull(acc) ||
             !PyLong_CheckExact(PyStackRef_AsPyObjectBorrow(ix)) ||
-            !PyLong_CheckExact(PyStackRef_AsPyObjectBorrow(acc))) return Py_RP_DECLINE;
+            !(lp->elem_is_f64 ? PyFloat_CheckExact(PyStackRef_AsPyObjectBorrow(acc))
+                              : PyLong_CheckExact(PyStackRef_AsPyObjectBorrow(acc)))) return Py_RP_DECLINE;
     } else {
         list_obj = PyStackRef_AsPyObjectBorrow(frame->stackpointer[-2]);
         if (!list_obj || !PyList_CheckExact(list_obj) || Py_REFCNT(list_obj) != 1)
@@ -4341,9 +4777,15 @@ static int listcomp_dispatch(PyThreadState *thread, _PyInterpreterFrame *frame, 
     if (reduce) {
         /* No frame or iterator mutation until both boxes are available.
            Overflow and interruptions resume at the original backedge. */
-        PyObject *acc = closed
-            ? region_sum(lp, slots[lp->acc_slot], cur, slots[2] - step, step, rem)
-            : PyLong_FromLongLong(slots[lp->acc_slot]);
+        PyObject *acc;
+        if (lp->elem_is_f64) {
+            double result;
+            memcpy(&result, slots + lp->acc_slot, sizeof(result));
+            acc = PyFloat_FromDouble(result);
+        } else {
+            acc = closed ? region_sum(lp, slots[lp->acc_slot], cur, slots[2] - step, step, rem)
+                         : PyLong_FromLongLong(slots[lp->acc_slot]);
+        }
         PyObject *last = acc ? PyLong_FromLongLong(slots[2] - (int64_t)step) : NULL;
         if (!last) {
             Py_XDECREF(acc);
@@ -4445,7 +4887,7 @@ static PyObject *install_listcomp_loops(PyObject *module, PyObject *args) {
         if ((index_local != -1 || acc_local != -1 || acc_slot != -1) &&
             (index_local < 0 || index_local >= code->co_nlocals ||
              acc_local < 0 || acc_local >= code->co_nlocals || acc_local == index_local ||
-             acc_slot < 5 || acc_slot >= n_slots || is_f64)) {
+             acc_slot < 5 || acc_slot >= n_slots || (is_f64 && poly))) {
             PyErr_SetString(PyExc_ValueError, "invalid reduction slots");
             Py_DECREF(self); Py_DECREF(seq); return NULL;
         }
@@ -4480,6 +4922,17 @@ static PyObject *install_listcomp_loops(PyObject *module, PyObject *args) {
             lp->extra[j].py_slot = (uint8_t)ps;
             lp->extra[j].kind = (uint8_t)kd;
             lp->extra[j].st_slot = (uint8_t)ss;
+        }
+        if (acc_slot >= 0) {
+            int found = 0;
+            for (int j = 0; j < ne; ++j)
+                if (lp->extra[j].st_slot == acc_slot && lp->extra[j].py_slot == acc_local &&
+                    lp->extra[j].kind == (is_f64 ? ST_ARG_F64 : ST_ARG_I64)) found++;
+            if (found != 1) {
+                Py_DECREF(eseq); Py_DECREF(self); Py_DECREF(seq);
+                PyErr_SetString(PyExc_ValueError, "invalid reduction input");
+                return NULL;
+            }
         }
         lp->n_extra = (int)ne;
         Py_DECREF(eseq);

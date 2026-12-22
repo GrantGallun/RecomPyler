@@ -104,11 +104,66 @@ def _starts_import(code, offset):
     return raw[offset:offset + 6:2] == b"\x5e\x52\x49"
 
 
+_SLICE_CONSUMERS = frozenset(("sum", "min", "max", "len", "any", "all", "tuple", "list", "zip", "append"))
+
+
+def _slice_candidate(code, ops):
+    # BINARY_SLICE and BUILD_SLICE in CPython 3.14.
+    return ((not _SLICE_CONSUMERS.isdisjoint(code.co_names) or ops.count(70) > 1)
+            and (1 in ops or 49 in ops or any(type(x) is slice for x in code.co_consts)))
+
+
+def _indexed_candidate(code):
+    # CPython 3.14 STORE_SLICE / STORE_SUBSCR inside a FOR_ITER loop.
+    ops = code.co_code[::2]
+    if 70 in ops and (37 in ops or (38 in ops and "range" in code.co_names) or _slice_candidate(code, ops)):
+        return True
+    # Inlined list comprehensions have cleanup handlers instead of a closure.
+    return bool((code.co_cellvars or code.co_freevars or code.co_exceptiontable) and
+                ("tuple" in code.co_names or "sum" in code.co_names
+                 or ("len" in code.co_names and "set" in code.co_names)))
+
+
+def _indexed_region(adapter, fn):
+    code = fn.__code__
+    if not _indexed_candidate(code):
+        return None
+    if (("sum" in code.co_names or "set" in code.co_names or code.co_exceptiontable
+         or _slice_candidate(code, code.co_code[::2]))
+            and hasattr(adapter, "install_indexed_reduction")):
+        handle = adapter.install_indexed_reduction(fn)
+        if handle is not None:
+            return handle
+    if hasattr(adapter, "install_indexed_gather"):
+        return adapter.install_indexed_gather(fn)
+
+
+def _indexed_producers(fn):
+    # An installed consumer cannot monitor CALL without blocking native
+    # entry. Inspect direct module-local generator bindings once instead.
+    namespace = fn.__globals__
+    if type(namespace) is not dict or any(type(name) is not str for name in namespace):
+        return
+    for name in fn.__code__.co_names[:32]:
+        producer = namespace.get(name)
+        if type(producer) is not FunctionType or producer is fn:
+            continue
+        code = producer.__code__
+        if (code.co_flags & _GENERATOR and code.co_filename == fn.__code__.co_filename
+                and _indexed_candidate(code)):
+            yield producer
+
+
 def _may_have_stencil_loop(code):
     ops = code.co_code[::2]
     if (code.co_flags & 0x2AC or code.co_kwonlyargcount or code.co_freevars
             or code.co_argcount > 16 or code.co_exceptiontable):
-        return 78 in ops  # LIST_APPEND can still use the list-comprehension path.
+        # The range backend starts on a backedge with bound locals. Its
+        # prologue and epilogue stay in Python, so the whole-call ABI and
+        # exception table cannot rule it out. 3.14 FOR_ITER and BINARY_OP.
+        reduction = (70 in ops and 44 in ops and "range" in code.co_names
+                     and not code.co_flags & 0x2a0)
+        return reduction or 78 in ops or _indexed_candidate(code)
     if any(op in ops for op in _LOOP_OPCODES):
         return True
     for c in code.co_consts:
@@ -739,6 +794,14 @@ def _restore_layouts(adapter, pack, script, *, use_recipes=True):
             if handle is not None:
                 handles.append((handle, True))
                 return
+            handle = _indexed_region(adapter, fn)
+            if handle is not None:
+                handles.append((handle, False))
+                for producer in _indexed_producers(fn):
+                    child = _indexed_region(adapter, producer)
+                    if child is not None:
+                        handles.append((child, False))
+                return
             from recompyler._stencil_compile import compile_stencil, install_numeric_variants
             spec = compile_stencil(fn, require_loop=True, arg0=None if arg0 is monitor.MISSING else arg0)
             if spec is not None:
@@ -1026,6 +1089,24 @@ def arm(adapter, script, cache_dir, paths, *, jit="auto", stats=False, module=No
                     if handle is not None:
                         tier0_names.append(code.co_name)
             try_stencil = handle is None and has_stencil and (loop_candidate or _may_have_stencil_loop(code))
+            if try_stencil and _indexed_candidate(code):
+                handle = _indexed_region(adapter, fn)
+                if handle is not None:
+                    stencil_names.append(f"{code.co_name}[indexed]")
+                    has_training_candidates = True
+                    object_bound.add(key)
+                    _remember_layout(code, handle, caller_code, frame)
+                    try_stencil = False
+                    for producer in _indexed_producers(fn):
+                        child_key = id(producer.__code__)
+                        if child_key in jit_attempted:
+                            continue
+                        child = _indexed_region(adapter, producer)
+                        if child is not None:
+                            tier0_handles.append(child)
+                            jit_attempted.add(child_key)
+                            object_bound.add(child_key)
+                            stencil_names.append(f"{producer.__code__.co_name}[indexed]")
             if try_stencil and recipe_dir and code.co_filename == script:
                 handle = _load_stencil(adapter, directory, fn)
                 if handle is not None:
@@ -1042,22 +1123,15 @@ def arm(adapter, script, cache_dir, paths, *, jit="auto", stats=False, module=No
                     # speculative wrapper analysis. Hot retries still run.
                     return False
             if try_stencil:
-                from recompyler._stencil_compile import (_StencilPlan, compile_stencil_with_feedback,
-                                                         install_numeric_variants,
-                                                         compile_range_regions, prefer_closed_form,
+                from recompyler._stencil_compile import (_StencilPlan, install_numeric_variants,
                                                          ST_ARG_I64_ROWS, ST_HELPER_CHECK_SIZE, ST_CALL_HELPER,
                                                          ST_BR_ILT, ST_DEOPT, ST_SEQ_NEXT, ST_RANGE_NEXT,
                                                          ST_HELPER_CHECK_WINDOW,
                                                          ST_GUARD_DISJOINT)
                 plan = _StencilPlan.for_attempt(code, pending_stencils, retry=allow_retry)
-                lloops = None
-                if (type(arg0) is int and arg0 >= 65536 and "range" in code.co_names
-                        and hasattr(adapter, "install_listcomp_loops")):
-                    lloops = compile_range_regions(fn, _plan=plan)
-                sres = None
-                if not prefer_closed_form(code, lloops):
-                    sres = compile_stencil_with_feedback(fn, frame=frame, require_loop=True, arg0=arg0,
-                                                         _plan=plan)
+                check_closed = (type(arg0) is int and arg0 >= 65536 and "range" in code.co_names
+                                and hasattr(adapter, "install_listcomp_loops"))
+                sres, _ = plan.entry(fn, arg0, frame=frame, check_closed_form=check_closed)
                 if sres is not None:
                     sspec, sfb, backedges, extra_fbs, obs_buf, seq_subscrs, synth_calls = sres
                     handle = install_numeric_variants(adapter, fn, sspec, plan)
@@ -1115,8 +1189,7 @@ def arm(adapter, script, cache_dir, paths, *, jit="auto", stats=False, module=No
                         if synth_calls:
                             call_targets.setdefault(key, {}).update(synth_calls)
             if try_stencil and handle is None and hasattr(adapter, "install_listcomp_loops"):
-                if lloops is None:
-                    lloops = compile_range_regions(fn, _plan=plan)
+                lloops = plan.regions(fn)
                 if lloops:
                     lc_handle = adapter.install_listcomp_loops(fn, lloops)
                     if lc_handle is not None:

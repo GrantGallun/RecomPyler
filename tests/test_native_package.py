@@ -24,7 +24,8 @@ import recompyler
 assert recompyler.__file__.endswith('.pyd'),recompyler.__file__
 from recompyler import _rploader
 assert _rploader is recompyler and sys.modules['recompyler._rploader'] is recompyler
-assert recompyler.__all__==['optimize','enable','disable']
+assert recompyler.__all__==['__version__','optimize','enable','disable']
+assert isinstance(recompyler.__version__,str) and recompyler.__version__
 assert recompyler.__getattr__.__globals__ is vars(recompyler)
 try:recompyler.__getattr__('unknown_public_attribute')
 except AttributeError as error:assert str(error)=="module 'recompyler' has no attribute 'unknown_public_attribute'"

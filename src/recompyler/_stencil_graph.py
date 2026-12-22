@@ -215,6 +215,121 @@ def optimize(body):
         _compact(body, targets, drop)
 
 
+def reuse_reference_reads(body):
+    """Forward guarded reads through copies and single-predecessor branches.
+
+    Called only for borrowed, read-only programs. A lookup can raise, so
+    only reuse a read already executed along every path reaching this use.
+    """
+    from . import _stencil_compile as st
+    lookups = {st.ST_HELPER_REF_FIELD, st.ST_HELPER_REF_GET,
+               st.ST_HELPER_REF_INDIRECT, st.ST_HELPER_REF_ITEM}
+    if sum(row[0] == st.ST_CALL_HELPER and row[4] in lookups for row in body) < 2:
+        return
+    # Carry state over a forward branch only if there is no other entry,
+    # including fall-through. Forget everything at loop headers and joins.
+    incoming = {}
+    for pc, row in enumerate(body):
+        target = row[5]
+        if target >= 0:
+            incoming[target] = pc if target not in incoming and pc < target else None
+    states = {}
+    values, available = {}, {}
+    for pc, (op, a, b, dst, imm, target) in enumerate(body):
+        if pc in incoming:
+            if pc and body[pc - 1][0] == st.ST_JMP and pc in states:
+                values, available = states.pop(pc)
+            else:
+                values, available = {}, {}
+        if op in st._I_CMP.values() or op in st._F_CMP.values() or op == st.ST_JMP:
+            if incoming.get(target) == pc and available:
+                states[target] = values.copy(), available.copy()
+        elif op == ST_MOV:
+            values[dst] = values.get(a, a)
+        elif op == st.ST_CALL_HELPER and imm in lookups:
+            key = imm, values.get(a, a), values.get(b, b)
+            prior = available.get(key)
+            if prior is not None and values.get(prior[0]) == prior[1]:
+                body[pc] = [ST_MOV, prior[0], 0, dst, 0, -1]
+                values[dst] = prior[1]
+            else:
+                values[dst] = ~pc
+            available[key] = dst, values[dst]
+        else:
+            values, available = {}, {}
+
+
+def batch_reference_projection(body, args, constants):
+    """Batch one invariant lookup per element of a complete traversal.
+
+    Require a zero cursor, a fresh result, the sole back edge and a direct
+    return. No loop state or intermediate reference can escape the batch.
+    """
+    from . import _stencil_compile as st
+    if len(body) != 10:
+        return False
+    init, start, seq, move, load, push, poll, back, box, ret = body
+    if init[0] == st.ST_MOV:
+        start, init = init, start
+    if (start[0] != st.ST_MOV or constants.get(start[1]) != 0
+            or init[0] != st.ST_INIT_FILL or constants.get(init[2]) != 0
+            or seq[0] != st.ST_SEQ_NEXT or seq[2] != start[3] or seq[5] != 8
+            or move[0] != st.ST_MOV or move[1] != seq[3]
+            or load[0] != st.ST_CALL_HELPER or push[0] != st.ST_CALL_HELPER
+            or push[4] != st.ST_HELPER_LOCAL_APPEND or push[2] != load[3]
+            or push[1] != init[1] or poll[0] != st.ST_POLL_BREAKER
+            or back[0] != st.ST_JMP or back[5] != 2
+            or box[0] != st.ST_CALL_HELPER or box[4] != st.ST_HELPER_BOX_REFS
+            or box[1] != init[1] or ret[0] != st.ST_RET_PYOBJ or ret[1] != box[3]):
+        return False
+    if not any(k == st.ST_ARG_REF_SEQ_RO and s * 8 == seq[1] for _, k, s in args):
+        return False
+    selector = load[2]
+    if load[4] == st.ST_HELPER_REF_GET and load[2] == move[3]:
+        # The table is only used here. Defer key validation until the
+        # runtime knows how many reads would pay for a full key scan.
+        selector = load[1]
+        for pos, (index, kind, slot) in enumerate(args):
+            if kind == st.ST_ARG_REF_INDEX_RO and (slot + 2) * 8 == selector:
+                args[pos] = index, st.ST_ARG_PYOBJ, slot + 2
+                break
+        else:
+            return False
+        helper = st.ST_HELPER_BATCH_GET
+    elif load[1] == move[3] and selector in constants and load[4] == st.ST_HELPER_REF_FIELD:
+        helper = st.ST_HELPER_BATCH_FIELD
+    elif load[1] == move[3] and selector in constants and load[4] == st.ST_HELPER_REF_ITEM:
+        helper = st.ST_HELPER_BATCH_ITEM
+    else:
+        return False
+    body[:] = [init, [st.ST_CALL_HELPER, seq[1], selector, init[1], helper, -1], box, ret]
+    return True
+
+
+def fuse_reference_appends(body):
+    """Pass a single-use borrowed lookup directly to the private buffer."""
+    from collections import Counter
+    from ._stencil_compile import (ST_CALL_HELPER, ST_HELPER_REF_GET,
+                                   ST_HELPER_LOCAL_APPEND, ST_HELPER_REF_GATHER)
+    targets = {row[5] for row in body if row[5] >= 0}
+    # REF_GET allocates a fresh scalar. Count its definition and every
+    # mention, even across control-flow joins or other helper calls.
+    uses = Counter(slot for row in body for slot in row[1:4])
+    drop = set()
+    for pc, row in enumerate(body[:-1]):
+        if row[0] != ST_CALL_HELPER or row[4] != ST_HELPER_REF_GET:
+            continue
+        push = body[pc + 1]
+        if (pc + 1 not in targets and push[0] == ST_CALL_HELPER
+                and push[4] == ST_HELPER_LOCAL_APPEND and push[2] == row[3]
+                and uses[row[3]] == 2):
+            row[3] = push[1]
+            row[4] = ST_HELPER_REF_GATHER
+            drop.add(pc + 1)
+    if drop:
+        _compact(body, targets, drop)
+
+
 def _compact(body, targets, drop):
     if not targets:
         body[:] = [row for pc, row in enumerate(body) if pc not in drop]
@@ -776,29 +891,42 @@ def guard_nonempty(body, headers):
 
 
 def float_only_iteration(body, base):
-    """Find a single sequence traversal whose items only feed float math.
+    """Prove that all data from one column crosses an ordinary float cast.
 
-    Check all uses of the item and its copies, including reads after the
-    loop. The pre-optimization stream still has explicit conversions.
-    Integer arithmetic, indexing, comparisons and exact conversions block
-    widening. Only straight-line bodies with a single backedge qualify.
+    Track a column through loads and copies independently of the other
+    arguments. Decline integer arithmetic, exact casts, escaping values,
+    control flow other than one loop, and reads across the backedge.
+    Commit the rewrite only after checking the entire path.
     """
     from . import _stencil_compile as st
     header = back = None
     items = set()
+    reads_before = set()
     conversions = []
     for pc, row in enumerate(body):
         op, a, b, dst, _, target = row
-        if op == st.ST_SEQ_NEXT:
-            if a != base or header is not None:
+        if header is None:
+            if op in (st.ST_CONST_F64, st.ST_CONST_I64):
+                continue
+            # An entry-only empty-iteration test from guard_nonempty.
+            if (op == st.ST_BR_ILT and target == pc + 2 and pc + 1 < len(body)
+                    and body[pc + 1][0] == st.ST_DEOPT):
+                continue
+            if op == st.ST_DEOPT and pc and body[pc - 1][0] == st.ST_BR_ILT:
+                continue
+        if op in (st.ST_SEQ_NEXT, st.ST_RANGE_NEXT):
+            if header is None:
+                header = pc
+            elif (body[pc - 1][0] != st.ST_SEQ_NEXT or op != st.ST_SEQ_NEXT
+                  or target != body[header][5]):
                 return False
-            header = pc
-            items.add(dst)
+            if op == st.ST_SEQ_NEXT and a == base:
+                items.add(dst)
             continue
         if op == st.ST_JMP:
             if target == pc + 1:
                 continue
-            if back is not None or target != header or body[header][5] != pc + 1:
+            if header is None or back is not None or target != header or body[header][5] != pc + 1:
                 return False
             back = pc
             continue
@@ -810,12 +938,22 @@ def float_only_iteration(body, base):
             for i in conversions:
                 body[i][0] = st.ST_MOV
             return True
+        if op == st.ST_ARR_LOAD and a == base:
+            if header is None or back is not None or b in items or dst in reads_before:
+                return False
+            items.add(dst)
+            reads_before.add(b)
+            continue
         inputs = _numeric_reads(row)
         if inputs is None or base in inputs or dst in items:
             return False
+        if header is not None and back is None:
+            reads_before.update(inputs)
         if items.isdisjoint(inputs):
             continue
-        if op == st.ST_MOV:
+        if back is not None:
+            return False
+        if op == st.ST_MOV and dst not in reads_before:
             items.add(dst)
         elif (op == st.ST_I64_TO_F64 and pc + 1 < len(body)
               and body[pc + 1][0] in (st.ST_FADD, st.ST_FSUB, st.ST_FMUL, st.ST_FDIV)

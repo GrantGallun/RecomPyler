@@ -772,3 +772,27 @@ def test_training_leaves_short_generator_steps_interpreted():
     assert _generator_step(genexpr) < _GENERATOR_MIN_STEP
     assert _generator_step(heavy.__code__) >= _GENERATOR_MIN_STEP
     assert _generator_step(best.__code__) is None
+
+
+def test_warm_signature_tracks_every_compiler_input(tmp_path):
+    """A new header must neither disable the cache nor escape validation."""
+    import ctypes
+    if sys.platform != "win32" or not hasattr(ctypes.pythonapi, "PyUnstable_RPCode_SetNative"):
+        pytest.skip("requires the Windows native frame fork")
+    from recompyler.ir import _fork_entry_build as build, _fork_entry_native as native
+    from recompyler import _source_frames_native as frames
+    package = tmp_path / "recompyler"
+    ir = package / "ir"
+    ir.mkdir(parents=True)
+    files = [package / Path(frames.__file__).name, *(ir / name for name in build._COMPILER_FILES)]
+    for path in files:
+        path.write_bytes(b"test")
+    signature = native.cache_signature(str(tmp_path))
+    assert signature is not None
+    for path in files:
+        path.unlink()
+        assert native.cache_signature(str(tmp_path)) is None, path.name
+        path.write_bytes(b"replacement")
+        current = native.cache_signature(str(tmp_path))
+        assert current is not None and current != signature, path.name
+        signature = current

@@ -517,11 +517,14 @@ def run():
 }
 
 
-def wait_ready(cache_dir, timeout=30):
+def wait_ready(cache_dir, timeout=30, *, allow_uncached=False):
+    # Some first-tier plans run immediately without submitting a training job.
+    if allow_uncached and not any(cache_dir.rglob("feedback")) and not any(cache_dir.rglob("ready")):
+        return False
     deadline = time.monotonic() + timeout
     while time.monotonic() < deadline:
         if list(cache_dir.rglob("ready")):
-            return
+            return True
         time.sleep(0.1)
     raise TimeoutError(f"No cache published for {cache_dir.name} in {timeout}s")
 
@@ -541,6 +544,8 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--launcher", type=Path, help="portable recompyler.exe to compare against this Python")
     parser.add_argument("--pairs", type=int, default=3, help="alternating pairs per workload")
+    parser.add_argument("--allow-uncached", action="store_true",
+                        help="include repeat launches when no cache build was requested, and label those rows")
     args = parser.parse_args()
     if args.pairs < 1:
         parser.error("--pairs must be positive")
@@ -569,8 +574,10 @@ def main():
         else:
             env["PYTHONPATH"] = str(SRC) + os.pathsep + str(work)
         print(f"Baseline {py} ({sys.version.split()[0]}), runner {native}, {args.pairs} pairs")
-        print(f"{'Workload':18s} | {'Compute ms (base/cold/warm)':>28s} | {'Warm':>7s} | "
-              f"{'Process ms (base/cold/warm)':>28s} | {'Warm':>7s} | Rej")
+        label = "Repeat" if args.allow_uncached else "Warm"
+        stages = "base/cold/" + label.lower()
+        print(f"{'Workload':18s} | Compute ms ({stages}) | {label:>7s} | "
+              f"Process ms ({stages}) | {label:>7s} | Rej")
         speedups = []
         for name in sorted(WORKLOADS):
             cache_dir = work / f"cache_{name}"
@@ -579,7 +586,7 @@ def main():
             runner = work / f"run_{name}.py"
             expected = measure([py], runner, renv)[0]
             cold = measure(native, runner, renv, expected)
-            wait_ready(cache_dir)
+            ready = wait_ready(cache_dir, allow_uncached=args.allow_uncached)
             samples = [[], []]
             for pair in range(args.pairs):
                 for side in (pair % 2, 1 - pair % 2):
@@ -592,10 +599,11 @@ def main():
                 columns.append(f"{base:8.2f} / {cold[metric]:7.2f} / {warm:7.2f} | {base / warm:6.2f}x")
             speedups.append(ratios)
             rejected = max(row[3] for row in samples[1])
-            print(f"{name:18s} | {' | '.join(columns)} | {rejected:3d}", flush=True)
+            note = "" if ready else "  no cache at start of repeats"
+            print(f"{name:18s} | {' | '.join(columns)} | {rejected:3d}{note}", flush=True)
 
         compute, process = map(statistics.geometric_mean, zip(*speedups))
-        print(f"Warm geomean across {len(speedups)} workloads: compute {compute:.2f}x, process {process:.2f}x")
+        print(f"{label} geomean across {len(speedups)} workloads: compute {compute:.2f}x, process {process:.2f}x")
 
         # Long one-shot zero-flag cold Run #1 auto-tier-up benchmark
         oneshot = work / "oneshot_long.py"
@@ -615,7 +623,7 @@ def main():
         oenv = dict(env, RECOMPYLER_LIBRARY_CACHE=str(ocache))
         rb = subprocess.run([py, str(oneshot)], env=oenv, capture_output=True, text=True, check=True).stdout.strip().split("|")
         rc = subprocess.run([*native, str(oneshot)], env=oenv, capture_output=True, text=True, check=True).stdout.strip().split("|")
-        wait_ready(ocache)
+        published = wait_ready(ocache, allow_uncached=args.allow_uncached)
         rw = subprocess.run([*native, str(oneshot)], env=oenv, capture_output=True, text=True, check=True).stdout.strip().split("|")
         if not rb[:-1] == rc[:-1] == rw[:-1]:
             raise AssertionError("One-shot output mismatch!")
@@ -623,7 +631,8 @@ def main():
         print(f"\nOne-Shot Long Script (zero-flag `recompyler run`):")
         print(f"  Plain CPython 3.14  : {bm:7.1f} ms")
         print(f"  Cold #1 (Auto-JIT)  : {cm:7.1f} ms  ({bm/cm:.2f}x on cold Run #1)")
-        print(f"  Warm #2 (Tier-2 O3) : {wm:7.1f} ms  ({bm/wm:.2f}x)")
+        status = "cache ready" if published else "no cache"
+        print(f"  Repeat #2 ({status}) : {wm:7.1f} ms  ({bm/wm:.2f}x)")
 
 
 if __name__ == "__main__":

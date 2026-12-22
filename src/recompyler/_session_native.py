@@ -1,7 +1,7 @@
 """Job-scoped Tier-0 entry. Only immutable decoding survives a fresh __main__."""
 import sys
 from time import perf_counter_ns
-from types import CodeType, FunctionType
+from types import CodeType, FunctionType, MethodType
 
 
 def start_session(root):
@@ -12,12 +12,14 @@ def start_session(root):
         return
     try:
         from _recompyler_adapter import adapter
-        from _recompyler_run import _may_have_stencil_loop
+        from _recompyler_run import _may_have_stencil_loop, _sources
     except ImportError:
         return
     if not hasattr(adapter, "install_stencil"):
         return
-    functions = [c for c in root.co_consts if type(c) is CodeType and c.co_flags & 1]
+    # Inventory code identities, including local definitions and methods.
+    # Resolve bindings only at real call sites in the current job.
+    functions = [c for c in _sources(root) if c is not root and c.co_flags & 1]
     if not any(_may_have_stencil_loop(c) for c in functions):
         return
     return NativeSession(root, functions, adapter)
@@ -77,7 +79,6 @@ class NativeSession:
         self.plans = {}
         self.profiles = {}
         self.trials = {}
-        self.regional = {}
         self.watched = {}
         self.attempted = set()
         mon = sys.monitoring
@@ -106,6 +107,8 @@ class NativeSession:
         if self.remaining <= 0:
             return mon.DISABLE
         self.remaining -= 1
+        if type(fn) is MethodType:
+            fn, arg = fn.__func__, fn.__self__
         if type(fn) is not FunctionType:
             return mon.DISABLE
         code = fn.__code__
@@ -113,6 +116,8 @@ class NativeSession:
         if key not in self.codes:
             return mon.DISABLE
         if key in self.attempted:
+            if type(arg) is MethodType:
+                arg = arg.__func__
             # A higher-order wrapper can run a different callback at a
             # previously disabled CALL offset. Re-arm just this wrapper
             # when an unseen local function flows into its first argument.
@@ -126,7 +131,7 @@ class NativeSession:
         self.attempted.add(key)
         start = perf_counter_ns()
         try:
-            from _recompyler_run import _may_have_stencil_loop
+            from _recompyler_run import _may_have_stencil_loop, _indexed_region, _indexed_producers
             if _may_have_stencil_loop(code):
                 band = _band(arg)
                 bucket = key, band, self.request
@@ -145,26 +150,36 @@ class NativeSession:
                     return
                 self.trials[profile] = None
                 self.small = band[0] != "other" and band[1] < 3
-                from ._stencil_compile import (_StencilPlan, compile_stencil_with_feedback,
-                                               compile_range_regions, prefer_closed_form, install_numeric_variants)
+                handle = _indexed_region(self.adapter, fn)
+                if handle is not None:
+                    self.trials[profile] = handle
+                    self.region_trials.add(profile)
+                    self.regions += 1
+                    for producer in _indexed_producers(fn):
+                        child = id(producer.__code__)
+                        if child in self.codes and child not in self.attempted and len(self.profiles) < 128:
+                            sub = self.profiles.setdefault((child, ("producer", 0), self.request), Admission())
+                            if not sub.allow():
+                                continue
+                            installed = _indexed_region(self.adapter, producer)
+                            if installed is not None:
+                                self.attempted.add(child)
+                                self.trials[sub] = installed
+                                self.region_trials.add(sub)
+                                self.regions += 1
+                    return
+                from ._stencil_compile import _StencilPlan, install_numeric_variants
                 if key not in self.plans:
                     self.plans[key] = _StencilPlan(code)
-                    # Backedge schedules contain only bytecode facts. A
-                    # proven polynomial bypasses even a whole-function loop.
-                    self.regional[key] = compile_range_regions(fn, _plan=self.plans[key])
                 plan = self.plans[key]
-                loops = self.regional.get(key)
-                result = None
-                closed_form = prefer_closed_form(code, loops)
-                if not closed_form:
-                    result = compile_stencil_with_feedback(
-                        fn, require_loop=True, arg0=None if arg is mon.MISSING else arg, _plan=plan)
+                result, closed_form = plan.entry(fn, None if arg is mon.MISSING else arg)
                 if result is not None:
                     handle = install_numeric_variants(self.adapter, fn, result[0], plan)
                     if handle is not None:
                         self.trials[profile] = handle
                         self.installed += 1
                         return
+                loops = plan.regions(fn)
                 if loops:
                     # A regional entry only covers some backedges. A local
                     # CALL hook inhibits that entry, so choose one path per
@@ -190,6 +205,8 @@ class NativeSession:
         # Resolve aliases in this job's globals. Do not invoke descriptors,
         # retain user functions, or specialize untaken branches.
         def candidate(value):
+            if type(value) is MethodType:
+                value = value.__func__
             if type(value) is not FunctionType:
                 return False
             key = id(value.__code__)
@@ -201,7 +218,9 @@ class NativeSession:
 
     def watch_wrapper(self, code, arg):
         # Global events would prevent native function entry.
-        if self.root.co_filename == code.co_filename and (code.co_names or type(arg) is FunctionType):
+        if self.root.co_filename == code.co_filename and (
+                code.co_names or type(arg) is FunctionType or type(arg) is MethodType
+                or any(type(c) is CodeType for c in code.co_consts)):
             mon = sys.monitoring
             mon.set_local_events(4, code, mon.events.CALL)
             self.watched[id(code)] = code

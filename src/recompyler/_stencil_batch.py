@@ -144,3 +144,29 @@ def batch_update(fn, ops):
     if len(bound) != len(args):
         return None
     return [bound[name] for name in args], child
+
+
+def can_share_update(fn, helper, ops, actual, kinds):
+    """Inline a numeric helper on the caller's private buffer shadows.
+
+    Both bodies keep Python order. The ordinary write guards reject lists
+    and overlapping storage. Only guarded range/len calls can occur inside.
+    """
+    if (not st._supports_reordering() or helper.__builtins__ is not fn.__builtins__
+            or helper.__defaults__ or helper.__kwdefaults__
+            or any(t not in (st.T_I64, st.T_F64, st.T_BOOL, st.T_I64_ARR_RO,
+                             st.T_F64_ARR_RO, st.T_I64_ARR_RW, st.T_F64_ARR_RW)
+                   for t, _ in actual)
+            or any(k not in (st.ST_ARG_I64, st.ST_ARG_F64, st.ST_ARG_I64_SEQ_RO,
+                             st.ST_ARG_F64_SEQ_RO, st.ST_ARG_I64_SEQ_RW,
+                             st.ST_ARG_F64_SEQ_RW) for k in kinds)):
+        return False
+    params = helper.__code__.co_varnames[:len(actual)]
+    for i, (_, op, argc, name) in enumerate(ops):
+        if op in ("STORE_ATTR", "CALL_KW", "CALL_FUNCTION_EX", "LOAD_ATTR"):
+            return False
+        if op in ("STORE_FAST", "DELETE_FAST", "LOAD_FAST_AND_CLEAR") and name in params:
+            return False
+        if op == "CALL" and st._stack_origin(ops, i, argc + 1, global_callee=True) not in ("range", "len"):
+            return False
+    return True

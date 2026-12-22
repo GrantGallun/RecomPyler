@@ -28,24 +28,22 @@ static int warm_directory_stamps(wchar_t *path, const wchar_t *const *names,
        order. This also rejects missing, redirected and duplicate inputs. */
     union { FILE_ID_BOTH_DIR_INFO align; char data[16384]; } buffer;
     FILE_INFO_BY_HANDLE_CLASS type = FileIdBothDirectoryRestartInfo;
-    if (count >= 32) {
-        CloseHandle(directory);
-        return 0;
-    }
-    unsigned int found = 0;
-    unsigned int expected = (1u << count) - 1;
+    /* Valid file IDs are nonzero. Reuse each stamp as its own presence
+       flag so adding compiler inputs cannot overflow a fixed-width mask. */
+    memset(stamps, 0, count * sizeof(*stamps));
+    size_t found = 0;
     while (GetFileInformationByHandleEx(directory, type, buffer.data, sizeof(buffer.data))) {
         FILE_ID_BOTH_DIR_INFO *entry = (FILE_ID_BOTH_DIR_INFO *)buffer.data;
         do {
             size_t length = entry->FileNameLength / sizeof(wchar_t);
             for (size_t i = 0; i < count; i++) {
                 if (wcslen(names[i]) != length || wcsncmp(names[i], entry->FileName, length)) continue;
-                if ((found & (1u << i)) || !entry->FileId.QuadPart || !entry->ChangeTime.QuadPart ||
+                if (stamps[i].id || !entry->FileId.QuadPart || !entry->ChangeTime.QuadPart ||
                     (entry->FileAttributes & (FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_REPARSE_POINT))) {
                     found = 0;
                     goto done;
                 }
-                found |= 1u << i;
+                ++found;
                 stamps[i] = (WarmFileStamp){entry->FileId.QuadPart, entry->ChangeTime.QuadPart,
                                            entry->LastWriteTime.QuadPart, entry->EndOfFile.QuadPart};
                 break;
@@ -53,12 +51,12 @@ static int warm_directory_stamps(wchar_t *path, const wchar_t *const *names,
             if (!entry->NextEntryOffset) break;
             entry = (FILE_ID_BOTH_DIR_INFO *)((char *)entry + entry->NextEntryOffset);
         } while (1);
-        if (found == expected) break;
+        if (found == count) break;
         type = FileIdBothDirectoryInfo;
     }
 done:
     CloseHandle(directory);
-    return found == expected;
+    return found == count;
 }
 
 static PyObject *warm_stamps_at(PyObject *root, int *present) {

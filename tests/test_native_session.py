@@ -428,3 +428,229 @@ print(run())
     result = run(tmp_path, source, "--native", "--repeat", "3")
     assert result.stdout.splitlines() == [b"0.0"] * 3
     assert result.stderr.count(b"native_hits=160 ") == 3, result.stderr
+
+@fork
+@pytest.mark.parametrize("source", [
+    # The wrapper has no global names, only a nested code constant.
+    """
+def run(n):
+    def inner(n):
+        total = 0
+        for i in range(n):
+            total += i * i
+        return total
+    return inner(n)
+print(run(10000))
+""",
+    """
+class Worker:
+    def score(self, n):
+        total = 0
+        for i in range(n):
+            total += i * i
+        return total
+bound = Worker().score
+print(bound(10000))
+""",
+    """
+class Worker:
+    @staticmethod
+    def score(n):
+        total = 0
+        for i in range(n):
+            total += i * i
+        return total
+print(Worker.score(10000))
+""",
+    """
+def score(n, *extra, scale=1, **kwargs):
+    total = 0
+    try:
+        for i in range(n):
+            total += i * i
+        return total * scale
+    finally:
+        print(extra, kwargs)
+print(score(10000, 7, scale=2, tag="ok"))
+""",
+    """
+def make(bonus):
+    def score(n):
+        total = bonus
+        for i in range(n):
+            total += i * i
+        return total
+    return score
+print(make(9)(10000))
+""",
+    """
+def score(n):
+    total = 0
+    def report():
+        return n
+    for i in range(n):
+        total += i * i
+    return total, report()
+print(score(10000))
+""",
+])
+def test_region_entry_independent_of_enclosing_scope(tmp_path, source):
+    ref = run(tmp_path, source, "--no-jit", "--repeat", "3")
+    result = run(tmp_path, source, "--native", "--repeat", "3")
+    assert result.stdout == ref.stdout
+    assert result.stderr.count(b"closed_forms=1 ") == 3, result.stderr
+
+
+@fork
+def test_region_still_rejects_cell_access_in_body():
+    from recompyler._stencil_compile import compile_range_regions
+
+    def captured_index(n):
+        def read():
+            return i
+        total = 0
+        for i in range(n):
+            total += i
+        return total, read()
+
+    def captured_total(n):
+        def read():
+            return total
+        total = 0
+        for i in range(n):
+            total += i
+        return read()
+
+    factor = 7
+    def captured_operand(n):
+        total = 0
+        for i in range(n):
+            total += factor * i
+        return total
+
+    for fn in (captured_index, captured_total, captured_operand):
+        assert compile_range_regions(fn) is None
+
+@fork
+@pytest.mark.parametrize("context", ["method", "callback"])
+def test_unused_argument_does_not_require_an_integer(tmp_path, context):
+    source = """
+class Context:
+    def __getattr__(self, name):
+        raise AssertionError(name)
+    def score(self, values):
+        total = 0
+        for x in values:
+            total += x * x
+        return total
+
+def work(values, context):
+    total = 0
+    for x in values:
+        total += x * x
+    return total
+
+values = list(range(10000))
+obj = Context()
+"""
+    source += "print(obj.score(values))" if context == "method" else "print(work(values, obj))"
+    ref = run(tmp_path, source, "--no-jit", "--repeat", "1")
+    result = run(tmp_path, source, "--native", "--repeat", "3")
+    assert result.stdout == ref.stdout * 3
+    assert result.stderr.count(b"stencil_hits=1 ") == 3, result.stderr
+
+
+@fork
+def test_float_region_keeps_python_setup_and_result_bits():
+    from _recompyler_adapter import adapter
+    from recompyler._stencil_compile import _StencilPlan
+
+    def score(n, events):
+        events.append("before")
+        total = 0.0
+        for i in range(n, 0, -1):
+            total += i * 0.125 + 1 / i
+        events.append("after")
+        return total.hex(), i
+
+    expected = score(2000, [])
+    plan = _StencilPlan(score.__code__)
+    assert plan.entry(score, 2000) == (None, False)
+    loops = plan.regions(score)
+    assert loops and plan.regions(score) is loops
+    h = adapter.install_listcomp_loops(score, loops)
+    events = []
+    try:
+        assert score(2000, events) == expected
+        assert events == ["before", "after"]
+        assert h.owner.hits == 1
+    finally:
+        h.close()
+
+
+@fork
+def test_float_region_restarts_at_the_backedge_on_exception():
+    from _recompyler_adapter import adapter
+    from recompyler._stencil_compile import compile_range_regions
+
+    def score(n, events):
+        events.append("before")
+        total = 0
+        try:
+            for i in range(n):
+                total += 1.0 / (i - 100)
+        except ZeroDivisionError:
+            events.append((i, total.hex()))
+        return total.hex()
+
+    expected = []
+    ref = score(300, expected)
+    h = adapter.install_listcomp_loops(score, compile_range_regions(score))
+    events = []
+    try:
+        assert score(300, events) == ref
+        assert events == expected
+        assert h.owner.hits == 0
+    finally:
+        h.close()
+
+
+@fork
+def test_generated_region_reductions_match_python():
+    from itertools import product
+    from _recompyler_adapter import adapter
+    from recompyler._stencil_compile import compile_range_regions
+
+    def outcome(fn, args):
+        events = []
+        try:
+            value, last = fn(*args, events)
+            return type(value), value.hex() if type(value) is float else value, last, events
+        except (ArithmeticError, UnboundLocalError) as error:
+            return type(error), events
+
+    terms = ("i+0.5", "i/(i+1)", "i*0.125", "1.0/(i-67)", "(i%3)*1e-7",
+             "(i*i-1)/17", "0.5*big", "(big+i)/7", "i*i", "i/5-i", "(-i)/3.0")
+    ranges = ((0, 300, 1), (0, 0, 1), (100, 5, -2), (-1, 200, 2), (10, 20, 1), (2000, -300, -3))
+    for seed, term, op in product(("0.0", "0"), terms, ("+=", "-=")):
+        ns = {}
+        exec(f"""def score(start, stop, step, big, events):
+    events.append(1)
+    total = {seed}
+    for i in range(start, stop, step):
+        total {op} {term}
+    events.append(2)
+    return total, i
+""", ns)
+        fn = ns["score"]
+        loops = compile_range_regions(fn)
+        assert loops
+        for bounds, big in product(ranges, (1, 2**53 + 1, 2**70)):
+            args = (*bounds, big)
+            expected = outcome(fn, args)
+            # A failing region can retire its handle. Isolate the cases.
+            h = adapter.install_listcomp_loops(fn, loops)
+            try:
+                assert outcome(fn, args) == expected, (seed, term, op, args)
+            finally:
+                h.close()

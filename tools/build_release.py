@@ -266,6 +266,16 @@ def _copy_pkg_from_site(pkg_name: str, dest_site: Path, py_exe: Path):
     return True
 
 
+def _check_warm_cache(runtime_dir, env):
+    # Cold stencils can pass even when signature validation prevents every
+    # warm entry from being published. Check the packaged adapter directly.
+    subprocess.run([str((runtime_dir / "python.exe").resolve()), "-B", "-s", "-c",
+                    "from recompyler.ir import typed_loader\n"
+                    "if typed_loader._runtime() is None:\n"
+                    "    raise SystemExit('portable warm cache unavailable')"],
+                   cwd=runtime_dir, env={**env, "PYTHON_JIT": "0"}, check=True, timeout=30)
+
+
 def build_release(fork_dir: Path, out_dir: Path, *, minimal=False, make_zip=True):
     version = _read_version()
     pcbuild = fork_dir / "PCbuild" / "amd64"
@@ -407,6 +417,7 @@ def build_release(fork_dir: Path, out_dir: Path, *, minimal=False, make_zip=True
                              "RECOMPYLER_STENCIL_CACHE")
     }
     clean_env["PYTHONNOUSERSITE"] = "1"
+    _check_warm_cache(runtime_dir, clean_env)
     with tempfile.TemporaryDirectory() as tmp:
         clean_env["RECOMPYLER_LIBRARY_CACHE"] = str(Path(tmp) / "cache")
         doc = subprocess.run([str(launcher), "doctor"], env=clean_env, capture_output=True, text=True, check=True)

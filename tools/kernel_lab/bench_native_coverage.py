@@ -78,7 +78,8 @@ def baseline(root, hits):
         mon.free_tool_id(tool)
 
 
-def native_counts(root, execute, arguments=()):
+def native_counts(root, execute, arguments=(), *, fused=None, scans=None, views=None, projections=None, shared=None,
+                  bound=None, steps=None, discovery=None):
     """Run without profiling. Read live handles before the job closes."""
     from recompyler._session_native import start_session
 
@@ -89,12 +90,34 @@ def native_counts(root, execute, arguments=()):
             session.begin(arguments)
         try:
             execute()
+            if discovery is not None:
+                discovery.update(active=session is not None,
+                                 inventory=set(session.codes) if session else set(),
+                                 attempted=set(session.attempted) if session else set())
             if session:
                 for (key, _, _), profile in session.profiles.items():
                     handle = session.trials.get(profile)
                     if handle is not None:
                         bank = regions if profile in session.region_trials else hits
                         bank[key] += handle.owner.hits
+                        if bound is not None:
+                            bound[key] += getattr(handle.owner, "bound_views", 0)
+                        if steps is not None:
+                            steps[key] += getattr(handle.owner, "stream_steps", 0)
+                        if shared is not None:
+                            shared[key] += getattr(handle.owner, "shared_views", 0)
+                        if views is not None:
+                            views[key] += getattr(handle.owner, "slice_views", 0)
+                        if projections is not None:
+                            projections[key] += getattr(handle.owner, "projections", 0)
+                        if scans is not None:
+                            scans[key] += getattr(handle.owner, "scan_steps", 0)
+                        if fused is not None:
+                            info = getattr(handle.owner, "fused_generator", None)
+                            sites = (info,) if info is not None else getattr(handle.owner, "fused_generators", ())
+                            for index, entries in sites:
+                                child = session.codes[key].co_consts[index]
+                                fused[id(child)] += entries
         finally:
             if session:
                 session.end()

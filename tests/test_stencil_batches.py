@@ -320,3 +320,91 @@ def test_batch_requires_one_independent_call(body):
     exec("def wrapper(count, src, dst):\n    for i in range(count):\n        " + body, globals(), namespace)
     fn = namespace["wrapper"]
     assert batch_update(fn, st._expand_bytecode(fn.__code__)[0]) is None
+
+
+def checked_size(n):
+    if n < 0:
+        raise ValueError("negative size", n)
+    return n
+
+
+def swap_pairs(data, n):
+    for i in range(0, n - 1, 2):
+        saved = data[i]
+        data[i] = data[i + 1]
+        data[i + 1] = saved
+
+
+def scale_pairs(n, data, scale):
+    size = checked_size(n)
+    swap_pairs(data, size)
+    for i in range(size):
+        data[i] *= 2.0 * scale
+
+
+def test_guarded_helper_shares_the_callers_buffer(monkeypatch):
+    from _recompyler_adapter import adapter
+    from recompyler import _stencil_compile as st
+
+    spec = st.compile_stencil(scale_pairs, require_loop=True)
+    assert spec and spec[3] & st.ST_GUARD_DISJOINT
+    h = st.install_numeric_variants(adapter, scale_pairs, spec)
+    try:
+        for factor in (1, -0.25):
+            buf = array("d", [1., 2., 3.])
+            scale_pairs(3, buf, factor)
+            assert list(buf) == [4 * factor, 2 * factor, 6 * factor]
+        assert h.owner.hits == 2
+        with pytest.raises(ValueError, match="negative size"):
+            scale_pairs(-1, buf, 1)
+        buf = array("d", [1., 2., 3.])
+        with pytest.raises(IndexError):
+            scale_pairs(4, buf, 1)
+        # Python must perform the successful swap exactly once on restart.
+        assert list(buf) == [2., 1., 3.]
+        data = [1., 2., 3.]
+        scale_pairs(2, data, 1)
+        assert data == [4., 2., 3.]
+        assert h.owner.hits == 2
+
+        def replacement(data, n):
+            data[0] = 9.
+
+        monkeypatch.setattr(swap_pairs, "__code__", replacement.__code__)
+        scale_pairs(2, buf, 1)
+        assert list(buf) == [18., 2., 3.]
+        assert h.owner.hits == 2
+        with pytest.raises(ValueError, match="stale"):
+            adapter.install_stencil(scale_pairs, *spec)
+    finally:
+        h.close()
+
+
+def test_module_constants_are_guarded_and_raise_branches_run_once(monkeypatch):
+    import math
+    from _recompyler_adapter import adapter
+    from recompyler import _stencil_compile as st
+
+    ns = {"math": math, "events": []}
+    exec("""def checked(n):
+    if n < 0:
+        raise ValueError(events.append(n))
+    total = 0.0
+    for i in range(n):
+        total += math.pi * i
+    return total
+""", ns)
+    fn = ns["checked"]
+    expected = fn(100)
+    h = adapter.install_stencil(fn, *st.compile_stencil(fn, require_loop=True))
+    try:
+        assert fn(100) == expected
+        assert h.owner.hits == 1
+        with pytest.raises(ValueError):
+            fn(-1)
+        assert ns["events"] == [-1]
+        monkeypatch.setattr(math, "pi", 2.0)
+        assert fn(100) == 9900
+        assert h.owner.hits == 1
+    finally:
+        h.close()

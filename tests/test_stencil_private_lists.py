@@ -223,3 +223,144 @@ def run(n):
         assert handle.owner.hits == 2
     finally:
         handle.close()
+
+
+def private_permutation(n, k):
+    xs = list(range(1, n + 1))
+    scratch = list(range(n))
+    put = xs.insert
+    take = xs.pop
+    result = 0
+    for i in range(3):
+        scratch = xs[:]
+        scratch[:k+1] = scratch[k::-1]
+        put(i, take(0))
+        result += scratch[0] * 7 + scratch[-1] + xs[0]
+    return result
+
+
+def insert_at(n, index):
+    xs = list(range(1, n + 1))
+    for i in range(2):
+        xs.insert(index, i + 100)
+    result = 0
+    for j in range(len(xs)):
+        result += (j + 1) * xs[j]
+    return result
+
+
+def reverse_prefix(n, start, stop):
+    xs = list(range(1, n + 1))
+    for i in range(1):
+        xs[:stop] = xs[start::-1]
+    result = 0
+    for j in range(len(xs)):
+        result += (j + 1) * xs[j]
+    return result
+
+
+def independent_copy(n):
+    xs = list(range(1, n + 1))
+    ys = xs[:]
+    for i in range(n):
+        ys[i] += 1
+    return xs[0] + ys[0]
+
+
+@pytest.mark.parametrize("fn,cases", [
+    (private_permutation, [(n, k) for n in (1, 3, 16, 1025, 8193) for k in (0, 1, n-1, n+3)]),
+    (insert_at, [(n, i) for n in (0, 1, 5, 1024, 2048)
+                 for i in (-2**63, -n-1, -1, 0, 2, n, 2**63-1)]),
+    (independent_copy, [(1,), (20,), (1025,), (10_000,)]),
+])
+def test_hosted_list_operations_without_helpers(adapter, fn, cases):
+    expected = [fn(*args) for args in cases]
+    spec = st.compile_stencil(fn, arg_kinds=[st.ST_ARG_I64] * len(cases[0]))
+    assert spec and spec[3] & st.ST_GUARD_PRIVATE_LISTS
+    handle = adapter.install_stencil(fn, *spec)
+    try:
+        assert [fn(*args) for args in cases] == expected
+        assert handle.owner.hits == len(cases)
+    finally:
+        handle.close()
+
+
+def test_reverse_assignment_checks_normalized_lengths(adapter):
+    cases = [(n, start, stop) for n in (0, 1, 2, 7)
+             for start in (-2**63, -9, -2, -1, 0, 1, 6, 2**63-1)
+             for stop in (-2**63, -9, -2, -1, 0, 1, 2, 7, 2**63-1)]
+    expected = [reverse_prefix(*args) for args in cases]
+    spec = st.compile_stencil(reverse_prefix, arg0=7)
+    handle = adapter.install_stencil(reverse_prefix, *spec)
+    try:
+        for args, want in zip(cases, expected):
+            n, start, stop = args
+            data = range(n)
+            before = handle.owner.hits
+            assert reverse_prefix(*args) == want
+            assert handle.owner.hits - before == (len(data[start::-1]) == len(data[:stop]))
+    finally:
+        handle.close()
+
+
+def test_private_copy_preserves_observers_and_rejects_mutating_bounds():
+    def observed(n):
+        xs = list(range(1, n + 1))
+        ys = list(range(n))
+        old = ys
+        for i in range(n):
+            ys = xs[:]
+            ys[0] += 1
+        return old[0] + ys[0]
+
+    def mutating(n):
+        xs = list(range(1, n + 1))
+        for i in range(1):
+            xs[:xs.pop()] = xs[2::-1]
+        return len(xs)
+
+    assert st.compile_stencil(observed, arg0=5) is None
+    assert st.compile_stencil(mutating, arg0=5) is None
+    assert observed(5) == 2
+    assert mutating(5) == 3
+
+
+def test_private_float_copy_and_insertion(adapter):
+    def update(n):
+        xs = [1.25] * n
+        ys = xs[:]
+        for i in range(2):
+            ys.insert(0, -2.5)
+            ys[:3] = ys[2::-1]
+        return ys[0] + xs[0] + ys[1]
+
+    expected = update(1024)
+    spec = st.compile_stencil(update, arg0=1024)
+    assert spec is not None
+    handle = adapter.install_stencil(update, *spec)
+    try:
+        assert update(1024) == expected
+        assert handle.owner.hits == 1
+    finally:
+        handle.close()
+
+
+def test_no_helper_list_guard_and_decline(adapter):
+    ns = {}
+    exec("""def total(n):
+    values = list(range(1, n + 1))
+    for i in range(1):
+        values.insert(0, values.pop())
+    return values[0] + 1
+""", ns)
+    fn = ns["total"]
+    handle = adapter.install_stencil(fn, *st.compile_stencil(fn, arg0=4))
+    try:
+        assert fn(4) == 5
+        with pytest.raises(IndexError):
+            fn(0)
+        ns["list"] = lambda it: [99]
+        assert fn(4) == 100
+        assert handle.owner.hits == 1
+    finally:
+        handle.close()
