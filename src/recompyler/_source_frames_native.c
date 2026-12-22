@@ -483,6 +483,13 @@ static PyObject *resume_python(_PyInterpreterFrame *frame) {
     return _PyEval_EvalFrameDefault(thread,frame,0);
 }
 static vectorcallfunc standard_function_vectorcall=NULL;
+/* Same first-write bookkeeping as CPython's STORE_ATTR_INSTANCE_VALUE.
+ * Called immediately after a guarded store to an empty inline value. */
+static void record_inline_insert(PyObject *owner, PyObject **slot) {
+    PyDictValues *values = _PyObject_InlineValues(owner);
+    _PyDictValues_AddToInsertionOrder(values, slot - values->values);
+}
+
 static int list_append_take_ref(PyObject *list, PyObject *value) {
     return _PyList_AppendTakeRef((PyListObject *)list,value);
 }
@@ -1055,6 +1062,9 @@ static PyObject *addresses(PyObject *self, PyObject *unused) {
      Py_DECREF(address);}
     {PyObject *address=PyLong_FromVoidPtr((void *)(uintptr_t)resume_python);
      if (!address || PyDict_SetItemString(result,"resume_python",address)<0) {Py_XDECREF(address);Py_DECREF(result);return NULL;}
+     Py_DECREF(address);}
+    {PyObject *address=PyLong_FromVoidPtr((void *)(uintptr_t)record_inline_insert);
+     if (!address || PyDict_SetItemString(result,"record_inline_insert",address)<0) {Py_XDECREF(address);Py_DECREF(result);return NULL;}
      Py_DECREF(address);}
     {PyObject *address=PyLong_FromVoidPtr((void *)(uintptr_t)list_append_take_ref);
      if (!address || PyDict_SetItemString(result,"list_append_take_ref",address)<0) {Py_XDECREF(address);Py_DECREF(result);return NULL;}

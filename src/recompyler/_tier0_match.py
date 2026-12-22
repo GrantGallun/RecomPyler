@@ -4,7 +4,7 @@ Inspects plain CPython 3.14 bytecode in <0.1 ms (no llvmlite import) and
 matches common numeric/buffer reduction and elementwise kernels to pre-compiled
 MSVC /O2 strict-IEEE C dispatchers inside _recompyler_fork.
 """
-import dis
+from ._instruction_stream import instructions
 
 TIER0_SUM_INT = 1
 TIER0_SUM_FLOAT = 2
@@ -18,32 +18,29 @@ _LOAD_FAST = {"LOAD_FAST", "LOAD_FAST_BORROW", "LOAD_FAST_CHECK"}
 _LOAD_PAIR = {"LOAD_FAST_LOAD_FAST", "LOAD_FAST_BORROW_LOAD_FAST_BORROW"}
 
 
-def _flatten(code):
+def _flatten(code, out):
     """Flatten LOAD_FAST_LOAD_FAST pairs and strip RESUME/NOP/NOT_TAKEN/CACHE."""
-    out = []
-    for op in dis.get_instructions(code):
-        name = op.opname
+    for off, name, _, argval in instructions(code):
         if name in ("RESUME", "NOP", "NOT_TAKEN", "CACHE", "END_FOR", "POP_ITER", "EXTENDED_ARG"):
             continue
         if name in _LOAD_PAIR:
-            n1, n2 = op.argval
-            out.append(("LOAD_FAST", n1, op.offset))
-            out.append(("LOAD_FAST", n2, op.offset))
+            n1, n2 = argval
+            out.append(("LOAD_FAST", n1, off))
+            out.append(("LOAD_FAST", n2, off))
         elif name in _LOAD_FAST:
-            out.append(("LOAD_FAST", op.argval, op.offset))
+            out.append(("LOAD_FAST", argval, off))
         elif name == "STORE_FAST_LOAD_FAST":
-            s, l = op.argval
-            out.append(("STORE_FAST", s, op.offset))
-            out.append(("LOAD_FAST", l, op.offset))
+            s, l = argval
+            out.append(("STORE_FAST", s, off))
+            out.append(("LOAD_FAST", l, off))
         elif name == "STORE_FAST_STORE_FAST":
-            s1, s2 = op.argval
-            out.append(("STORE_FAST", s1, op.offset))
-            out.append(("STORE_FAST", s2, op.offset))
+            s1, s2 = argval
+            out.append(("STORE_FAST", s1, off))
+            out.append(("STORE_FAST", s2, off))
         elif name == "LOAD_SMALL_INT":
-            out.append(("LOAD_CONST", op.argval, op.offset))
+            out.append(("LOAD_CONST", argval, off))
         else:
-            out.append((name, op.argval, op.offset))
-    return out
+            out.append((name, argval, off))
 
 
 def _is_range_len_header(ops, pos, arg_names):
@@ -57,7 +54,8 @@ def _is_range_len_header(ops, pos, arg_names):
             and ops[pos + 4][0] == "CALL" and ops[pos + 4][1] == 1
             and ops[pos + 5][0] == "GET_ITER"
             and ops[pos + 6][0] == "FOR_ITER"
-            and ops[pos + 7][0] == "STORE_FAST"):
+            and ops[pos + 7][0] == "STORE_FAST"
+            and ops[pos + 7][1] not in arg_names):
         return ops[pos + 2][1], ops[pos + 7][1], pos + 8
     return None
 
@@ -69,8 +67,12 @@ def _is_subscr(ops, pos, seq_name, idx_name):
             and ops[pos + 2][0] == "BINARY_OP" and ops[pos + 2][1] == 26)  # []
 
 
-def match_tier0(fn):
-    """Return (kind, s0, s1, s2, ret_none, ret_pc) if fn matches a Tier-0 kernel, else None."""
+def _positive_float_zero(value):
+    # The C accumulators start at +0.0, including for an empty sequence.
+    return type(value) is float and value.hex() == "0x0.0p+0"
+
+
+def _match(fn, ops):
     code = getattr(fn, "__code__", None)
     if code is None or len(code.co_code) > 256:
         return None
@@ -86,7 +88,7 @@ def match_tier0(fn):
         return None
     arg_names = set(code.co_varnames[:nargs])
     slot_of = {name: idx for idx, name in enumerate(code.co_varnames[:nargs])}
-    ops = _flatten(code)
+    _flatten(code, ops)
     if len(ops) < 10 or ops[-1][0] != "RETURN_VALUE":
         return None
     ret_pc = ops[-1][2]
@@ -95,10 +97,12 @@ def match_tier0(fn):
     if (nargs == 1 and ops[0][0] == "LOAD_CONST" and ops[1][0] == "STORE_FAST"):
         init_val = ops[0][1]
         acc = ops[1][1]
-        if (type(init_val) is int and init_val == 0) or (type(init_val) is float and init_val == 0.0):
+        if (type(init_val) is int and init_val == 0) or _positive_float_zero(init_val):
             hdr = _is_range_len_header(ops, 2, arg_names)
             if hdr is not None:
                 seq, idx, p = hdr
+                if acc == idx or acc in arg_names:
+                    return None
                 # Body: LOAD_FAST s, LOAD_FAST a, LOAD_FAST i, SUBSCR, BINARY_OP (+ or +=), STORE_FAST s, JUMP_BACKWARD, LOAD_FAST s, RETURN_VALUE
                 if (p + 9 == len(ops)
                         and ops[p][0] == "LOAD_FAST" and ops[p][1] == acc
@@ -111,12 +115,14 @@ def match_tier0(fn):
                     return (kind, slot_of[seq], 0, 0, 0, ret_pc)
 
     # Pattern 2: dot_seq (2 args): s = 0.0; for i in range(len(a)): s += a[i] * b[i]; return s
-    if (nargs == 2 and ops[0][0] == "LOAD_CONST" and type(ops[0][1]) is float and ops[0][1] == 0.0
+    if (nargs == 2 and ops[0][0] == "LOAD_CONST" and _positive_float_zero(ops[0][1])
             and ops[1][0] == "STORE_FAST"):
         acc = ops[1][1]
         hdr = _is_range_len_header(ops, 2, arg_names)
         if hdr is not None:
             seq_a, idx, p = hdr
+            if acc == idx or acc in arg_names:
+                return None
             other = (arg_names - {seq_a}).pop()
             # Body: LOAD s, a[i], b[i], *, +=, STORE s, JUMP_BACKWARD, LOAD s, RETURN
             if (p + 13 == len(ops)
@@ -179,26 +185,31 @@ def match_tier0(fn):
     return None
 
 
+def match_tier0(fn):
+    """Return (kind, s0, s1, s2, ret_none, ret_pc) for a matching kernel."""
+    return _match(fn, [])
+
+
 def match_tier0_with_feedback(fn):
     """Return (spec, synth_feedback_items, backedge_offsets) or None."""
-    spec = match_tier0(fn)
+    ops = []
+    spec = _match(fn, ops)
     if spec is None:
         return None
     kind = spec[0]
     is_int = (kind == TIER0_SUM_INT)
     fb = {}
     backedges = []
-    for ins in dis.get_instructions(fn.__code__):
-        op = ins.opname
+    for op, arg, off in ops:
         if op == "FOR_ITER":
-            fb[ins.offset] = "FOR_ITER_RANGE"
+            fb[off] = "FOR_ITER_RANGE"
         elif op.startswith("JUMP_BACKWARD"):
-            backedges.append(ins.offset)
+            backedges.append(off)
         elif op == "BINARY_OP":
-            if ins.arg in (0, 13):
-                fb[ins.offset] = "BINARY_OP_ADD_INT" if is_int else "BINARY_OP_ADD_FLOAT"
-            elif ins.arg in (10, 23):
-                fb[ins.offset] = "BINARY_OP_SUBTRACT_INT" if is_int else "BINARY_OP_SUBTRACT_FLOAT"
-            elif ins.arg in (5, 18):
-                fb[ins.offset] = "BINARY_OP_MULTIPLY_INT" if is_int else "BINARY_OP_MULTIPLY_FLOAT"
+            if arg in (0, 13):
+                fb[off] = "BINARY_OP_ADD_INT" if is_int else "BINARY_OP_ADD_FLOAT"
+            elif arg in (10, 23):
+                fb[off] = "BINARY_OP_SUBTRACT_INT" if is_int else "BINARY_OP_SUBTRACT_FLOAT"
+            elif arg in (5, 18):
+                fb[off] = "BINARY_OP_MULTIPLY_INT" if is_int else "BINARY_OP_MULTIPLY_FLOAT"
     return spec, tuple(fb.items()), tuple(backedges)

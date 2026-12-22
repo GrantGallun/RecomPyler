@@ -25,11 +25,12 @@ Supported DAG operations:
   - np.dot(e1, e2)             -> fused 1D inner product (guards ndim == 1)
 """
 import ctypes
-import dis
 import math
 import os
 import sys
 from types import ModuleType
+
+from ._instruction_stream import instructions
 
 NP_RET_ARRAY = 0
 NP_RET_F64 = 1
@@ -116,29 +117,27 @@ class _Node:
 def _expand_np_bytecode(code):
     ops = []
     ret_pc = None
-    for ins in dis.get_instructions(code):
-        op = ins.opname
-        off = ins.offset
+    for off, op, arg, argval in instructions(code):
         if op == "CACHE":
             continue
         if op == "EXTENDED_ARG":
             continue
         if op in ("LOAD_FAST_LOAD_FAST", "LOAD_FAST_BORROW_LOAD_FAST_BORROW"):
-            n1, n2 = ins.argval
+            n1, n2 = argval
             ops.append((off, "LOAD_FAST", 0, n1))
             ops.append((off, "LOAD_FAST", 0, n2))
         elif op == "STORE_FAST_LOAD_FAST":
-            s, l = ins.argval
+            s, l = argval
             ops.append((off, "STORE_FAST", 0, s))
             ops.append((off, "LOAD_FAST", 0, l))
         elif op == "STORE_FAST_STORE_FAST":
-            s1, s2 = ins.argval
+            s1, s2 = argval
             ops.append((off, "STORE_FAST", 0, s1))
             ops.append((off, "STORE_FAST", 0, s2))
         elif op in ("LOAD_FAST", "LOAD_FAST_BORROW", "LOAD_FAST_CHECK"):
-            ops.append((off, "LOAD_FAST", 0, ins.argval))
+            ops.append((off, "LOAD_FAST", 0, argval))
         elif op == "LOAD_SMALL_INT":
-            ops.append((off, "LOAD_CONST", 0, ins.argval))
+            ops.append((off, "LOAD_CONST", 0, argval))
         elif op in ("RESUME", "NOP", "NOT_TAKEN", "PUSH_NULL", "MAKE_CELL"):
             continue
         else:
@@ -147,7 +146,7 @@ def _expand_np_bytecode(code):
                     # Only straight-line single-return DAGs.
                     return None, None
                 ret_pc = off
-            ops.append((off, op, ins.arg or 0, ins.argval))
+            ops.append((off, op, arg or 0, argval))
     return ops, ret_pc
 
 

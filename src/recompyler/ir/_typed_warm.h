@@ -348,7 +348,7 @@ static int warm_prepare_addresses(WarmRuntime *runtime, PyObject *adapter) {
 
 typedef struct {
     PyObject_HEAD
-    PyObject *names, *directory, *adapter, *runtime_owner, *handles;
+    PyObject *names, *directory, *adapter, *runtime_owner, *handles, *excluded;
     PyObject *path_finder, *source_loader, *sourceless_loader;
     PyObject *main_globals, *main_name, *main_pack, *main_index;
     int closed, main_watcher;
@@ -506,6 +506,13 @@ static void warm_install_function(WarmSession *session, WarmRuntime *runtime, Py
         (!seen || (PySet_Contains(seen, function) == 0 && PySet_Add(seen, function) == 0))) {
         PyObject *expected = PyTuple_GET_ITEM(record, 0), *groups = PyTuple_GET_ITEM(record, 1);
         if (PyUnicode_CheckExact(expected) && PyTuple_CheckExact(groups)) {
+            /* Offline tuning can skip this root and its nested code objects.
+               Preserve the original pack and all guards for other entries. */
+            if (session->excluded && PySet_Contains(session->excluded, expected) != 0) {
+                Py_DECREF(selector);
+                Py_DECREF(root);
+                return;
+            }
             for (Py_ssize_t i = 0; i < PyTuple_GET_SIZE(groups); i++) {
                 warm_install_group(session, runtime, pack, function, (PyObject *)root,
                                    expected, PyTuple_GET_ITEM(groups, i));
@@ -668,6 +675,7 @@ static PyObject *warm_watch_main(WarmSession *self, PyObject *unused) {
 
 static int warm_session_traverse(WarmSession *self, visitproc visit, void *arg) {
     Py_VISIT(self->names);
+    Py_VISIT(self->excluded);
     Py_VISIT(self->directory);
     Py_VISIT(self->adapter);
     Py_VISIT(self->runtime_owner);
@@ -717,6 +725,7 @@ static PyObject *warm_close(WarmSession *self, PyObject *unused) {
 static int warm_session_clear(WarmSession *self) {
     warm_remove_entries(self);
     Py_CLEAR(self->names);
+    Py_CLEAR(self->excluded);
     Py_CLEAR(self->directory);
     Py_CLEAR(self->adapter);
     Py_CLEAR(self->runtime_owner);
@@ -861,7 +870,55 @@ static PyObject *warm_find_spec(WarmSession *self, PyObject *args) {
     return spec;
 }
 
+/* Read the existing retirement counters only on request. Snapshot the
+   handles before allocating rows, since a finalizer can close the session. */
+static PyObject *warm_entry_stats(WarmSession *session, PyObject *unused) {
+    PyObject *rows = PyList_New(0);
+    if (!rows || !session->handles) return rows;
+    PyObject *handles = PyList_AsTuple(session->handles);
+    if (!handles) { Py_DECREF(rows); return NULL; }
+    for (Py_ssize_t i = 0; i < PyTuple_GET_SIZE(handles); ++i) {
+        PyObject *owner = PyObject_GetAttrString(PyTuple_GET_ITEM(handles, i), "owner");
+        if (!owner) goto error;
+        if (!Py_IS_TYPE(owner, &ForkOwner_Type)) { Py_DECREF(owner); continue; }
+        ForkOwner *native = (ForkOwner *)owner;
+        PyObject *object = NULL;
+        int live = native->code_ref ? PyWeakref_GetRef(native->code_ref, &object) : 0;
+        if (live <= 0) {
+            Py_DECREF(owner);
+            if (live < 0) goto error;
+            continue;
+        }
+        PyCodeObject *code = (PyCodeObject *)object;
+        for (Py_ssize_t k = 0; k < native->size; ++k) {
+            ForkEntry *entry = &native->entries[k];
+            int leaf = native->leaf_entries != 0;
+            PyObject *row = Py_BuildValue("(OOiinIIi)", code->co_filename, code->co_qualname,
+                code->co_firstlineno, entry->event, entry->offset,
+                (unsigned int)(leaf ? native->leaf_entries : entry->total_entries),
+                (unsigned int)(leaf ? native->leaf_deopts : entry->total_deopts),
+                leaf ? native->all_retired : entry->retired);
+            if (!row || PyList_Append(rows, row) < 0) {
+                Py_XDECREF(row);
+                Py_DECREF(object);
+                Py_DECREF(owner);
+                goto error;
+            }
+            Py_DECREF(row);
+        }
+        Py_DECREF(object);
+        Py_DECREF(owner);
+    }
+    Py_DECREF(handles);
+    return rows;
+error:
+    Py_DECREF(handles);
+    Py_DECREF(rows);
+    return NULL;
+}
+
 static PyMethodDef warm_session_methods[] = {
+    {"entry_stats", (PyCFunction)warm_entry_stats, METH_NOARGS, NULL},
     {"find_spec", (PyCFunction)warm_find_spec, METH_VARARGS, NULL},
     {"close", (PyCFunction)warm_close, METH_NOARGS, NULL},
     {"watch_main", (PyCFunction)warm_watch_main, METH_NOARGS, NULL},
@@ -905,8 +962,19 @@ static int warm_add_finder(WarmSession *session) {
 
 static PyObject *warm_open(PyObject *adapter, PyObject *args) {
     PyTime_t start = warm_now();
-    PyObject *names, *directory;
-    if (!PyArg_ParseTuple(args, "OU", &names, &directory)) return NULL;
+    PyObject *names, *directory, *excluded = NULL;
+    if (!PyArg_ParseTuple(args, "OU|O!", &names, &directory, &PyFrozenSet_Type, &excluded)) return NULL;
+    if (excluded) {
+        Py_ssize_t pos = 0;
+        PyObject *key;
+        Py_hash_t hash;
+        while (_PySet_NextEntry(excluded, &pos, &key, &hash)) {
+            if (!PyUnicode_CheckExact(key)) {
+                PyErr_SetString(PyExc_TypeError, "expected code digest strings");
+                return NULL;
+            }
+        }
+    }
     if (PyType_Ready(&WarmSession_Type) < 0 || PyType_Ready(&WarmLoader_Type) < 0) return NULL;
 
     WarmRuntime *runtime = PyMem_Calloc(1, sizeof(*runtime));
@@ -922,6 +990,7 @@ static PyObject *warm_open(PyObject *adapter, PyObject *args) {
         return NULL;
     }
     session->names = PyFrozenSet_New(names);
+    session->excluded = Py_XNewRef(excluded);
     session->directory = Py_NewRef(directory);
     session->adapter = Py_NewRef(adapter);
     session->runtime_owner = owner;

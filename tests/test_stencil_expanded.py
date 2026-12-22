@@ -14,6 +14,175 @@ def _adapter():
     return ad
 
 
+def test_rejected_stencil_decodes_once_across_retries(monkeypatch):
+    def rejected(items):
+        for item in items:
+            print(item)
+
+    decoded = []
+    analyzed = []
+    analyze = sc._analyze_usage
+
+    def count_analysis(code, ops):
+        analyzed.append(code)
+        return analyze(code, ops)
+
+    monkeypatch.setattr(sc, "_analyze_usage", count_analysis)
+    original = sc._expand_bytecode
+
+    def count(code, **kwargs):
+        decoded.append(code)
+        return original(code, **kwargs)
+
+    monkeypatch.setattr(sc, "_expand_bytecode", count)
+    assert sc.compile_stencil_with_feedback(rejected, require_loop=True) is None
+    assert decoded == [rejected.__code__]
+    assert analyzed == [rejected.__code__]
+    assert sc.compile_listcomp_loops(rejected) is None
+    assert decoded == [rejected.__code__]
+
+
+def test_retry_reuses_analysis_but_rechecks_live_arguments(monkeypatch):
+    from types import SimpleNamespace
+
+    def apply(n, op):
+        result = 0
+        for i in range(n):
+            result += op(i)
+        return result
+
+    def square(x):
+        return x * x
+
+    decoded, analyzed = [], []
+    expand, analyze = sc._expand_bytecode, sc._analyze_usage
+
+    def count_expand(code, **kwargs):
+        decoded.append(code)
+        return expand(code, **kwargs)
+
+    def count_usage(code, ops):
+        analyzed.append(code)
+        return analyze(code, ops)
+
+    monkeypatch.setattr(sc, "_expand_bytecode", count_expand)
+    monkeypatch.setattr(sc, "_analyze_usage", count_usage)
+    pending = {}
+    code = apply.__code__
+    plan = sc._StencilPlan.for_attempt(code, pending, retry=False)
+    frame = SimpleNamespace(f_locals={"n": 0, "op": object()})
+    assert sc.compile_stencil_with_feedback(apply, frame, require_loop=True, _plan=plan) is None
+    plan.remember(pending)
+    frame.f_locals = {"n": 1000, "op": square}
+    retry = sc._StencilPlan.for_attempt(code, pending, retry=True)
+    assert not pending
+    result = sc.compile_stencil_with_feedback(apply, frame, require_loop=True, _plan=retry)
+    assert result is not None
+    assert decoded.count(code) == 1
+    assert analyzed == [code]
+
+
+def test_retry_matches_fresh_compilation_across_input_changes():
+    import array
+    from itertools import product
+    from types import SimpleNamespace
+
+    def scalar(n, x):
+        total = 0
+        for i in range(n):
+            total += i * x
+        return total
+
+    def sequence(a):
+        total = 0
+        for i in range(len(a)):
+            total += a[i]
+        return total
+
+    def check(fn, inputs):
+        code = fn.__code__
+        for first, second in product(inputs, repeat=2):
+            plan = sc._StencilPlan(code)
+            for args in (first, second):
+                frame = SimpleNamespace(f_locals=dict(zip(code.co_varnames, args)))
+                reused = sc.compile_stencil_with_feedback(fn, frame, require_loop=True, _plan=plan)
+                fresh = sc.compile_stencil_with_feedback(fn, frame, require_loop=True)
+                assert reused == fresh
+
+    check(scalar, [(10, x) for x in (0, 2, 1.25, 2**82, object(), False, None)])
+    check(sequence, [(a,) for a in (
+        [0, 2], [1.5, 2.5], (1, 2), (1.5, 2.5), [], array.array("q", [1, 2]),
+        array.array("d", [1, 2]), memoryview(array.array("q", [2, 4])), [object()], None,
+    )])
+
+
+def _square(x):
+    return x * x
+
+
+def test_retry_plan_does_not_capture_global_bindings():
+    from types import FunctionType
+
+    def template(n):
+        total = 0
+        for i in range(n):
+            total += _square(i)
+        return total
+
+    code = template.__code__
+    unresolved = FunctionType(code, {"_square": object()})
+    plan = sc._StencilPlan(code)
+    assert sc.compile_stencil_with_feedback(unresolved, _plan=plan) is None
+    compiled = sc.compile_stencil_with_feedback(template, _plan=plan)
+    assert compiled is not None
+    assert sc.compile_stencil_with_feedback(unresolved, _plan=plan) is None
+
+
+def test_retry_plan_shares_listcomp_decode_and_keeps_loop_policy(monkeypatch):
+    def build(n):
+        return [i * 2 for i in range(n)]
+
+    def straight(n):
+        return n + 1
+
+    decoded = []
+    expand = sc._expand_bytecode
+
+    def count(code, **kwargs):
+        decoded.append(code)
+        return expand(code, **kwargs)
+
+    monkeypatch.setattr(sc, "_expand_bytecode", count)
+    plan = sc._StencilPlan(build.__code__)
+    sc.compile_stencil_with_feedback(build, require_loop=True, _plan=plan)
+    assert sc.compile_listcomp_loops(build, _plan=plan)
+    assert decoded == [build.__code__]
+    assert sc.compile_stencil_with_feedback(straight, require_loop=True, _plan=plan) is None
+    assert sc.compile_stencil_with_feedback(straight, _plan=plan) is not None
+
+
+def test_retry_plans_bounded_and_identity_checked():
+    import gc
+    import weakref
+
+    seed = (lambda n: n + 1).__code__
+    codes = [seed.replace() for _ in range(sc._StencilPlan.LIMIT + 1)]
+    pending = {}
+    for code in codes:
+        plan = sc._StencilPlan.for_attempt(code, pending, retry=False)
+        plan.decode(code)
+        plan.remember(pending)
+    assert len(pending) == sc._StencilPlan.LIMIT
+    assert id(codes[0]) not in pending
+    # Simulate an id being recycled for a structurally equal code object.
+    pending[id(codes[1])] = plan
+    assert sc._StencilPlan.for_attempt(codes[1], pending, retry=True) is not plan
+    weak = weakref.ref(code)
+    del code, codes
+    gc.collect()
+    assert weak() is None
+
+
 def test_stencil_complex_mandelbrot_and_neg():
     ad = _adapter()
 
@@ -572,7 +741,7 @@ def test_stencil_vdict_vset_sbo_heap_order_and_deopt():
     assert spec is not None
     hids = {ins[4] for ins in spec[2] if ins[0] == 68}
     assert sc.ST_HELPER_VDICT_NEW in hids
-    assert sc.ST_HELPER_VSET_NEW in hids
+    assert sc.ST_HELPER_SET_NEW in hids  # Iteration requires CPython table order.
     h = ad.install_stencil(local_vdict_fn, *spec)
     assert h is not None
 
@@ -648,6 +817,112 @@ def test_stencil_vdict_vset_sbo_heap_order_and_deopt():
     he = ad.install_stencil(escaping_dict_fn, *spec_e)
     assert he is not None
     assert escaping_dict_fn(4) == {0: 1, 1: 2, 2: 3, 3: 4}
+
+
+def test_stencil_set_iteration_matches_cpython():
+    ad = _adapter()
+
+    def unique(keys):
+        seen = set()
+        for key in keys:
+            seen.add(key)
+        return len(seen)
+
+    # Membership and cardinality still benefit from unboxed storage.
+    fast = sc.compile_stencil(unique, require_loop=True, arg_kinds=[sc.ST_ARG_I64_SEQ_RO])
+    assert fast is not None
+    assert any(op[0] == sc.ST_CALL_HELPER and op[4] == sc.ST_HELPER_VSET_NEW
+               for op in fast[2])
+    fast_handle = ad.install_stencil(unique, *fast)
+    assert fast_handle is not None and unique([7, 2, 1, 7]) == 3
+
+    def fold(keys):
+        seen = set()
+        for key in keys:
+            seen.add(key)
+        acc = 0
+        for key in seen:
+            acc = (acc * 10 + key) % 1000000007
+        return acc
+
+    inputs = [[7, 2, 1], [17, -1, 1, 17, 9], list(range(70, -1, -1))]
+    expected = [fold(keys) for keys in inputs]
+    spec = sc.compile_stencil(fold, require_loop=True)
+    assert spec is not None
+    handle = ad.install_stencil(fold, *spec)
+    assert handle is not None
+    assert [fold(keys) for keys in inputs] == expected
+
+
+def test_stencil_listcomp_preserves_repeated_references():
+    ad = _adapter()
+
+    def build(n, v):
+        copied = [v for i in range(n)]
+        constants = [3.25 for i in range(n)]
+        computed = [i * 2 for i in range(n)]
+        return copied, constants, computed
+
+    loops = sc.compile_listcomp_loops(build)
+    assert loops
+    handle = ad.install_listcomp_loops(build, loops)
+    assert handle is not None
+    v = int("9999")
+    copied, constants, computed = build(100, v)
+    assert all(x is v for x in copied)
+    assert all(x is constants[0] for x in constants)
+    assert computed == list(range(0, 200, 2))
+    assert len(loops) == 1
+
+
+def test_stencil_numeric_parsing_uses_python_digit_limit_and_ascii_whitespace():
+    import sys
+    ad = _adapter()
+
+    def integers(line):
+        total = 0
+        for field in line.split(","):
+            total += int(field)
+        return total
+
+    def floats(line):
+        total = 0.0
+        for field in line.split(","):
+            total += float(field)
+        return total
+
+    def byte_ints(line):
+        total = 0
+        for field in line.split(b","):
+            total += int(field)
+        return total
+
+    handles = []
+    for fn in (integers, floats, byte_ints):
+        spec = sc.compile_stencil(fn, require_loop=True)
+        assert spec is not None
+        handles.append(ad.install_stencil(fn, *spec))
+        assert handles[-1] is not None
+    for fn in (integers, floats):
+        assert fn(" \t42\r,1") == 43
+        for c in range(0x1c, 0x20):
+            with pytest.raises(ValueError):
+                fn(chr(c) + "42")
+            with pytest.raises(ValueError):
+                fn("42" + chr(c))
+    old = sys.get_int_max_str_digits()
+    try:
+        limit = sys.int_info.str_digits_check_threshold
+        sys.set_int_max_str_digits(limit)
+        long_field = "0" * limit + "1"
+        for fn, field in ((integers, long_field), (byte_ints, long_field.encode())):
+            assert fn(field[1:]) == 1
+            with pytest.raises(ValueError):
+                fn(field)
+        sys.set_int_max_str_digits(0)
+        assert integers(long_field) == byte_ints(long_field.encode()) == 1
+    finally:
+        sys.set_int_max_str_digits(old)
 
 
 def test_stencil_listcomp_backedge_loops_and_deopt():

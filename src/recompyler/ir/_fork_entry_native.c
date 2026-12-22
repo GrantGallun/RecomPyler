@@ -17,6 +17,8 @@
 #include "internal/pycore_frame.h"
 #include "internal/pycore_interpframe.h"
 #include "internal/pycore_interp.h"
+#include "internal/pycore_long.h"
+#include "internal/pycore_setobject.h"
 #include "internal/pycore_runtime_structs.h"
 #include "opcode_ids.h"
 #if PY_VERSION_HEX != 0x030e04f0 || defined(Py_GIL_DISABLED) || defined(Py_DEBUG)
@@ -601,6 +603,7 @@ fail:
 #include "_typed_run.h"
 #include "_typed_tier0.h"
 #include "_typed_stencil_rt.h"
+#include "_typed_array_simd.h"
 #endif
 
 static PyObject *runtime_stats(PyObject *module, PyObject *Py_UNUSED(ignored)) {
@@ -623,6 +626,9 @@ static PyMethodDef methods[]={
     {"install_stencil",install_stencil,METH_VARARGS,NULL},
     {"install_listcomp_loops",install_listcomp_loops,METH_VARARGS,NULL},
     {"install_fused_np",install_fused_np,METH_VARARGS,NULL},
+#ifdef RC_ST_HAS_X64_INTRIN
+    {"run_array_simd",rc_array_run,METH_VARARGS,NULL},
+#endif
     {"python_image",python_image,METH_NOARGS,NULL},
     {"cache_signature",warm_cache_signature,METH_VARARGS,NULL},
     {"cache_payload_digest",warm_payload_digest,METH_O,NULL},

@@ -70,9 +70,14 @@ static int tier0_builtins_ok(Tier0Owner *self, _PyInterpreterFrame *frame) {
     return 1;
 }
 
-/* Extract a 1D C-contiguous typed buffer (array.array, bytes, bytearray, memoryview, numpy.ndarray). */
+/* Only accept buffers whose indexing has ordinary Python scalar semantics.
+   Python subclasses may override indexing or run code in __buffer__. NumPy
+   scalars have their own precision, overflow and result types. Explicit
+   memoryviews of these exporters still have memoryview indexing semantics. */
 static int tier0_get_1d_buf(PyObject *obj, Py_buffer *view, int writable, char *fmt_out, Py_ssize_t *n_out) {
-    if (!PyObject_CheckBuffer(obj)) return 0;
+    if (!PyMemoryView_Check(obj) && !PyBytes_CheckExact(obj) && !PyByteArray_CheckExact(obj) &&
+        (!PyType_HasFeature(Py_TYPE(obj), Py_TPFLAGS_IMMUTABLETYPE) ||
+         strcmp(Py_TYPE(obj)->tp_name, "array.array") != 0)) return 0;
     int flags = PyBUF_STRIDES | PyBUF_FORMAT | (writable ? PyBUF_WRITABLE : 0);
     if (PyObject_GetBuffer(obj, view, flags) < 0) {
         PyErr_Clear();
@@ -84,10 +89,10 @@ static int tier0_get_1d_buf(PyObject *obj, Py_buffer *view, int writable, char *
         return 0;
     }
     const char *f = view->format;
-    /* Strip native byte-order prefix '=' or '@' if present. */
-    if (f[0] == '=' || f[0] == '@' || f[0] == '<') f++;
+    /* memoryview indexing only supports native single-character formats. */
+    if (f[0] == '@') f++;
     char ch = f[0];
-    if (f[1] != '\0') {
+    if (!ch || f[1] != '\0' || view->suboffsets != NULL) {
         PyBuffer_Release(view);
         return 0;
     }
@@ -154,14 +159,16 @@ static int tier0_sum_int_dispatch(PyThreadState *thread, PyObject *seq, PyObject
         Py_ssize_t i = 0;
         for (; i + 256 <= n; i += 256) {
             if (s <= -lim_s || s >= lim_s) { ok = 0; break; }
-            int64_t acc = 0, bad = 0;
+            /* A rejected block may contain INT64_MAX repeatedly. Keep the
+               speculative accumulation defined until the bounds check. */
+            uint64_t acc = 0, bad = 0;
             for (int k = 0; k < 256; k++) {
                 int64_t v = p[i + k];
                 bad |= (v <= -lim_x) | (v >= lim_x);
-                acc += v;
+                acc += (uint64_t)v;
             }
             if (bad) { ok = 0; break; }
-            s += acc;
+            s += (int64_t)acc;
         }
         for (; ok && i < n; i++) {
             int64_t v = p[i];

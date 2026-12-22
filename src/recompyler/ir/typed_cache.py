@@ -541,6 +541,7 @@ def publish_module(module, directory, *, generators=False, entries=None,
                 continue
 
             image_entries = []
+            payload_records = {}
             direct = False
             for event, pc, offset, obj, descriptors, static, externals in records:
                 if selected is not None and (event, pc) not in selected:
@@ -572,11 +573,15 @@ def publish_module(module, directory, *, generators=False, entries=None,
                     UNCACHEABLE['unavailable builtin implementation'] += 1
                     continue
                 data = marshal.dumps((address, *image, bindings, static, builtins))
-                checksum = runtime[0].cache_payload_digest(data)
-                image_entries.append((event, offset if pc is None else pc,
-                                      (position, len(data), checksum)))
-                payloads.append(data)
-                position += len(data)
+                # Reuse the bytes only when the full image and all bindings
+                # match. Each jump still has independent lazy dispatch state.
+                record = payload_records.get(data)
+                if record is None:
+                    record = position, len(data), runtime[0].cache_payload_digest(data)
+                    payload_records[data] = record
+                    payloads.append(data)
+                    position += len(data)
+                image_entries.append((event, offset if pc is None else pc, record))
             if image_entries:
                 groups.append((code_path, _code_digest(code), tuple(image_entries), direct))
         if groups:

@@ -1,0 +1,220 @@
+"""Job-scoped Tier-0 entry. Only immutable decoding survives a fresh __main__."""
+import sys
+from time import perf_counter_ns
+from types import CodeType, FunctionType
+
+
+def start_session(root):
+    if sys.version_info[:2] != (3, 14) or sys._jit.is_enabled():
+        return
+    mon = sys.monitoring
+    if mon.get_tool(4) is not None:
+        return
+    try:
+        from _recompyler_adapter import adapter
+        from _recompyler_run import _may_have_stencil_loop
+    except ImportError:
+        return
+    if not hasattr(adapter, "install_stencil"):
+        return
+    functions = [c for c in root.co_consts if type(c) is CodeType and c.co_flags & 1]
+    if not any(_may_have_stencil_loop(c) for c in functions):
+        return
+    return NativeSession(root, functions, adapter)
+
+
+def _band(arg):
+    # Only inspect exact builtins. Neither size nor type probes may call
+    # script methods or retain arguments and their job globals.
+    t = type(arg)
+    if t is int:
+        return "int", min(63, arg.bit_length()) // 4
+    if t is list or t is tuple or t is bytes or t is str:
+        return t.__name__, len(arg).bit_length() // 4
+    return "other", 0
+
+
+class Admission:
+    """Back off after two unproductive jobs, then periodically re-probe."""
+
+    def __init__(self):
+        self.failures = self.wait = 0
+        self.samples = []
+
+    def allow(self):
+        if self.wait:
+            self.wait -= 1
+            return False
+        return True
+
+    def observe(self, hits):
+        if hits:
+            self.failures = self.wait = 0
+        else:
+            self.samples.clear()
+            self.failures = min(6, self.failures + 1)
+            if self.failures >= 2:
+                self.wait = 1 << self.failures
+
+    def compare(self, elapsed, compile_ns):
+        # For short, single-kernel jobs, compare one real interpreted job
+        # against the faster of two native jobs including compilation time.
+        if len(self.samples) == 2:
+            if 5 * elapsed < 4 * min(self.samples):
+                self.wait = 32
+            self.samples.clear()
+        elif elapsed < 1_500_000 and 4 * compile_ns >= elapsed:
+            self.samples.append(elapsed)
+        else:
+            self.samples.clear()
+
+
+class NativeSession:
+    def __init__(self, root, functions, adapter):
+        self.root = root
+        self.adapter = adapter
+        self.codes = {id(c): c for c in functions}
+        self.plans = {}
+        self.profiles = {}
+        self.trials = {}
+        self.regional = {}
+        self.watched = []
+        self.attempted = set()
+        mon = sys.monitoring
+        mon.use_tool_id(4, "recompyler session")
+        try:
+            mon.register_callback(4, mon.events.CALL, self.call)
+            mon.set_local_events(4, root, mon.events.CALL)
+        except BaseException:
+            self.close()
+            raise
+
+    def begin(self, arguments):
+        self.start = perf_counter_ns()
+        self.request = hash(tuple(arguments))
+        self.baseline = None
+        self.compile_ns = self.installed = self.regions = 0
+        self.hits = self.closed_forms = self.skipped = 0
+        self.fusion_groups = self.fused_ops = self.loads_saved = self.stores_saved = 0
+        self.carried_loops = 0
+        self.remaining = 64
+
+    def call(self, caller, offset, fn, arg):
+        mon = sys.monitoring
+        if self.remaining <= 0:
+            return mon.DISABLE
+        self.remaining -= 1
+        if type(fn) is not FunctionType:
+            return mon.DISABLE
+        code = fn.__code__
+        key = id(code)
+        if key in self.attempted or key not in self.codes:
+            return mon.DISABLE
+        self.attempted.add(key)
+        start = perf_counter_ns()
+        try:
+            from _recompyler_run import _may_have_stencil_loop
+            if _may_have_stencil_loop(code):
+                band = _band(arg)
+                bucket = key, band, self.request
+                if bucket not in self.profiles:
+                    if len(self.profiles) >= 128:
+                        del self.profiles[next(iter(self.profiles))]
+                    self.profiles[bucket] = Admission()
+                profile = self.profiles[bucket]
+                if len(profile.samples) == 2 and self.baseline is None:
+                    self.baseline = profile
+                    self.skipped += 1
+                    return
+                if not profile.allow():
+                    self.skipped += 1
+                    self.watch_wrapper(code)
+                    return
+                self.trials[profile] = None
+                self.small = band[0] != "other" and band[1] < 3
+                from ._stencil_compile import (_StencilPlan, compile_stencil_with_feedback,
+                                               compile_range_regions, prefer_closed_form)
+                if key not in self.plans:
+                    self.plans[key] = _StencilPlan(code)
+                    # Backedge schedules contain only bytecode facts. A
+                    # proven polynomial bypasses even a whole-function loop.
+                    self.regional[key] = compile_range_regions(fn, _plan=self.plans[key])
+                plan = self.plans[key]
+                loops = self.regional.get(key)
+                result = None
+                if not prefer_closed_form(code, loops):
+                    result = compile_stencil_with_feedback(
+                        fn, require_loop=True, arg0=None if arg is mon.MISSING else arg, _plan=plan)
+                if result is not None:
+                    self.trials[profile] = self.adapter.install_stencil(fn, *result[0])
+                    self.installed += 1
+                    return
+                if loops:
+                    self.trials[profile] = self.adapter.install_listcomp_loops(fn, loops)
+                    self.regions += len(loops)
+                    return
+            self.watch_wrapper(code)
+        except Exception:
+            # A declined compilation must leave the original call untouched.
+            return
+        finally:
+            self.compile_ns += perf_counter_ns() - start
+
+    def watch_wrapper(self, code):
+        # Global events would prevent native function entry.
+        if self.root.co_filename == code.co_filename and code.co_names:
+            mon = sys.monitoring
+            mon.set_local_events(4, code, mon.events.CALL)
+            self.watched.append(code)
+
+    def end(self):
+        mon = sys.monitoring
+        for profile, handle in self.trials.items():
+            if handle is None:
+                profile.observe(0)
+                continue
+            try:
+                owner = handle.owner
+                hits = getattr(owner, "hits", 0)
+                self.hits += hits
+                self.closed_forms += getattr(owner, "closed_forms", 0)
+                self.carried_loops += getattr(owner, "carried_loops", 0)
+                fusion = getattr(owner, "fusion", None)
+                if fusion:
+                    self.fusion_groups += fusion[0]
+                    self.fused_ops += fusion[1]
+                    self.loads_saved += fusion[2]
+                    self.stores_saved += fusion[3]
+                profile.observe(hits)
+                if (hits and self.small and not self.closed_forms and len(self.trials) == 1
+                        and not self.skipped):
+                    profile.compare(perf_counter_ns() - self.start, self.compile_ns)
+            finally:
+                handle.close()
+        if self.baseline:
+            if self.trials or self.skipped != 1:
+                self.baseline.samples.clear()
+            else:
+                self.baseline.compare(perf_counter_ns() - self.start, 0)
+        self.trials.clear()
+        self.attempted.clear()
+        for code in self.watched:
+            mon.set_local_events(4, code, 0)
+        self.watched.clear()
+        # Reset per-offset DISABLE decisions even if the next request takes
+        # a different branch or rebinds the callable at the same site.
+        mon.set_local_events(4, self.root, 0)
+        mon.set_local_events(4, self.root, mon.events.CALL)
+
+    def stats(self):
+        return (f" native_hits={self.hits} stencils={self.installed} regions={self.regions}"
+                f" closed_forms={self.closed_forms} deferred={self.skipped}"
+                f" baseline={int(self.baseline is not None)}"
+                f" compile_ms={self.compile_ns / 1e6:.3f}"
+                f" fusion_groups={self.fusion_groups} fused_ops={self.fused_ops}"
+                f" slot_loads_saved={self.loads_saved} slot_stores_saved={self.stores_saved}"
+                f" carried_loops={self.carried_loops}")
+
+    def close(self):
+        sys.monitoring.clear_tool_id(4)
+        sys.monitoring.free_tool_id(4)

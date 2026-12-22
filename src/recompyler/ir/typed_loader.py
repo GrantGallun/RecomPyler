@@ -130,7 +130,9 @@ class _RuntimeObjects:
         if role == 'itertools.count':
             source = sys.modules.get('itertools')
             if source is None:
-                return _NoArrayType
+                # A distinct, never-matching guard, as in warm_runtime_object.
+                # Aliasing array.array would invalidate the whole entry.
+                return object()
             if type(source) is not ModuleType:
                 raise ValueError('typed cache runtime module changed')
             result = vars(source).get('count')

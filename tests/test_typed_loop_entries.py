@@ -3,6 +3,86 @@ import dis
 import pytest
 
 
+@pytest.mark.parametrize("initial", [0, 0.0])
+def test_append_after_numeric_store_survives_list_growth(initial):
+    from recompyler.ir import typed
+
+    if not typed._on_fork():
+        pytest.skip("requires fork native entries")
+    from _recompyler_adapter import adapter
+
+    def grow(items, n, value, step):
+        alias = items
+        for _ in range(n):
+            value += step
+            items[0] = value
+            alias.append(value)
+        return items
+
+    step = type(initial)(1)
+    for _ in range(20):
+        grow([initial], 100, initial, step)
+    jumps = {(4, op.offset) for op in dis.get_instructions(grow) if op.opname == "JUMP_BACKWARD"}
+    entries = typed.compile_typed(grow, _observed={id(grow.__code__): jumps})
+    assert entries
+    try:
+        before = adapter.runtime_stats()
+        items = [initial]
+        assert grow(items, 512, initial, step) is items
+        after = adapter.runtime_stats()
+        assert items == [initial + 512, *(initial + i for i in range(1, 513))]
+        assert all(type(x) is type(initial) for x in items)
+        assert after['completions'] > before['completions']
+        assert after['deopts'] == before['deopts']
+        assert after['retired'] == before['retired']
+    finally:
+        typed._HANDLES.pop(grow).close()
+
+
+def test_multiple_backedges_share_one_lowering_and_payload(tmp_path):
+    import marshal
+    from recompyler.ir import typed, typed_cache
+
+    if not typed._on_fork():
+        pytest.skip("requires fork native entries")
+
+    def walk(n):
+        total = 0
+        for i in range(n):
+            if i % 3 == 0:
+                continue
+            total += i
+        return total
+
+    for _ in range(20):
+        assert walk(10) == 27
+    jumps = {op.offset for op in dis.get_instructions(walk) if op.opname == "JUMP_BACKWARD"}
+    assert len(jumps) == 2
+    selected = {id(walk.__code__): {(4, pc) for pc in jumps}}
+    entries = typed.compile_typed(walk, cache=tmp_path, _observed=selected)
+    try:
+        assert {pc for event, pc, _ in entries if event == 4} == jumps
+        assert walk(100) == sum(i for i in range(100) if i % 3)
+        assert len({id(lowered) for _, _, lowered in entries}) == 1
+    finally:
+        typed._HANDLES.pop(walk).close()
+
+    # Make the test function discoverable by the module publisher.
+    from types import ModuleType
+    module = ModuleType(walk.__module__)
+    module.walk = walk
+    assert typed_cache.publish_module(module, tmp_path, entries=selected) == 1
+    pack, = tmp_path.glob("*.typed-module")
+    data = pack.read_bytes()
+    end = 36 + int.from_bytes(data[:4], "little")
+    _, _, size, index = marshal.loads(data[36:end], allow_code=False)
+    (_, groups), = index.values()
+    (_, _, records, _), = groups
+    assert {pc for event, pc, _ in records if event == 4} == jumps
+    assert records[0][2] == records[1][2]
+    assert size == len(data) - end == records[0][2][1]
+
+
 def test_forced_generic_exit_does_not_install_an_unreachable_backedge():
     from recompyler.ir import typed
 

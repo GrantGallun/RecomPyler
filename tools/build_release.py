@@ -28,6 +28,9 @@ LAUNCHER_C = r"""
 #define UNICODE
 #define _UNICODE
 #define WIN32_LEAN_AND_MEAN
+#define Py_NO_LINK_LIB
+#include <Python.h>
+#include "startup_modules.h"
 #include <windows.h>
 #include <wchar.h>
 #include <stdio.h>
@@ -70,8 +73,18 @@ int wmain(int argc, wchar_t **argv) {
         return 2;
     }
 
+    /* Import compiled startup modules directly from the executable. Leave
+       custom module lookup and non-default optimization levels untouched. */
+    const struct _frozen **frozen =
+        (const struct _frozen **)GetProcAddress(hpy, "PyImport_FrozenModules");
+    if (frozen && !*frozen && !GetEnvironmentVariableW(L"PYTHONPATH", NULL, 0)
+            && !GetEnvironmentVariableW(L"PYTHONOPTIMIZE", NULL, 0)) {
+        *frozen = startup_modules;
+    }
+
     int new_argc = argc + 1;
     wchar_t **new_argv = (wchar_t **)malloc((size_t)(new_argc + 1) * sizeof(wchar_t *));
+    if (!new_argv) return 2;
     new_argv[0] = py_exe;
     new_argv[1] = entry_py;
     for (int i = 1; i < argc; i++) new_argv[i + 1] = argv[i];
@@ -88,7 +101,7 @@ ENTRY_PY = """\
 import os
 import sys
 
-_SUBCOMMANDS = frozenset(("run", "tune", "profile", "compile", "map", "benchmark", "doctor", "cache"))
+_SUBCOMMANDS = frozenset(("run", "session", "tune", "profile", "compile", "map", "benchmark", "doctor", "cache"))
 _FAST_FLAGS = frozenset(("--jit", "--no-jit", "--fast", "--strict-np-reduce", "--stats"))
 
 
@@ -122,7 +135,17 @@ def _fast_main():
                 os.environ["RECOMPYLER_STRICT_NP_REDUCE"] = "1"
             from _recompyler_adapter import adapter
             from _recompyler_run import run
-            return run(adapter, args[idx], args[idx + 1:], None, jit=jit_mode, stats=show_stats)
+            report = None
+            if (jit_mode != "off" and os.environ.get("RECOMPYLER_ARRAY_LOOPS") == "1"
+                    and os.environ.get("RECOMPYLER_IMPORT_PACK") != "0"):
+                import _imp
+                if _imp.is_frozen("_recompyler_imports"):
+                    from _recompyler_imports import install, report
+                    install()
+            result = run(adapter, args[idx], args[idx + 1:], None, jit=jit_mode, stats=show_stats)
+            if show_stats and report is not None:
+                report()
+            return result
     from recompyler.__main__ import main
     return main()
 
@@ -150,12 +173,17 @@ def _find_vcvars():
     return None
 
 
-def _compile_launcher(out_exe: Path):
+def _compile_launcher(out_exe: Path, fork_dir: Path):
     vcvars = _find_vcvars()
     if vcvars is None:
         print("  [warn] MSVC vcvars64.bat not found; skipping native recompyler.exe (recompyler.cmd still created)")
         return False
     with tempfile.TemporaryDirectory() as tmp:
+        subprocess.run([
+            str(fork_dir / "PCbuild/amd64/python.exe"), "-I", "-S",
+            str(ROOT / "tools/freeze_launcher.py"), str(out_exe.parent / "runtime/Lib"),
+            str(Path(tmp) / "startup_modules.h"),
+        ], check=True)
         src = Path(tmp) / "recompyler_launcher.c"
         src.write_text(LAUNCHER_C, encoding="utf-8")
         manifest = Path(tmp) / "launcher.manifest"
@@ -165,7 +193,8 @@ def _compile_launcher(out_exe: Path):
             '<longPathAware xmlns="http://schemas.microsoft.com/SMI/2016/WindowsSettings">true</longPathAware>'
             '</windowsSettings></application></assembly>', encoding="utf-8",
         )
-        cmd = (f'call "{vcvars}" >nul && cl.exe /nologo /O2 /MD "{src}" /Fe:"{out_exe}" '
+        cmd = (f'call "{vcvars}" >nul && cl.exe /nologo /O2 /MD '
+               f'/I"{fork_dir / "Include"}" /I"{fork_dir / "PC"}" "{src}" /Fe:"{out_exe}" '
                f'/link /SUBSYSTEM:CONSOLE /MANIFEST:EMBED /MANIFESTINPUT:"{manifest}"')
         res = subprocess.run(f'cmd.exe /d /s /c "{cmd}"', shell=True, cwd=tmp, capture_output=True, text=True)
         if res.returncode != 0:
@@ -262,14 +291,19 @@ def build_release(fork_dir: Path, out_dir: Path, *, minimal=False, make_zip=True
     if stamp_src.is_file():
         shutil.copy2(stamp_src, site_dir / stamp_src.name)
 
-    # Precompile core entry modules into .pyc for fast cold startup
+    # ZIP timestamps have two-second precision. Some extractors replace
+    # them entirely. Validate the compiler and its cold dependencies by
+    # content so relocation does not cause a full recompile on first use.
+    lib = runtime_dir / "Lib"
     subprocess.run(
-        [str(py_exe), "-m", "compileall", "-q",
+        [str(py_exe), "-I", "-m", "compileall", "-q", "-f",
+         "--invalidation-mode", "checked-hash", "-s", str(lib),
+         *(str(lib / f"{name}.py") for name in ("opcode", "_opcode_metadata", "struct", "types")),
          str(site_dir / "_recompyler_entry.py"),
          str(site_dir / "_recompyler_adapter.py"),
          str(site_dir / "_recompyler_run.py"),
          str(site_dir / "recompyler")],
-        check=False,
+        check=True,
     )
 
     # Copy any optional compiled C extensions from src/recompyler if present
@@ -286,7 +320,7 @@ def build_release(fork_dir: Path, out_dir: Path, *, minimal=False, make_zip=True
 
     # 4. Build native launcher + batch helpers + docs/examples
     print("[4/6] Building native recompyler.exe launcher and docs...")
-    has_exe = _compile_launcher(bundle_dir / "recompyler.exe")
+    has_exe = _compile_launcher(bundle_dir / "recompyler.exe", fork_dir)
     (bundle_dir / "recompyler.cmd").write_text(
         '@echo off\r\n'
         'setlocal\r\n'
@@ -318,7 +352,8 @@ def build_release(fork_dir: Path, out_dir: Path, *, minimal=False, make_zip=True
     launcher = bundle_dir / ("recompyler.exe" if has_exe else "recompyler.cmd")
     clean_env = {
         k: v for k, v in os.environ.items()
-        if k.upper() not in ("PYTHONPATH", "PYTHONHOME", "RECOMPYLER_LIBRARY_CACHE", "RECOMPYLER_CACHE")
+        if k.upper() not in ("PYTHONPATH", "PYTHONHOME", "PYTHONOPTIMIZE",
+                             "RECOMPYLER_LIBRARY_CACHE", "RECOMPYLER_CACHE")
     }
     clean_env["PYTHONNOUSERSITE"] = "1"
     with tempfile.TemporaryDirectory() as tmp:
@@ -345,9 +380,42 @@ def build_release(fork_dir: Path, out_dir: Path, *, minimal=False, make_zip=True
         # Shorthand `recompyler smoke.py`
         r2 = subprocess.run([str(launcher), str(smoke)], env=clean_env, capture_output=True, text=True, check=True)
         assert r2.stdout == r1.stdout, "shorthand output mismatch"
+        session = subprocess.run([str(launcher), "session", "--jobs", "-", str(smoke)],
+                                 input="[]\n[]\n", env=clean_env, capture_output=True,
+                                 text=True, check=True, timeout=30)
+        assert session.stdout == r1.stdout * 2, "session output mismatch"
         # A background python.exe can publish a pack beyond MAX_PATH. The
         # foreground launcher must see it on hosts that support long paths.
         if has_exe:
+            check = Path(tmp) / "check_imports.py"
+            check.write_text(
+                "import os, sys, encodings.utf_8, _recompyler_run as runner\n"
+                "assert os.path.isfile(runner.__file__) and os.path.isfile(runner._WORKER)\n"
+                "assert '日本'.encode('shift_jis').decode('shift_jis') == '日本'\n"
+                "for mod in (runner, encodings.utf_8):\n"
+                "    assert (mod.__spec__.origin == 'frozen') == (sys.argv[1] == 'embedded')\n",
+                encoding="utf-8",
+            )
+            for mode, env in (("embedded", clean_env), ("disk", dict(clean_env, PYTHONPATH=tmp))):
+                subprocess.run([str(launcher), str(check), mode], env=env, check=True, timeout=30)
+            if (site_dir / "numpy").is_dir():
+                check.write_text(
+                    "import numpy as np, sys, os\n"
+                    "assert os.path.isfile(np.version.__file__)\n"
+                    "assert np.arange(5).sum() == 10\n"
+                    "print(np.__version__)\n", encoding="utf-8")
+                for enabled in ("0", "1"):
+                    settings = dict(clean_env, RECOMPYLER_ARRAY_LOOPS="1",
+                                    RECOMPYLER_IMPORT_PACK=enabled, PYTHONDONTWRITEBYTECODE="1")
+                    result = subprocess.run([str(launcher), "run", "--stats", str(check)],
+                                            env=settings, capture_output=True, text=True,
+                                            check=True, timeout=30)
+                    if enabled == "1":
+                        assert "numpy_imports=" in result.stderr and "numpy_imports=0" not in result.stderr
+                        assert result.stdout == baseline
+                    else:
+                        assert "import_pack=" not in result.stderr
+                        baseline = result.stdout
             probe = Path(tmp) / "read_cache.py"
             probe.write_text("import os, sys\nprint(os.path.getsize(sys.argv[1]))\n", encoding="utf-8")
             long_file = Path(tmp) / ("cache" * 24) / ("entry" * 24) / "pack"

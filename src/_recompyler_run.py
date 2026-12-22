@@ -5,7 +5,14 @@ import os
 import sys
 from _sha2 import sha256
 from time import time_ns
-from types import CodeType, FunctionType, ModuleType
+
+# Keep the warm launcher independent of the Python-level types module.
+ModuleType = type(sys)
+FunctionType = type(lambda: None)
+BuiltinFunctionType = type(len)
+MethodType = type((lambda: None).__get__(0))
+CodeType = type((lambda: None).__code__)
+MemberDescriptorType = type(CodeType.co_argcount)
 
 _MISS = (EOFError, OSError, TypeError, ValueError)
 _ROOT = os.path.dirname(os.path.abspath(__file__))
@@ -86,11 +93,18 @@ _UNSET = object()
 _POLY = object()
 
 
+def _starts_import(raw, offset):
+    # CPython 3.14 emits LOAD_SMALL_INT level, LOAD_CONST fromlist, IMPORT_NAME.
+    return raw[offset:offset + 6:2] == b"\x5e\x52\x49"
+
+
 def _may_have_stencil_loop(code):
-    raw = code.co_code
-    for op in raw[::2]:
-        if op in _LOOP_OPCODES:
-            return True
+    ops = code.co_code[::2]
+    if (code.co_flags & 0x2AC or code.co_kwonlyargcount or code.co_freevars
+            or code.co_argcount > 16 or code.co_exceptiontable):
+        return 78 in ops  # LIST_APPEND can still use the list-comprehension path.
+    if any(op in ops for op in _LOOP_OPCODES):
+        return True
     for c in code.co_consts:
         if type(c) is CodeType:
             return True
@@ -144,16 +158,7 @@ def _functions(namespace):
             yield value
 
 
-_METHOD_DESCR_TYPE = type(str.lower)
-_BUILTIN_CMETHOD_BY_PTR = {
-    id(descr): (tp.__name__, aname)
-    for tp in (str, bytes, int, float)
-    for aname, descr in tp.__dict__.items()
-    if type(descr) is _METHOD_DESCR_TYPE and aname not in ("format", "format_map", "translate")
-}
-
-
-def _snapshot(counts, limit, script, synth_feedback=None, call_targets=None):
+def _snapshot(counts, limit, script, synth_feedback=None, call_targets=None, loop_starts=None):
     hot = {}
     for weak, entries in counts.values():
         code = weak()
@@ -165,6 +170,14 @@ def _snapshot(counts, limit, script, synth_feedback=None, call_targets=None):
     if not hot:
         return {}
 
+    # Descriptor hints are only needed when publishing a training snapshot.
+    descriptor_type = type(str.lower)
+    builtin_methods = {
+        id(descr): (tp.__name__, aname)
+        for tp in (str, bytes, int, float)
+        for aname, descr in tp.__dict__.items()
+        if type(descr) is descriptor_type and aname not in ("format", "format_map", "translate")
+    }
     filenames = {code.co_filename for code, _ in hot.values()}
     result = {}
     for name, module in tuple(sys.modules.items()):
@@ -191,16 +204,8 @@ def _snapshot(counts, limit, script, synth_feedback=None, call_targets=None):
                             and member.__qualname__ == f"{cls_name}.{attr_name}"
                             and len(member.__code__.co_code) <= _MAX_CODE):
                         method_owners[id(member)] = (cls_name, attr_name, member)
-        cdo = 0
-        if method_owners or _BUILTIN_CMETHOD_BY_PTR:
-            try:
-                import ctypes as _ct
-                from recompyler._source_frames_native import layout as _frame_layout
-                cdo = _frame_layout()["code_data_offset"]
-            except Exception:
-                cdo = 0
         for value in _functions(namespace):
-            if type(value) in (staticmethod, classmethod):
+            if type(value) is staticmethod or type(value) is classmethod:
                 value = value.__func__
             candidates = (value.fget, value.fset, value.fdel) if type(value) is property else (value,)
             for function in candidates:
@@ -222,13 +227,15 @@ def _snapshot(counts, limit, script, synth_feedback=None, call_targets=None):
                 adaptive = child._co_code_adaptive
                 locs = hot[id(child)][1] if id(child) in hot else ()
                 hints = []
-                if cdo and locs:
-                    base = id(child) + cdo
-                    n_bytes = len(adaptive)
-                    for off in range(0, n_bytes - 18, 2):
+                if locs:
+                    # CPython 3.14 x64 stores _PyLoadMethodCache.descr in
+                    # bytes 12..19 of LOAD_ATTR. Read the existing snapshot,
+                    # matching only known identities, never dereferencing it.
+                    raw = child.co_code
+                    for off in range(0, len(adaptive) - 19, 2):
                         op = adaptive[off]
-                        if op in (181, 182, 183):  # LOAD_ATTR_METHOD_LAZY_DICT / NO_DICT / WITH_VALUES
-                            ptr = _ct.c_void_p.from_address(base + off + 12).value
+                        if raw[off] == 80 and op in (181, 182, 183):  # LAZY_DICT / NO_DICT / WITH_VALUES
+                            ptr = int.from_bytes(adaptive[off + 12:off + 20], "little")
                             owner = method_owners.get(ptr)
                             if owner is not None:
                                 cls_name, attr_name, mfn = owner
@@ -236,7 +243,7 @@ def _snapshot(counts, limit, script, synth_feedback=None, call_targets=None):
                                 class_methods.setdefault(cls_name, {})[attr_name] = ptr
                                 pending.append(mfn)
                             else:
-                                cm = _BUILTIN_CMETHOD_BY_PTR.get(ptr)
+                                cm = builtin_methods.get(ptr)
                                 if cm is not None:
                                     hints.append((off, ("cmethod", cm[0], cm[1])))
                 if locs or child is code:
@@ -254,12 +261,13 @@ def _snapshot(counts, limit, script, synth_feedback=None, call_targets=None):
                                         pending.append(cobj)
                                         if namespace.get(cobj.__name__) is cobj and cobj.__name__ not in bindings:
                                             bindings[cobj.__name__] = True, id(cobj)
-                                elif (type(cobj).__name__ == "builtin_function_or_method"
+                                elif (type(cobj) is BuiltinFunctionType
                                       and getattr(cobj, "__module__", None) in ("math", "builtins")
                                       and (getattr(cobj, "__self__", None) is None
                                            or type(getattr(cobj, "__self__", None)) is ModuleType)):
                                     chints.append((coff, 2, (cobj.__module__, cobj.__name__)))
-                    observed.append((child, locs, adaptive, tuple(hints), sfb, tuple(chints)))
+                    short_loop = loop_starts is not None and loop_starts.get(id(child), 0) * 2 > limit
+                    observed.append((child, locs, adaptive, tuple(hints), sfb, tuple(chints), short_loop))
             functions[key] = code, tuple(observed)
             for child in _sources(code):
                 for global_name in child.co_names:
@@ -270,14 +278,14 @@ def _snapshot(counts, limit, script, synth_feedback=None, call_targets=None):
                             and len(value.__code__.co_code) <= _MAX_CODE):
                         bindings[global_name] = True, id(value)
                         pending.append(value)
-                    elif (type(value).__name__ == "builtin_function_or_method"
+                    elif (type(value) is BuiltinFunctionType
                           and getattr(value, "__module__", None) in ("math", "builtins")
                           and (getattr(value, "__self__", None) is None
                                or type(getattr(value, "__self__", None)) is ModuleType)):
                         bindings[global_name] = 2, (value.__module__, value.__name__)
                     elif type(value) is ModuleType and getattr(value, "__name__", None) == "math":
                         bindings[global_name] = 4, "math"
-                    elif (isinstance(value, type) and getattr(value, "__module__", None) == name
+                    elif (type(value) is type and getattr(value, "__module__", None) == name
                           and getattr(value, "__dictoffset__", 1) == 0
                           and getattr(value, "__weakrefoffset__", 1) == 0
                           and "__new__" not in value.__dict__
@@ -286,7 +294,7 @@ def _snapshot(counts, limit, script, synth_feedback=None, call_targets=None):
                         init_fn = value.__dict__["__init__"]
                         pending.append(init_fn)
                         slots = tuple(k for k, v in value.__dict__.items()
-                                      if type(v).__name__ == "member_descriptor")
+                                      if type(v) is MemberDescriptorType)
                         bindings[global_name] = 5, ({"__init__": id(init_fn)}, slots)
                     else:
                         # Preserve shadowing without persisting application data.
@@ -296,7 +304,7 @@ def _snapshot(counts, limit, script, synth_feedback=None, call_targets=None):
             if (isinstance(cls_obj, type) and getattr(cls_obj, "__dictoffset__", 1) == 0
                     and getattr(cls_obj, "__weakrefoffset__", 1) == 0):
                 slots = tuple(k for k, v in cls_obj.__dict__.items()
-                              if type(v).__name__ == "member_descriptor")
+                              if type(v) is MemberDescriptorType)
                 bindings[cls_name] = 5, (methods_map, slots)
             else:
                 bindings[cls_name] = 3, methods_map
@@ -326,30 +334,42 @@ def _ready(directory, source_stamp):
     return None
 
 
-def _find_function(code, cache):
+def _find_function(code, cache, frame):
+    # A hot callback already has the executing frame. Looking through every
+    # loaded module on misses is expensive for closures and can select another
+    # function with the same code object but different global bindings.
+    if frame is None or frame.f_code is not code:
+        return None
+    namespace = frame.f_globals
+    if type(namespace) is not dict:
+        return None
     fn_ref = cache.get(id(code))
     if fn_ref is not None:
         fn = fn_ref()
-        if fn is not None and fn.__code__ is code:
+        if fn is not None and fn.__code__ is code and fn.__globals__ is namespace:
             return fn
     from _weakref import ref
-    for name, module in tuple(sys.modules.items()):
-        if type(module) is not ModuleType or _is_internal_module(name):
-            continue
-        namespace = vars(module)
-        for value in _functions(namespace):
-            if type(value) in (staticmethod, classmethod):
-                value = value.__func__
-            candidates = (value.fget, value.fset, value.fdel) if type(value) is property else (value,)
-            for fn in candidates:
-                if type(fn) is FunctionType:
-                    cache[id(fn.__code__)] = ref(fn)
-                    if fn.__code__ is code:
-                        return fn
+    direct = namespace.get(code.co_name)
+    if type(direct) is FunctionType and direct.__code__ is code and direct.__globals__ is namespace:
+        cache[id(code)] = ref(direct)
+        return direct
+    for value in _functions(namespace):
+        if type(value) is staticmethod or type(value) is classmethod:
+            value = value.__func__
+        candidates = (value.fget, value.fset, value.fdel) if type(value) is property else (value,)
+        for fn in candidates:
+            if type(fn) is FunctionType and fn.__globals__ is namespace:
+                cache[id(fn.__code__)] = ref(fn)
+                if fn.__code__ is code:
+                    return fn
     return None
 
 
-def _run_directory(adapter, script, cache_dir):
+def _dependency_policy():
+    return "full" if os.environ.get("RECOMPYLER_DEPENDENCIES") == "full" else "auto"
+
+
+def _run_directory(adapter, script, cache_dir, policy=None):
     build = adapter.run_cache_build()
     if build is None:  # Keep the implicit cache invisible to audit hooks.
         return None
@@ -359,7 +379,11 @@ def _run_directory(adapter, script, cache_dir):
     cache = cache_dir or os.environ.get("RECOMPYLER_LIBRARY_CACHE") or os.path.join(
         os.environ.get("RECOMPYLER_CACHE") or os.environ["LOCALAPPDATA"], "recompyler", "typed-run",
     )
-    identity = marshal.dumps((os.path.normcase(script), image[0], adapter.COMPILER_DIGEST, build))
+    # Identical compiler sources in a checkout and a portable install can
+    # produce packs whose bindings refer to different runtime locations.
+    identity = marshal.dumps((os.path.normcase(script), image[0], adapter.COMPILER_DIGEST, build,
+                              policy or _dependency_policy(), os.path.normcase(_ROOT),
+                              os.environ.get("PYTHONPATH")))
     return os.path.abspath(os.path.join(cache, "run", sha256(identity).hexdigest()))
 
 
@@ -372,11 +396,118 @@ def _tune_marker(pack, arguments):
     return os.path.join(pack, "bypass-" + key)
 
 
+def _tuned_exclusions(marker, trial):
+    # None means complete bypass, an empty set means the original native pack.
+    if trial == "bypass:" + marker:
+        return None
+    if trial == "native:" + marker:
+        return ()
+    if trial and trial.startswith("exclude:") and trial.endswith(":" + marker):
+        raw = trial.split(":", 2)[1]
+    elif os.path.isfile(marker):
+        try:
+            with open(marker, "rb") as file:
+                data = file.read(65 * 32 + 1)
+            if not data:  # Original whole-script bypass marker.
+                return None
+            raw = data.decode("ascii")
+        except (OSError, UnicodeError):
+            return ()
+    else:
+        return ()
+    if len(raw) >= 65 * 32:
+        return ()
+    digests = raw.split(",")
+    if any(len(s) != 64 or not all(c in "0123456789abcdef" for c in s)
+           for s in digests):
+        return ()
+    return frozenset(digests)
+
+
+def _defer_dependency(code, entry, script, jit_mode, policy):
+    """Screen installed code before paying the synchronous LLVM setup cost."""
+    if jit_mode != "auto" or policy != "auto" or code.co_filename == script:
+        return False
+    parts = os.path.normcase(code.co_filename).split(os.sep)
+    if "site-packages" not in parts and "dist-packages" not in parts:
+        return False
+    from recompyler._run_cache_worker import _dependency_candidate
+    return not _dependency_candidate((code, (entry,), code._co_code_adaptive))
+
+
+def _layout_key(code):
+    return code.co_filename, code.co_qualname, code.co_firstlineno
+
+
+def _restore_layouts(adapter, pack, script):
+    """Recompile successful layout stencils with this process's own classes."""
+    try:
+        with open(os.path.join(pack, "layouts"), "rb") as stream:
+            sites = marshal.load(stream, allow_code=False)
+            callers = {caller for caller, target in sites}
+            targets = {target for caller, target in sites}
+    except _MISS:
+        return
+    monitor = sys.monitoring
+    tool = next((i for i in (4, 3) if monitor.get_tool(i) is None), None)
+    if not targets or tool is None:
+        return
+    from atexit import register
+    handles = []
+    watched = []
+
+    def start(code, offset):
+        if code.co_filename == script and code.co_name == "<module>":
+            monitor.set_events(tool, 0)
+            # Global CALL monitoring would also inhibit warm native entries
+            # in unrelated code, including the input preparation loops.
+            for caller in _sources(code):
+                if _layout_key(caller) in callers:
+                    monitor.set_local_events(tool, caller, monitor.events.CALL)
+                    watched.append(caller)
+        return monitor.DISABLE
+
+    def restore(code, offset, fn, arg0):
+        if type(fn) is not FunctionType:
+            return monitor.DISABLE
+        key = _layout_key(fn.__code__)
+        if key not in targets:
+            return monitor.DISABLE
+        targets.remove(key)
+        if not targets:
+            for caller in watched:
+                monitor.set_local_events(tool, caller, 0)
+        try:
+            from recompyler._stencil_compile import compile_stencil
+            spec = compile_stencil(fn, require_loop=True, arg0=None if arg0 is monitor.MISSING else arg0)
+            if spec is not None:
+                handle = adapter.install_stencil(fn, *spec)
+                if handle is not None:
+                    handles.append(handle)
+        except Exception:
+            pass
+
+    def close():
+        if monitor.get_tool(tool) == "recompyler layouts":
+            monitor.clear_tool_id(tool)
+            monitor.free_tool_id(tool)
+        for handle in handles:
+            handle.close()
+
+    monitor.use_tool_id(tool, "recompyler layouts")
+    monitor.register_callback(tool, monitor.events.PY_START, start)
+    monitor.register_callback(tool, monitor.events.CALL, restore)
+    register(close)
+    monitor.set_events(tool, monitor.events.PY_START)
+    return handles
+
+
 def arm(adapter, script, cache_dir, paths, *, jit="auto", stats=False):
     """Set up warm delivery, Tier-0 C kernels, auto Tier-1 JIT, and exit training."""
     if sys._jit.is_enabled():
         return
-    show_stats = bool(stats or os.environ.get("RECOMPYLER_STATS") == "1")
+    show_entries = os.environ.get("RECOMPYLER_ENTRY_STATS") == "1"
+    show_stats = bool(stats or show_entries or os.environ.get("RECOMPYLER_STATS") == "1")
     t_start_ns = time_ns()
     env_jit = os.environ.get("RECOMPYLER_JIT")
     if jit is True or env_jit == "1":
@@ -388,33 +519,46 @@ def arm(adapter, script, cache_dir, paths, *, jit="auto", stats=False):
     else:
         jit_mode = "auto"
     try:
-        directory = _run_directory(adapter, script, cache_dir)
+        policy = _dependency_policy()
+        directory = _run_directory(adapter, script, cache_dir, policy)
         if directory is None:
             return
         source_stamp = file_stamp(script)
     except (KeyError, OSError, ValueError):
         return
 
+    array_hits = None
+    if jit_mode != "off" and os.environ.get("RECOMPYLER_ARRAY_LOOPS") == "1":
+        try:
+            from recompyler._array_loops import arm_script
+            array_hits = arm_script(script, show_stats)
+        except Exception:
+            pass
     ready = _ready(directory, source_stamp)
     tier0_only = False
     if ready is not None:
         names, pack = ready
         if names:
+            excluded = ()
             if jit_mode == "auto":
                 marker = _tune_marker(pack, sys.argv[1:])
                 trial = os.environ.pop("_RECOMPYLER_TUNE_TRIAL", None)
-                if trial == "bypass:" + marker or (trial != "native:" + marker and os.path.isfile(marker)):
+                excluded = _tuned_exclusions(marker, trial)
+                if excluded is None:
                     if show_stats:
                         from atexit import register
                         def _print_tuned_stats():
                             ms = (time_ns() - t_start_ns) / 1e6
-                            print(f"[recompyler] mode=tuned-passthrough accelerated=0 wall={ms:.1f}ms",
+                            count = array_hits[0] if array_hits else 0
+                            print(f"[recompyler] mode=tuned-passthrough accelerated={count} wall={ms:.1f}ms",
                                   file=sys.stderr)
                         register(_print_tuned_stats)
                     return
-            session = adapter.open_warm_cache(names, pack)
+            session = (adapter.open_warm_cache(names, pack, excluded) if excluded
+                       else adapter.open_warm_cache(names, pack))
             if "__main__" in names:
                 session.watch_main()
+            restored = _restore_layouts(adapter, pack, script)
             if show_stats:
                 from atexit import register as _reg
                 def _print_warm_stats():
@@ -432,6 +576,16 @@ def arm(adapter, script, cache_dir, paths, *, jit="auto", stats=False):
                                 extra += f" retired={rs['retired']}"
                         except Exception:
                             pass
+                    if excluded:
+                        extra += f" excluded={len(excluded)}"
+                    if restored:
+                        extra += f" layout_hits={sum(h.owner.hits for h in restored)}"
+                    if show_entries and hasattr(session, "entry_stats"):
+                        events = {1: "start", 2: "resume", 4: "backedge"}
+                        for path, name, line, event, pc, calls, deopts, retired in session.entry_stats():
+                            print(f"[recompyler] entry={name!a} source={path!a} line={line} "
+                                  f"event={events[event]} pc={pc} attempts={calls} "
+                                  f"deopts={deopts} retired={retired}", file=sys.stderr)
                     print(f"[recompyler] mode=warm-cache modules=[{mods}]{extra} wall={ms:.1f}ms", file=sys.stderr)
                 _reg(_print_warm_stats)
             return
@@ -446,7 +600,8 @@ def arm(adapter, script, cache_dir, paths, *, jit="auto", stats=False):
                 from atexit import register as _reg
                 def _print_pass_stats():
                     ms = (time_ns() - t_start_ns) / 1e6
-                    print(f"[recompyler] mode=warm-passthrough accelerated=0 wall={ms:.1f}ms", file=sys.stderr)
+                    count = array_hits[0] if array_hits else 0
+                    print(f"[recompyler] mode=warm-passthrough accelerated={count} wall={ms:.1f}ms", file=sys.stderr)
                 _reg(_print_pass_stats)
             return
         tier0_only = True
@@ -464,6 +619,7 @@ def arm(adapter, script, cache_dir, paths, *, jit="auto", stats=False):
     if tool is None:
         return
     counts = {}
+    loop_starts = {}
     limit = 16
     jit_backedges = 1024
     jit_starts = 64
@@ -476,16 +632,16 @@ def arm(adapter, script, cache_dir, paths, *, jit="auto", stats=False):
     has_fast_tier0 = has_tier0 or has_stencil or has_fused_np
     tier0_checked = set()
     tier0_live_retried = set()
+    pending_stencils = {}
     np_checked = set()
     tier0_handles = []
     object_bound = set()
-    bg_spawn_started = False
-    bg_spawn_done = False
-    bg_spawn_lock = allocate_lock()
+    layout_stencils = {}
     tier0_names = []
     stencil_names = []
     np_fused_names = []
     jit_names = []
+    jit_deferred = []
     tier0_feedback = {}
     tier0_obs = []  # (code_id, obs_buf, seq_subscrs)
     caller_scanned = set()
@@ -511,13 +667,18 @@ def arm(adapter, script, cache_dir, paths, *, jit="auto", stats=False):
     done_lock.acquire()
 
     skip_cache = {}
+    internal_files = {}
 
     def _skip_code(code):
         cid = id(code)
         res = skip_cache.get(cid)
         if res is not None:
             return res
-        res = code.co_name in _IMPORT_HOOK_NAMES or _is_internal_file(code.co_filename)
+        filename = code.co_filename
+        internal = internal_files.get(filename)
+        if internal is None:
+            internal = internal_files[filename] = _is_internal_file(filename)
+        res = internal or code.co_name in _IMPORT_HOOK_NAMES
         skip_cache[cid] = res
         return res
 
@@ -544,7 +705,8 @@ def arm(adapter, script, cache_dir, paths, *, jit="auto", stats=False):
         except ValueError:
             pass
 
-    def _try_tier0_fn(fn, *, frame=None, caller_code=None, allow_retry=False, arg0=None):
+    def _try_tier0_fn(fn, *, frame=None, caller_code=None, allow_retry=False, arg0=None,
+                      loop_candidate=False):
         nonlocal compiling, compile_ns, has_training_candidates
         if not has_fast_tier0 or compiling or finished:
             return False
@@ -582,9 +744,20 @@ def arm(adapter, script, cache_dir, paths, *, jit="auto", stats=False):
                     handle = adapter.install_tier0(fn, *spec)
                     if handle is not None:
                         tier0_names.append(code.co_name)
-            if handle is None and has_stencil and _may_have_stencil_loop(code):
-                from recompyler._stencil_compile import compile_stencil_with_feedback
-                sres = compile_stencil_with_feedback(fn, frame=frame, require_loop=True, arg0=arg0)
+            try_stencil = handle is None and has_stencil and (loop_candidate or _may_have_stencil_loop(code))
+            if try_stencil:
+                from recompyler._stencil_compile import (_StencilPlan, compile_stencil_with_feedback,
+                                                         compile_range_regions, prefer_closed_form,
+                                                         ST_ARG_I64_ROWS)
+                plan = _StencilPlan.for_attempt(code, pending_stencils, retry=allow_retry)
+                lloops = None
+                if (type(arg0) is int and arg0 >= 65536 and "range" in code.co_names
+                        and hasattr(adapter, "install_listcomp_loops")):
+                    lloops = compile_range_regions(fn, _plan=plan)
+                sres = None
+                if not prefer_closed_form(code, lloops):
+                    sres = compile_stencil_with_feedback(fn, frame=frame, require_loop=True, arg0=arg0,
+                                                         _plan=plan)
                 if sres is not None:
                     sspec, sfb, backedges, extra_fbs, obs_buf, seq_subscrs, synth_calls = sres
                     handle = adapter.install_stencil(fn, *sspec)
@@ -593,23 +766,31 @@ def arm(adapter, script, cache_dir, paths, *, jit="auto", stats=False):
                         # Object-bound stencils (dict/list/set C-API helpers) already run at C-API
                         # speed; Tier-2 cannot beat them, so keep them out of the warm pack.
                         if any(ins[0] == 68 and (ins[4] in (0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 17, 27, 28, 29)
-                                                  or 45 <= ins[4] <= 56 or 64 <= ins[4] <= 77)
+                                                  or 45 <= ins[4] <= 56 or 64 <= ins[4] <= 78)
                                for ins in sspec[2]):
                             object_bound.add(key)
+                        # Single-layout methods already have warm bindings.
+                        if (any(kind == ST_ARG_I64_ROWS for _, kind, _ in sspec[0])
+                                or (len(sspec[-1]) == 10 and len(sspec[-1][8]) > 1)):
+                            caller = caller_code or (frame.f_back.f_code if frame and frame.f_back else None)
+                            if (caller is not None and caller.co_filename == script
+                                    and not caller.co_flags & 0x180):
+                                layout_stencils[key] = handle, (_layout_key(caller), _layout_key(code))
                         if seq_subscrs:
                             tier0_obs.append((key, obs_buf, seq_subscrs))
                         if synth_calls:
                             call_targets.setdefault(key, {}).update(synth_calls)
-            if handle is None and has_stencil and _may_have_stencil_loop(code) and hasattr(adapter, "install_listcomp_loops"):
-                from recompyler._stencil_compile import compile_listcomp_loops
-                lloops = compile_listcomp_loops(fn)
+            if try_stencil and handle is None and hasattr(adapter, "install_listcomp_loops"):
+                if lloops is None:
+                    lloops = compile_range_regions(fn, _plan=plan)
                 if lloops:
                     lc_handle = adapter.install_listcomp_loops(fn, lloops)
                     if lc_handle is not None:
                         tier0_handles.append(lc_handle)
                         jit_attempted.add(key)
                         object_bound.add(key)
-                        stencil_names.append(f"{code.co_name}[lc]")
+                        kind = "region" if any(len(loop) >= 9 for loop in lloops) else "lc"
+                        stencil_names.append(f"{code.co_name}[{kind}]")
                         # Pre-compile any global function callees so we can turn off
                         # sys.monitoring (required for _PyRP_Dispatch observed()==0).
                         _fg = getattr(fn, "__globals__", None)
@@ -626,6 +807,8 @@ def arm(adapter, script, cache_dir, paths, *, jit="auto", stats=False):
                         if caller_code is not None and caller_code is not code and not _skip_code(caller_code):
                             _watch_code_for_rearm(caller_code)
                         return True
+            if try_stencil and handle is None and not allow_retry:
+                plan.remember(pending_stencils)
             if handle is not None:
                 tier0_handles.append(handle)
                 jit_attempted.add(key)
@@ -646,8 +829,6 @@ def arm(adapter, script, cache_dir, paths, *, jit="auto", stats=False):
                         outer_boff = max(backedges)
                         if titem[1].get((4, outer_boff), 0) < limit:
                             titem[1][(4, outer_boff)] = limit
-                    if not tier0_only and not bg_spawn_started:
-                        _kick_bg_spawn()
                 monitor.set_events(tool, 0)
                 if caller_code is not None and caller_code is not code and not _skip_code(caller_code):
                     _watch_code_for_rearm(caller_code)
@@ -666,26 +847,50 @@ def arm(adapter, script, cache_dir, paths, *, jit="auto", stats=False):
         key = id(code)
         if key in jit_attempted:
             return False
-        if not allow_retry and key in tier0_checked:
+        if key in tier0_live_retried or (not allow_retry and key in tier0_checked):
             return False
-        fn = _find_function(code, fn_cache)
+        # All fixed patterns require a loop too. Rule out structural
+        # misses before looking through every class in the module.
+        if not _may_have_stencil_loop(code):
+            tier0_checked.add(key)
+            tier0_live_retried.add(key)
+            return False
+        fn = _find_function(code, fn_cache, frame)
         if fn is None:
             tier0_checked.add(key)
             return False
-        return _try_tier0_fn(fn, frame=frame, allow_retry=allow_retry)
+        return _try_tier0_fn(fn, frame=frame, allow_retry=allow_retry, loop_candidate=True)
 
     def _try_fused_np(code, frame, *, min_size):
         nonlocal compiling, compile_ns
         if not has_fused_np or compiling or finished or "numpy" not in sys.modules:
             return False
-        if len(code.co_code) > 1024 or _skip_code(code) or _is_inside_import():
+        if len(code.co_code) > 1024 or _skip_code(code):
             return False
         key = id(code)
         if key in jit_attempted:
             return False
         if min_size > 256 and key in np_checked:
             return False
-        fn = _find_function(code, fn_cache)
+        # Only exact array arguments can enter a fused kernel. Avoid scans
+        # of module dictionaries and bytecode for unrelated scalar calls.
+        # A later call can change from scalars to arrays, so only cache
+        # structural failures here.
+        np = sys.modules.get("numpy")
+        if (type(np) is not ModuleType or code.co_argcount == 0 or code.co_flags & 0x2AC
+                or code.co_kwonlyargcount or code.co_freevars or code.co_exceptiontable):
+            np_checked.add(key)
+            return False
+        ndarray = vars(np).get("ndarray")
+        local = frame.f_locals
+        for name in code.co_varnames[:code.co_argcount]:
+            if type(local.get(name)) is ndarray:
+                break
+        else:
+            return False
+        if _is_inside_import():
+            return False
+        fn = _find_function(code, fn_cache, frame)
         if fn is None:
             np_checked.add(key)
             return False
@@ -718,6 +923,11 @@ def arm(adapter, script, cache_dir, paths, *, jit="auto", stats=False):
             compiling = False
         return False
 
+    def _needs_layout_sample(code):
+        plan = pending_stencils.get(id(code))
+        return (plan is not None and plan.code_ref() is code and plan.usage
+                and code.co_argcount and code.co_varnames[0] in plan.usage[5])
+
     def _precompile_callees(caller_code):
         if not has_fast_tier0 or compiling or finished or _skip_code(caller_code):
             return
@@ -725,7 +935,7 @@ def arm(adapter, script, cache_dir, paths, *, jit="auto", stats=False):
         if ckey in caller_scanned:
             return
         caller_scanned.add(ckey)
-        caller_fn = _find_function(caller_code, fn_cache)
+        caller_fn = _find_function(caller_code, fn_cache, sys._getframe(2))
         if caller_fn is None:
             return
         mod = getattr(caller_fn, "__module__", None)
@@ -738,12 +948,13 @@ def arm(adapter, script, cache_dir, paths, *, jit="auto", stats=False):
             callee = g.get(nm)
             if type(callee) is FunctionType and callee.__code__ is not caller_code:
                 _try_tier0_fn(callee, caller_code=caller_code)
+                if _needs_layout_sample(callee.__code__):
+                    _watch_code_for_rearm(caller_code)
 
     def _try_jit_compile(code, trigger_entry):
         nonlocal compiling, compile_ns, jit_compile_ns
         key = id(code)
-        # Bound foreground Tier-1 JIT budget (<= 250ms total compile time, <= 4 functions)
-        # so cold runs never spend >1s compiling low-ROI functions.
+        # The budget limits admission. An individual compile can overshoot it.
         if (compiling or finished or key in jit_attempted or len(code.co_code) > _MAX_CODE
                 or _skip_code(code) or len(jit_handles) >= 4 or jit_compile_ns >= 250_000_000
                 or _is_inside_import()):
@@ -755,7 +966,11 @@ def arm(adapter, script, cache_dir, paths, *, jit="auto", stats=False):
         try:
             # Pause global monitoring while compiling on the main thread so native code runs unobserved.
             monitor.set_events(tool, 0)
-            fn = _find_function(code, fn_cache)
+            if _defer_dependency(code, trigger_entry, script, jit_mode, policy):
+                jit_deferred.append(code.co_name)
+                return
+            # Called via record() and the monitoring event callback.
+            fn = _find_function(code, fn_cache, sys._getframe(3))
             if fn is not None and not _is_internal_module(getattr(fn, "__module__", None)):
                 from recompyler.ir import typed
                 item = counts.get(key)
@@ -792,7 +1007,8 @@ def arm(adapter, script, cache_dir, paths, *, jit="auto", stats=False):
 
     def _auto_watcher():
         nonlocal auto_armed
-        # Dormant for 250 ms: short scripts finish before wakeup and never import llvmlite.
+        # Start the delay at the first hot application loop. Time spent
+        # importing dependencies before it says nothing about loop duration.
         # On long scripts, arm auto-JIT and ONLY re-enable local JUMP monitoring on the
         # bounded set of already-observed hot loop codes — never call restart_events()
         # globally across thousands of cold library/regex functions!
@@ -800,18 +1016,47 @@ def arm(adapter, script, cache_dir, paths, *, jit="auto", stats=False):
             if not finished:
                 auto_armed = True
                 try:
-                    if monitor.get_events(tool) != 0 and hot_loop_codes:
-                        for c_ref in tuple(hot_loop_codes):
-                            lc = c_ref()
-                            if lc is not None and id(lc) not in jit_attempted:
-                                cur_ev = monitor.get_local_events(tool, lc)
-                                monitor.set_local_events(tool, lc, cur_ev | events.JUMP)
+                    if monitor.get_events(tool) == global_events and hot_loop_codes:
+                        # CPython unions the global and local event masks. Adding
+                        # a local JUMP while it is global leaves DISABLE intact.
+                        # Force only our sampled codes through an actual off/on
+                        # transition and preserve their original local events.
+                        monitor.set_events(tool, global_events & ~events.JUMP)
+                        try:
+                            for c_ref in tuple(hot_loop_codes):
+                                lc = c_ref()
+                                if lc is not None and id(lc) not in jit_attempted:
+                                    cur_ev = monitor.get_local_events(tool, lc)
+                                    monitor.set_local_events(tool, lc, cur_ev | events.JUMP)
+                                    monitor.set_local_events(tool, lc, cur_ev)
+                        finally:
+                            if not finished and monitor.get_events(tool) == global_events & ~events.JUMP:
+                                monitor.set_events(tool, global_events)
                 except Exception:
                     pass
         else:
             done_lock.release()
 
+    # During a leading block of imports watch only the script itself.
+    # Resume global sampling before its first ordinary statement, including
+    # code with no CALL (e.g. a while loop). A same-line CALL also resumes it.
+    in_imports = False
+
+    def resume_sampling(code):
+        nonlocal in_imports
+        in_imports = False
+        monitor.set_local_events(tool, code, monitor.get_local_events(tool, code) & ~events.LINE)
+        monitor.set_events(tool, global_events)
+
+    def script_line(code, line):
+        if in_imports and code is root:
+            offset = sys._getframe(1).f_lasti
+            if not _starts_import(code.co_code, offset):
+                resume_sampling(code)
+
     def on_call(code, offset, callable_obj, arg0):
+        if in_imports and code is root:
+            resume_sampling(code)
         if compiling or finished:
             return disable
         cid = id(code)
@@ -823,7 +1068,7 @@ def arm(adapter, script, cache_dir, paths, *, jit="auto", stats=False):
                         and len(callable_obj.__code__.co_code) <= 512
                         and not _is_internal_file(callable_obj.__code__.co_filename)):
                     cmap[offset] = callable_obj
-                elif (type(callable_obj).__name__ == "builtin_function_or_method"
+                elif (type(callable_obj) is BuiltinFunctionType
                       and getattr(callable_obj, "__module__", None) in ("math", "builtins")
                       and (getattr(callable_obj, "__self__", None) is None
                            or type(getattr(callable_obj, "__self__", None)) is ModuleType)):
@@ -846,14 +1091,18 @@ def arm(adapter, script, cache_dir, paths, *, jit="auto", stats=False):
                 pass
             jit_active_callers.discard(cid)
             return disable
-        target = getattr(callable_obj, "__code__", None)
-        if target is None or _skip_code(target) or len(target.co_code) > _MAX_CODE:
+        # Looking up __code__ on an arbitrary callable can execute user code.
+        fn = callable_obj.__func__ if type(callable_obj) is MethodType else callable_obj
+        if type(fn) is not FunctionType:
+            return disable
+        target = fn.__code__
+        if _skip_code(target) or len(target.co_code) > _MAX_CODE:
             return disable
         tid = id(target)
         if tid in jit_attempted:
             monitor.set_events(tool, 0)
             return None
-        mod = getattr(callable_obj, "__module__", None)
+        mod = fn.__module__
         if _is_internal_module(mod):
             return disable
         if (has_fast_tier0 and type(callable_obj) is FunctionType
@@ -861,10 +1110,17 @@ def arm(adapter, script, cache_dir, paths, *, jit="auto", stats=False):
             live_arg0 = None if arg0 is monitor.MISSING else arg0
             can_try = (tid not in tier0_checked) or (
                 live_arg0 is not None and tid not in tier0_live_retried
-                and (type(live_arg0) is FunctionType or type(live_arg0).__name__ == "builtin_function_or_method")
+                and (type(live_arg0) is FunctionType or type(live_arg0) is BuiltinFunctionType
+                     or (type(live_arg0) is list and live_arg0 and _needs_layout_sample(target)))
             )
             if can_try and _try_tier0_fn(callable_obj, caller_code=code, allow_retry=(tid in tier0_checked), arg0=live_arg0):
                 return None
+            # Imported wrappers bypass start()'s script-local callee scan.
+            # Watch their actual calls so a one-shot kernel can enter native
+            # code on the first call, without compiling untaken branches.
+            if (code is root and target.co_filename != script and target.co_names
+                    and tid not in caller_scanned and tid not in call_probed):
+                _watch_code_for_rearm(target)
         if tid in tier0_checked and tid in counts:
             # Already checked and observed — disable this call site permanently!
             return disable
@@ -879,11 +1135,18 @@ def arm(adapter, script, cache_dir, paths, *, jit="auto", stats=False):
         item = counts.get(key)
         if item is None or item[0]() is not code:
             counts[key] = item = ref(code), {}
+            loop_starts.pop(key, None)
         locations = item[1]
         entry = event, offset
         locations[entry] = count = locations.get(entry, 0) + 1
         if count == limit and len(code.co_code) <= _MAX_CODE:
             has_training_candidates = True
+            if event == 4:
+                # Both counters saturate at the threshold. Capture starts now,
+                # before further calls erase the difference between one long
+                # loop and a short loop repeated once per function invocation.
+                starts = locations.get((1, None), 0)
+                loop_starts[key] = min(loop_starts.get(key, limit), starts)
         if count == limit and has_fast_tier0 and key not in jit_attempted and len(code.co_code) <= 2048:
             if key not in tier0_checked or key not in tier0_live_retried:
                 try:
@@ -899,9 +1162,15 @@ def arm(adapter, script, cache_dir, paths, *, jit="auto", stats=False):
                     live_frame = None
                 if live_frame is not None and _try_fused_np(code, live_frame, min_size=256):
                     return disable
-        if event == 4 and count == limit and key not in hot_loop_seen and len(hot_loop_codes) < 16:
+        if (event == 4 and count == limit and key not in hot_loop_seen
+                and len(hot_loop_codes) < 16 and not _is_inside_import()):
             hot_loop_seen.add(key)
             hot_loop_codes.append(ref(code))
+            if jit_mode == "auto" and len(hot_loop_codes) == 1:
+                try:
+                    start_new_thread(_auto_watcher, ())
+                except RuntimeError:
+                    pass
             if key not in call_probed and len(call_probed) < 16:
                 call_probed.add(key)
                 try:
@@ -925,12 +1194,17 @@ def arm(adapter, script, cache_dir, paths, *, jit="auto", stats=False):
         return disable if count >= limit else None
 
     def start(code, offset):
-        nonlocal root
+        nonlocal root, in_imports
         if root is None:
             if code.co_name == "<module>" and code.co_filename == script:
                 root = code
                 use_call = jit_mode != "off" or has_fast_tier0
                 local_ev = events.PY_RETURN | (events.CALL if use_call else 0)
+                if jit_mode == "auto" and policy == "auto" and _starts_import(code.co_code, offset + 2):
+                    in_imports = True
+                    monitor.register_callback(tool, events.LINE, script_line)
+                    monitor.set_events(tool, 0)
+                    local_ev |= events.LINE
                 monitor.set_local_events(tool, code, local_ev)
                 if use_call:
                     jit_active_callers.add(id(code))
@@ -967,51 +1241,10 @@ def arm(adapter, script, cache_dir, paths, *, jit="auto", stats=False):
     task = os.path.join(staging, "feedback")
     pending = task + ".tmp"
 
-    def _run_bg_spawn():
-        nonlocal bg_spawn_done
-        try:
-            if adapter.run_cache_build() is None or file_stamp(script) != source_stamp:
-                return
-            job = _snapshot(counts, limit, script, tier0_feedback, call_targets)
-            if not job:
-                return
-            if _build_in_progress(directory) or _ready(directory, source_stamp) is not None:
-                return
-            os.makedirs(staging, exist_ok=True)
-            if tier0_names or stencil_names or np_fused_names:
-                try:
-                    open(os.path.join(directory, "use-tier0"), "wb").close()
-                except OSError:
-                    pass
-            with open(pending, "wb") as stream:
-                marshal.dump((source_stamp, paths, job), stream)
-            os.replace(pending, task)
-            if not adapter.spawn_run_compiler(_WORKER, task):
-                os.unlink(task)
-            bg_spawn_done = True
-        except Exception:
-            pass
-        finally:
-            try:
-                bg_spawn_lock.release()
-            except RuntimeError:
-                pass
-
-    def _kick_bg_spawn():
-        nonlocal bg_spawn_started
-        if bg_spawn_started or tier0_only or _build_in_progress(directory):
-            return
-        bg_spawn_started = True
-        bg_spawn_lock.acquire()
-        try:
-            start_new_thread(_run_bg_spawn, ())
-        except Exception:
-            bg_spawn_started = False
-            bg_spawn_lock.release()
-
     def finish():
         nonlocal finished
         finished = True
+        pending_stencils.clear()
         try:
             done_lock.release()
         except RuntimeError:
@@ -1020,11 +1253,33 @@ def arm(adapter, script, cache_dir, paths, *, jit="auto", stats=False):
             return
         monitor.clear_tool_id(tool)
         monitor.free_tool_id(tool)
+        fusion_groups = fused_ops = loads_saved = stores_saved = 0
+        carried_loops = 0
+        # A start entry trained from bytecode feedback cannot recover the
+        # packed layout. Keep real completions, not speculative installs.
+        layouts = []
+        for cid, (handle, key) in layout_stencils.items():
+            if getattr(getattr(handle, "owner", None), "hits", 0):
+                counts.pop(cid, None)
+                layouts.append(key)
+        layout_stencils.clear()
         while tier0_handles:
+            handle = tier0_handles.pop()
             try:
-                tier0_handles.pop().close()
-            except Exception:
-                pass
+                if show_stats:
+                    owner = getattr(handle, "owner", None)
+                    carried_loops += getattr(owner, "carried_loops", 0)
+                    fusion = getattr(owner, "fusion", None)
+                    if fusion:
+                        fusion_groups += fusion[0]
+                        fused_ops += fusion[1]
+                        loads_saved += fusion[2]
+                        stores_saved += fusion[3]
+            finally:
+                try:
+                    handle.close()
+                except Exception:
+                    pass
         if jit_handles:
             try:
                 from recompyler.ir import typed
@@ -1048,7 +1303,11 @@ def arm(adapter, script, cache_dir, paths, *, jit="auto", stats=False):
                 parts.append(f"numpy_fused={len(np_fused_names)}({','.join(np_fused_names)})")
             if jit_names:
                 parts.append(f"tier1_jit={len(jit_names)}({','.join(jit_names)})")
-            if not (tier0_names or stencil_names or np_fused_names or jit_names):
+            if jit_deferred:
+                parts.append(f"jit_deferred={len(jit_deferred)}({','.join(jit_deferred)})")
+            if array_hits and array_hits[0]:
+                parts.append(f"array_loops={array_hits[0]}")
+            elif not (tier0_names or stencil_names or np_fused_names or jit_names):
                 parts.append("accelerated=0")
             if compile_ns:
                 parts.append(f"compile={compile_ns / 1e6:.1f}ms")
@@ -1065,11 +1324,15 @@ def arm(adapter, script, cache_dir, paths, *, jit="auto", stats=False):
                 except Exception:
                     pass
             parts.append(f"wall={ms:.1f}ms")
+            if fusion_groups:
+                parts.append(f"fusion_groups={fusion_groups} fused_ops={fused_ops}"
+                             f" slot_loads_saved={loads_saved} slot_stores_saved={stores_saved}"
+                             f" carried_loops={carried_loops}")
             print("[recompyler] " + " ".join(parts), file=sys.stderr)
-        if bg_spawn_started:
-            bg_spawn_lock.acquire()
-            bg_spawn_lock.release()
-        if tier0_only or not has_training_candidates or bg_spawn_done:
+        # One snapshot per generation. Earlier stencils can run before later
+        # hot functions are even called. Merge all list observations first,
+        # then let the detached compiler build the pack after script exit.
+        if tier0_only or not has_training_candidates:
             return
         if _build_in_progress(directory):
             return
@@ -1087,19 +1350,22 @@ def arm(adapter, script, cache_dir, paths, *, jit="auto", stats=False):
         try:
             if adapter.run_cache_build() is None or file_stamp(script) != source_stamp:
                 return
-            job = _snapshot(counts, limit, script, tier0_feedback, call_targets)
+            job = _snapshot(counts, limit, script, tier0_feedback, call_targets, loop_starts)
             if not job:
                 return
             if _build_in_progress(directory) or _ready(directory, source_stamp) is not None:
                 return
             os.makedirs(staging)
+            if layouts:
+                with open(os.path.join(staging, "layouts"), "wb") as stream:
+                    marshal.dump(tuple(layouts), stream)
             if tier0_names or stencil_names or np_fused_names:
                 try:
                     open(os.path.join(directory, "use-tier0"), "wb").close()
                 except OSError:
                     pass
             with open(pending, "wb") as stream:
-                marshal.dump((source_stamp, paths, job), stream)
+                marshal.dump((source_stamp, paths, job, policy), stream)
             os.replace(pending, task)
             if not adapter.spawn_run_compiler(_WORKER, task):
                 os.unlink(task)
@@ -1115,11 +1381,6 @@ def arm(adapter, script, cache_dir, paths, *, jit="auto", stats=False):
     monitor.register_callback(tool, events.CALL, on_call)
     register(finish)
     monitor.set_events(tool, global_events)
-    if jit_mode == "auto":
-        try:
-            start_new_thread(_auto_watcher, ())
-        except RuntimeError:
-            pass
 
 
 def arm_console(adapter, script):

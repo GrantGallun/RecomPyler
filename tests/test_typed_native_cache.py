@@ -10,6 +10,24 @@ import pytest
 from recompyler.ir import typed
 
 
+def test_missing_optional_type_guards_have_distinct_bindings(monkeypatch):
+    from recompyler.ir._typed_cache_bindings import Bindings
+    from recompyler.ir.typed_loader import _RuntimeObjects
+
+    monkeypatch.delitem(sys.modules, "array", raising=False)
+    monkeypatch.delitem(sys.modules, "itertools", raising=False)
+    runtime = _RuntimeObjects({}, None)
+    fn = test_missing_optional_type_guards_have_distinct_bindings
+    bindings = Bindings(fn, fn.__code__, (0, 0), runtime)
+    addresses, keepalive = bindings.resolve_objects({
+        "a": [["runtime", "array.array"]],
+        "b": [["runtime", "itertools.count"]],
+    }, {})
+    assert len(keepalive) == 2
+    assert addresses["a"] != addresses["b"]
+    assert "array" not in sys.modules and "itertools" not in sys.modules
+
+
 @pytest.mark.skipif(not typed._on_fork(), reason="typed disk cache uses fork native frames")
 def test_native_cache_across_processes(tmp_path):
     script = tmp_path / "workload.py"

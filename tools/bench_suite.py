@@ -1,14 +1,14 @@
 """Reproducible 3-tier benchmark suite for RecomPyler.
 
-Measures Plain CPython 3.14 vs `python -m recompyler run` (Cold Auto-JIT + Warm Tier-2)
-across 12 unmodified multi-domain workloads, plus Tier-0 zero-LLVM kernels and a
-long-running one-shot cold Run #1 test. Verifies bit-exact output agreement on every run.
+Checks the printed result on every launch and measures both kernel and
+whole-process time. Use the fork for a source comparison, or stock Python
+with --launcher for an end-to-end comparison against a portable release.
 
 Usage:
     python tools/bench_suite.py
+    python tools/bench_suite.py --launcher path/to/recompyler.exe --pairs 8
 """
-import array
-import math
+import argparse
 import os
 import statistics
 import subprocess
@@ -521,74 +521,81 @@ def wait_ready(cache_dir, timeout=30):
     deadline = time.monotonic() + timeout
     while time.monotonic() < deadline:
         if list(cache_dir.rglob("ready")):
-            return True
+            return
         time.sleep(0.1)
-    return False
+    raise TimeoutError(f"No cache published for {cache_dir.name} in {timeout}s")
+
+
+def measure(command, runner, env, expected=None):
+    start = time.perf_counter()
+    result = subprocess.run([*command, str(runner)], env=env, capture_output=True,
+                            text=True, check=True, timeout=90)
+    wall = (time.perf_counter() - start) * 1000
+    out, ms, rejected = result.stdout.strip().rsplit("|", 2)
+    if expected is not None and out != expected:
+        raise AssertionError(f"{runner.name}: {out!r} != {expected!r} via {command}")
+    return out, float(ms), wall, int(rejected)
 
 
 def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--launcher", type=Path, help="portable recompyler.exe to compare against this Python")
+    parser.add_argument("--pairs", type=int, default=3, help="alternating pairs per workload")
+    args = parser.parse_args()
+    if args.pairs < 1:
+        parser.error("--pairs must be positive")
     py = sys.executable
+    native = [str(args.launcher.resolve())] if args.launcher else [py, "-m", "recompyler", "run"]
     with tempfile.TemporaryDirectory(prefix="recompyler-bench-") as tmp:
         work = Path(tmp)
         for name, code in WORKLOADS.items():
             (work / f"w_{name}.py").write_text(code, encoding="utf-8")
             (work / f"run_{name}.py").write_text(
                 f"import sys, time, w_{name} as m\n"
-                f"t0 = time.perf_counter()\n"
-                f"res = m.run()\n"
-                f"dt = (time.perf_counter() - t0) * 1000\n"
-                f"rej = 0\n"
-                f"for f in sys.meta_path:\n"
-                f"    if type(f).__name__ == '_TypedCacheSession':\n"
-                f"        rej = f.stats['rejected']\n"
-                f"print(f'{{res}}|{{dt:.2f}}|{{rej}}')\n",
+                "t0 = time.perf_counter()\n"
+                "res = m.run()\n"
+                "dt = (time.perf_counter() - t0) * 1000\n"
+                "rej = sum(f.stats['rejected'] for f in sys.meta_path "
+                "if type(f).__name__ == '_TypedCacheSession')\n"
+                "print(f'{res}|{dt}|{rej}')\n",
                 encoding="utf-8",
             )
 
-        env = dict(os.environ, PYTHONPATH=str(SRC) + os.pathsep + str(work), PYTHON_JIT="0")
-        print(f"Python: {sys.version.splitlines()[0]}")
-        print(f"\n{'Workload':18s} | {'CPy ms':>8s} | {'Cold ms':>8s} | {'Warm ms':>8s} | {'Warm Spd':>9s} | {'Rej':>3s} | Exact")
-        print("-" * 78)
-
-        warm_speedups = []
+        env = dict(os.environ, PYTHON_JIT="0", PYTHONHASHSEED="0")
+        if args.launcher:
+            # Do not accidentally import the checkout into a portable release.
+            env.pop("PYTHONPATH", None)
+            env["PYTHONNOUSERSITE"] = "1"
+        else:
+            env["PYTHONPATH"] = str(SRC) + os.pathsep + str(work)
+        print(f"Baseline {py} ({sys.version.split()[0]}), runner {native}, {args.pairs} pairs")
+        print(f"{'Workload':18s} | {'Compute ms (base/cold/warm)':>28s} | {'Warm':>7s} | "
+              f"{'Process ms (base/cold/warm)':>28s} | {'Warm':>7s} | Rej")
+        speedups = []
         for name in sorted(WORKLOADS):
             cache_dir = work / f"cache_{name}"
             cache_dir.mkdir()
             renv = dict(env, RECOMPYLER_LIBRARY_CACHE=str(cache_dir))
-            runner = str(work / f"run_{name}.py")
-
-            base_ms_list, base_out = [], None
-            for _ in range(3):
-                r = subprocess.run([py, runner], env=renv, capture_output=True, text=True, check=True)
-                out, ms, _ = r.stdout.strip().split("|")
-                base_out = out
-                base_ms_list.append(float(ms))
-            base_ms = statistics.median(base_ms_list)
-
-            r1 = subprocess.run([py, "-m", "recompyler", "run", runner], env=renv, capture_output=True, text=True, check=True)
-            out1, cold_ms, _ = r1.stdout.strip().split("|")
-            cold_ms = float(cold_ms)
-            assert out1 == base_out, f"Cold mismatch on {name}: {out1} != {base_out}"
-
+            runner = work / f"run_{name}.py"
+            expected = measure([py], runner, renv)[0]
+            cold = measure(native, runner, renv, expected)
             wait_ready(cache_dir)
+            samples = [[], []]
+            for pair in range(args.pairs):
+                for side in (pair % 2, 1 - pair % 2):
+                    cmd = native if side else [py]
+                    samples[side].append(measure(cmd, runner, renv, expected))
+            ratios, columns = [], []
+            for metric in (1, 2):
+                base, warm = (statistics.median(row[metric] for row in group) for group in samples)
+                ratios.append(base / warm)
+                columns.append(f"{base:8.2f} / {cold[metric]:7.2f} / {warm:7.2f} | {base / warm:6.2f}x")
+            speedups.append(ratios)
+            rejected = max(row[3] for row in samples[1])
+            print(f"{name:18s} | {' | '.join(columns)} | {rejected:3d}", flush=True)
 
-            warm_ms_list, warm_out, rej = [], None, 0
-            for _ in range(3):
-                rw = subprocess.run([py, "-m", "recompyler", "run", runner], env=renv, capture_output=True, text=True, check=True)
-                outw, msw, rejw = rw.stdout.strip().split("|")
-                warm_out = outw
-                rej = int(rejw)
-                warm_ms_list.append(float(msw))
-            warm_ms = statistics.median(warm_ms_list)
-            assert warm_out == base_out, f"Warm mismatch on {name}: {warm_out} != {base_out}"
-
-            sp = base_ms / warm_ms
-            warm_speedups.append(sp)
-            print(f"{name:18s} | {base_ms:8.2f} | {cold_ms:8.2f} | {warm_ms:8.2f} | {sp:8.2f}x | {rej:3d} | True")
-
-        gm = math.exp(sum(math.log(s) for s in warm_speedups) / len(warm_speedups))
-        print("-" * 78)
-        print(f"12-Workload Warm Geomean: {gm:.2f}x  (min {min(warm_speedups):.2f}x, max {max(warm_speedups):.2f}x)")
+        compute, process = map(statistics.geometric_mean, zip(*speedups))
+        print(f"Warm geomean across {len(speedups)} workloads: compute {compute:.2f}x, process {process:.2f}x")
 
         # Long one-shot zero-flag cold Run #1 auto-tier-up benchmark
         oneshot = work / "oneshot_long.py"
@@ -607,10 +614,11 @@ def main():
         ocache.mkdir()
         oenv = dict(env, RECOMPYLER_LIBRARY_CACHE=str(ocache))
         rb = subprocess.run([py, str(oneshot)], env=oenv, capture_output=True, text=True, check=True).stdout.strip().split("|")
-        rc = subprocess.run([py, "-m", "recompyler", "run", str(oneshot)], env=oenv, capture_output=True, text=True, check=True).stdout.strip().split("|")
+        rc = subprocess.run([*native, str(oneshot)], env=oenv, capture_output=True, text=True, check=True).stdout.strip().split("|")
         wait_ready(ocache)
-        rw = subprocess.run([py, "-m", "recompyler", "run", str(oneshot)], env=oenv, capture_output=True, text=True, check=True).stdout.strip().split("|")
-        assert rb[:-1] == rc[:-1] == rw[:-1], "One-shot output mismatch!"
+        rw = subprocess.run([*native, str(oneshot)], env=oenv, capture_output=True, text=True, check=True).stdout.strip().split("|")
+        if not rb[:-1] == rc[:-1] == rw[:-1]:
+            raise AssertionError("One-shot output mismatch!")
         bm, cm, wm = float(rb[-1]), float(rc[-1]), float(rw[-1])
         print(f"\nOne-Shot Long Script (zero-flag `recompyler run`):")
         print(f"  Plain CPython 3.14  : {bm:7.1f} ms")

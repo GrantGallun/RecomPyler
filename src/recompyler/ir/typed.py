@@ -2408,6 +2408,17 @@ def compile_typed(function, *, install=True, seed=None, generators=False, cache=
 def _compile_ordinary_entries(plan, native_cache, selected, fork, *, opt_level=3):
     graph = plan.graph
     entries = []
+    # The interpreter's specialized field copies already run inside the
+    # constructor frame. A separate native entry adds dispatch and guards
+    # without eliminating any arithmetic or loop work. Explicit compilation
+    # and constructors with computed fields still use the normal lowering.
+    if (selected is not None and plan.code.co_name == '__init__' and plan.attr_ic_stores
+            and all(kind == 'STORE_ATTR_INSTANCE_VALUE' for kind in plan.attr_ic_stores.values())
+            and all(op.name in ('resume', 'nop', 'frame.borrow', 'frame.borrow_borrow',
+                                'frame.load', 'store_attr', 'constant', 'return')
+                    for block in graph.blocks.values() for op in block.operations)):
+        DECLINES['constructor only copies fields'] += 1
+        return entries
     start_region = plan.region(graph.entry)
     loops = []
     for offset, block in graph.blocks.items():
@@ -2458,6 +2469,9 @@ def _compile_ordinary_entries(plan, native_cache, selected, fork, *, opt_level=3
             return (source in plan.region(target) and
                     all(op.offset not in plan.unsupported for op in graph.blocks[source].operations))
 
+        # Several continue paths can enter the same header. Lowering is a
+        # function of the target and plan, while dispatch is per jump PC.
+        loop_bodies = {}
         for jump_pc, target, src in loops:
             if selected is not None and (4, jump_pc) not in selected:
                 continue
@@ -2466,8 +2480,15 @@ def _compile_ordinary_entries(plan, native_cache, selected, fork, *, opt_level=3
             if _region_sync_heavy(plan.region(target)):
                 DECLINES['loop entry generic sync ratio too high'] += 1
                 continue
-            lowered = _emit_with_feedback(plan, target, 4, cache=native_cache,
-                                          trained=selected is not None, opt_level=opt_level)
+            key = target, len(plan.unsupported)
+            if key not in loop_bodies:
+                lowered = _emit_with_feedback(plan, target, 4, cache=native_cache,
+                                              trained=selected is not None, opt_level=opt_level)
+                # Feedback only adds unsupported operations. A newly forced
+                # exit invalidates earlier lowerings for subsequent jumps.
+                key = target, len(plan.unsupported)
+                loop_bodies[key] = lowered
+            lowered = loop_bodies[key]
             # Lowering can discover a forced exit and cut the path to the latch.
             if lowered is not None and reaches_backedge(target, src):
                 entries.append((4, jump_pc, lowered))
@@ -4070,6 +4091,16 @@ class _Body:
         if name == 'load_attr' and res[0] in plan.list_method_loads and self.get(args[0])[0] in (OBJ, OWN):
             rkind, receiver = self.get(args[0])
             attribute = plan.list_method_loads[res[0]]
+            # An earlier numeric store, even through an alias, may have
+            # adopted the receiver. Its temporary buffer cannot be resized.
+            # Restore before looking up the descriptor and drop all cached
+            # buffer pointers since restoration applies to the entire arena.
+            if attribute == 'append' and (self.use_int_shadows or self.use_float_shadows):
+                adopted = b.or_(root.type_is(receiver, _ShadowIntList),
+                                root.type_is(receiver, _ShadowFloatList))
+                with b.if_then(adopted, likely=False):
+                    root.restore_shadows()
+                self._block_shadows.clear()
             self.guard(root.type_is(receiver, list), pc, before)
             self.vals[res[0]] = (OWN, self.type_descriptor(list, attribute, pc, before))
             if rkind == OBJ:
@@ -4226,7 +4257,9 @@ class _Body:
                  or (method == 'extend' and len(args) == 3 and feedback == 'CALL_METHOD_DESCRIPTOR_O'))
         if not valid or self.get(args[1])[0] != MAYBE or self.get(args[0])[0] != OWN:
             return False
-        if method in ('append', 'extend') and self.get(args[2])[0] not in (OBJ, OWN):
+        if method == 'extend' and self.get(args[2])[0] not in (OBJ, OWN):
+            return False
+        if method == 'append' and self.get(args[2])[0] not in (OBJ, OWN, I64, F64):
             return False
         callee, receiver = (self.get(arg)[1] for arg in args[:2])
         null = ir.Constant(root.p, None)
@@ -4264,6 +4297,17 @@ class _Body:
             result = root.addr(None)
         else:
             kind, value = self.get(args[2])
+            # Box only after all guards. The fast store steals this reference,
+            # while PyList_Append takes its own on the resize path.
+            if kind in (I64, F64):
+                value = (root.box_int(value) if kind == I64
+                         else root.call('PyFloat_FromDouble', root.p, [value]))
+                with b.if_then(b.icmp_unsigned('==', value, null), likely=False):
+                    self.sync_out(pc, prefix)
+                    root.decref(receiver)
+                    root.decref(callee)
+                    self.error_exit(pc, prefix)
+                kind = OWN
             size = root.load(receiver, 16)
             allocated = root.load(receiver, 32)
             fast_app = b.append_basic_block('app_fast_%d' % pc)

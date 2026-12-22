@@ -8,6 +8,45 @@ import pytest
     not hasattr(ctypes.pythonapi, 'PyUnstable_RPCode_SetNative'),
     reason='requires fork native frames',
 )
+def test_trained_constructor_skips_field_copies_but_keeps_arithmetic():
+    from recompyler.ir import typed
+
+    class Record:
+        def __init__(self, x, y, z):
+            self.x = x
+            self.y = y
+            self.z = z
+
+    class Distance:
+        def __init__(self, x, y):
+            self.x = x
+            self.y = y
+            self.norm2 = x * x + y * y
+
+    for _ in range(50):
+        Record(1.0, 2.0, 3.0)
+        Distance(3.0, 4.0)
+    init = Record.__init__
+    with pytest.raises(typed.UnsupportedBytecode, match="no native region"):
+        typed.compile_typed(init, install=False, _observed={id(init.__code__): {(1, None)}})
+    assert typed.compile_typed(init, install=False)
+
+    init = Distance.__init__
+    assert typed.compile_typed(init, _observed={id(init.__code__): {(1, None)}})
+    try:
+        from _recompyler_adapter import adapter
+        before = adapter.runtime_stats()
+        point = Distance(3.0, 4.0)
+        assert adapter.runtime_stats()['completions'] > before['completions']
+        assert list(vars(point).items()) == [('x', 3.0), ('y', 4.0), ('norm2', 25.0)]
+    finally:
+        typed._HANDLES.pop(init).close()
+
+
+@pytest.mark.skipif(
+    not hasattr(ctypes.pythonapi, 'PyUnstable_RPCode_SetNative'),
+    reason='requires fork native frames',
+)
 def test_small_trained_start_needs_a_loop_path_without_generic_calls():
     from recompyler.ir import typed
 

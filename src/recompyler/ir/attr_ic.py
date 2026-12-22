@@ -460,9 +460,10 @@ def emit_store_attr_ic(body, block, op, pc, before, args, store_fb, kinds, float
     old = b.load(slot_p)
     null_p = ir.Constant(root.p, None)
 
-    if is_slot:
-        # Slotted attributes can transition from NULL -> non-NULL without insertion-order metadata.
-        # Guard safe_release only when old != NULL.
+    # A real frame can resume at each individual store. Keep the stricter
+    # existing-field rule for inlined calls that can rewind to the caller.
+    allow_empty = is_slot or body.rewind is None
+    if allow_empty:
         old_is_null = b.icmp_unsigned('==', old, null_p)
         check_old = b.append_basic_block('sslot_chk_%d' % pc)
         do_store = b.append_basic_block('sslot_go_%d' % pc)
@@ -476,13 +477,12 @@ def emit_store_attr_ic(body, block, op, pc, before, args, store_fb, kinds, float
         body.guard(root.safe_release(old), pc, before)
 
     if vkind == F64:
-        not_null = b.icmp_unsigned('!=', old, null_p) if is_slot else ir.Constant(ir.IntType(1), 1)
         in_place = b.append_basic_block('sattr_reuse_%d' % pc)
         boxed = b.append_basic_block('sattr_box_%d' % pc)
         done = b.append_basic_block('sattr_done_%d' % pc)
-        if is_slot:
+        if allow_empty:
             chk_reuse = b.append_basic_block('sattr_chkr_%d' % pc)
-            b.cbranch(not_null, chk_reuse, boxed)
+            b.cbranch(old_is_null, boxed, chk_reuse)
             b.position_at_end(chk_reuse)
         reuse = b.and_(root.type_is(old, float),
                        b.icmp_signed('==', root.load(old, 0, root.i32), ir.Constant(root.i32, 1)))
@@ -493,14 +493,6 @@ def emit_store_attr_ic(body, block, op, pc, before, args, store_fb, kinds, float
         b.position_at_end(boxed)
         new = root.call('PyFloat_FromDouble', root.p, [vval])
         root.check_alloc(new)
-        b.store(new, slot_p)
-        if is_slot:
-            with b.if_then(b.icmp_unsigned('!=', old, null_p)):
-                root.decref(old)
-        else:
-            root.decref(old)
-        b.branch(done)
-        b.position_at_end(done)
     else:
         if vkind in (I64, VCHAR, NUM):
             new = root.box(vkind, vval)
@@ -511,12 +503,19 @@ def emit_store_attr_ic(body, block, op, pc, before, args, store_fb, kinds, float
             new = vval
         else:  # OWN: steal reference
             new = vval
-        b.store(new, slot_p)
-        if is_slot:
-            with b.if_then(b.icmp_unsigned('!=', old, null_p)):
-                root.decref(old)
-        else:
+
+    b.store(new, slot_p)
+    if allow_empty:
+        if not is_slot:
+            with b.if_then(old_is_null):
+                root.call('rc_ir_frame_record_inline_insert', ir.VoidType(), [owner, slot_p])
+        with b.if_then(b.not_(old_is_null)):
             root.decref(old)
+    else:
+        root.decref(old)
+    if vkind == F64:
+        b.branch(done)
+        b.position_at_end(done)
 
     if owner_kind == OWN:
         root.decref(owner)

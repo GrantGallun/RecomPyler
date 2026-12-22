@@ -5,6 +5,7 @@ import ctypes
 import marshal
 import os
 from pathlib import Path
+import runpy
 import subprocess
 import sys
 import time
@@ -43,6 +44,23 @@ def invoke(directory, script, *args, plain=False, flags=(), startup=None):
     )
 
 
+def test_call_monitor_does_not_probe_user_objects(tmp_path):
+    (tmp_path / "app.py").write_text("""\
+import math
+class Callable:
+    def __getattr__(self, name):
+        raise RuntimeError("unexpected lookup " + name)
+    def __call__(self):
+        return 42
+obj = Callable()
+print(obj(), obj.__call__(), math.floor(1.5))
+""")
+    actual = invoke(tmp_path, "app.py")
+    assert actual.returncode == 0, actual.stderr
+    assert actual.stdout == invoke(tmp_path, "app.py", plain=True).stdout
+    assert not actual.stderr
+
+
 def wait_for_publication(directory, before=None):
     deadline = time.monotonic() + 30
     while time.monotonic() < deadline:
@@ -53,6 +71,34 @@ def wait_for_publication(directory, before=None):
                 return stamp
         time.sleep(.05)
     pytest.fail("the detached compiler did not publish a cache")
+
+
+@pytest.mark.parametrize("case,hits", [("05_dijkstra", 10), ("10_ray_oop", 1)])
+def test_layout_stencils_survive_other_warm_entries(tmp_path, case, hits, monkeypatch):
+    suite = runpy.run_path(str(ROOT.parent / "tools/bench_suite.py"))
+    script = tmp_path / "app.py"
+    script.write_text(suite["WORKLOADS"][case] + "\nprint(run())\n")
+    expected = invoke(tmp_path, script, plain=True)
+    assert expected.returncode == 0
+    # Training must record completions even when stats were not requested.
+    cold = invoke(tmp_path, script)
+    assert (cold.returncode, cold.stdout) == (0, expected.stdout)
+    wait_for_publication(tmp_path)
+    monkeypatch.setenv("RECOMPYLER_ENTRY_STATS", "1")
+    warm = invoke(tmp_path, script)
+    assert (warm.returncode, warm.stdout) == (0, expected.stdout)
+    assert b"mode=warm-cache" in warm.stderr
+    assert f" layout_hits={hits} ".encode() in warm.stderr
+    if case == "05_dijkstra":
+        assert b"entry='build_graph'" in warm.stderr
+        assert b"entry='dijkstra'" not in warm.stderr
+
+    # A broken optional hint must leave the ordinary warm pack usable.
+    hint, = (tmp_path / "cache").rglob("layouts")
+    hint.write_bytes(b"")
+    fallback = invoke(tmp_path, script)
+    assert (fallback.returncode, fallback.stdout) == (0, expected.stdout)
+    assert b"mode=warm-cache" in fallback.stderr and b"layout_hits=" not in fallback.stderr
 
 
 def assert_hot_warm(tmp_path, output, module="__main__"):
@@ -101,6 +147,56 @@ def test_tuned_route_is_scoped_and_can_be_reversed(tmp_path, monkeypatch):
     _run_tuning.tune_script(script, ["small"])
     script.write_text(script.read_text() + "# edited\n")
     assert b"mode=tuned-passthrough" not in mode("small")
+
+
+@pytest.mark.parametrize("imported", [False, True])
+def test_function_tuning_preserves_the_other_entry_and_checks_stdout(tmp_path, monkeypatch, imported):
+    from recompyler import _run_tuning
+
+    body = WORK + WORK.replace("hot", "other").replace("% 47", "% 49")
+    if imported:
+        (tmp_path / "kernels.py").write_text(body)
+        body = "from kernels import hot, other\n"
+    script = tmp_path / "app.py"
+    script.write_text(body + "\nprint(hot(2000), other(2000))\n")
+    initial = invoke(tmp_path, script, "small")
+    assert initial.returncode == 0, initial.stderr
+    wait_for_publication(tmp_path)
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setenv("PYTHONPATH", str(ROOT))
+    monkeypatch.setenv("RECOMPYLER_LIBRARY_CACHE", str(tmp_path / "cache"))
+
+    def check(arg, count):
+        run = invoke(tmp_path, "--stats", script, arg)
+        assert (run.returncode, run.stdout) == (0, initial.stdout)
+        assert f"hits={count} ".encode() in run.stderr, run.stderr
+        assert (b"excluded=1 " in run.stderr) == (count == 1)
+
+    check("small", 2)
+    # Only the clock is synthetic. Each route executes the real script and
+    # checks the native loader's selected mode and the reference output.
+    sample = _run_tuning._sample
+    def timed(command, env, expected_mode=None):
+        _, output = sample(command, env, expected_mode)
+        route = env["_RECOMPYLER_TUNE_TRIAL"].split(":")[0]
+        return {"exclude": 5, "native": 10, "bypass": 20}[route], output
+
+    monkeypatch.setattr(_run_tuning, "_sample", timed)
+    _run_tuning.tune_script(script, ["small"], functions=1)
+    check("small", 1)
+    check("large", 2)
+
+    def inconsistent(command, env, expected_mode=None):
+        if env["_RECOMPYLER_TUNE_TRIAL"].startswith("exclude:"):
+            return 1, b"different"
+        return 2, b"expected"
+    monkeypatch.setattr(_run_tuning, "_sample", inconsistent)
+    with pytest.raises(RuntimeError, match="stdout changed"):
+        _run_tuning.tune_script(script, ["small"], functions=1)
+    check("small", 1)
+    monkeypatch.setattr(_run_tuning, "_sample", timed)
+    _run_tuning.tune_script(script, ["small"])
+    check("small", 2)
 
 
 @pytest.mark.parametrize("entry", [True, False], ids=["main", "import"])
@@ -397,6 +493,38 @@ print(f'{y[5]:.4f} {t:.4f} {c} {d:.2f} {o:.4f} {f}')
     assert (warm.returncode, warm.stdout, warm.stderr) == (0, plain.stdout, plain.stderr)
 
 
+def test_snapshot_gets_method_hints_without_ctypes(tmp_path, monkeypatch):
+    from types import ModuleType
+    import dis
+    from _recompyler_run import _snapshot
+
+    module = ModuleType("training_example")
+    path = tmp_path / "training_example.py"
+    path.write_text("""\
+class Sample:
+    def length(self):
+        return 1
+
+def measure(obj, text):
+    return obj.length() + text.startswith("abc")
+""")
+    module.__file__ = str(path)
+    monkeypatch.setitem(sys.modules, module.__name__, module)
+    exec(compile(path.read_bytes(), str(path), "exec"), vars(module))
+    obj = module.Sample()
+    for _ in range(80):
+        assert module.measure(obj, "abc") == 2
+    code = module.measure.__code__
+    offsets = {op.argval: op.offset for op in dis.get_instructions(code) if op.opname == "LOAD_ATTR"}
+    monkeypatch.setitem(sys.modules, "ctypes", None)
+    counts = {id(code): (lambda: code, {(1, None): 80})}
+    job = _snapshot(counts, 16, str(path))
+    functions = job[module.__name__][2]
+    hints = dict(functions[id(module.measure)][1][0][3])
+    assert hints[offsets["length"]] == id(module.Sample.length)
+    assert hints[offsets["startswith"]] == ("cmethod", "str", "startswith")
+
+
 def test_warm_run_chkstk_mathless_dict_int_and_offline_methods(tmp_path):
     # No `import math` anywhere: verifies WarmMathMissing sentinel, __chkstk
     # shadow-list packs, dict[int] inline probe, and offline method inlining.
@@ -475,6 +603,54 @@ for finder in sys.meta_path:
     assert loaded >= 3 and rejected == 0
 
 
+def test_lookup_uses_executing_globals_even_for_shared_code(monkeypatch):
+    from types import FunctionType
+    import _recompyler_run as runner
+
+    def probe():
+        return sys._getframe()
+
+    code = probe.__code__
+    ns1, ns2 = {"sys": sys}, {"sys": sys}
+    first = ns1["probe"] = FunctionType(code, ns1)
+    second = ns2["probe"] = FunctionType(code, ns2)
+    cache = {}
+    assert runner._find_function(code, cache, first()) is first
+    assert runner._find_function(code, cache, second()) is second
+    # An unbound function should miss without visiting unrelated modules.
+    seen = []
+    monkeypatch.setattr(runner, "_functions", lambda ns: seen.append(ns) or ())
+    third = FunctionType(code, {"sys": sys})
+    assert runner._find_function(code, cache, third()) is None
+    assert len(seen) == 1 and seen[0] is third.__globals__
+
+
+@pytest.mark.parametrize("pause_inside", [False, True])
+def test_auto_jit_delay_starts_with_hot_work_and_rearms_loop(tmp_path, pause_inside):
+    # Same elapsed delay, either before the loop or after its initial
+    # monitoring budget is exhausted. Only the latter should import LLVM.
+    (tmp_path / "dependency.py").write_text(
+        "import time\n" + ("" if pause_inside else "time.sleep(0.45)\n")
+    )
+    script = tmp_path / "app.py"
+    script.write_text(f"""\
+import dependency, time
+def body(n):
+    total = 0
+    for i in range(n):
+        if i == {100 if pause_inside else -1}:
+            time.sleep(0.45)
+        total += i ** 3 % 47
+    return total
+print(body(100000))
+""")
+    run = invoke(tmp_path, "--stats", "app.py")
+    assert run.returncode == 0, run.stderr
+    assert run.stdout.strip() == b"2299970"
+    assert (b"tier1_jit=1(body)" in run.stderr) == pause_inside, run.stderr
+    wait_for_publication(tmp_path)
+
+
 def test_run_jit_flag_cold_tierup_and_warm_cache(tmp_path):
     script = tmp_path / "jit_app.py"
     script.write_text("""\
@@ -523,6 +699,173 @@ for finder in sys.meta_path:
     assert (warm.returncode, warm.stdout) == (0, plain.stdout)
     loaded, rejected = map(int, warm.stderr.decode().strip().split())
     assert loaded >= 1 and rejected == 0
+
+
+def test_fixed_kernels_preserve_slot_reuse_and_negative_zero(tmp_path):
+    (tmp_path / "app.py").write_text("""\
+import array
+def same(a):
+    s = 0
+    for s in range(len(a)):
+        s += a[s]
+    return s
+
+def empty(a):
+    s = -0.0
+    for i in range(len(a)):
+        s += a[i]
+    return s
+
+def index(a):
+    s = 0
+    for a in range(len(a)):
+        s += a[a]
+    return s
+
+print(same([10, 20, 30]))
+print(empty(array.array('d')).hex())
+try:
+    print(index([1, 2]))
+except TypeError:
+    print('TypeError')
+""")
+    plain = invoke(tmp_path, "app.py", plain=True)
+    cold = invoke(tmp_path, "--stats", "app.py")
+    assert cold.returncode == plain.returncode == 0, cold.stderr
+    assert cold.stdout == plain.stdout
+    assert b"tier0_c=" not in cold.stderr
+    wait_for_publication(tmp_path)
+    warm = invoke(tmp_path, "--stats", "app.py")
+    assert warm.returncode == 0 and warm.stdout == plain.stdout, warm.stderr
+
+
+def test_buffer_kernels_respect_python_indexing_and_scalar_types():
+    import array
+    from _recompyler_adapter import adapter
+    from recompyler._tier0_match import match_tier0
+    from recompyler._stencil_compile import compile_stencil
+
+    def total(a):
+        s = 0
+        for i in range(len(a)):
+            s += a[i]
+        return s
+
+    class Offset(array.array):
+        def __getitem__(self, index):
+            return super().__getitem__(index) + 100
+
+    calls = []
+
+    class Sequence:
+        def __buffer__(self, flags):
+            calls.append(flags)
+            return memoryview(b"xyz")
+        def __len__(self):
+            return 3
+        def __getitem__(self, index):
+            return 1
+
+    for install, spec in ((adapter.install_tier0, match_tier0(total)),
+                          (adapter.install_stencil, compile_stencil(total))):
+        assert spec is not None
+        handle = install(total, *spec)
+        try:
+            assert total(Offset("q", [1, 2, 3])) == 306
+            assert total(Sequence()) == 3
+            assert not calls
+        finally:
+            handle.close()
+
+
+def test_numeric_buffers_match_python_on_cold_and_warm_runs(tmp_path):
+    pytest.importorskip("numpy")
+    script = tmp_path / "buffers.py"
+    script.write_text("""\
+import array, random
+import numpy as np
+
+def isum(a):
+    s = 0
+    for i in range(len(a)):
+        s += a[i]
+    return s
+
+def fsum(a):
+    s = 0.0
+    for i in range(len(a)):
+        s += a[i]
+    return s
+
+def dot(a, b):
+    s = 0.0
+    for i in range(len(a)):
+        s += a[i] * b[i]
+    return s
+
+def sax(alpha, x, y):
+    for i in range(len(x)):
+        y[i] = alpha * x[i] + y[i]
+
+def add(x, y, z):
+    for i in range(len(x)):
+        z[i] = x[i] + y[i]
+
+rng = random.Random(48)
+for n in (0, 1, 2, 7, 16, 63, 254, 255, 256, 257, 512, 513, 1000):
+    values = [rng.randrange(-1000, 1000) for _ in range(n)]
+    q = array.array('q', values)
+    d = array.array('d', (x / 3 for x in values))
+    samples = [
+        values, tuple(values), q, memoryview(q), memoryview(q)[::2],
+        d, memoryview(d), list(d), array.array('f', d), array.array('l', values),
+        array.array('i', values), bytes(n), bytearray(n), np.array(values, dtype=np.int64),
+        np.array(d, dtype=np.float32), np.array(d, dtype=np.float64),
+        [-0.0] * n, [2**63 - 1] * n, array.array('q', [2**63 - 1] * n),
+        array.array('q', [-(2**63)] * n),
+    ]
+    for j, sample in enumerate(samples):
+        for result in (isum(sample), fsum(sample), dot(sample, sample)):
+            print(n, j, type(result).__name__, repr(result))
+    for start, end in ((0, 1), (1, 0), (0, 0)):
+        source = array.array('d', d)
+        x = memoryview(source)[start:start + max(0, n - 1)]
+        y = memoryview(source)[end:end + max(0, n - 1)]
+        sax(0.25, x, y)
+        print(n, start, end, 'sax', source.tobytes().hex())
+        add(x, x, y)
+        print(n, start, end, 'add', source.tobytes().hex())
+""")
+    plain = invoke(tmp_path, script, plain=True)
+    assert plain.returncode == 0 and len(plain.stdout.splitlines()) == 858, plain.stderr
+    for mode in (b"cold", b"warm-cache"):
+        result = invoke(tmp_path, "--stats", script)
+        assert result.returncode == 0 and b"mode=" + mode in result.stderr, result.stderr
+        assert result.stdout == plain.stdout
+        if mode == b"cold":
+            assert b"tier0_c=" in result.stderr
+            wait_for_publication(tmp_path)
+
+
+def test_tier0_preserves_numpy_scalar_type():
+    np = pytest.importorskip("numpy")
+    from _recompyler_adapter import adapter
+    from recompyler._tier0_match import match_tier0
+
+    def total(a):
+        s = 0
+        for i in range(len(a)):
+            s += a[i]
+        return s
+
+    values = np.array([2**24, 1, -(2**24)], dtype=np.float32)
+    expected = total(values)
+    handle = adapter.install_tier0(total, *match_tier0(total))
+    try:
+        actual = total(values)
+        assert (type(actual), actual) == (type(expected), expected)
+    finally:
+        handle.close()
 
 
 def test_tier0_zero_llvm_kernels_exactness_and_fallbacks():
@@ -767,6 +1110,155 @@ for finder in sys.meta_path:
     assert (warm.returncode, warm.stdout) == (0, plain.stdout)
     loaded, rejected = map(int, warm.stderr.decode().strip().split())
     assert loaded >= 1 and rejected == 0
+
+
+@pytest.mark.parametrize("policy", ["auto", "full"])
+def test_leading_import_monitoring_resumes_before_implicit_call(tmp_path, monkeypatch, policy):
+    monkeypatch.setenv("RECOMPYLER_DEPENDENCIES", policy)
+    (tmp_path / "helper.py").write_text("""\
+import sys
+m = sys.monitoring
+tool = next(i for i in (4, 3) if m.get_tool(i) == 'recompyler run')
+at_import = bool(m.get_events(tool))
+class Probe:
+    def __add__(self, value):
+        return bool(m.get_events(tool))
+probe = Probe()
+""")
+    (tmp_path / "app.py").write_text("""\
+import sys
+from helper import probe, at_import
+after = probe + 1
+print(at_import, after)
+""")
+    proc = invoke(tmp_path, "app.py")
+    assert proc.returncode == 0, proc.stderr
+    assert proc.stdout.split() == [str(policy == "full").encode(), b"True"]
+
+
+def test_late_callable_specialization_after_empty_calls(tmp_path):
+    (tmp_path / "kernels.py").write_text("""\
+import sys
+from recompyler import _stencil_compile as sc
+
+expand = sc._expand_bytecode
+def count_decode(code, **kwargs):
+    if code is apply.__code__:
+        print("decoded apply", file=sys.stderr)
+    return expand(code, **kwargs)
+
+sc._expand_bytecode = count_decode
+
+class Square:
+    def __call__(self, x):
+        return x * x
+
+def square(x):
+    return x * x
+
+def apply(n, op):
+    result = 0
+    for i in range(n):
+        result += op(i)
+    return result
+
+def workload():
+    early = Square()
+    total = 0
+    for j in range(16):
+        total += apply(0, early)
+    for j in range(3):
+        total += apply(100000, square)
+    return total
+
+def outer():
+    return workload()
+""")
+    (tmp_path / "app.py").write_text("import kernels\nprint(kernels.outer())\n")
+    plain = invoke(tmp_path, "app.py", plain=True)
+    cold = invoke(tmp_path, "--stats", "app.py")
+    assert cold.returncode == plain.returncode == 0, cold.stderr
+    assert cold.stdout == plain.stdout
+    assert b"stencils=1(apply)" in cold.stderr, cold.stderr
+    assert cold.stderr.count(b"decoded apply") == 1, cold.stderr
+    wait_for_publication(tmp_path)
+
+
+def test_first_call_through_imported_wrapper_uses_stencil(tmp_path):
+    (tmp_path / "kernels.py").write_text("""\
+def total(n):
+    s = 0
+    for i in range(n):
+        s += i * i
+    return s
+
+def unused(n):
+    for i in range(n):
+        n += i
+    return n
+
+def wrapper(n):
+    if n < 0:
+        return unused(n)
+    return total(n)
+""")
+    script = tmp_path / "app.py"
+    script.write_text("import kernels\nprint(kernels.wrapper(10000))\n")
+    plain = invoke(tmp_path, script, plain=True)
+    cold = invoke(tmp_path, "--stats", script)
+    assert plain.returncode == cold.returncode == 0, cold.stderr
+    assert plain.stdout == cold.stdout
+    assert b"stencils=1(total)" in cold.stderr
+    assert b"hits=1 " in cold.stderr, cold.stderr
+    wait_for_publication(tmp_path)
+    assert_hot_warm(tmp_path, plain.stdout, module="kernels")
+
+
+def test_warm_training_includes_late_sequence_feedback(tmp_path):
+    # A scalar stencil can become eligible before either list kernel runs.
+    # A premature snapshot leaves only the inner helper accelerated, or misses
+    # the kernels entirely. Check native call counts instead of timing in CI.
+    script = tmp_path / "app.py"
+    script.write_text("""\
+def scalar(n):
+    s = 0
+    for i in range(n):
+        s += i * i
+    return s
+
+def weight(i, j):
+    return 1.0 / (i + j + 1)
+
+def apply(a, b):
+    n = len(a)
+    for i in range(n):
+        total = 0.0
+        for j in range(n):
+            total += weight(i, j) * a[j]
+        b[i] = total
+
+def run():
+    print(scalar(200000))
+    a = [1.0] * 64
+    b = [0.0] * 64
+    for _ in range(20):
+        apply(a, b)
+    print(sum(b))
+
+run()
+""")
+    plain = invoke(tmp_path, script, plain=True)
+    cold = invoke(tmp_path, "--stats", script)
+    assert plain.returncode == cold.returncode == 0, cold.stderr
+    assert plain.stdout == cold.stdout
+    assert b"apply" in cold.stderr
+    wait_for_publication(tmp_path)
+    warm = invoke(tmp_path, "--stats", script)
+    assert (warm.returncode, warm.stdout) == (0, plain.stdout)
+    assert b"mode=warm-cache" in warm.stderr
+    assert b"retired=" not in warm.stderr
+    hits = int(warm.stderr.split(b"hits=")[1].split()[0])
+    assert 20 <= hits < 100, warm.stderr
 
 
 def test_tier0_stencil_buffers_objects_inlining_and_transactional_rollback():
@@ -1285,6 +1777,23 @@ def test_tier0_automatic_generator_fusion(tmp_path):
     assert got_run.stdout == ref_run.stdout
 
 
+def test_numpy_fusion_after_scalar_call(tmp_path):
+    pytest.importorskip("numpy")
+    pytest.importorskip("llvmlite")
+    (tmp_path / "app.py").write_text("""\
+import numpy as np
+def square_plus(x):
+    return (x * x + 1.0) * (x - 2.0)
+print(square_plus(3.0))
+print(square_plus(np.arange(70000, dtype=np.float64)).tobytes().hex())
+""")
+    expected = invoke(tmp_path, "app.py", plain=True)
+    actual = invoke(tmp_path, "--stats", "app.py")
+    assert actual.returncode == expected.returncode == 0, actual.stderr
+    assert actual.stdout == expected.stdout
+    assert b"numpy_fused=1(square_plus)" in actual.stderr
+
+
 def test_automatic_numpy_chain_fusion(tmp_path):
     np = pytest.importorskip("numpy")
     import math
@@ -1749,13 +2258,161 @@ def test_tier0_general_stream_fusion(tmp_path):
     assert "f_lc" in err and "f_zip" in err and "f_mf" in err
 
 
-def test_site_packages_dependency_acceleration(tmp_path):
+def test_dependency_selection_keeps_helpers_and_native_feedback(tmp_path):
+    from recompyler._run_cache_worker import _select_dependencies
+
+    def wrapper(x):
+        return str(x)
+
+    def score(x):
+        return x * x + x
+
+    for n in range(40):
+        score(n)
+
+    def record(fn, synth=()):
+        code = fn.__code__
+        return code, ((code, ((1, None),), code._co_code_adaptive, (), synth, ()),)
+
+    dep = str(tmp_path / "site-packages" / "dep.py")
+    functions = {n: record(wrapper) for n in range(7)}
+    functions[7] = record(score)
+    bindings = {"wrapper": (True, 0)}
+    job = {"dep": (dep, (), functions, bindings),
+           "__main__": (dep, (), {0: record(wrapper)}, {}),
+           "local": (str(tmp_path / "local.py"), (), {0: record(wrapper)}, {})}
+    _select_dependencies(job)
+    assert functions[0][1][0][1] == ((1, None),)
+    functions[8] = record(wrapper, ((2, "BINARY_OP_ADD_INT"),))
+    _select_dependencies(job)
+    assert len(functions) == 9 and job["dep"][3] == bindings
+    assert functions[0][1][0][1] == ()
+    assert functions[0][1][0][2] == wrapper.__code__._co_code_adaptive
+    assert functions[7][1][0][1] and functions[8][1][0][1]
+    assert all(job[name][2][0][1][0][1] for name in ("__main__", "local"))
+
+
+def test_dependency_loop_density_preserves_long_loops_and_stencil_hints():
+    import dis
+    from recompyler._run_cache_worker import _dependency_candidate
+
+    def kernel(values):
+        total = 0
+        for i in range(len(values)):
+            total += values[i]
+        return total
+
+    for _ in range(40):
+        kernel([1, 2, 3])
+    code = kernel.__code__
+    offset = next(op.offset for op in dis.get_instructions(code) if op.opname == "JUMP_BACKWARD")
+    obs = (code, ((1, None), (4, offset)), code._co_code_adaptive, (), (), ())
+    assert _dependency_candidate(obs)
+    assert _dependency_candidate((*obs, False))
+    assert not _dependency_candidate((*obs, True))
+    assert _dependency_candidate((*obs[:4], ((6, "BINARY_OP_ADD_INT"),), (), True))
+
+
+@pytest.mark.parametrize("size", [1, 32])
+def test_dependency_loop_density_uses_starts_at_first_hot_backedge(tmp_path, monkeypatch, size):
+    monkeypatch.delenv("RECOMPYLER_DEPENDENCIES", raising=False)
+    site = tmp_path / "site-packages"
+    site.mkdir()
+    wrappers = "".join(f"def tiny{i}(n): return str(n)\n" for i in range(12))
+    (site / "benchpkg.py").write_text(wrappers + """
+class Aggregate:
+    def accumulate(self, items):
+        total = self.start
+        for x in items:
+            total += x
+        return total
+""")
+    # By exit both profiles have saturated the start and backedge counters.
+    calls = "".join(f"    benchpkg.tiny{i}(j)\n" for i in range(12))
+    script = tmp_path / "app.py"
+    script.write_text(f"""\
+import sys
+sys.path.insert(0, {str(site)!r})
+import benchpkg
+a = benchpkg.Aggregate()
+a.start = 2
+items = list(range({size}))
+for j in range(200):
+{calls}    print(a.accumulate(items))
+""")
+    expected = invoke(tmp_path, script, plain=True)
+    cold = invoke(tmp_path, script)
+    assert cold.returncode == expected.returncode == 0 and cold.stdout == expected.stdout
+    wait_for_publication(tmp_path)
+    warm = invoke(tmp_path, "--stats", "app.py")
+    assert warm.returncode == 0 and warm.stdout == expected.stdout
+    if size == 1:
+        assert b"mode=warm-passthrough" in warm.stderr, warm.stderr
+    else:
+        assert b"mode=warm-cache modules=[benchpkg] hits=200 " in warm.stderr, warm.stderr
+
+
+def test_filtered_dependency_invalidation_and_full_cache_separation(tmp_path, monkeypatch):
+    monkeypatch.delenv("RECOMPYLER_DEPENDENCIES", raising=False)
+    site = tmp_path / "site-packages"
+    site.mkdir()
+    dep = site / "wrappers.py"
+    dep.write_text("".join(f"def f{i}(x): return str(x)\n" for i in range(10)))
+    script = tmp_path / "app.py"
+    script.write_text(
+        f"import sys\nsys.path.insert(0, {str(site)!r})\nimport wrappers as w\n"
+        "for x in range(50):\n    print(" +
+        ", ".join(f"w.f{i}(x)" for i in range(10)) + ")\n"
+    )
+    expected = invoke(tmp_path, script, plain=True)
+    cold = invoke(tmp_path, "--stats", "app.py")
+    assert cold.returncode == expected.returncode == 0 and cold.stdout == expected.stdout
+    stamp = wait_for_publication(tmp_path)
+    warm = invoke(tmp_path, "--stats", "app.py")
+    assert warm.stdout == expected.stdout and b"mode=warm-passthrough" in warm.stderr
+    assert str(dep) in dict(marshal.loads(stamp[0][0].read_bytes())[3])
+    monkeypatch.setenv("RECOMPYLER_DEPENDENCIES", "full")
+    full = invoke(tmp_path, "--stats", "app.py")
+    assert full.stdout == expected.stdout and b"mode=cold" in full.stderr
+    stamp = wait_for_publication(tmp_path, stamp)
+    assert len(stamp) == 2
+    monkeypatch.delenv("RECOMPYLER_DEPENDENCIES")
+    dep.write_text(dep.read_text() + "# edited\n")
+    changed = invoke(tmp_path, "--stats", "app.py")
+    assert changed.stdout == expected.stdout and b"mode=cold" in changed.stderr
+    wait_for_publication(tmp_path, stamp)
+
+
+def test_warm_entry_stats_are_opt_in_and_match_runtime(tmp_path, monkeypatch):
+    import re
+
+    monkeypatch.delenv("RECOMPYLER_ENTRY_STATS", raising=False)
+    (tmp_path / "app.py").write_text(WORK + "\nfor _ in range(40): print(hot(2000))\n")
+    cold = invoke(tmp_path, "app.py")
+    assert cold.returncode == 0, cold.stderr
+    wait_for_publication(tmp_path)
+    warm = invoke(tmp_path, "--stats", "app.py")
+    assert b"[recompyler] entry=" not in warm.stderr
+    monkeypatch.setenv("RECOMPYLER_ENTRY_STATS", "1")
+    detailed = invoke(tmp_path, "app.py")
+    assert detailed.returncode == warm.returncode == 0
+    assert detailed.stdout == warm.stdout == cold.stdout
+    assert b"entry='hot'" in detailed.stderr
+    rows = re.findall(rb"attempts=(\d+) deopts=(\d+) retired=(\d+)", detailed.stderr)
+    hits = re.search(rb" hits=(\d+)", detailed.stderr)
+    assert rows and hits and int(hits[1]) > 0, detailed.stderr
+    assert sum(int(n) - int(d) for n, d, _ in rows) == int(hits[1])
+
+
+@pytest.mark.parametrize("wrapper_count", [0, 20])
+def test_site_packages_dependency_acceleration(tmp_path, wrapper_count):
     sp_root = tmp_path / "site-packages"
     pkg_dir = sp_root / "fastdep"
     pkg_dir.mkdir(parents=True)
     (pkg_dir / "__init__.py").write_text("", encoding="utf-8")
     (pkg_dir / "scorer.py").write_text(
-        "def score_dep(n):\n"
+        "".join(f"def fmt{i}(x): return str(x)\n" for i in range(wrapper_count))
+        + "def score_dep(n):\n"
         "    acc = 0.0\n"
         "    for i in range(n):\n"
         "        acc += (i * 0.125) / (i + 1.0)\n"
@@ -1767,7 +2424,11 @@ def test_site_packages_dependency_acceleration(tmp_path):
         f"import sys\n"
         f"sys.path.insert(0, {str(sp_root)!r})\n"
         f"from fastdep.scorer import score_dep\n"
-        f"print(score_dep(50000).hex())\n",
+        "from fastdep import scorer\n"
+        "for i in range(40):\n"
+        + "".join(f"    scorer.fmt{n}(i)\n" for n in range(wrapper_count))
+        + "    pass\n"
+        "print(score_dep(50000).hex())\n",
         encoding="utf-8",
     )
 
@@ -1944,6 +2605,34 @@ def test_nested_ordinary_function_compilation(tmp_path):
     assert "mode=warm-cache" in werr and "__main__" in werr, werr
     assert "hits=" in werr and "hits=0" not in werr, werr
     assert "retired=" not in werr, werr
+
+
+def test_warm_cache_does_not_require_optional_type_imports(tmp_path):
+    script = tmp_path / "app.py"
+    script.write_text("""\
+import sys
+sys.modules.pop('array', None)
+sys.modules.pop('itertools', None)
+
+def gather(n):
+    values = [str(i) for i in range(50)]
+    items = [values[i % len(values)] for i in range(n)]
+    return len(items)
+
+print(gather(1000))
+for finder in sys.meta_path:
+    if type(finder).__name__ == '_TypedCacheSession':
+        print(finder.stats['loaded'], finder.stats['rejected'],
+              'array' in sys.modules, 'itertools' in sys.modules)
+""")
+    cold = invoke(tmp_path, script)
+    assert cold.returncode == 0 and cold.stdout.strip() == b"1000", cold.stderr
+    wait_for_publication(tmp_path)
+    warm = invoke(tmp_path, "--stats", script)
+    assert warm.returncode == 0 and b"mode=warm-cache" in warm.stderr, warm.stderr
+    value, loaded, rejected, array, itertools = warm.stdout.split()
+    assert value == b"1000" and int(loaded) > 0, warm.stdout
+    assert (rejected, array, itertools) == (b"0", b"False", b"False")
 
 
 def test_itertools_count_and_self_retiring_entries(tmp_path):

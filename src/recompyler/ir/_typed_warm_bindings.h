@@ -158,7 +158,10 @@ static PyObject *warm_runtime_object(WarmBindings *bindings, PyObject *role) {
         if (!mod_key) return NULL;
         PyObject *mod = warm_module(mod_key);
         Py_DECREF(mod_key);
-        if (!mod) return Py_NewRef((PyObject *)&WarmNoArray);
+        /* Count is only used in exact-type comparisons. A fresh non-type
+           can never match and cannot alias the absent array.array binding.
+           warm_relocations keeps it alive with the loaded image. */
+        if (!mod) return PyObject_New(PyObject, &PyBaseObject_Type);
         PyObject *attr_key = PyUnicode_FromString("count");
         PyObject *cls = attr_key ? warm_lookup(PyModule_GetDict(mod), attr_key) : NULL;
         Py_XDECREF(attr_key);

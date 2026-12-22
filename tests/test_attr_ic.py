@@ -75,6 +75,53 @@ class StaticMath:
         return x * x + 1.0
 
 
+def test_first_instance_stores_preserve_insertion_order_and_guards():
+    _require_fork()
+    from _recompyler_adapter import adapter
+
+    class Record:
+        def __init__(self, x, y, label):
+            self.x = x
+            self.y = y
+            self.label = label
+
+    # Seed shared keys in a different order from the constructor.
+    seed = object.__new__(Record)
+    seed.y = seed.label = seed.x = None
+    for _ in range(80):
+        Record(1.0, 2.0, None)
+    init = Record.__init__
+    assert list(typed.Plan(init).attr_ic_stores.values()) == ['STORE_ATTR_INSTANCE_VALUE'] * 3
+    assert typed.compile_typed(init)
+    try:
+        before = adapter.runtime_stats()
+        label = object()
+        rows = [Record(1.5, 3.0, label) for _ in range(40)]
+        partial = object.__new__(Record)
+        partial.y = 9.0
+        init(partial, 4.0, 5.0, label)
+        del partial.x
+        init(partial, 6.0, 7.0, label)
+        after = adapter.runtime_stats()
+        assert after['completions'] - before['completions'] == 42
+        assert after['deopts'] == before['deopts']
+        for row in rows:
+            assert list(vars(row).items()) == [('x', 1.5), ('y', 3.0), ('label', label)]
+        assert list(vars(partial).items()) == [('y', 7.0), ('label', label), ('x', 6.0)]
+
+        # Materializing the dict and replacing a field with a descriptor
+        # must each route later stores through the normal Python semantics.
+        init(rows[0], 9.0, 10.0, None)
+        assert vars(rows[0]) == {'x': 9.0, 'y': 10.0, 'label': None}
+        seen = []
+        Record.x = property(fset=lambda obj, value: seen.append(value))
+        changed = Record(33.0, 44.0, None)
+        assert seen == [33.0]
+        assert list(vars(changed)) == ['y', 'label']
+    finally:
+        _close_fn(init)
+
+
 def test_slotted_load_and_store_exact_and_deopt():
     _require_fork()
 

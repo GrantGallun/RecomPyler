@@ -210,7 +210,7 @@ def main(argv=None):
         return 0
     # Drop-in shorthand: `recompyler script.py [args...]` -> `recompyler run script.py [args...]`
     if arguments and not arguments[0].startswith("-") and arguments[0] not in (
-        "run", "tune", "profile", "compile", "map", "benchmark", "doctor", "cache"
+        "run", "session", "tune", "profile", "compile", "map", "benchmark", "doctor", "cache"
     ):
         from os.path import isfile
         if isfile(arguments[0]):
@@ -267,10 +267,30 @@ def main(argv=None):
     )
     parser.add_argument("-V", "--version", action="store_true", help="print version and exit")
     commands = parser.add_subparsers(dest="command", required=True)
+    session = commands.add_parser(
+        "session", help="run repeated jobs with shared, local or separate process state",
+        description="Run a trusted script with fresh globals for each job. Imports and process state "
+                    "can persist. Use --state process for a new interpreter on every job.")
+    jobs = session.add_mutually_exclusive_group(required=True)
+    jobs.add_argument("--repeat", type=positive, metavar="N", help="run the same arguments N times")
+    jobs.add_argument("--jobs", metavar="FILE", help="append one JSON array of strings per line, or - for stdin")
+    session.add_argument("--state", choices=("shared", "local", "process", "auto"), default="shared",
+                         help="keep imports (default), reset local helpers, isolate jobs, or select per job with auto")
+    session.add_argument("--preload-numpy", action="store_true",
+                         help="load NumPy before accepting jobs in a persistent interpreter")
+    mode = session.add_mutually_exclusive_group()
+    session.add_argument("--native", action="store_true", help="compile eligible script functions inside the session (included in auto)")
+    mode.add_argument("--arrays", action="store_true", help="enable experimental NumPy loop compilation")
+    mode.add_argument("--no-jit", action="store_true", help="disable session compilation and import pack")
+    session.add_argument("--stats", action="store_true", help="print per-job timing and loop hits on stderr")
+    session.add_argument("script")
+    session.add_argument("script_args", nargs=argparse.REMAINDER)
     tune = commands.add_parser("tune", help="compare warm execution routes for a repeatable workload",
-                               description="Run a replay-safe batch script up to 13 times. "
+                               description="Run a replay-safe batch script up to 13 times plus 11 per tested function. "
                                "File writes and other side effects repeat. A consistent result sets "
                                "the warm route for this script, working directory and arguments.")
+    tune.add_argument("--functions", type=int, default=0, metavar="N",
+                      help="also test excluding up to N cached functions, largest first (0-32)")
     tune.add_argument("script", type=Path)
     tune.add_argument("script_args", nargs=argparse.REMAINDER)
     profile = commands.add_parser("profile", help="run a Python script and report its hotspots")
@@ -331,6 +351,13 @@ def main(argv=None):
     bench.add_argument("--repeats", type=positive, default=3)
     bench.add_argument("--cpu-only", action="store_true")
     args = parser.parse_args(arguments)
+    if args.command == "session":
+        if args.native and (args.no_jit or args.state == "process"):
+            parser.error("--native needs a persistent interpreter with compilation enabled")
+        if args.preload_numpy and args.state == "process":
+            parser.error("--preload-numpy needs a persistent interpreter")
+        from ._session import run_session
+        return run_session(args)
     if args.command == "doctor":
         return run_doctor(args.cache_dir)
     if args.command == "cache":
@@ -349,7 +376,7 @@ def main(argv=None):
     if args.command == "tune":
         from ._run_tuning import tune_script
         try:
-            return tune_script(args.script, args.script_args)
+            return tune_script(args.script, args.script_args, functions=args.functions)
         except (OSError, RuntimeError, ValueError) as exc:
             parser.exit(1, f"recompyler tune: {exc}\n")
     if args.command == "run":

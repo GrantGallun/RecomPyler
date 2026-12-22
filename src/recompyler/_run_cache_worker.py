@@ -5,16 +5,87 @@ import os
 import sys
 
 
-def _read(task):
+_MODULE_LIMIT = 8
+
+
+def _dependency_candidate(observation):
+    """Estimate work that can stay native before starting an LLVM worker."""
+    from dis import _all_opname, get_instructions
+
+    code, locations, adaptive = observation[:3]
+    if not locations:
+        return False
+    # Feedback synthesized by a successful first-tier kernel is stronger
+    # evidence than a static estimate of what a dependency might do.
+    if len(observation) > 4 and observation[4]:
+        return True
+    # If even the busiest loop averaged fewer than two backedges per
+    # invocation when it became hot, entry and exit costs tend to dominate.
+    if len(observation) > 6 and observation[6]:
+        return False
+    loop = any(event == 4 for event, _ in locations)
+    arithmetic = calls = branches = 0
+    indexed = False
+    for op in get_instructions(code):
+        kind = _all_opname[adaptive[op.offset]]
+        if kind.startswith("BINARY_OP_SUBSCR_") or kind.startswith("STORE_SUBSCR_"):
+            indexed = True
+        elif kind.startswith("BINARY_OP_") and kind.endswith(("_INT", "_FLOAT")):
+            arithmetic += 1
+        if op.opname in ("CALL", "CALL_KW", "CALL_FUNCTION_EX"):
+            calls += 1
+        elif op.opname.startswith(("POP_JUMP", "JUMP")):
+            branches += 1
+    # Hot starts alone include a great many short wrappers. Favor straight
+    # arithmetic or an observed loop with specialized operations. Many calls
+    # and branches increase guard/exit costs and duplicate large LLVM regions.
+    if not loop and arithmetic < 2:
+        return False
+    if not (arithmetic or indexed):
+        return False
+    # Charge twice for a call (leave and re-enter native code). Allow an
+    # extra split for every two specialized arithmetic operations.
+    return branches + 2 * calls <= 12 + arithmetic // 2
+
+
+def _select_dependencies(job, only=None):
+    """Keep callee bindings and feedback, prune only independent entry points."""
+    dependencies = []
+    hot = 0
+    for name, (source, _, functions, _) in job.items():
+        if name == "__main__" or not {"site-packages", "dist-packages"}.intersection(
+                os.path.normcase(source).split(os.sep)):
+            continue
+        dependencies.append(name)
+        hot += sum(bool(item[1]) for _, obs in functions.values() for item in obs)
+    # Narrow profiles can afford the usual typed planner. With more hot
+    # functions than worker slots, screen dependencies before launching LLVM.
+    if hot <= _MODULE_LIMIT:
+        return
+    for name in dependencies:
+        if only is not None and only != name:
+            continue
+        functions = job[name][2]
+        for key, (code, observations) in functions.items():
+            functions[key] = code, tuple(
+                item if not item[1] or _dependency_candidate(item)
+                else (item[0], (), *item[2:])
+                for item in observations
+            )
+
+
+def _read(task, only=None):
     with open(task, "rb") as stream:
-        source_stamp, paths, job = marshal.load(stream)
+        source_stamp, paths, job, *policy = marshal.load(stream)
+    if policy == ["auto"]:
+        _select_dependencies(job, only)
     root = os.path.dirname(os.path.dirname(__file__))
     sys.path[:] = [root, *paths]
     return source_stamp, job
 
 
 def compile_module(task, name):
-    _, job = _read(task)
+    _, job = _read(task, only=name)
     from dis import _all_opname, get_instructions
     from types import CellType, FunctionType, ModuleType
 
@@ -33,8 +104,8 @@ def compile_module(task, name):
         function = entries[key] = FunctionType(code, namespace, closure=cells or None)
         namespace[f"__recompyler_{key}"] = function
         for item in observations:
-            if len(item) == 6:
-                child, locations, adaptive, hints, synth, chints = item
+            if len(item) >= 6:
+                child, locations, adaptive, hints, synth, chints = item[:6]
             elif len(item) == 5:
                 child, locations, adaptive, hints, synth = item
                 chints = ()
@@ -125,14 +196,17 @@ def publish(task, source_stamp, job):
     # Prioritize __main__ and modules with the most hot observations; bound total
     # background build wall time so large libraries publish promptly instead of
     # building dozens of cold submodules for minutes.
-    def _mod_weight(item):
-        mod_name, (_, _, funcs, _) = item
-        total_obs = sum(len(obs) for _, obs in funcs.values())
-        return (1 if mod_name == "__main__" else 0, total_obs)
-
-    ordered = sorted(job.items(), key=_mod_weight, reverse=True)[:8]
+    ranked = []
+    for name, (source, stamp, functions, _) in job.items():
+        count = sum(bool(item[1]) for _, obs in functions.values() for item in obs)
+        if count:
+            ranked.append((name, source, stamp, count))
+        else:
+            # An empty pack still needs invalidation when a dependency changes.
+            inputs[source] = stamp
+    ranked.sort(key=lambda row: (row[0] == "__main__", row[3]), reverse=True)
     deadline = monotonic() + 20.0
-    for name, (source, stamp, _, _) in ordered:
+    for name, source, stamp, _ in ranked[:_MODULE_LIMIT]:
         if file_stamp(source) != stamp:
             return
         inputs[source] = stamp
