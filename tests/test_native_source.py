@@ -555,3 +555,104 @@ def test_unproven_collection_uses_decline(launch, src):
     assert (result.stdout, result.returncode) == (stock.stdout, stock.returncode)
     if stock.returncode:
         assert b"TypeError" in result.stderr
+
+
+@pytest.mark.parametrize("consumer", [
+    "sum({})", "min({})", "max({})", "all({})", "any({})", "sum(list({}))",
+    "sum(tuple({}))", "sum(bytes({}))", "sum(bytearray({}))", "len(set({}))",
+])
+@pytest.mark.parametrize("named", [False, True])
+def test_stream_consumers_share_evaluation(launch, consumer, named):
+    setup = "import sys\nn=int(sys.argv[1])\na=list(range(-7,21))\n"
+    if named:
+        setup += "def items(a,n):\n    for i in a[::n]:\n        yield (~i)%17\n"
+        stream = "items(a,n)"
+    else:
+        stream = "(~i)%17 for i in a[::n]"
+    src = setup + "print(" + consumer.format(stream) + ")"
+    _cold(launch, src, 3)
+    _same(launch(src, -2), launch(src, -2, mode="stock"))
+
+
+@pytest.mark.parametrize("call", [
+    "any(1//(i-1) for i in range(1000000000))",
+    "all(i//(i-1) for i in range(1000000000))",
+    "any(i for i in range(12,2))", "all(i for i in range(2,2))",
+    "min(any(range(i)) for i in range(3))", "max(all(range(i)) for i in range(3))",
+    "sum(~i for i in range(-11,12,3))",
+    "sum(min(j for j in range(i,8)) for i in range(6))",
+])
+def test_lazy_scalar_generator_consumers(launch, call):
+    _cold(launch, f"print({call})")
+
+
+@pytest.mark.parametrize("op", ["min", "max", "sum", "any", "all"])
+def test_late_generator_failure_and_cached_recovery(launch, op):
+    expr = {"any": "0//(n-i)", "all": "1+0//(n-i)"}.get(op, "11//(n-i)")
+    src = ("import sys\ndef values(n):\n    for i in range(6):\n"
+           f"        yield {expr}\nprint({op}(values(int(sys.argv[1]))))")
+    _cold(launch, src, 7)
+    error = launch(src, 5, mode="package")
+    assert error.returncode and not error.stdout and b"ZeroDivisionError" in error.stderr
+    _same(launch(src, -1), launch(src, -1, mode="stock"))
+
+
+@pytest.mark.parametrize("op", ["min", "max"])
+def test_stream_extremum_resets_inside_loop(launch, op):
+    src = ("import sys\ndef values(k):\n    for k in range(k,6):\n        yield k*3\n"
+           f"t=0\nfor i in range(int(sys.argv[1])):\n    t+={op}(values(i))\nprint(t)")
+    _cold(launch, src, 6)
+    error = launch(src, 7, mode="package")
+    assert error.returncode and not error.stdout and b"ValueError" in error.stderr
+    _same(launch(src, 4), launch(src, 4, mode="stock"))
+
+
+@pytest.mark.parametrize("body", [
+    "a=x\n    del x\n    return ~a+1",
+    "y=~x\n    del x\n    x=y*3\n    return x+y",
+    "a=tuple(range(x))\n    b=a\n    del a\n    return sum(b)",
+    "a=bytes(x)\n    del a\n    a=x*7\n    return a",
+    "a=set(range(x))\n    b=a\n    del a\n    return len(b)",
+])
+def test_private_deletion_retains_other_bindings(launch, body):
+    src = f"def f(x):\n    {body}\ndef g(k):\n    for i in range(k):\n        yield f(i)\nprint(sum(g(11)))"
+    _cold(launch, src)
+
+
+@pytest.mark.parametrize("body", [
+    "a=values(8)\nprint(sum(a)+sum(a))",
+    "print(next(values(2)))", "print(len(values(3)))",
+    "print(sum(values(3),9))", "print(sum(values(5)[1:]))",
+    "print(sum(values(2) for i in range(4)))",
+    "print(sum(values(2)))\nsum=0",
+])
+def test_unproven_generator_consumers_decline(launch, body):
+    src = "def values(n):\n    for i in range(n):\n        yield i\n" + body
+    result = launch(src, mode="package")
+    stock = launch(src, mode="stock")
+    assert b"frontend=source" not in result.stderr
+    assert (result.stdout, result.returncode) == (stock.stdout, stock.returncode)
+
+
+@pytest.mark.parametrize("body", [
+    "del x\n    return x", "del x\n    del x\n    return 8",
+    "for i in range(x):\n        del x\n    return 1",
+    "return ~any(range(x))",
+    "for i in range(x):\n        yield i\n        yield i+1",
+    "yield from range(x)", "yield x\n    return 2",
+])
+def test_unsupported_lifetimes_and_inversion_decline(launch, body):
+    call = "sum(f(5))" if "yield" in body else "f(5)"
+    src = f"def f(x):\n    {body}\nprint({call})"
+    result = launch(src, mode="package")
+    stock = launch(src, mode="stock")
+    assert b"frontend=source" not in result.stderr
+    assert (result.stdout, result.returncode) == (stock.stdout, stock.returncode)
+    if stock.returncode:
+        assert b"UnboundLocalError" in result.stderr
+
+
+def test_invert_signed_limits_and_precedence(launch):
+    src = "import sys\nx=int(sys.argv[1])\nprint(~x ^ ~3+1)"
+    _cold(launch, src, 2**63-1)
+    _same(launch(src, -(2**63)), launch(src, -(2**63), mode="stock"))

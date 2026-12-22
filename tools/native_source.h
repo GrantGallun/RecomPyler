@@ -19,7 +19,7 @@ typedef struct {
 
 typedef struct {
     RfToken name, formal[16];
-    int arity, body, end, active, calls;
+    int arity, body, end, active, calls, generator;
 } RfFunc;
 
 /* Sequence references never enter scalar arithmetic. A view names a
@@ -81,7 +81,7 @@ static int rf_lex(RfParser *p, const BYTE *s, size_t n) {
             if ((*first == '0' && s - first > 1) || s - first > 19 || (s < end && rf_letter(*s)))
                 return 0;
         } else {
-            if (!*first || !strchr("+-*/%|&^<>=.,:()[]", *first)) return 0;
+            if (!*first || !strchr("+-*/%|&^~<>=.,:()[]", *first)) return 0;
             if (s < end && *s == *first && strchr("/<>", *first)) ++s;
             if (s < end && *s == '=' && strchr("+-*/%|&^<>", *first)) ++s;
         }
@@ -184,15 +184,19 @@ static int rf_assign(RfParser *p, RfToken name, int v) {
 }
 
 enum RfBlock { RF_MODULE, RF_FUNCTION, RF_FOR };
+/* Positive consumers use the same IDs as reductions of a private view.
+   Zero is an ordinary call. A generator must have one immediate consumer. */
+enum RfBuild { RF_CONSTRUCT = -1, RF_BRACKET = -2, RF_BYTES = -3, RF_SET = -4 };
 
 static int rf_block(RfParser *p, unsigned indent, enum RfBlock body);
+static int rf_collection(RfParser *p, int mode, int split, int end);
 
 /* Bind actuals in evaluation order before entering the local scope. Each
    inlined call gets fresh slots. Global data, recursion and free captures
    are outside this grammar. Any failed proof discards the entire parser. */
-static int rf_call(RfParser *p, RfFunc *f) {
+static int rf_call(RfParser *p, RfFunc *f, int consumer) {
     int args[16];
-    if (f->active || !rf_match(p, "(")) return -1;
+    if (f->active || f->generator != (consumer != 0) || !rf_match(p, "(")) return -1;
     for (int i = 0; i < f->arity; ++i) {
         if (i && !rf_match(p, ",")) return -1;
         if ((args[i] = rf_expr(p, 1)) < 0) return -1;
@@ -204,7 +208,8 @@ static int rf_call(RfParser *p, RfFunc *f) {
         if (!rf_assign(p, f->formal[i], args[i])) return -1;
     f->active = 1;
     p->at = f->body;
-    int result = rf_block(p, rf_peek(p).indent, RF_FUNCTION);
+    int result = consumer ? rf_collection(p, consumer, f->body, f->end)
+                          : rf_block(p, rf_peek(p).indent, RF_FUNCTION);
     if (result < 0 || p->at != f->end) return -1;
     ++f->calls;
     f->active = 0;
@@ -227,8 +232,8 @@ static int rf_range(RfParser *p, int *step) {
         return -1;
     if (!rf_emit(p, ST_MOV, first, 0, stop, 0, 0)) return -1;
     if (step) {
-        *step = rf_match(p, ",") ? rf_integer(p) : rf_const(p, 1);
-        if (*step < 0) return -1;
+        *step = -1;
+        if (rf_match(p, ",") && (*step = rf_integer(p)) < 0) return -1;
     }
     return rf_match(p, ")") ? bounds : -1;
 }
@@ -274,9 +279,9 @@ static int rf_check_bounds(RfParser *p, int value, int low, int high) {
 /* Bound materialization of lazy ranges. Keep the type distinct so that
    e.g. range(...) * n still fails in Python. Eager list and tuple
    construction already requires allocating the result in Python. */
-static int rf_range_value(RfParser *p, int limit) {
-    int step, bounds = rf_range(p, &step);
+static int rf_range_owner(RfParser *p, int bounds, int step, int limit) {
     if (bounds < 0) return -1;
+    if (step < 0) step = rf_const(p, 1);
     int base = rf_owner(p);
     if (base < 0) return -1;
     if (limit) {
@@ -315,8 +320,6 @@ static int rf_position(RfParser *p, int base, int index) {
     return rf_emit(p, ST_IADD, seq.bounds, index, pos, 0, 0) ? pos : -1;
 }
 
-enum RfBuild { RF_CONSTRUCT = 1, RF_BRACKET, RF_SUM, RF_BYTES, RF_SET };
-
 /* Only cardinality can escape a private set construction. Keep it
    distinct from an integer until len consumes it. Reuse one map per
    nesting depth, including across different sites in the same frame. */
@@ -338,23 +341,32 @@ static int rf_zero_bytes(RfParser *p, int count) {
 /* All constructors and reductions use the same logical input walk.
    Bytes and bytearray share an integer owner only while private and
    read-only. Even an unused result must validate every input item. */
-static int rf_collection(RfParser *p, enum RfBuild mode, int split) {
-    int expr = p->at, mapped = split >= 0, reduce = mode == RF_SUM || mode == RF_SET;
+static int rf_collection(RfParser *p, int mode, int split, int end) {
+    int expr = p->at, mapped = split >= 0, reduce = mode > 0 || mode == RF_SET;
     RfToken name = {0};
-    if (!mapped && (mode == RF_BRACKET || mode == RF_SUM)) return -1;
+    if (!mapped && (mode == RF_BRACKET || mode > 0)) return -1;
     if ((mode == RF_SET || mode == RF_BYTES) && rf_match(p, ")"))
         return mode == RF_SET ? rf_set_size(p, -1) : rf_zero_bytes(p, rf_const(p, 0));
     if (mapped) {
+        if (end && !rf_is(rf_peek(p), "for")) return -1;
         p->at = split + 1;
         name = rf_peek(p);
         if (name.indent != RF_SAME || !rf_name(name) || rf_function(p, name) >= 0) return -1;
         ++p->at;
         if (!rf_match(p, "in")) return -1;
     }
-    int base, source;
+    int base = -1, source = -1, direct = -1;
     if (rf_is(rf_peek(p), "range")) {
-        base = source = rf_range_value(p, reduce || mode == RF_BYTES ? RC_SEQ_MAX_ITEMS : 0);
-        if (base >= 0 && mode == RF_BYTES) p->values[base].kind = RF_OWNER;
+        int step, bounds = rf_range(p, &step);
+        if (bounds < 0) return -1;
+        /* A scalar consumer needs only the two captured range bounds.
+           In particular, a truth test may stop after a single item. */
+        if (mode > 0 && step < 0) direct = bounds;
+        else {
+            int limit = reduce || mode == RF_BYTES ? RC_SEQ_MAX_ITEMS : 0;
+            base = source = rf_range_owner(p, bounds, step, limit);
+            if (base >= 0 && mode == RF_BYTES) p->values[base].kind = RF_OWNER;
+        }
     } else {
         int v = rf_expr(p, 1);
         if (v < 0) return -1;
@@ -376,9 +388,26 @@ static int rf_collection(RfParser *p, enum RfBuild mode, int split) {
             if (!rf_emit(p, ST_CALL_HELPER, base, v, 0, ST_HELPER_LOCAL_COPY, 0)) return -1;
         }
     }
-    if (base < 0 || !rf_match(p, mode == RF_BRACKET ? "]" : ")")) return -1;
+    if (direct < 0 && base < 0) return -1;
+    if (end) {
+        /* Accept exactly one for suite containing one yield. Parse its
+           expression below, with the induction variable already bound. */
+        if (!rf_match(p, ":") || rf_peek(p).indent == RF_SAME ||
+            rf_peek(p).indent <= p->tokens[split].indent || !rf_take(p, "yield")) return -1;
+        expr = p->at;
+    } else if (!rf_match(p, mode == RF_BRACKET ? "]" : ")")) return -1;
     if (!mapped && mode == RF_CONSTRUCT) return base;
-    int stop = rf_length(p, base), result = mode == RF_SUM ? rf_const(p, 0) : base;
+    int stop = direct >= 0 ? direct + 1 : rf_length(p, base);
+    int result = base, zero = -1;
+    int truth = mode == RC_NATIVE_ALL || mode == RC_NATIVE_ANY;
+    int extrema = mode == RC_NATIVE_MIN || mode == RC_NATIVE_MAX;
+    if (mode > 0) {
+        result = rf_const(p, mode == RC_NATIVE_ALL);
+        if (result < 0) return -1;
+        /* The shared extremum update keeps its nonempty flag in A+1. */
+        if (extrema && rf_const(p, 0) < 0) return -1;
+        if (extrema || truth) zero = rf_const(p, 0);
+    }
     if (mode == RF_SET) {
         if (p->set_depth == STENCIL_MAX_VDICTS) return -1;
         int *slot = &p->set_slots[p->set_depth++];
@@ -386,34 +415,50 @@ static int rf_collection(RfParser *p, enum RfBuild mode, int split) {
         result = *slot - 1;
         if (!rf_emit(p, ST_CALL_HELPER, 0, 0, result, ST_HELPER_VSET_NEW, 0)) return -1;
     }
-    int resume = p->at, cur = rf_const(p, 0), index = rf_slot(p), item = rf_slot(p);
+    int resume = end ? end : p->at, cur = direct >= 0 ? direct : rf_const(p, 0);
+    int index = rf_slot(p), item = direct >= 0 ? index : rf_slot(p);
     int head = p->h.length;
     if (p->nvars >= STENCIL_MAX_SLOTS ||
         !rf_emit(p, ST_RANGE_NEXT, cur, stop, index, 0, 0) ||
         !rf_emit(p, ST_POLL_BREAKER, 0, 0, 0, 0, 0)) return -1;
-    int pos = rf_position(p, source, index);
-    if (!rf_emit(p, ST_ARR_LOAD, p->values[source].owner, pos, item, 0, 0)) return -1;
+    if (direct < 0) {
+        int pos = rf_position(p, source, index);
+        if (!rf_emit(p, ST_ARR_LOAD, p->values[source].owner, pos, item, 0, 0)) return -1;
+    }
     int first = p->h.count, value = item;
     if (mapped) {
         p->vars[p->nvars++] = (RfVar){name, item};
         p->at = expr;
         value = rf_expr(p, 1);
-        if (value < 0 || p->at != split) return -1;
+        if (value < 0 || p->at != (end ? end : split)) return -1;
         --p->nvars;
         p->at = resume;
     }
-    if (mode == RF_SET) {
-        if (!rf_scalar(p, value) ||
-            !rf_emit(p, ST_CALL_HELPER, result, value, 0, ST_HELPER_VSET_ADD, 0)) return -1;
-    } else if (mode == RF_SUM) {
-        if (!rf_scalar(p, value) || !rf_emit(p, ST_IADD, result, value, result, 0, 0)) return -1;
+    if (reduce && !rf_scalar(p, value)) return -1;
+    if (truth) {
+        /* Continue only for a neutral item. The first decisive value
+           leaves the loop before evaluating any later expression. */
+        int all = mode == RC_NATIVE_ALL;
+        if (!rf_emit(p, all ? ST_BR_INE : ST_BR_IEQ, value, zero, 0, 0, head) ||
+            !rf_emit(p, ST_CONST_I64, 0, 0, result, !all, 0)) return -1;
+        p->values[result].kind = RF_BOOL;
+    } else if (extrema) {
+        if (!rf_emit(p, mode == RC_NATIVE_MIN ? ST_IMIN_ACC : ST_IMAX_ACC, result, value, 0, 0, 0))
+            return -1;
+        p->values[result].kind = p->values[value].kind;
+    } else if (mode == RF_SET) {
+        if (!rf_emit(p, ST_CALL_HELPER, result, value, 0, ST_HELPER_VSET_ADD, 0)) return -1;
+    } else if (mode == RC_NATIVE_SUM) {
+        if (!rf_emit(p, ST_IADD, result, value, result, 0, 0)) return -1;
     } else if (mode == RF_BYTES || p->values[value].kind == RF_INT) {
         if (mode == RF_BYTES && (!rf_scalar(p, value) || !rf_check_bounds(p, value, 0, 255))) return -1;
         if (!rf_emit(p, ST_ARR_STORE, base, index, value, 0, 0)) return -1;
     } else if (value < first || p->values[value].kind != RF_OWNER ||
                !rf_store_row(p, base, index, value)) return -1;
-    if (!rf_emit(p, ST_JMP, 0, 0, 0, 0, head)) return -1;
+    if (!truth && !rf_emit(p, ST_JMP, 0, 0, 0, 0, head)) return -1;
     p->rows[head].target = p->h.length;
+    if (extrema && (!rf_emit(p, ST_BR_INE, result + 1, zero, 0, 0, p->h.length + 2) ||
+                    !rf_emit(p, ST_DEOPT, 0, 0, 0, 0, 0))) return -1;
     return mode == RF_SET ? rf_set_size(p, result) : result;
 }
 
@@ -619,8 +664,8 @@ static int rf_reduction(RfParser *p, int v, int op) {
    names such as sum. Private functions take precedence. */
 static int rf_builtin(RfParser *p, RfToken name) {
     static const struct { const char *name; int op; } table[] = {
-        {"list", -RF_CONSTRUCT}, {"tuple", -RF_CONSTRUCT}, {"set", -RF_SET},
-        {"bytes", -RF_BYTES}, {"bytearray", -RF_BYTES}, {"len", 0}, {"sum", RC_NATIVE_SUM},
+        {"list", RF_CONSTRUCT}, {"tuple", RF_CONSTRUCT}, {"set", RF_SET},
+        {"bytes", RF_BYTES}, {"bytearray", RF_BYTES}, {"len", 0}, {"sum", RC_NATIVE_SUM},
         {"min", RC_NATIVE_MIN}, {"max", RC_NATIVE_MAX},
         {"any", RC_NATIVE_ANY}, {"all", RC_NATIVE_ALL}
     };
@@ -635,18 +680,25 @@ static int rf_builtin(RfParser *p, RfToken name) {
             p->proved |= 1u << i;
         }
         if (!rf_match(p, "(")) return -1;
-        if (table[i].op < 0) return rf_collection(p, (enum RfBuild)-table[i].op, rf_split(p));
-        if (table[i].op == RC_NATIVE_SUM) {
+        int op = table[i].op;
+        if (op) {
             int split = rf_split(p);
-            if (split >= 0) return rf_collection(p, RF_SUM, split);
+            if (split >= 0) return rf_collection(p, op, split, 0);
+            int f = rf_function(p, rf_peek(p));
+            if (f >= 0 && p->funcs[f].generator && rf_peek(p).indent == RF_SAME) {
+                ++p->at;
+                int result = rf_call(p, &p->funcs[f], op);
+                return result >= 0 && rf_match(p, ")") ? result : -1;
+            }
+            if (op < 0) return rf_collection(p, op, -1, 0);
         }
         int v = rf_expr(p, 1);
         if (v < 0 || !rf_match(p, ")")) return -1;
-        if (!table[i].op && p->values[v].kind == RF_SET_SIZE) {
+        if (!op && p->values[v].kind == RF_SET_SIZE) {
             int dst = rf_slot(p);
             return rf_emit(p, ST_MOV, v, 0, dst, 0, 0) ? dst : -1;
         }
-        return rf_sequence(p, v) ? rf_reduction(p, v, table[i].op) : -1;
+        return rf_sequence(p, v) ? rf_reduction(p, v, op) : -1;
     }
     return -1;
 }
@@ -663,13 +715,23 @@ static int rf_atom(RfParser *p) {
         int a = rf_expr(p, 1);
         return a >= 0 && rf_match(p, ")") ? a : -1;
     }
-    if (rf_match(p, "[")) return rf_collection(p, RF_BRACKET, rf_split(p));
+    if (rf_match(p, "[")) return rf_collection(p, RF_BRACKET, rf_split(p), 0);
     if (rf_match(p, "None")) {
         int slot = rf_slot(p);
         if (slot >= 0) p->values[slot].kind = RF_NONE;
         return slot;
     }
-    if (rf_is(tok, "range")) return rf_range_value(p, STENCIL_LOCAL_ARR_CAP);
+    if (rf_is(tok, "range")) {
+        int step = -1, bounds = rf_range(p, &step);
+        return rf_range_owner(p, bounds, step, STENCIL_LOCAL_ARR_CAP);
+    }
+    if (rf_match(p, "~")) {
+        /* Inverting bool has its own warning and version semantics. */
+        int a = rf_expr(p, 7);
+        if (a < 0 || p->values[a].kind != RF_INT) return -1;
+        int mask = rf_const(p, -1), dst = rf_slot(p);
+        return rf_emit(p, ST_IXOR, a, mask, dst, 0, 0) ? dst : -1;
+    }
     if (rf_match(p, "+")) {
         int a = rf_expr(p, 7);
         return a >= 0 && p->values[a].kind == RF_INT ? a : -1;
@@ -693,7 +755,7 @@ static int rf_atom(RfParser *p) {
     if (!rf_name(tok)) return -1;
     ++p->at;
     int i = rf_function(p, tok);
-    if (i >= 0) return rf_call(p, &p->funcs[i]);
+    if (i >= 0) return rf_call(p, &p->funcs[i], 0);
     return rf_is(rf_peek(p), "(") ? rf_builtin(p, tok) : rf_lookup(p, tok);
 }
 
@@ -895,7 +957,10 @@ static int rf_definition(RfParser *p) {
     }
     if (!rf_match(p, ":") || !rf_peek(p).indent || rf_peek(p).indent == RF_SAME) return 0;
     f->body = p->at;
-    while (rf_peek(p).indent) ++p->at;
+    while (rf_peek(p).indent) {
+        if (rf_is(rf_peek(p), "yield")) f->generator = 1;
+        ++p->at;
+    }
     f->end = p->at;
     return 1;
 }
@@ -918,6 +983,20 @@ static int rf_block(RfParser *p, unsigned indent, enum RfBlock body) {
             continue;
         }
         if (body == RF_FUNCTION && rf_take(p, "return")) return rf_expr(p, 1);
+        if (body == RF_FUNCTION && rf_take(p, "del")) {
+            /* Straight-line private bindings cannot have finalizers.
+               Drop just this name. A later read needs a fresh binding,
+               while aliases retain their original slot and type. */
+            RfToken local = rf_peek(p);
+            if (local.indent != RF_SAME || !rf_name(local)) return -1;
+            int i = p->nvars;
+            while (i > p->scope && !rf_eq(p->vars[i - 1].name, local)) --i;
+            if (i == p->scope) return -1;
+            memmove(p->vars + i - 1, p->vars + i, (p->nvars - i) * sizeof(RfVar));
+            --p->nvars;
+            ++p->at;
+            continue;
+        }
         if (body == RF_MODULE && rf_take(p, "print")) {
             if (!rf_match(p, "(")) return -1;
             int result = rf_expr(p, 1);
