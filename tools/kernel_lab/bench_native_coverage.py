@@ -78,17 +78,17 @@ def baseline(root, hits):
         mon.free_tool_id(tool)
 
 
-def native(root):
+def native_counts(root, execute, arguments=()):
+    """Run without profiling. Read live handles before the job closes."""
     from recompyler._session_native import start_session
 
     session = start_session(root)
     hits, regions = Counter(), Counter()
     try:
         if session:
-            session.begin([])
+            session.begin(arguments)
         try:
-            with redirect_stdout(StringIO()) as output:
-                exec(root, {"__name__": "__main__"})
+            execute()
             if session:
                 for (key, _, _), profile in session.profiles.items():
                     handle = session.trials.get(profile)
@@ -98,10 +98,16 @@ def native(root):
         finally:
             if session:
                 session.end()
-        return output.getvalue(), hits, regions
+        return hits, regions, {k[0] for k in session.profiles} if session else set()
     finally:
         if session:
             session.close()
+
+
+def native(root):
+    with redirect_stdout(StringIO()) as output:
+        hits, regions, _ = native_counts(root, lambda: exec(root, {"__name__": "__main__"}))
+    return output.getvalue(), hits, regions
 
 
 def measure(name, source):

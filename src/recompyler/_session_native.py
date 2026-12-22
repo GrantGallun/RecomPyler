@@ -78,7 +78,7 @@ class NativeSession:
         self.profiles = {}
         self.trials = {}
         self.regional = {}
-        self.watched = []
+        self.watched = {}
         self.attempted = set()
         mon = sys.monitoring
         mon.use_tool_id(4, "recompyler session")
@@ -110,7 +110,18 @@ class NativeSession:
             return mon.DISABLE
         code = fn.__code__
         key = id(code)
-        if key in self.attempted or key not in self.codes:
+        if key not in self.codes:
+            return mon.DISABLE
+        if key in self.attempted:
+            # A higher-order wrapper can run a different callback at a
+            # previously disabled CALL offset. Re-arm just this wrapper
+            # when an unseen local function flows into its first argument.
+            if type(arg) is FunctionType and key in self.watched:
+                child = id(arg.__code__)
+                if child in self.codes and child not in self.attempted:
+                    mon.set_local_events(4, code, 0)
+                    mon.set_local_events(4, code, mon.events.CALL)
+                return
             return mon.DISABLE
         self.attempted.add(key)
         start = perf_counter_ns()
@@ -130,12 +141,12 @@ class NativeSession:
                     return
                 if not profile.allow():
                     self.skipped += 1
-                    self.watch_wrapper(code)
+                    self.watch_wrapper(code, arg)
                     return
                 self.trials[profile] = None
                 self.small = band[0] != "other" and band[1] < 3
                 from ._stencil_compile import (_StencilPlan, compile_stencil_with_feedback,
-                                               compile_range_regions, prefer_closed_form)
+                                               compile_range_regions, prefer_closed_form, install_numeric_variants)
                 if key not in self.plans:
                     self.plans[key] = _StencilPlan(code)
                     # Backedge schedules contain only bytecode facts. A
@@ -149,7 +160,7 @@ class NativeSession:
                     result = compile_stencil_with_feedback(
                         fn, require_loop=True, arg0=None if arg is mon.MISSING else arg, _plan=plan)
                 if result is not None:
-                    handle = self.adapter.install_stencil(fn, *result[0])
+                    handle = install_numeric_variants(self.adapter, fn, result[0], plan)
                     if handle is not None:
                         self.trials[profile] = handle
                         self.installed += 1
@@ -160,7 +171,7 @@ class NativeSession:
                     # wrapper. Prefer live callees over setup comprehensions
                     # while retaining proven closed-form reductions.
                     if not closed_form and self.has_callee(fn, arg):
-                        self.watch_wrapper(code)
+                        self.watch_wrapper(code, arg)
                         return
                     handle = self.adapter.install_listcomp_loops(fn, loops)
                     if handle is not None:
@@ -168,7 +179,7 @@ class NativeSession:
                         self.region_trials.add(profile)
                         self.regions += len(loops)
                         return
-            self.watch_wrapper(code)
+            self.watch_wrapper(code, arg)
         except Exception:
             # A declined compilation must leave the original call untouched.
             return
@@ -188,12 +199,12 @@ class NativeSession:
         return candidate(arg) or (type(namespace) is dict and any(
             candidate(namespace.get(name)) for name in fn.__code__.co_names))
 
-    def watch_wrapper(self, code):
+    def watch_wrapper(self, code, arg):
         # Global events would prevent native function entry.
-        if self.root.co_filename == code.co_filename and code.co_names:
+        if self.root.co_filename == code.co_filename and (code.co_names or type(arg) is FunctionType):
             mon = sys.monitoring
             mon.set_local_events(4, code, mon.events.CALL)
-            self.watched.append(code)
+            self.watched[id(code)] = code
 
     def end(self):
         mon = sys.monitoring
@@ -229,7 +240,7 @@ class NativeSession:
                 self.baseline.compare(perf_counter_ns() - self.start, 0)
         self.trials.clear()
         self.attempted.clear()
-        for code in self.watched:
+        for code in self.watched.values():
             mon.set_local_events(4, code, 0)
         self.watched.clear()
         # Reset per-offset DISABLE decisions even if the next request takes

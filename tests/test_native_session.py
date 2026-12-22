@@ -256,6 +256,58 @@ def test_guarded_range_reductions(expr):
 
 
 @fork
+def test_computed_range_keeps_python_bounds_and_live_locals():
+    from _recompyler_adapter import adapter
+    from recompyler._stencil_compile import compile_range_regions
+
+    def calc(start, xs, step, bound):
+        before = str(start)
+        i = -9
+        total = 0
+        for i in range(bound(start) * 2 - 1, len(xs) - 3, step):
+            total += i * i
+        return before, total, i
+
+    log = []
+
+    def once(n):
+        log.append(n)
+        if n is None:
+            raise LookupError
+        return n
+
+    cases = [(5000, [0] * 3, -2), (0, range(10000), 3), (10, [], 1),
+             (2**30, range(2**31 - 1000), -1)]
+    refs = [calc(*args, once) for args in cases]
+    log.clear()
+    loops = compile_range_regions(calc)
+    assert loops
+    handle = adapter.install_listcomp_loops(calc, loops)
+    try:
+        assert [calc(*args, once) for args in cases] == refs
+        assert handle.owner.hits >= 2
+        with pytest.raises(LookupError):
+            calc(None, [], 1, once)
+        with pytest.raises(ValueError):
+            calc(5, [], 0, once)
+        assert log == [case[0] for case in cases] + [None, 5]
+    finally:
+        handle.close()
+
+
+def test_nested_range_is_not_the_iterator():
+    from recompyler._stencil_compile import compile_range_regions
+
+    def calc(n):
+        total = 0
+        for i in reversed(range(2 * n)):
+            total += i
+        return total
+
+    assert compile_range_regions(calc) is None
+
+
+@fork
 def test_partial_fallback_preserves_exceptions_and_side_effects():
     from _recompyler_adapter import adapter
     from recompyler._stencil_compile import compile_range_regions
@@ -346,3 +398,33 @@ def work(rows):
         assert f([Dynamic()]) == 13. and calls == ["x", "x"]
     finally:
         h.close()
+
+
+@fork
+def test_one_callback_site_can_cover_multiple_kernels(tmp_path):
+    source = """
+def left(pair):
+    k, data = pair
+    s = 0
+    for x in data:
+        s += k * x
+    return s
+
+def right(pair):
+    k, data = pair
+    s = 0
+    for x in data:
+        s -= k * x
+    return s
+
+def dispatch(callback, data):
+    return [callback((0.5, data)) for i in range(80)]
+
+def run():
+    x = [1] * 100
+    return sum(dispatch(left, x)) + sum(dispatch(right, x))
+print(run())
+"""
+    result = run(tmp_path, source, "--native", "--repeat", "3")
+    assert result.stdout.splitlines() == [b"0.0"] * 3
+    assert result.stderr.count(b"native_hits=160 ") == 3, result.stderr

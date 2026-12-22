@@ -46,6 +46,7 @@ enum {
     ST_ARG_PY_LIST      = 13,
     ST_ARG_PYOBJ        = 14,
     ST_ARG_I64_ROWS     = 15,
+    ST_ARG_NUMERIC_SEQ_RO = 16,
 };
 
 enum {
@@ -141,7 +142,11 @@ enum {
     ST_HELPER_DICT_GETITEM_OBJ_I64 = 79,
     ST_HELPER_DICT_GETITEM_OBJ_F64 = 80,
     ST_HELPER_I64_ROW              = 83,
-    ST_HELPER_COUNT                = ST_HELPER_LOCAL_REVERSE + 1,
+    ST_HELPER_CHECK_SIZE           = 88,
+    ST_HELPER_CHECK_WINDOW         = 89,
+    ST_HELPER_BOX_INTS             = 90,
+    ST_HELPER_BOX_FLOATS           = 91,
+    ST_HELPER_COUNT                = ST_HELPER_BOX_FLOATS + 1,
 };
 
 enum {
@@ -171,6 +176,7 @@ typedef struct {
     uint8_t py_slot;
     uint8_t kind;
     uint8_t st_slot;
+    uint8_t tuple_index, tuple_width;  /* zero width denotes a direct frame binding */
     uint8_t field_base, field_count;
     uint8_t pack_slot;  /* 1-based, zero disables retention */
     uint16_t method_guards;
@@ -287,6 +293,7 @@ typedef struct {
     RcStencilSimd *simd;
     StencilTuplePack packs[STENCIL_PACK_SLOTS];
     RcFusionStats fusion;
+    PyObject *alternate;  /* owned, bounded to one other numeric layout */
 } StencilOwner;
 
 #if defined(RC_ST_HAS_X64_INTRIN) && !defined(Py_GIL_DISABLED)
@@ -297,6 +304,7 @@ static RcStencilSimd *rc_st_simd_validate(const RcSimdCandidate *candidate,
 #endif
 
 static void stencil_owner_dealloc(StencilOwner *self) {
+    Py_XDECREF(self->alternate);
 #ifdef RC_ST_AUTO_SIMD
     rc_st_simd_free(self->simd);
 #endif
@@ -364,10 +372,16 @@ static void stencil_owner_dealloc(StencilOwner *self) {
 }
 
 static PyObject *stencil_hit_count(StencilOwner *self, void *closure) {
-    return PyLong_FromUnsignedLongLong(self->hits);
+    StencilOwner *other = (StencilOwner *)self->alternate;
+    return PyLong_FromUnsignedLongLong(self->hits + (other ? other->hits : 0));
+}
+static PyObject *stencil_alternate_hits(StencilOwner *self, void *closure) {
+    if (!self->alternate) Py_RETURN_NONE;
+    return PyLong_FromUnsignedLongLong(((StencilOwner *)self->alternate)->hits);
 }
 static PyObject *stencil_pack_hits(StencilOwner *self, void *closure) {
-    return PyLong_FromUnsignedLongLong(self->pack_hits);
+    StencilOwner *other = (StencilOwner *)self->alternate;
+    return PyLong_FromUnsignedLongLong(self->pack_hits + (other ? other->pack_hits : 0));
 }
 static PyObject *stencil_field_packs(StencilOwner *self, void *closure) {
     return PyLong_FromUnsignedLongLong(self->field_packs);
@@ -387,6 +401,7 @@ static PyGetSetDef stencil_properties[] = {
     {"field_packs", (getter)stencil_field_packs, NULL, NULL, NULL},
     {"carried_loops", (getter)stencil_carried_loops, NULL, NULL, NULL},
     {"fusion", (getter)stencil_fusion_stats, NULL, NULL, NULL},
+    {"alternate_hits", (getter)stencil_alternate_hits, NULL, NULL, NULL},
     {"hits", (getter)stencil_hit_count, NULL, NULL, NULL}, {NULL}
 };
 
@@ -2084,6 +2099,64 @@ static int64_t rc_st_math_atan2(int64_t *slots, int64_t off_a, int64_t off_b, in
     return 0;
 }
 
+/* A private, unread list needs no backing store during the loop. Preserve
+   the growable list's size limit and allocation failure before entering it.
+   This helper runs under the GIL like the original fill. */
+static int64_t rc_st_check_size(int64_t *slots, int64_t a, int64_t b, int64_t d) {
+    (void)d;
+    int64_t n = slots[a >> 3];
+    /* b encodes a minimum length in aligned bytes. New programs use
+       a distinct helper id above one word so older runtimes reject them. */
+    if (b && n < (b >> 3)) return -1;
+    if (n <= STENCIL_LOCAL_ARR_CAP) return 0;
+    if (n > INT64_MAX / 8) return -1;
+    void *probe = PyMem_Malloc((size_t)n * 8);
+    if (!probe) return -1;
+    PyMem_Free(probe);
+    return 0;
+}
+
+/* Only a proven full traversal reaches this boundary. Keep the output
+   private until all items have been allocated successfully. */
+static int64_t rc_st_box_list(int64_t *slots, int64_t a, int64_t d, int floats) {
+    RcListStorage *ctx = rc_st_storage(slots);
+    int st = (int)(a >> 3);
+    if (!ctx) return -1;
+    for (int k = 0; k < ctx->count; ++k) {
+        if (ctx->indices[k] != st) continue;
+        int64_t n = slots[st + 1];
+        int64_t *data = ctx->grown[k] ? ctx->grown[k] : ctx->scratch + k * STENCIL_LOCAL_ARR_CAP;
+        if (n < 0 || n > ctx->capacity[k] || data != (int64_t *)(uintptr_t)slots[st]) return -1;
+        PyObject *out = PyList_New((Py_ssize_t)n);
+        if (!out) { PyErr_Clear(); return -1; }
+        for (Py_ssize_t i = 0; i < n; ++i) {
+            PyObject *item;
+            if (floats) {
+                double value;
+                memcpy(&value, data + i, sizeof(value));
+                item = PyFloat_FromDouble(value);
+            } else {
+                item = PyLong_FromLongLong(data[i]);
+            }
+            if (!item) { Py_DECREF(out); PyErr_Clear(); return -1; }
+            PyList_SET_ITEM(out, i, item);
+        }
+        rc_st_store_owned(slots, (int)(d >> 3), out);
+        return 0;
+    }
+    return -1;
+}
+
+static int64_t rc_st_box_ints(int64_t *slots, int64_t a, int64_t b, int64_t d) {
+    (void)b;
+    return rc_st_box_list(slots, a, d, 0);
+}
+
+static int64_t rc_st_box_floats(int64_t *slots, int64_t a, int64_t b, int64_t d) {
+    (void)b;
+    return rc_st_box_list(slots, a, d, 1);
+}
+
 static const StencilHelperFn STENCIL_HELPERS[ST_HELPER_COUNT] = {
     rc_st_list_new,
     rc_st_dict_new,
@@ -2160,6 +2233,10 @@ static const StencilHelperFn STENCIL_HELPERS[ST_HELPER_COUNT] = {
     rc_st_local_pop,
     rc_st_local_clear,
     rc_st_local_reverse,
+    rc_st_check_size,
+    rc_st_check_size,
+    rc_st_box_ints,
+    rc_st_box_floats,
 };
 
 /* Locals, evaluation stack entries and normal numeric results share the
@@ -2258,6 +2335,26 @@ static int stencil_dispatch(PyThreadState *thread, _PyInterpreterFrame *frame, i
     PyCodeObject *code = _PyFrame_GetCode(frame);
     if (!self->code_ref || PyWeakref_GET_OBJECT(self->code_ref) != (PyObject *)code)
         return Py_RP_DECLINE;
+    /* A sample selects a candidate only. Its normal guards still check
+       every element and every binding. Never replay after running a body. */
+    if (self->alternate) {
+        for (int i = 0; i < self->n_args; ++i) {
+            _PyStackRef ref = frame->localsplus[self->args[i].py_slot];
+            if (PyStackRef_IsNull(ref)) return Py_RP_DECLINE;
+            PyObject *seq = PyStackRef_AsPyObjectBorrow(ref), *item;
+            if (PyList_CheckExact(seq)) {
+                if (!PyList_GET_SIZE(seq)) continue;
+                item = PyList_GET_ITEM(seq, 0);
+            } else if (PyTuple_CheckExact(seq)) {
+                if (!PyTuple_GET_SIZE(seq)) continue;
+                item = PyTuple_GET_ITEM(seq, 0);
+            } else break;
+            if ((PyFloat_CheckExact(item) && self->args[i].kind == ST_ARG_I64_SEQ_RO) ||
+                (PyLong_CheckExact(item) && self->args[i].kind == ST_ARG_F64_SEQ_RO))
+                self = (StencilOwner *)self->alternate;
+            break;
+        }
+    }
     if (thread->current_frame != frame || !tier0_unobserved(thread, code) ||
         !stencil_guards_ok(self, frame))
         return Py_RP_DECLINE;
@@ -2314,6 +2411,11 @@ static int stencil_dispatch(PyThreadState *thread, _PyInterpreterFrame *frame, i
         if ((_PyLocals_GetKind(code->co_localspluskinds, py_slot) & CO_FAST_CELL) && PyCell_Check(obj)) {
             obj = PyCell_GET(obj);
             if (!obj) goto cleanup;
+        }
+        if (self->args[i].tuple_width) {
+            if (!PyTuple_CheckExact(obj) || PyTuple_GET_SIZE(obj) != self->args[i].tuple_width)
+                goto cleanup;
+            obj = PyTuple_GET_ITEM(obj, self->args[i].tuple_index);
         }
         uint8_t st = self->args[i].st_slot;
         uint8_t kind = self->args[i].kind;
@@ -2450,6 +2552,27 @@ static int stencil_dispatch(PyThreadState *thread, _PyInterpreterFrame *frame, i
             }
             slots[st]     = (int64_t)(uintptr_t)astate[i].data_ptr;
             slots[st + 1] = (int64_t)astate[i].len;
+        }
+        else if (kind == ST_ARG_NUMERIC_SEQ_RO) {
+            /* The compiler proved every use already converts to double.
+               Keep this private copy distinct from strict float arguments. */
+            int list = PyList_CheckExact(obj);
+            if (!list && !PyTuple_CheckExact(obj)) goto cleanup;
+            Py_ssize_t n = list ? PyList_GET_SIZE(obj) : PyTuple_GET_SIZE(obj);
+            double *data = PyMem_Malloc((size_t)(n ? n : 1) * sizeof(double));
+            if (!data) goto cleanup;
+            astate[i].shadow = data;
+            for (Py_ssize_t j = 0; j < n; j++) {
+                PyObject *item = list ? PyList_GET_ITEM(obj, j) : PyTuple_GET_ITEM(obj, j);
+                if (PyFloat_CheckExact(item)) data[j] = PyFloat_AS_DOUBLE(item);
+                else {
+                    int64_t number;
+                    if (!rc_st_unbox_i64(item, &number)) goto cleanup;
+                    data[j] = (double)number;
+                }
+            }
+            slots[st] = (int64_t)(uintptr_t)data;
+            slots[st + 1] = n;
         }
         else if (kind == ST_ARG_I64_ROWS) {
             if (!rc_st_pack_rows(obj, &astate[i], slots + st, immutable)) goto cleanup;
@@ -2831,6 +2954,7 @@ static unsigned char *rc_st_stitch(PyObject *instrs_obj, int n_slots, int restar
                 (off_a > max_off - 8 || (imm64 == ST_HELPER_I64_ROW && off_d > max_off - 8) ||
                  (imm64 == ST_HELPER_LOCAL_RANGE && off_b > max_off - 8))) ||
             (st_id == ST_CALL_HELPER && (imm64 >= ST_HELPER_COUNT ||
+                ((imm64 == ST_HELPER_BOX_INTS || imm64 == ST_HELPER_BOX_FLOATS) && off_a > max_off - 8) ||
                 !rc_st_map_span_ok(imm64, off_a, off_d, max_off)))) {
             PyErr_SetString(PyExc_ValueError, "stencil operand out of bounds");
             goto fail_parse;
@@ -2920,7 +3044,7 @@ fail_parse:
     return NULL;
 }
 
-static PyObject *install_stencil(PyObject *module, PyObject *args) {
+static PyObject *prepare_stencil(PyObject *args) {
     PyObject *function, *arg_specs_obj, *instrs_obj, *extra_obj = Py_None;
     int n_slots;
     unsigned int guard_flags;
@@ -2967,18 +3091,29 @@ static PyObject *install_stencil(PyObject *module, PyObject *args) {
     StencilArgSpec parsed_args[STENCIL_MAX_ARGS] = {0};
     for (Py_ssize_t i = 0; i < n_args; i++) {
         PyObject *item = PySequence_Fast_GET_ITEM(arg_seq, i);
-        int py_slot, kind, st_slot;
-        if (!PyArg_ParseTuple(item, "iii", &py_slot, &kind, &st_slot) ||
-            py_slot < 0 || py_slot >= code->co_nlocals ||
+        int py_slot, kind, st_slot, index = 0, width = 0;
+        int projected = PyTuple_CheckExact(item) && PyTuple_GET_SIZE(item) == 3 &&
+                        PyTuple_CheckExact(PyTuple_GET_ITEM(item, 0));
+        int valid = projected
+            ? PyArg_ParseTuple(item, "(iii)ii", &py_slot, &index, &width, &kind, &st_slot)
+            : PyArg_ParseTuple(item, "iii", &py_slot, &kind, &st_slot);
+        if (!valid || py_slot < 0 || py_slot >= code->co_nlocals ||
+            (projected && (py_slot >= code->co_argcount || width < 2 || width > STENCIL_MAX_ARGS ||
+                           index < 0 || index >= width ||
+                           (kind != ST_ARG_I64 && kind != ST_ARG_F64 && kind != ST_ARG_I64_SEQ_RO &&
+                            kind != ST_ARG_F64_SEQ_RO && kind != ST_ARG_NUMERIC_SEQ_RO))) ||
             st_slot < 0 || st_slot >= n_slots ||
             ((kind == ST_ARG_ASCII_STR || kind == ST_ARG_INT_SET) && st_slot + 2 >= n_slots) ||
             (((kind >= ST_ARG_F64_SEQ_RO && kind <= ST_ARG_OBJ_F64_LIST) ||
-              kind == ST_ARG_PYOBJ_LIST || kind == ST_ARG_I64_ROWS) && st_slot + 1 >= n_slots)) {
+              kind == ST_ARG_PYOBJ_LIST || kind == ST_ARG_I64_ROWS ||
+              kind == ST_ARG_NUMERIC_SEQ_RO) && st_slot + 1 >= n_slots)) {
             Py_DECREF(arg_seq);
             if (!PyErr_Occurred())
                 PyErr_SetString(PyExc_ValueError, "invalid stencil arg spec");
             return NULL;
         }
+        parsed_args[i].tuple_index = (uint8_t)index;
+        parsed_args[i].tuple_width = (uint8_t)width;
         parsed_args[i].py_slot = (uint8_t)py_slot;
         parsed_args[i].kind = (uint8_t)kind;
         parsed_args[i].st_slot = (uint8_t)st_slot;
@@ -3011,7 +3146,7 @@ static PyObject *install_stencil(PyObject *module, PyObject *args) {
     uint8_t inst_needs_gil;
     RcSimdCandidate candidate = {simd_plan, parsed_args, NULL, (int)n_args};
     int eligible = n_args > 0 && restartable &&
-        (guard_flags & ~ST_GUARD_ABS) == (ST_GUARD_RANGE | ST_GUARD_LEN);
+        (guard_flags & ~(ST_GUARD_ABS | ST_GUARD_DISJOINT)) == (ST_GUARD_RANGE | ST_GUARD_LEN);
     unsigned char *mem = rc_st_stitch(instrs_obj, n_slots, restartable, &fusion,
                                       &total_size, &inst_needs_gil, eligible ? &candidate : NULL);
     StencilOwner *self = mem ? PyObject_New(StencilOwner, &StencilOwner_Type) : NULL;
@@ -3023,6 +3158,7 @@ static PyObject *install_stencil(PyObject *module, PyObject *args) {
         return NULL;
     }
     PyObject *builtins = PyEval_GetBuiltins();
+    self->alternate = NULL;
     self->simd = candidate.checked;
     self->simd_hits = 0;
     self->code_ref = PyWeakref_NewRef((PyObject *)code, NULL);
@@ -3391,6 +3527,11 @@ static PyObject *install_stencil(PyObject *module, PyObject *args) {
         return NULL;
     }
 
+    return (PyObject *)self;
+}
+
+static PyObject *publish_stencil(PyObject *function, StencilOwner *self) {
+    PyCodeObject *code = (PyCodeObject *)PyFunction_GET_CODE(function);
     HMODULE library = loaded_python();
     typedef PyObject *(*SetNative)(PyObject *, PyCodeObject *, Py_RPNativeEntry, PyObject *);
     SetNative set_native = library
@@ -3400,6 +3541,43 @@ static PyObject *install_stencil(PyObject *module, PyObject *args) {
         : PyUnstable_RPCode_SetNative(code, stencil_dispatch, (PyObject *)self, Py_RP_START);
     Py_DECREF(self);
     return handle;
+}
+
+static PyObject *install_stencil(PyObject *module, PyObject *args) {
+    StencilOwner *self = (StencilOwner *)prepare_stencil(args);
+    if (!self) return NULL;
+    return publish_stencil(PyTuple_GET_ITEM(args, 0), self);
+}
+
+static PyObject *install_stencil_pair(PyObject *module, PyObject *args) {
+    PyObject *first, *second;
+    if (!PyArg_ParseTuple(args, "O!O!:install_stencil_pair",
+                          &PyTuple_Type, &first, &PyTuple_Type, &second))
+        return NULL;
+    StencilOwner *self = (StencilOwner *)prepare_stencil(first);
+    if (!self) return NULL;
+    self->alternate = prepare_stencil(second);
+    if (!self->alternate) { Py_DECREF(self); return NULL; }
+    StencilOwner *other = (StencilOwner *)self->alternate;
+    PyObject *function = PyTuple_GET_ITEM(first, 0);
+    if (function != PyTuple_GET_ITEM(second, 0) || !self->n_args ||
+        self->n_args != other->n_args || self->ret_pc != other->ret_pc ||
+        self->n_deopts || other->n_deopts || self->guard_flags != other->guard_flags)
+        goto invalid;
+    for (int i = 0; i < self->n_args; ++i) {
+        StencilArgSpec *a = &self->args[i], *b = &other->args[i];
+        if (a->tuple_width || b->tuple_width || a->py_slot != i || b->py_slot != i ||
+            i >= ((PyCodeObject *)PyFunction_GET_CODE(function))->co_argcount ||
+            a->kind != self->args[0].kind ||
+            !((a->kind == ST_ARG_I64_SEQ_RO && b->kind == ST_ARG_F64_SEQ_RO) ||
+              (a->kind == ST_ARG_F64_SEQ_RO && b->kind == ST_ARG_I64_SEQ_RO)))
+            goto invalid;
+    }
+    return publish_stencil(function, self);
+invalid:
+    Py_DECREF(self);
+    PyErr_SetString(PyExc_ValueError, "incompatible numeric stencil variants");
+    return NULL;
 }
 
 /* ============================================================================

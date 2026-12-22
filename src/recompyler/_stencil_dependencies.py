@@ -351,6 +351,23 @@ def hosted_list_spec(spec, code, inline_codes, *, standalone=False):
         if count > st.STENCIL_MAX_SLOTS:
             return _pack_native_slots(args, rows, slots, st.STENCIL_MAX_SLOTS)
         return args, count, tuple(rows), slots
+    # Prove ownership, guards and object identity on the original program
+    # first. Now the helper and its caller share one numeric slot graph.
+    if slots and not extra[7] and any(r[0] == st.ST_ARR_STORE for r in rows):
+        from ._stencil_graph import virtualize_scratch
+        constants, negative = {}, {}
+        for op, _, _, dst, imm, _ in rows:
+            if op == st.ST_CONST_I64:
+                if imm < 1 << 63:
+                    constants[dst] = imm
+                else:
+                    negative[dst] = (1 << 64) - imm
+        owned = list(slots)
+        body = list(map(list, rows))
+        count += virtualize_scratch(body, owned, constants, negative, count, st.STENCIL_MAX_INSTS)
+        if len(owned) != len(slots) or count != spec[1]:
+            slots = tuple(owned)
+            rows = [(*row[:5], max(0, row[5])) for row in body]
     codes = (code, *(inline_codes[name] for name, _ in guards))
     metadata = (*extra[:3], slots, *extra[4:], (), 0, codes)
     return args, count, tuple(rows), flags | st.ST_GUARD_PRIVATE_LISTS, pc, metadata

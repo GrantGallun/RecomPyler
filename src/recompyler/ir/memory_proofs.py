@@ -24,6 +24,7 @@ THE SOFTWARE.
 from dataclasses import dataclass
 from types import MappingProxyType
 from collections import deque
+from .._storage import Cell
 from .types import INT64
 from .ruleproof import Rule, prove
 from .verifier import verify
@@ -36,10 +37,17 @@ class Location:
     region: str
     owner: int
     field: str
+    # Certified raw byte displacement from owner, never a Python attribute index.
+    offset: int | None = None
+
+    def cell(self):
+        return Cell(self.region, self.owner, self.field, self.offset)
 
     def __post_init__(self):
         if type(self.region) is not str or type(self.field) is not str or type(self.owner) is not int:
             raise ValueError('explicit raw memory location required')
+        if self.offset is not None and (type(self.offset) is not int or not 0 <= self.offset <= (1 << 63) - 8):
+            raise ValueError('invalid raw field displacement')
 
 
 @dataclass(frozen=True)
@@ -122,8 +130,8 @@ def _plan_memory(graph,effects,budget):
     """Compute replacement candidates; require a separate verified emitter.
 
     Effects are keyed by bytecode offset, or supplied by a compiler callable.
-    A distinct SSA owner never proves non-aliasing: any write invalidates its
-    entire region. Exceptional/resume edges discard all available expressions.
+    A distinct SSA owner never proves non-aliasing. Only nonoverlapping
+    fixed words of the same owner survive a write within their region. Exceptional/resume edges discard all available expressions.
     Missing, raising, observing or finalizing operations are full barriers.
     Pure shifts additionally require backend count-in-word and signed-result
     witnesses; a proof here never grants hardware count masking or overflow.
@@ -167,7 +175,12 @@ def _plan_memory(graph,effects,budget):
                 if effect.kind=='write':
                     invalidated=heap_keys.pop(location.region,())
                     budget.charge(len(invalidated))
-                    for expression_to_drop in invalidated:state.pop(expression_to_drop,None)
+                    written=location.cell()
+                    for key in invalidated:
+                        if written.may_alias(key[1].cell()):
+                            state.pop(key,None)
+                        else:
+                            heap_keys.setdefault(location.region,set()).add(key)
                     stored=next((v for v in op.arguments if v.id==effect.stored),None)
                     if stored is None:raise ValueError('stored value must be an operation operand')
                     if stored.type==INT64:
@@ -209,7 +222,7 @@ def _plan_memory(graph,effects,budget):
                         loc=expression[1]
                         owner=transfer(values[loc.owner])
                         if owner is None:continue
-                        expression=('heap',Location(loc.region,owner.id,loc.field))
+                        expression=('heap',Location(loc.region,owner.id,loc.field,loc.offset))
                     else:
                         operands=tuple(transfer(values[n]) for n in expression[2])
                         if any(v is None for v in operands):continue

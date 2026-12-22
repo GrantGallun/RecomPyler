@@ -196,7 +196,8 @@ def _native_abi():
     digest = sha256(b"recompyler-native-run-v2")
     sources = [ROOT / "tools" / name for name in
                ("build_release.py", "_native_run.py", "native_run.h", "native_simd.h", "native_float.cpp")]
-    sources.append(ROOT / "src/recompyler/_instruction_stream.py")
+    sources.extend(ROOT / "src/recompyler" / name for name in
+                   ("_instruction_stream.py", "_storage.py", "_element_graph.py"))
     sources.extend(sorted((ROOT / "src/recompyler").glob("_stencil*.py")))
     sources.extend(sorted((ROOT / "src/recompyler/ir").glob("_typed_stencil*.h")))
     for path in sources:

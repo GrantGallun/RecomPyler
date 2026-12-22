@@ -564,6 +564,16 @@ def _record_bindings(adapter, fn, names, methods):
 
 def _record_recipe(adapter, fn, spec):
     args, _, _, flags, _, extra = spec
+    if len(extra) == 12 and extra[11] is not None:
+        # A guarded buffer plan can carry the current code object. Persist
+        # only its numerical schedule and rebind after verifying the recipe.
+        from recompyler._stencil_compile import ST_GUARD_DISJOINT, ST_GUARD_RANGE, ST_GUARD_LEN, ST_GUARD_ABS
+        required = ST_GUARD_RANGE | ST_GUARD_LEN | ST_GUARD_DISJOINT
+        if ((flags & ~ST_GUARD_ABS) != required or extra[4][1] != 1
+                or any(extra[i] for i in (0, 1, 2, 3, 5, 6, 7, 8, 9))
+                or extra[10] is None or extra[10][0] is not fn.__code__ or extra[10][1] is not None):
+            return None
+        return "buffer-plan", extra[11]
     if flags & getattr(adapter, "STENCIL_PRIVATE_LISTS", 0):
         # Persist fingerprints only. Live code references are reconstructed
         # after verifying the helper definitions in the new interpreter.
@@ -637,7 +647,12 @@ def _load_stencil(adapter, directory, fn):
             return None
         args, slots, rows, flags, pc, arrays, exits, record = marshal.loads(payload[32:], allow_code=False)
         globals_now = guards = tail = ()
-        if record is not None:
+        if record is not None and record[0] == "buffer-plan":
+            if (os.environ.get("RECOMPYLER_STENCIL_SIMD") == "0"
+                    or getattr(adapter, "STENCIL_SIMD_PLAN", None) != 2):
+                return None
+            tail = ((), 0, (code, None), record[1])
+        elif record is not None:
             names, methods, digest, tail = record
             private_lists = flags & getattr(adapter, "STENCIL_PRIVATE_LISTS", 0)
             if private_lists:
@@ -678,15 +693,34 @@ def _restore_layouts(adapter, pack, script, *, use_recipes=True):
     from atexit import register
     handles = []
     watched = []
+    polymorphic = {}
 
     def start(code, offset):
+        if id(code) in polymorphic:
+            # A repeated wrapper may dispatch a different callback at the
+            # same bytecode offset. Reset its local one-shot decisions.
+            remaining, children = polymorphic[id(code)]
+            if not remaining or targets.isdisjoint(children):
+                monitor.set_local_events(tool, code, 0)
+                return
+            polymorphic[id(code)] = remaining - 1, children
+            monitor.set_local_events(tool, code, monitor.events.PY_START)
+            monitor.set_local_events(tool, code, monitor.events.PY_START | monitor.events.CALL)
+            return
         if code.co_filename == script and code.co_name == "<module>":
             monitor.set_events(tool, 0)
             # Global CALL monitoring would also inhibit warm native entries
             # in unrelated code, including the input preparation loops.
             for caller in _sources(code):
-                if _layout_key(caller) in callers:
-                    monitor.set_local_events(tool, caller, monitor.events.CALL)
+                key = _layout_key(caller)
+                if key in callers:
+                    events = monitor.events.CALL
+                    children = {target for site, target in sites if site == key}
+                    if len(children) > 1:
+                        # Bound probes even if this run takes only one branch.
+                        polymorphic[id(caller)] = 64, children
+                        events |= monitor.events.PY_START
+                    monitor.set_local_events(tool, caller, events)
                     watched.append(caller)
         return monitor.DISABLE
 
@@ -705,10 +739,10 @@ def _restore_layouts(adapter, pack, script, *, use_recipes=True):
             if handle is not None:
                 handles.append((handle, True))
                 return
-            from recompyler._stencil_compile import compile_stencil
+            from recompyler._stencil_compile import compile_stencil, install_numeric_variants
             spec = compile_stencil(fn, require_loop=True, arg0=None if arg0 is monitor.MISSING else arg0)
             if spec is not None:
-                handle = adapter.install_stencil(fn, *spec)
+                handle = install_numeric_variants(adapter, fn, spec)
                 if handle is not None:
                     handles.append((handle, False))
         except Exception:
@@ -811,6 +845,9 @@ def arm(adapter, script, cache_dir, paths, *, jit="auto", stats=False, module=No
                         extra += f" excluded={len(excluded)}"
                     if restored:
                         extra += f" layout_hits={sum(h.owner.hits for h, _ in restored)}"
+                        vector_hits = sum(getattr(h.owner, "simd_hits", 0) for h, _ in restored)
+                        if vector_hits:
+                            extra += f" simd_hits={vector_hits}"
                         reused = sum(cached for _, cached in restored)
                         if reused:
                             extra += f" stencil_reused={reused}"
@@ -871,6 +908,8 @@ def arm(adapter, script, cache_dir, paths, *, jit="auto", stats=False, module=No
     tier0_handles = []
     object_bound = set()
     layout_stencils = {}
+    vector_candidates = {}
+    numeric_candidates = {}
     recipes = []
     recipe_hits = 0
     recipe_dir = use_recipes and os.path.isdir(os.path.join(directory, "stencils"))
@@ -1004,8 +1043,12 @@ def arm(adapter, script, cache_dir, paths, *, jit="auto", stats=False, module=No
                     return False
             if try_stencil:
                 from recompyler._stencil_compile import (_StencilPlan, compile_stencil_with_feedback,
+                                                         install_numeric_variants,
                                                          compile_range_regions, prefer_closed_form,
-                                                         ST_ARG_I64_ROWS)
+                                                         ST_ARG_I64_ROWS, ST_HELPER_CHECK_SIZE, ST_CALL_HELPER,
+                                                         ST_BR_ILT, ST_DEOPT, ST_SEQ_NEXT, ST_RANGE_NEXT,
+                                                         ST_HELPER_CHECK_WINDOW,
+                                                         ST_GUARD_DISJOINT)
                 plan = _StencilPlan.for_attempt(code, pending_stencils, retry=allow_retry)
                 lloops = None
                 if (type(arg0) is int and arg0 >= 65536 and "range" in code.co_names
@@ -1017,7 +1060,7 @@ def arm(adapter, script, cache_dir, paths, *, jit="auto", stats=False, module=No
                                                          _plan=plan)
                 if sres is not None:
                     sspec, sfb, backedges, extra_fbs, obs_buf, seq_subscrs, synth_calls = sres
-                    handle = adapter.install_stencil(fn, *sspec)
+                    handle = install_numeric_variants(adapter, fn, sspec, plan)
                     if handle is not None:
                         stencil_names.append(code.co_name)
                         # Object-bound stencils (dict/list/set C-API helpers) already run at C-API
@@ -1030,13 +1073,33 @@ def arm(adapter, script, cache_dir, paths, *, jit="auto", stats=False, module=No
                         # their producer takes no object arguments. Replan them
                         # alongside other warm entries using this process's types.
                         private_lists = sspec[3] & getattr(adapter, "STENCIL_PRIVATE_LISTS", 0)
-                        if (private_lists or any(kind == ST_ARG_I64_ROWS for _, kind, _ in sspec[0])
+                        vector = (len(sspec[5]) == 12 and sspec[5][11] is not None
+                                  and sspec[3] & ST_GUARD_DISJOINT)
+                        if vector:
+                            vector_candidates[key] = handle
+                        # Circular storage retains its descriptor for the small
+                        # input path. Both versions share the checked recipe.
+                        scratch_plan = any(
+                            ins[0] == ST_CALL_HELPER and ins[4] in (ST_HELPER_CHECK_SIZE, ST_HELPER_CHECK_WINDOW)
+                            for ins in sspec[2])
+                        # Preserve observed reduction types across warm launches.
+                        if any(ins[0] == ST_DEOPT and i and i + 1 < len(sspec[2])
+                               and sspec[2][i - 1][0] == ST_BR_ILT
+                               and sspec[2][i + 1][0] in (ST_SEQ_NEXT, ST_RANGE_NEXT)
+                               for i, ins in enumerate(sspec[2])):
+                            scratch_plan = True
+                        if (vector or scratch_plan or private_lists
+                                or any(type(source) is tuple or kind == ST_ARG_I64_ROWS
+                                       for source, kind, _ in sspec[0])
                                 or (sspec[5][3] and any(g[1] == "__init__" for g in sspec[5][6]))
                                 or (len(sspec[-1]) == 10 and len(sspec[-1][8]) > 1)):
                             _remember_layout(code, handle, caller_code, frame)
+                        if getattr(handle.owner, "alternate_hits", None) is not None:
+                            numeric_candidates[key] = handle, key in layout_stencils
+                            _remember_layout(code, handle, caller_code, frame)
                         if use_recipes and code.co_filename == script and len(recipes) < 16:
                             record = None
-                            if sspec[5][6] or private_lists:
+                            if vector or sspec[5][6] or private_lists:
                                 try:
                                     record = _record_recipe(adapter, fn, sspec)
                                 except Exception:
@@ -1196,8 +1259,10 @@ def arm(adapter, script, cache_dir, paths, *, jit="auto", stats=False, module=No
 
     def _needs_layout_sample(code):
         plan = pending_stencils.get(id(code))
-        return (plan is not None and plan.code_ref() is code and plan.usage
-                and code.co_argcount and code.co_varnames[0] in plan.usage[5])
+        return (plan is not None and plan.code_ref() is code and code.co_argcount
+                and ((plan.usage and code.co_varnames[0] in plan.usage[5])
+                     or (plan.decoded and len(plan.decoded[0]) > 2
+                         and plan.decoded[0][2][1] == "UNPACK_SEQUENCE")))
 
     def _precompile_callees(caller_code):
         if not has_fast_tier0 or compiling or finished or _skip_code(caller_code):
@@ -1208,6 +1273,12 @@ def arm(adapter, script, cache_dir, paths, *, jit="auto", stats=False, module=No
         caller_scanned.add(ckey)
         caller_fn = _find_function(caller_code, fn_cache, sys._getframe(2))
         if caller_fn is None:
+            # Generators and local wrappers often have no module binding.
+            # With warm recipes available, inspect the actual callee at
+            # CALL, before its first frame starts. The caller budget still
+            # applies and untaken paths never trigger an installation.
+            if recipe_dir:
+                _watch_code_for_rearm(caller_code)
             return
         mod = getattr(caller_fn, "__module__", None)
         if _is_internal_module(mod):
@@ -1372,17 +1443,30 @@ def arm(adapter, script, cache_dir, paths, *, jit="auto", stats=False, module=No
         tid = id(target)
         if tid in jit_attempted:
             monitor.set_events(tool, 0)
-            return None
+            return disable if tid in layout_stencils else None
         mod = fn.__module__
         if _is_internal_module(mod):
             return disable
         if (has_fast_tier0 and type(callable_obj) is FunctionType
                 and len(target.co_code) <= 2048):
             live_arg0 = None if arg0 is monitor.MISSING else arg0
+            if (type(live_arg0) is FunctionType and target.co_filename == script
+                    and live_arg0.__code__.co_filename == script
+                    and id(live_arg0.__code__) not in jit_attempted
+                    and caller_call_counts.get(tid, 0) < 64):
+                # Probe the actual call inside a higher-order wrapper. A
+                # previous callback may have disabled the same CALL offset.
+                if tid in jit_active_callers:
+                    current = monitor.get_local_events(tool, target)
+                    monitor.set_local_events(tool, target, current & ~events.CALL)
+                    monitor.set_local_events(tool, target, current | events.CALL)
+                else:
+                    _watch_code_for_rearm(target)
             can_try = (tid not in tier0_checked) or (
                 live_arg0 is not None and tid not in tier0_live_retried
                 and (type(live_arg0) is FunctionType or type(live_arg0) is BuiltinFunctionType
-                     or (type(live_arg0) is list and live_arg0 and _needs_layout_sample(target)))
+                     or ((type(live_arg0) is list or type(live_arg0) is tuple)
+                         and live_arg0 and _needs_layout_sample(target)))
             )
             if can_try and _try_tier0_fn(callable_obj, caller_code=code, allow_retry=(tid in tier0_checked), arg0=live_arg0):
                 return None
@@ -1529,18 +1613,33 @@ def arm(adapter, script, cache_dir, paths, *, jit="auto", stats=False, module=No
         # A start entry trained from bytecode feedback cannot recover the
         # packed layout. Keep real completions, not speculative installs.
         layouts = []
+        # A short input may complete on the scalar path without exercising
+        # the vector schedule. Keep its ordinary training opportunity.
+        for cid, handle in vector_candidates.items():
+            if not handle.owner.simd_hits:
+                layout_stencils.pop(cid, None)
+        # Keep existing training for single-type workloads. A single
+        # portable recipe cannot describe both numeric signatures.
+        for cid, (handle, already) in numeric_candidates.items():
+            if not already and not handle.owner.alternate_hits:
+                layout_stencils.pop(cid, None)
         for cid, (handle, key) in layout_stencils.items():
             if getattr(getattr(handle, "owner", None), "hits", 0):
                 counts.pop(cid, None)
                 layouts.append(key)
         layout_stencils.clear()
         for code, spec, record in recipes:
-            if spec[5][4][0]:
+            numeric = numeric_candidates.get(id(code))
+            if numeric and (not numeric[1] or numeric[0].owner.alternate_hits):
+                continue
+            candidate = vector_candidates.get(id(code))
+            if spec[5][4][0] and (candidate is None or candidate.owner.simd_hits):
                 try:
                     _publish_stencil(adapter, directory, code, spec, record)
                 except Exception:
                     pass
         recipes.clear()
+        vector_candidates.clear()
         while tier0_handles:
             handle = tier0_handles.pop()
             try:

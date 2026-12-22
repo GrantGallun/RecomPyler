@@ -682,6 +682,7 @@ static PyMethodDef methods[]={
     {"spawn_run_compiler",typed_run_spawn,METH_VARARGS,NULL},
     {"install_tier0",install_tier0,METH_VARARGS,NULL},
     {"install_stencil",install_stencil,METH_VARARGS,NULL},
+    {"install_stencil_pair",install_stencil_pair,METH_VARARGS,NULL},
     {"install_listcomp_loops",install_listcomp_loops,METH_VARARGS,NULL},
     {"install_fused_np",install_fused_np,METH_VARARGS,NULL},
 #ifdef RC_ST_HAS_X64_INTRIN

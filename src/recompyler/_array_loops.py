@@ -230,7 +230,7 @@ def _split_run(np, core, program, values, instructions, shape, steps, workers, s
     return [named[ref] for ref in split.finals], workers, steps, elapsed, len(split.once)
 
 
-def _evaluate(frame, plan):
+def _evaluate(frame, plan, repeats=1):
     _, steps, index, program = plan
     local, namespace = frame.f_locals, frame.f_globals
     # LOAD_NAME checks locals first and can invoke arbitrary mapping hooks.
@@ -266,6 +266,17 @@ def _evaluate(frame, plan):
     workers = min(os.process_cpu_count() or 1, 8, n // 24576)
     from ._array_program import split_steps
     split = split_steps(program) if len(instructions) > 1 else None
+    # Only compare equivalent schedules. The CPU may remove entire
+    # invariant subgraphs and the GPU estimate must not count that work.
+    if (split is None and os.name == "nt" and steps >= 64
+            and n * steps * len(program.operations) >= 64_000_000
+            and os.environ.get("RECOMPYLER_ARRAY_CUDA") != "0"
+            and os.environ.get("RECOMPYLER_ARRAY_SIMD") != "0"):
+        from . import _array_cuda
+        if _array_cuda.profitable(core, program, values, n, steps, workers, repeats):
+            result = _array_cuda.run(core, program, values, shape, steps)
+            if result is not None:
+                return result
     native = _native(core, program, values, shape, steps, workers, split)
     if native is not None:
         return native
@@ -304,8 +315,8 @@ def _numpy(np, core, program, values, instructions, shape, steps, workers):
     return arrays, workers, steps, None, 0
 
 
-def _enter(frame, plan):
-    result = _evaluate(frame, plan)
+def _enter(frame, plan, repeats=1):
+    result = _evaluate(frame, plan, repeats)
     if result is None:
         return
     arrays, workers, steps, compile_ns, hoisted = result
@@ -330,7 +341,7 @@ def _enter(frame, plan):
     return workers, steps, compile_ns, hoisted
 
 
-def arm_script(script, stats, *, compiled=None):
+def arm_script(script, stats, *, compiled=None, repeats=1):
     """Install local events on supplied code or after the script's first PY_START."""
     if sys.version_info[:2] != (3, 14):
         return
@@ -347,7 +358,7 @@ def arm_script(script, stats, *, compiled=None):
         if not plan:
             return mon.DISABLE
         try:
-            entry = _enter(sys._getframe(1), plan)
+            entry = _enter(sys._getframe(1), plan, repeats)
         except Exception:
             return
         if entry:
@@ -356,6 +367,7 @@ def arm_script(script, stats, *, compiled=None):
             if stats and hits[0] == 1:
                 program = plan[3]
                 backend = ("backend=numpy" if compile_ns is None else
+                           f"backend=cuda setup_us={compile_ns / 1000:.1f}" if not workers else
                            f"backend=avx2 native_compile_us={compile_ns / 1000:.1f}")
                 print(f"[recompyler] numpy_loop={program.operations[0][0]} steps={steps} workers={workers} "
                       f"ops={len(program.operations)} buffers={len(program.outputs)+program.buffers} "

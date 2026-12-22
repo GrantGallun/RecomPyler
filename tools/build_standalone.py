@@ -177,10 +177,98 @@ def _copy_inputs(prefix, source, destination, slots):
         yield f'  store i64 {var}_v, ptr {var}_arg, align 8'
 
 
+def _project_parameter(spec):
+    """Summarize a leaf that uses one array solely as array[index_arg]."""
+    from recompyler._stencil_graph import reads
+    args, count, rows, flags, pc, extra = spec
+    arrays = [(i, k, slot) for i, k, slot in args if k in ARRAY_KINDS]
+    if len(arrays) != 1 or extra[3]:
+        return
+    pos, kind, slot = arrays[0]
+    base = slot * 8
+    descriptor = {base, base + 8}
+    index = None
+    modified = set()
+    scalar = []
+    for row in rows:
+        op, a, b, dst, imm, _ = row
+        if op == st.ST_ARR_LOAD:
+            if a != base or b in modified or (index is not None and b != index):
+                return
+            index = b
+            scalar.append((st.ST_MOV, base, 0, dst, 0, 0))
+        else:
+            if op in _RETURNS or op == st.ST_RET_ARG:
+                if a in descriptor:
+                    return
+                scalar.append(row)
+                continue
+            operands = () if op in (st.ST_CONST_I64, st.ST_CONST_F64) else reads(row)
+            if operands is None or not descriptor.isdisjoint(operands):
+                return
+            scalar.append(row)
+        modified.add(dst)
+    index_arg = next((i for i, k, s in args if k == st.ST_ARG_I64 and s * 8 == index), None)
+    if index_arg is None:
+        return
+    args = list(args)
+    scalar_kind = (st.ST_ARG_I64 if kind in (st.ST_ARG_I64_SEQ_RO, st.ST_ARG_I64_SEQ_RW)
+                   else st.ST_ARG_F64)
+    args[pos] = pos, scalar_kind, slot
+    return pos, index_arg, (tuple(args), count, tuple(scalar), flags, pc, extra)
+
+
+def _specialize_calls(linked):
+    """Pass a just-stored value to a separate scalar copy of a direct callee.
+
+    The original checked store dominates the call. It cannot have an
+    intervening write, observer, negative-index normalization or failed check.
+    Keep the original function for every other call site.
+    """
+    summaries = {name: _project_parameter(spec) for name, spec in linked.items()}
+    result = linked.copy()
+    for caller, spec in linked.items():
+        rows = list(spec[2])
+        targets = {r[5] for r in rows}
+        for pc, (op, a, b, dst, imm, target) in enumerate(rows):
+            if op != st.ST_DIRECT_CALL or pc in targets or not pc:
+                continue
+            name, sources = imm
+            summary = summaries.get(name)
+            if summary is None:
+                continue
+            pos, index_arg, variant = summary
+            prev, base, index, value, *_ = rows[pc - 1]
+            if (prev != st.ST_ARR_STORE or base != 8 * sources[pos]
+                    or index != 8 * sources[index_arg]):
+                continue
+            _call_slots(spec, linked[name], sources)
+            replacement = list(sources)
+            replacement[pos] = value // 8
+            _call_slots(spec, variant, replacement)
+            key = name + '$value'
+            result[key] = variant
+            rows[pc] = op, a, b, dst, (key, tuple(replacement)), target
+        result[caller] = (*spec[:2], tuple(rows), *spec[3:])
+    return result
+
+
+def _unread_arrays(spec):
+    """A private array whose data never escapes still needs bounds checks."""
+    candidates = {slot * 8 for slot, _ in spec[5][3]}
+    for op, a, b, d, imm, target in spec[2]:
+        if op == st.ST_DIRECT_CALL:
+            candidates.difference_update(slot * 8 for slot in imm[1])
+        elif op in (st.ST_ARR_LOAD, st.ST_SEQ_NEXT, st.ST_INIT_RANGE, st.ST_LOCAL_APPEND):
+            candidates.discard(a)
+    return candidates
+
+
 def kernel_ir(program):
     linked = _module(program)
     if not linked or any(runtime_dependencies(spec, linked=linked) for spec in linked.values()):
         raise ValueError('cannot link a hosted stencil as a standalone kernel')
+    linked = _specialize_calls(linked)
     if __package__:
         from . import gen_stencils as gen
     else:
@@ -273,6 +361,7 @@ def _reserve_list(pc, owner, base, length, *, append=False):
 def _function_ir(symbol, spec, linked, symbols, gen, templates):
     _, count, program, *_ = spec
     owned = {slot * 8: i for i, (slot, _) in enumerate(spec[5][3])}
+    unread = _unread_arrays(spec)
     lines = []
     if owned:
         lines.extend(_owning_frame(symbol, owned))
@@ -323,8 +412,28 @@ def _function_ir(symbol, spec, linked, symbols, gen, templates):
                       f'  store i64 {p}needed, ptr {p}lenptr, align 8',
                       f'  br label %pc{pc + 1}']
             continue
+        if op == st.ST_ARR_STORE and a in unread:
+            # Preserve Python negative indexing and the original failure tag.
+            lines += [f'  %idxp{pc} = getelementptr i8, ptr %slots, i64 {b}',
+                      f'  %idx{pc} = load i64, ptr %idxp{pc}, align 8',
+                      f'  %lenp{pc} = getelementptr i8, ptr %slots, i64 {a + 8}',
+                      f'  %len{pc} = load i64, ptr %lenp{pc}, align 8',
+                      f'  %low{pc} = sub i64 0, %len{pc}',
+                      f'  %min{pc} = icmp sge i64 %idx{pc}, %low{pc}',
+                      f'  %max{pc} = icmp slt i64 %idx{pc}, %len{pc}',
+                      f'  %valid{pc} = and i1 %min{pc}, %max{pc}',
+                      f'  br i1 %valid{pc}, label %pc{pc + 1}, label %oob{pc}',
+                      f'oob{pc}:', '  ret i64 -1']
+            continue
         if op in INITIALIZERS:
             lines.extend(_reserve_list(pc, owned[a], a, b))
+            if op == st.ST_INIT_FILL and a in unread:
+                p = f'%buf{pc}_'
+                lines += [f'  {p}logical = select i1 {p}empty, i64 0, i64 {p}len',
+                          f'  {p}extent = getelementptr i8, ptr %slots, i64 {a + 8}',
+                          f'  store i64 {p}logical, ptr {p}extent, align 8',
+                          f'  br label %pc{pc + 1}']
+                continue
             imm = ((1 << 63) - 1) // 8
         if op == st.ST_RET_ARG:
             # The native ABI has no object identity. Resolve the scalar tag

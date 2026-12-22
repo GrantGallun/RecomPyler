@@ -3533,3 +3533,119 @@ def test_stage2_pyobj_containers_recursion_and_osr_deopt():
     finally:
         for h in handles:
             h.close()
+
+
+@pytest.mark.parametrize("vector", [False, True])
+def test_repeated_storage_plans_restore_without_losing_guards(tmp_path, monkeypatch, vector):
+    monkeypatch.setenv("RECOMPYLER_STENCIL_SIMD", "1")
+    monkeypatch.setenv("RECOMPYLER_STENCIL_CACHE", "1")
+    script = tmp_path / "work.py"
+    source = """from array import array
+import sys
+def apply(data):
+    for i in range(len(data)):
+        data[i] += 3.
+        data[i] *= 0.5
+data = array('d', [1., 2.] * 5000)
+if 'boxed' in sys.argv:
+    data = list(data)
+for _ in range(4):
+    apply(data)
+print(sum(data))
+""" if vector else """def apply(n):
+    data = [0] * n
+    total = 0
+    for i in range(n):
+        data[i] = i + 1
+        total += data[i] * data[i]
+    return total
+print(apply(20000))
+"""
+    script.write_text(source)
+    expected = invoke(tmp_path, script, plain=True)
+    first = invoke(tmp_path, "--stats", script)
+    assert first.returncode == expected.returncode == 0 and first.stdout == expected.stdout
+    assert b"stencils=1(apply)" in first.stderr
+    wait_for_publication(tmp_path)
+    warm = invoke(tmp_path, "--stats", script)
+    assert warm.returncode == 0 and warm.stdout == expected.stdout
+    assert b"stencil_reused=1" in warm.stderr, warm.stderr
+    if vector:
+        assert b"simd_hits=4" in warm.stderr
+        boxed = invoke(tmp_path, "--stats", script, "boxed")
+        assert boxed.returncode == 0 and boxed.stdout == expected.stdout
+        assert b"simd_hits=" not in boxed.stderr
+        monkeypatch.setenv("RECOMPYLER_STENCIL_SIMD", "0")
+        disabled = invoke(tmp_path, "--stats", script)
+        assert disabled.returncode == 0 and disabled.stdout == expected.stdout
+        assert b"simd_hits=" not in disabled.stderr
+    script.write_text(source.replace("3.", "7.") if vector else source.replace("i + 1", "i + 3"))
+    changed = invoke(tmp_path, "--stats", script)
+    assert changed.stdout == invoke(tmp_path, script, plain=True).stdout != first.stdout
+    assert b"stencil_reused=" not in changed.stderr
+
+
+def test_short_update_still_trains_ordinary_cache(tmp_path, monkeypatch):
+    monkeypatch.setenv("RECOMPYLER_STENCIL_SIMD", "1")
+    monkeypatch.setenv("RECOMPYLER_STENCIL_CACHE", "1")
+    script = tmp_path / "tiny.py"
+    script.write_text("""from array import array
+def apply(data):
+    for i in range(len(data)):
+        data[i] += 3.
+        data[i] *= 0.5
+data = array('d', [1., 2.] * 10)
+apply(data)
+print(sum(data))
+""")
+    cold = invoke(tmp_path, "--stats", script)
+    assert cold.returncode == 0 and b"stencils=1(apply)" in cold.stderr
+    assert b"simd_hits=" not in cold.stderr
+    wait_for_publication(tmp_path)
+    warm = invoke(tmp_path, "--stats", script)
+    assert warm.returncode == 0 and warm.stdout == cold.stdout
+    assert b"mode=warm-cache" in warm.stderr and b"stencil_reused=" not in warm.stderr
+
+
+def test_cached_circular_scratch_rechecks_length(tmp_path, monkeypatch):
+    monkeypatch.setenv("RECOMPYLER_STENCIL_CACHE", "1")
+    script = tmp_path / "history.py"
+    script.write_text("""import sys
+def apply(n):
+    a = [7] * n
+    for i in range(n):
+        a[i] = a[i-16] + i
+    return a[-16] + a[-1]
+print(sum(apply(int(sys.argv[1])) for _ in range(10)))
+""")
+    cold = invoke(tmp_path, "--stats", script, "200000")
+    assert cold.returncode == 0 and b"stencils=1(apply)" in cold.stderr
+    wait_for_publication(tmp_path)
+    for n in ("200000", "33", "131072"):
+        warm = invoke(tmp_path, "--stats", script, n)
+        expected = invoke(tmp_path, script, n, plain=True)
+        assert warm.returncode == expected.returncode == 0 and warm.stdout == expected.stdout
+        assert b"stencil_reused=1" in warm.stderr and b"deopts=" not in warm.stderr, warm.stderr
+        assert b"hits=10 " in warm.stderr, warm.stderr
+
+
+def test_cached_generator_observes_only_taken_calls(tmp_path, monkeypatch):
+    monkeypatch.setenv("RECOMPYLER_STENCIL_CACHE", "1")
+    path = tmp_path / "gen.py"
+    path.write_text("""import sys
+def apply(n):
+    a = [3] * n
+    for i in range(n):
+        a[i] = a[i-1] - a[i-2] + i
+    return a[-1]
+print(sum(apply(50000) if sys.argv[1] == 'yes' else 7 for _ in range(4)))
+""")
+    cold = invoke(tmp_path, "--stats", path, "yes")
+    assert cold.returncode == 0 and b"stencils=1(apply)" in cold.stderr
+    wait_for_publication(tmp_path)
+    warm = invoke(tmp_path, "--stats", path, "yes")
+    assert warm.returncode == 0 and warm.stdout == cold.stdout
+    assert b"stencil_reused=1" in warm.stderr and b"hits=4 " in warm.stderr, warm.stderr
+    skipped = invoke(tmp_path, "--stats", path, "no")
+    assert skipped.returncode == 0 and skipped.stdout.strip() == b"28"
+    assert b"stencil_reused=" not in skipped.stderr and b"(apply)" not in skipped.stderr

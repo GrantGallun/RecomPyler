@@ -1,7 +1,7 @@
 """Local value numbering for restartable Tier-0 slot programs."""
 
 from ._stencil_compile import (
-    ST_ARR_LOAD, ST_FABS, ST_FADD, ST_FIELD_LOAD, ST_FMUL, ST_FNEG, ST_FSUB,
+    ST_ARR_LOAD, ST_ARR_STORE, ST_FIELD_STORE, ST_FABS, ST_FADD, ST_FIELD_LOAD, ST_FMUL, ST_FNEG, ST_FSUB,
     ST_I64_TO_F64, ST_IAND, ST_IOR, ST_IXOR, ST_MOV, _PURE_BINARY, _PURE_UNARY,
 )
 
@@ -116,14 +116,106 @@ def _mark_dead_writes(body, targets, drop):
             dead.clear()
 
 
+def _has_store_consumer(body):
+    """Cheap overestimate before loading the storage planner.
+
+    Track copies and raw projections, ignoring overwrites and possible
+    aliasing. A swap often stores to two different indices of the same
+    array. Only repeated projections need the full versioned analysis.
+    """
+    cells = set()
+    copies = {}
+    for op, a, b, dst, imm, _ in body:
+        if op == ST_ARR_STORE or op == ST_FIELD_STORE:
+            key = (copies.get(a, a), copies.get(b, b), None) if op == ST_ARR_STORE else (copies.get(a, a), None, imm)
+            if key in cells:
+                return True
+            cells.add(key)
+        elif cells:
+            if op == ST_ARR_LOAD:
+                if (copies.get(a, a), copies.get(b, b), None) in cells:
+                    return True
+            elif op == ST_FIELD_LOAD:
+                if (copies.get(a, a), None, imm) in cells:
+                    return True
+            elif op == ST_MOV:
+                copies[dst] = copies.get(a, a)
+            elif op not in _PURE_BINARY and op not in _PURE_UNARY:
+                cells.clear()
+                copies.clear()
+    return False
+
+
+def _forward_stores(body, targets):
+    """Keep writes virtual until the next observer or the last same-cell store.
+
+    Only whole-function restart programs reach this pass. Their field and
+    indexed stores write raw words into private or shadow storage. Retain
+    the final check and store, and never move a check across a possible exit.
+    """
+    from ._storage import Cell, SlotValues, VirtualHeap
+
+    values = heap = pending = None
+    drop = set()
+    for pc, (op, a, b, dst, imm, target) in enumerate(body):
+        if pc in targets:
+            values = heap = pending = None
+        if op in (ST_ARR_STORE, ST_FIELD_STORE, ST_ARR_LOAD, ST_FIELD_LOAD):
+            store = op in (ST_ARR_STORE, ST_FIELD_STORE)
+            if values is None:
+                if not store:
+                    continue
+                values, heap = SlotValues(), VirtualHeap()
+            if op in (ST_ARR_STORE, ST_ARR_LOAD):
+                cell = Cell("raw", values.read(a), values.read(b), None, values.read(a + 8))
+                source = dst
+            else:
+                cell = Cell("raw", values.read(a), "field", imm)
+                source = b
+            if store:
+                if pending is not None and pending[0] == cell:
+                    drop.add(pending[1])
+                heap.write(cell, values.read(source))
+                pending = cell, pc
+                continue
+            value = heap.cells.get(cell)
+            if value is not None:
+                slot = values.materialized(value)
+                if slot is not None:
+                    body[pc] = [ST_MOV, slot, 0, dst, 0, target]
+                    values.bind(dst, value)
+                    continue
+            # A real read may observe a pending write or fail a bounds check.
+            pending = None
+            values.bind(dst, ~pc)
+        elif values is not None:
+            if op == ST_MOV:
+                values.bind(dst, values.read(a))
+            elif op in _PURE_BINARY or op in _PURE_UNARY:
+                if op not in _NONTRAPPING:
+                    pending = None
+                values.bind(dst, ~pc)
+            else:
+                values = heap = pending = None
+    return drop
+
+
 def optimize(body):
     """Reuse expressions and remove redundant writes in place before relocation."""
     targets = {row[5] for row in body if row[5] >= 0}
+    if _has_store_consumer(body):
+        erased = _forward_stores(body, targets)
+        if erased:
+            _compact(body, targets, erased)
+            targets = {row[5] for row in body if row[5] >= 0}
     drop = set()
     if _reuse(body, targets, drop):
         _mark_dead_writes(body, targets, drop)
-    if not drop:
-        return
+    if drop:
+        _compact(body, targets, drop)
+
+
+def _compact(body, targets, drop):
     if not targets:
         body[:] = [row for pc, row in enumerate(body) if pc not in drop]
         return
@@ -142,3 +234,593 @@ def optimize(body):
         if row[5] >= 0:
             row[5] = labels[row[5]]
     body[:] = kept
+
+
+# Wider scalar histories cost a shift per live word on each iteration.
+_MAX_SCALARS = 2
+_MAX_HISTORY = 1024
+# At 1 MiB, all measured long-distance loops benefited from bounded
+# storage. Shorter inputs keep the original unmasked loop.
+_CIRCULAR_MIN = 131072
+
+
+def _numeric_reads(row):
+    # Mask fusion packs additional slot offsets into the immediate.
+    from . import _stencil_compile as st
+    op, a, b, _, imm, _ = row
+    if op in (st.ST_IMUL_ADD_MASK, st.ST_IMUL_SUB_MASK):
+        return a, b, imm & 0xffffffff, imm >> 32
+    if op in (st.ST_IADD_MASK, st.ST_ISUB_MASK, st.ST_IMUL_MASK, st.ST_ILSHIFT_MASK):
+        return a, b, imm >> 32
+    return reads(row)
+
+
+def _iteration_accesses(body, header, end, base, constants, negative, independent):
+    """Prove the relative index of every scratch access along every path.
+
+    The only allowed backedges lead to the range header. The remainder
+    is a DAG in program order. At a join, keep only equal index facts,
+    and track separately whether any or all paths have written a[i].
+    """
+    from . import _stencil_compile as st
+    _, cur, stop, index, _, _ = body[header]
+    protected = {base, base + 8, cur, stop, index}
+    states = {}
+    loads, stores, backs = {}, set(), {}
+    minimum = 0
+    multiple = overlap = needs_seed = False
+    facts, may, must = {index: 0}, False, False
+
+    def merge(pc, incoming, some, every):
+        old = states.get(pc)
+        if old is None:
+            states[pc] = incoming.copy(), some, every
+        else:
+            known, any_old, all_old = old
+            known = {s: lag for s, lag in known.items() if incoming.get(s) == lag}
+            states[pc] = known, some or any_old, every and all_old
+
+    for pc in range(header + 1, end):
+        if pc in states:
+            if facts is not None:
+                merge(pc, facts, may, must)
+            facts, may, must = states.pop(pc)
+        if facts is None:
+            return None
+        op, a, b, dst, imm, target = body[pc]
+        if op == st.ST_POLL_BREAKER:
+            if pc + 1 >= end or body[pc + 1][0] != st.ST_JMP or body[pc + 1][5] != header:
+                return None
+            continue
+        if op == st.ST_JMP and target == header:
+            if body[pc - 1][0] != st.ST_POLL_BREAKER:
+                return None
+            backs[pc] = may, must
+            facts = None
+            continue
+        if op == st.ST_JMP or st.ST_BR_ILT <= op <= st.ST_BR_FGE:
+            if not pc < target < end or (op != st.ST_JMP and
+                    (a in (base, base + 8) or b in (base, base + 8))):
+                return None
+            if body[target][0] == st.ST_JMP and body[target][5] == header:
+                return None  # no path may enter between the history shift and the jump
+            merge(target, facts, may, must)
+            if op == st.ST_JMP:
+                facts = None
+            continue
+        if op == ST_ARR_STORE:
+            if a in independent and b not in (base, base + 8) and dst not in (base, base + 8):
+                continue
+            if a != base or facts.get(b) != 0 or dst in (base, base + 8):
+                return None
+            stores.add(pc)
+            multiple |= may
+            may = must = True
+            continue
+        if dst in protected:
+            return None
+        lag = None
+        if op == ST_ARR_LOAD and a == base:
+            distance = facts.get(b)
+            if distance is None or not 0 <= distance <= _MAX_HISTORY:
+                return None
+            loads[pc] = distance
+            if distance:
+                # When n == distance a negative subscript aliases a[i].
+                # A read following a possible write then needs n > distance.
+                if distance > 1 or may:
+                    minimum = max(minimum, distance + int(may))
+                overlap |= may
+            else:
+                needs_seed |= not must
+        else:
+            operands = _numeric_reads(body[pc])
+            if (operands is None or op == ST_FIELD_LOAD
+                    or base in operands or base + 8 in operands):
+                return None
+            if op == ST_MOV:
+                lag = facts.get(a)
+            elif op == st.ST_ISUB and a in facts and b in constants:
+                lag = facts[a] + constants[b]
+            elif op == st.ST_IADD and a in facts and b in negative:
+                lag = facts[a] + negative[b]
+        if lag is None:
+            facts.pop(dst, None)
+        else:
+            facts[dst] = lag
+    if facts is not None or not backs or not stores:
+        return None
+    return loads, stores, backs, minimum, multiple, overlap, needs_seed
+
+
+def _circular_scratch(body, fill, header, loads, stores, minimum, depth, overlap,
+                      next_slot, budget):
+    """Keep a bounded history in the runtime's existing inline array.
+
+    Before the first store, distance == capacity refers to the word being
+    replaced. After a store the two must be distinct. Mask each operand
+    modulo the power-of-two capacity, including the original exit indices.
+    """
+    from . import _stencil_compile as st
+    capacity = 1 << (depth + int(overlap) - 1).bit_length()
+    if (capacity > _MAX_HISTORY or next_slot + 4 > st.STENCIL_MAX_SLOTS
+            or body[-1][0] not in (st.ST_RET_I64, st.ST_RET_F64, st.ST_RET_BOOL, st.ST_RET_NONE)):
+        return 0
+    _, base, size, seed, _, _ = body[fill]
+    _, _, _, index, _, end = body[header]
+    length, mask, cursor, tmp = (8 * (next_slot + i) for i in range(4))
+    result, labels = [], []
+    for pc, row in enumerate(body):
+        labels.append(len(result))
+        if pc == fill:
+            guard = len(result) + 1
+            result.extend((
+                [st.ST_CONST_I64, 0, 0, tmp, max(_CIRCULAR_MIN, minimum), -1],
+                [st.ST_BR_ILT, size, tmp, 0, 0, -1],
+                [ST_MOV, size, 0, length, 0, -1],
+                [st.ST_CALL_HELPER, length, 0, 0, st.ST_HELPER_CHECK_SIZE, -1],
+                [st.ST_CONST_I64, 0, 0, tmp, capacity, -1],
+                [st.ST_INIT_FILL, base, tmp, seed, 0, -1],
+                [st.ST_CONST_I64, 0, 0, mask, capacity - 1, -1],
+            ))
+        elif pc in loads:
+            if pc >= end:
+                result.append([st.ST_IADD, length, row[2], tmp, 0, -1])
+                result.append([st.ST_IAND, tmp, mask, tmp, 0, -1])
+                offset = tmp
+            elif loads[pc] in (0, capacity):
+                offset = cursor
+            else:
+                result.append([st.ST_IAND, row[2], mask, tmp, 0, -1])
+                offset = tmp
+            result.append([ST_ARR_LOAD, base, offset, row[3], 0, -1])
+        elif pc in stores:
+            result.append([ST_ARR_STORE, base, cursor, row[3], 0, -1])
+        else:
+            result.append(row.copy())
+            if pc == header:
+                result.append([st.ST_IAND, index, mask, cursor, 0, -1])
+    # Both versions end in a return. Share the prologue and enter the
+    # original allocation directly when masking would cost more than fill.
+    if len(result) + len(body) - fill > budget:
+        return 0
+    labels.append(len(result))
+    for row in result:
+        if row[5] >= 0:
+            row[5] = labels[row[5]]
+    result[guard][5] = len(result)
+    shift = len(result) - fill
+    for row in body[fill:]:
+        copy = row.copy()
+        if copy[5] > 0:
+            copy[5] += shift
+        result.append(copy)
+    body[:] = result
+    return 4
+
+
+def _separate_lifetimes(body, owned, constants, negative, next_slot, budget):
+    """Partition nonoverlapping lifetimes at allocation sites.
+
+    Require each descriptor to be used only inside its own interval and
+    every edge to stay local. Scalars can cross a boundary unchanged.
+    """
+    from . import _stencil_compile as st
+    starts = [(pc, row[1] // 8) for pc, row in enumerate(body)
+              if row[0] == st.ST_INIT_FILL or
+              (row[0] == st.ST_CALL_HELPER and row[4] == st.ST_HELPER_LOCAL_FILL)]
+    if len(starts) != len(owned) or {s for _, s in starts} != set(owned):
+        return 0
+    descriptors = {8 * s + i for s in owned for i in (0, 8)}
+    starts[0] = (0, starts[0][1])
+    regions = []
+    for j, (start, slot) in enumerate(starts):
+        end = starts[j + 1][0] if j + 1 < len(starts) else len(body)
+        forbidden = descriptors - {8 * slot, 8 * slot + 8}
+        fragment = []
+        for row in body[start:end]:
+            op, a, b, dst, imm, target = row
+            if op in (st.ST_RANGE_NEXT, st.ST_ARR_STORE, st.ST_INIT_FILL) or (
+                    op == st.ST_CALL_HELPER and imm == st.ST_HELPER_LOCAL_FILL):
+                operands = (a, b, dst)
+            elif op in (st.ST_JMP, st.ST_POLL_BREAKER, st.ST_RET_NONE):
+                operands = ()
+            elif op in (st.ST_CONST_I64, st.ST_CONST_F64):
+                operands = (dst,)
+            elif op in (st.ST_RET_I64, st.ST_RET_F64, st.ST_RET_BOOL):
+                operands = (a,)
+            elif st.ST_BR_ILT <= op <= st.ST_BR_FGE:
+                operands = (a, b)
+            else:
+                inputs = _numeric_reads(row)
+                if inputs is None:
+                    return 0
+                operands = (*inputs, dst)
+            if not forbidden.isdisjoint(operands):
+                return 0
+            if op in (st.ST_JMP, st.ST_RANGE_NEXT) or st.ST_BR_ILT <= op <= st.ST_BR_FGE:
+                if not start <= target < end:
+                    return 0
+                target -= start
+            else:
+                target = -1
+            fragment.append([op, a, b, dst, imm, target])
+        regions.append((slot, fragment))
+
+    result, kept = [], []
+    # Lifetimes do not overlap, so their scalar scratch slots can overlap.
+    extra = 0
+    for slot, fragment in regions:
+        candidate = [slot]
+        extra = max(extra, _project(fragment, candidate, constants, negative, next_slot, budget, ()))
+        kept.extend(candidate)
+        for row in fragment:
+            if row[5] >= 0:
+                row[5] += len(result)
+        result.extend(fragment)
+    if len(result) > budget or len(kept) == len(owned):
+        return 0
+    body[:] = result
+    owned[:] = kept
+    return extra
+
+
+def virtualize_scratch(body, owned, constants, negative, next_slot, budget):
+    """Plan each unique private allocation against the other live owners.
+
+    Scalar rewrites go first. Only one circular version is emitted so the
+    number of loop versions cannot grow exponentially with the owner count.
+    """
+    if len(owned) <= 1:
+        return _project(body, owned, constants, negative, next_slot, budget, ())
+    if any(type(slot) is not int for slot in owned) or len(set(owned)) != len(owned):
+        return 0
+    from . import _stencil_compile as st
+    if sum(row[0] == st.ST_RANGE_NEXT for row in body) > 1:
+        return _separate_lifetimes(body, owned, constants, negative, next_slot, budget)
+    used = 0
+    for slot in tuple(owned):
+        candidate = [slot]
+        others = {other * 8 for other in owned if other != slot}
+        used += _project(body, candidate, constants, negative, next_slot + used, budget, others)
+        if not candidate:
+            owned.remove(slot)
+    return used
+
+
+def _project(body, owned, constants, negative, next_slot, budget, independent):
+    """Choose scalar or circular storage for a private counted traversal.
+
+    Return the number of additional slots. Failure leaves the original
+    instructions and ownership table untouched.
+    """
+    from . import _stencil_compile as st
+    if (len(owned) != 1 or type(owned[0]) is not int
+            or not any(row[0] == ST_ARR_STORE for row in body)):
+        return 0
+    from ._storage import SlotValues
+    base = owned[0] * 8
+    descriptor = {base, base + 8}
+    values = SlotValues()
+    fill = header = end = None
+    tail = {}
+    for pc, row in enumerate(body):
+        op, a, b, dst, imm, target = row
+        if header is not None and pc < end:
+            continue
+        # The hosted helper path is verified after constant relocation.
+        if fill is None and op in (st.ST_CONST_I64, st.ST_CONST_F64):
+            continue
+        if op == st.ST_CALL_HELPER and imm in (st.ST_HELPER_CHECK_SIZE, st.ST_HELPER_CHECK_WINDOW):
+            if a in descriptor:
+                return 0
+            continue
+        if op == st.ST_CALL_HELPER and imm in (st.ST_HELPER_BOX_INTS, st.ST_HELPER_BOX_FLOATS):
+            if a not in independent or dst in descriptor:
+                return 0
+            continue
+        if op == st.ST_RET_PYOBJ and pc == len(body) - 1 and a not in descriptor:
+            continue
+        if op == st.ST_INIT_FILL or (op == st.ST_CALL_HELPER and imm == st.ST_HELPER_LOCAL_FILL):
+            if a in independent and b not in descriptor and dst not in descriptor:
+                continue
+            if fill is not None or header is not None or a != base or b in descriptor or dst in descriptor:
+                return 0
+            fill = pc
+            length = values.read(b)
+            continue
+        if op == st.ST_RANGE_NEXT:
+            if (fill is None or header is not None or len({a, b, dst}) != 3
+                    or not descriptor.isdisjoint((a, b, dst))
+                    or constants.get(values.read(a)) != 0 or values.read(b) != length
+                    or not pc + 3 <= target < len(body)):
+                return 0
+            header, end = pc, target
+            continue
+        if op == ST_ARR_LOAD and a == base:
+            if header is None or dst in descriptor or not 1 <= negative.get(b, 0) <= _MAX_HISTORY:
+                return 0
+            tail[pc] = negative[b]
+            continue
+        if op in (st.ST_RET_I64, st.ST_RET_F64, st.ST_RET_BOOL, st.ST_RET_NONE):
+            if pc != len(body) - 1 or a in descriptor or header is None:
+                return 0
+            continue
+        operands = reads(row)
+        if (operands is None or op == ST_FIELD_LOAD or dst in descriptor
+                or not descriptor.isdisjoint(operands)):
+            return 0
+        values.bind(dst, values.read(a) if op == ST_MOV else ~pc)
+    if header is None:
+        return 0
+    plan = _iteration_accesses(body, header, end, base, constants, negative, independent)
+    if plan is None:
+        return 0
+    loads, stores, backs, minimum, multiple, overlap, needs_seed = plan
+    loop_depth = max(loads.values(), default=0)
+    minimum = max(minimum, max(tail.values(), default=0))
+    loads.update(tail)
+    depth = max(loads.values(), default=0)
+    static = body[fill][0] == st.ST_INIT_FILL
+    if static and not minimum <= constants.get(length, 1025) <= 1024:
+        return 0
+
+    if depth > _MAX_SCALARS:
+        # Reusing a cell requires a definite write each iteration and
+        # no read of its uninitialized current value after wraparound.
+        if independent or static or any(not must for _, must in backs.values()) or needs_seed:
+            return 0
+        return _circular_scratch(body, fill, header, loads, stores, minimum, depth, overlap,
+                                 next_slot, budget)
+
+    # A path with no writes can shift the original fill directly. At a
+    # join with mixed writes, initialize the current word on each step.
+    mixed = any(may and not must for may, must in backs.values())
+    reset = needs_seed or (depth > 0 and mixed)
+    seed_needed = reset or (depth > 0 and any(not may for may, must in backs.values()))
+    staged = bool(depth and (reset or overlap or (multiple and depth > 1)))
+    count = max(depth + int(staged), int(bool(loads))) + int(seed_needed)
+    extra = max(0, count - 2)
+    if next_slot + extra > st.STENCIL_MAX_SLOTS:
+        return 0
+    slots = [base, base + 8] + [(next_slot + i) * 8 for i in range(extra)]
+    current = slots[depth] if staged else base
+    seed = slots[count - 1] if seed_needed else None
+
+    def move(src, dest):
+        return [ST_MOV, src, 0, dest, 0, -1]
+
+    def shift(src):
+        for i in range(depth - 1, 0, -1):
+            result.append(move(slots[i - 1], slots[i]))
+        result.append(move(src, base))
+
+    result, labels = [], []
+    for pc, row in enumerate(body):
+        labels.append(len(result))
+        if pc == fill:
+            if not static:
+                helper = st.ST_HELPER_CHECK_WINDOW if minimum > 1 else st.ST_HELPER_CHECK_SIZE
+                result.append([st.ST_CALL_HELPER, row[2], minimum * 8, 0, helper, -1])
+            if seed_needed:
+                result.append(move(row[3], seed))
+            if loop_depth or depth > 1:
+                for slot in slots[:depth]:
+                    result.append(move(row[3], slot))
+        elif pc in loads:
+            distance = loads[pc]
+            result.append(move(slots[distance - 1] if distance else current, row[3]))
+        elif pc in stores:
+            if staged:
+                result.append(move(row[3], current))
+            elif loads:
+                shift(row[3])
+        else:
+            if depth and pc + 1 in backs:
+                if not backs[pc + 1][0]:
+                    shift(seed)
+                elif staged:
+                    shift(current)
+            result.append(row.copy())
+            if reset and pc == header:
+                result.append(move(seed, current))
+    if len(result) > budget:
+        return 0
+    labels.append(len(result))
+    for row in result:
+        if row[5] >= 0:
+            row[5] = labels[row[5]]
+    owned.clear()
+    body[:] = result
+    return extra
+
+
+def boxable_list(body, owned, constants):
+    """Require one freshly computed numeric value per returned element.
+
+    Unchanged fill values, repeated references and stores of an argument
+    need a Python identity map. Leave those programs with the interpreter.
+    """
+    from . import _stencil_compile as st
+    from ._storage import SlotValues
+    if len(body) < 8 or body[-1][0] != st.ST_RET_PYOBJ:
+        return False
+    op, base, _, out, helper, _ = body[-2]
+    if (op != st.ST_CALL_HELPER or out != body[-1][1] or base // 8 not in owned
+            or helper not in (st.ST_HELPER_BOX_INTS, st.ST_HELPER_BOX_FLOATS)):
+        return False
+    numeric = ({st.ST_IADD, st.ST_ISUB, st.ST_IMUL} if helper == st.ST_HELPER_BOX_INTS
+               else {st.ST_FADD, st.ST_FSUB, st.ST_FMUL, st.ST_FDIV, st.ST_FNEG})
+    values = SlotValues()
+    length = header = None
+    fresh = set()
+    stored = False
+    for pc, row in enumerate(body[:-2]):
+        op, a, b, dst, imm, target = row
+        if op == st.ST_INIT_FILL or (op == st.ST_CALL_HELPER and imm == st.ST_HELPER_LOCAL_FILL):
+            if header is not None or a // 8 not in owned:
+                return False
+            if a == base:
+                if length is not None:
+                    return False
+                length = values.read(b)
+            continue
+        if op == st.ST_RANGE_NEXT:
+            if (header is not None or length is None or constants.get(values.read(a)) != 0
+                    or values.read(b) != length or target != len(body) - 2):
+                return False
+            header, cur, stop, index = pc, a, b, dst
+            values = SlotValues()
+            if helper == st.ST_HELPER_BOX_INTS:
+                fresh.add(index)
+            continue
+        if op == st.ST_ARR_STORE:
+            if header is None or a // 8 not in owned:
+                return False
+            if a == base:
+                if stored or values.read(b) != index or values.read(dst) not in fresh:
+                    return False
+                stored = True
+            continue
+        if op == st.ST_POLL_BREAKER and pc == len(body) - 4:
+            continue
+        if op == st.ST_JMP and pc == len(body) - 3:
+            return stored and target == header and body[pc - 1][0] == st.ST_POLL_BREAKER
+        if _numeric_reads(row) is None or op == st.ST_FIELD_LOAD:
+            return False
+        if header is not None:
+            if dst in (cur, stop, index):
+                return False
+            if op in numeric:
+                fresh.add(~pc)
+        values.bind(dst, values.read(a) if op == ST_MOV else ~pc)
+    return False
+
+
+def promote_zero(body, constants, slot, value):
+    """Prove the first use of an integer zero is a float reduction.
+
+    The seed has the same bits as +0.0. Remove only the conversion on
+    this recurrence edge. The entry guard below preserves an empty loop's
+    original integer result. No other read may see the widened binding.
+    """
+    from . import _stencil_compile as st
+    if len(body) < 4:
+        return
+    op, a, b, dst, _, _ = body[-1]
+    conv, source, _, temp, _, _ = body[-2]
+    if (op not in (st.ST_FADD, st.ST_FSUB, st.ST_FMUL)
+            or dst != value * 8 or conv != st.ST_I64_TO_F64
+            or source != slot * 8 or temp != a or b in (source, temp)):
+        return
+    seed = None
+    headers = []
+    for pc, row in enumerate(body[:-2]):
+        op, a, b, dst, _, _ = row
+        if op in (st.ST_SEQ_NEXT, st.ST_RANGE_NEXT):
+            if (seed is None or source in (a, b, dst)
+                    or (headers and headers[-1] != pc - 1)):
+                return
+            headers.append(pc)
+            continue
+        inputs = _numeric_reads(row)
+        if inputs is None or source in inputs:
+            return
+        if dst == source:
+            if (seed is not None or op != st.ST_MOV or
+                    (st.ST_CONST_I64, a // 8, 0) not in constants):
+                return
+            seed = pc
+    if headers:
+        body[-2][0] = st.ST_MOV
+        return tuple(headers)
+
+
+def guard_nonempty(body, headers):
+    """Only the first entry tests the inputs. Zip stops at the shortest."""
+    from . import _stencil_compile as st
+    header = headers[0]
+    guards = []
+    for pc in headers:
+        op, a, b, _, _, target = body[pc]
+        if target != body[header][5]:
+            return False  # nested loops have independent exits
+        cur, stop = (b, a + 8) if op == st.ST_SEQ_NEXT else (a, b)
+        guards.extend([[st.ST_BR_ILT, cur, stop, 0, 0, header + len(guards) + 2],
+                       [st.ST_DEOPT, 0, 0, 0, 0, -1]])
+    for row in body:
+        if row[5] >= header:
+            row[5] += len(guards)
+    body[header:header] = guards
+    return True
+
+
+def float_only_iteration(body, base):
+    """Find a single sequence traversal whose items only feed float math.
+
+    Check all uses of the item and its copies, including reads after the
+    loop. The pre-optimization stream still has explicit conversions.
+    Integer arithmetic, indexing, comparisons and exact conversions block
+    widening. Only straight-line bodies with a single backedge qualify.
+    """
+    from . import _stencil_compile as st
+    header = back = None
+    items = set()
+    conversions = []
+    for pc, row in enumerate(body):
+        op, a, b, dst, _, target = row
+        if op == st.ST_SEQ_NEXT:
+            if a != base or header is not None:
+                return False
+            header = pc
+            items.add(dst)
+            continue
+        if op == st.ST_JMP:
+            if target == pc + 1:
+                continue
+            if back is not None or target != header or body[header][5] != pc + 1:
+                return False
+            back = pc
+            continue
+        if op == st.ST_POLL_BREAKER:
+            continue
+        if op == st.ST_RET_F64 and pc == len(body) - 1:
+            if back is None or a in items or not conversions:
+                return False
+            for i in conversions:
+                body[i][0] = st.ST_MOV
+            return True
+        inputs = _numeric_reads(row)
+        if inputs is None or base in inputs or dst in items:
+            return False
+        if items.isdisjoint(inputs):
+            continue
+        if op == st.ST_MOV:
+            items.add(dst)
+        elif (op == st.ST_I64_TO_F64 and pc + 1 < len(body)
+              and body[pc + 1][0] in (st.ST_FADD, st.ST_FSUB, st.ST_FMUL, st.ST_FDIV)
+              and dst in body[pc + 1][1:3]):
+            conversions.append(pc)
+        else:
+            return False
+    return False

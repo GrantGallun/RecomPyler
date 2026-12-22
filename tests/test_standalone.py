@@ -419,3 +419,78 @@ def test_mixed_arguments_and_float_round_trip(tmp_path):
     for bad in ('nan', 'inf', '1e', '1e500', '0x1p2'):
         run(1, bad, 1, rc=2)
     run(1, 2.0, -0.0, rc=3)
+
+
+PROJECTED = """def score(a: list[int], i: int) -> int:
+    return a[i]*a[i] + 1
+
+def main(n: int) -> int:
+    a = [0]*n
+    total = 0
+    for i in range(n):
+        a[i] = i + 1
+        total += score(a, i)
+    return total
+"""
+
+
+def test_direct_call_consumes_checked_value_in_separate_frame():
+    original = aot.plan_module(PROJECTED)
+    linked = aot._specialize_calls(original)
+    assert 'score$value' in linked and 'score$value' not in original
+    assert linked['score$value'][0][0][1] == st.ST_ARG_I64
+    assert not any(r[0] == st.ST_ARR_LOAD for r in linked['score$value'][2])
+    assert any(r[0] == st.ST_DIRECT_CALL and r[4][0] == 'score$value' for r in linked['main'][2])
+    assert aot._unread_arrays(linked['main'])
+
+
+@pytest.mark.parametrize('body', [
+    'return a[i-1]', 'return a[i] + len(a)', 'a[i] = 1\n    return a[i]',
+    'i = i + 1\n    return a[i]', 'return a[i] if i else 0',
+])
+def test_direct_call_keeps_observed_descriptors(body):
+    original = aot.plan_module(PROJECTED.replace('return a[i]*a[i] + 1', body))
+    linked = aot._specialize_calls(original)
+    assert 'score$value' not in linked
+    assert not aot._unread_arrays(linked['main'])
+
+
+@msvc
+def test_projected_direct_call_executable(tmp_path):
+    run = compile_cli(tmp_path, PROJECTED)
+    for n in (-1, 0, 1, 31, 100000):
+        assert int(run(n)) == sum(i*i + 1 for i in range(1, n + 1))
+
+
+@msvc
+def test_unused_contents_still_check_negative_bound(tmp_path):
+    run = compile_cli(tmp_path, """def main(i:int) -> int:
+    a = [0] * 4
+    a[i] = 11
+    return i + 1
+""")
+    assert run(-4) == '-3' and run(3) == '4'
+    run(4, rc=3)
+    run(-5, rc=3)
+
+
+@msvc
+def test_projected_float_call_uses_stored_value_and_preserves_other_calls(tmp_path):
+    source = """def score(a: list[float], i: int) -> float:
+    return a[i] * 0.25
+
+def main(n: int) -> float:
+    a = [0.0]*n
+    total = 0.0
+    for i in range(n):
+        a[i] = i * -0.5
+        total += score(a, i)
+    return total + score(a, 0)
+"""
+    linked = aot._specialize_calls(aot.plan_module(source))
+    assert linked['score$value'][0][0][1] == st.ST_ARG_F64
+    assert not aot._unread_arrays(linked['main'])
+    run = compile_cli(tmp_path, source)
+    for n in (1, 15, 2049):
+        assert float(run(n)) == -0.125 * sum(range(n))
+    run(0, rc=3)

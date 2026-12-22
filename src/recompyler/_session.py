@@ -206,7 +206,7 @@ def run_session(args):
             from _recompyler_imports import install, report
             install()
         from ._array_loops import arm_script, disarm_script
-        hits = arm_script(filename, args.stats, compiled=code)
+        hits = arm_script(filename, args.stats, compiled=code, repeats=args.repeat or 1)
 
     jobs = _jobs(args)
     try:

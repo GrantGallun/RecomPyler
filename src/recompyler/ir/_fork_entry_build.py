@@ -14,7 +14,7 @@ _COMPILER_FILES = (
     '_typed_stencils_gen.h', '_typed_stencil_rt.h', '_typed_stencil_core.h', '_typed_stencil_lists.h',
     '_typed_stencil_maps.h', '_typed_stencil_fusion.h', '_typed_array_simd.h', '_typed_stencil_vector.h',
     '../_stencil_compile.py', '../_stencil_dependencies.py', '../_stencil_graph.py',
-    '../_stencil_ir.py', '../_element_graph.py',
+    '../_stencil_ir.py', '../_element_graph.py', '../_storage.py',
     '../_stencil_batch.py', '../_stencil_interchange.py', '../_instruction_stream.py',
 )
 _FRAME_MODULE = 'recompyler._source_frames_native'

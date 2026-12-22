@@ -99,3 +99,21 @@ def test_cse_replacement_is_a_live_canonical_definition():
     assert plan.replacements[ops[2].offset]==ops[1].results[0]
     assert plan.replacements[ops[3].offset]==ops[1].results[0]
 
+
+def test_fixed_displacements_prove_word_independence_only_with_same_base():
+    first = replace(read(), location=Location('raw', 0, 'x', 0))
+    for offset, allowed in ((None, False), (0, False), (7, False), (8, True), (16, True)):
+        write = MemoryEffect('write', Location('raw', 0, 'y', offset), stored=0,
+                             inert=True, may_raise=False)
+        graph, effects, ops = linear(['seed', 'load', 'store', 'load'], {1:first, 2:write, 3:first})
+        assert (ops[3].offset in plan_memory(graph, effects).replacements) == allowed
+        # Distinct SSA owners can denote pointers into the same allocation.
+        assert first.location.cell().may_alias(Location('raw', 1, 'y', offset).cell())
+        assert not plan_memory(graph, effects, work_limit=1).replacements
+
+
+def test_fixed_displacement_keeps_raw_type_checks():
+    import pytest
+    for offset in (-1, 1 << 63, True, '8'):
+        with pytest.raises(ValueError):
+            Location('raw', 0, 'field', offset)

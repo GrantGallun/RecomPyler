@@ -318,6 +318,10 @@ ST_HELPER_LOCAL_RANGE = 84
 ST_HELPER_LOCAL_POP = 85
 ST_HELPER_LOCAL_CLEAR = 86
 ST_HELPER_LOCAL_REVERSE = 87
+ST_HELPER_CHECK_SIZE = 88
+ST_HELPER_CHECK_WINDOW = 89
+ST_HELPER_BOX_INTS = 90
+ST_HELPER_BOX_FLOATS = 91
 ST_NATIVE_CALL = 90  # four arities, with or without a read-only array
 
 # OSR value kinds (sync with _typed_stencil_rt.h)
@@ -345,6 +349,7 @@ ST_ARG_DICT = 12
 ST_ARG_PY_LIST = 13
 ST_ARG_PYOBJ = 14
 ST_ARG_I64_ROWS = 15
+ST_ARG_NUMERIC_SEQ_RO = 16
 
 # Guard flags (sync with _typed_stencil_rt.h)
 ST_GUARD_RANGE = 1
@@ -880,7 +885,48 @@ def _collect_genexpr_codes(code, out, depth=0):
             _collect_genexpr_codes(c, out, depth + 1)
 
 
-def _analyze_usage(code, ops):
+def _stack_origin(ops, end, depth, *, global_callee=False):
+    """Trace one stack operand backwards through straight-line expressions.
+
+    This is a selection hint only. Runtime guards check storage or the live
+    iterator. For call discovery, count Python values without NULL call
+    markers and stop at physical stack shuffles. Bound work per query.
+    """
+    for j in range(end - 1, max(-1, end - 49), -1):
+        _, op, arg, value = ops[j]
+        if op in ("LOAD_FAST", "LOAD_CONST") or (global_callee and op == "LOAD_GLOBAL"):
+            if depth == 1:
+                expected = "LOAD_GLOBAL" if global_callee else "LOAD_FAST"
+                return value if op == expected else None
+            depth -= 1
+        elif global_callee and op == "PUSH_NULL":
+            continue
+        elif global_callee and op == "CALL":
+            if depth == 1:
+                return None
+            depth += arg  # pop the result, restore the callable and arguments
+        elif global_callee and op in ("COPY", "SWAP"):
+            return None
+        elif op == "COPY":
+            depth = arg if depth == 1 else depth - 1
+        elif op == "SWAP":
+            if depth == 1:
+                depth = arg
+            elif depth == arg:
+                depth = 1
+        elif op in ("BINARY_OP", "COMPARE_OP"):
+            if depth == 1:
+                return None
+            depth += 1
+        elif op in ("UNARY_NEGATIVE", "UNARY_INVERT", "UNARY_NOT"):
+            if depth == 1:
+                return None
+        else:
+            return None
+    return None
+
+
+def _analyze_usage(code, ops, *, trace_stores=False):
     """Statically analyze parameter usage: subscripted, mutated, iterated, object fields, scalar hints."""
     nargs = code.co_argcount
     arg_names = set(code.co_varnames[:nargs])
@@ -1039,6 +1085,13 @@ def _analyze_usage(code, ops):
                     obj_vars[ops[i + 1][3]] = seq_nm
 
         elif op == "STORE_SUBSCR":
+            if trace_stores:
+                owner = _stack_origin(ops, i, 2)
+                if owner in arg_names:
+                    subscr_write.add(owner)
+                    index = _stack_origin(ops, i, 1)
+                    if index in arg_names:
+                        int_args.add(index)
             if i >= 2 and ops[i - 2][1] == "LOAD_FAST":
                 target_nm = ops[i - 2][3]
                 idx_is_obj = (ops[i - 1][1] == "LOAD_FAST" and ops[i - 1][3] in obj_vars)
@@ -1345,7 +1398,8 @@ def _prepare_stencil(code, require_loop, plan, *, map_comprehensions=False):
 
 
 def _compile_stencil_impl(fn, code, decoded, frame, signature, allow_vdict, batch=None, *,
-                          pack_records=(), direct_calls=None, private_lists=False, standalone=False, builders=None):
+                          pack_records=(), direct_calls=None, private_lists=False, standalone=False, builders=None,
+                          unpacked=(), widen=True, numeric_input=False):
     """Each attempt owns its type information and emitted instructions."""
     ops, offset_to_idx, ret_pc = decoded
     typed_lists = private_lists or direct_calls is not None
@@ -1357,7 +1411,8 @@ def _compile_stencil_impl(fn, code, decoded, frame, signature, allow_vdict, batc
     private_containers = _LOCAL_ARRS + (T_EMPTY_LOCAL,)
     if standalone:
         private_containers += (T_VDICT, T_VSET, T_VOBJ, T_RECORDS, T_KEY_ARR, T_ROWS) + _PRIVATE_TEXT
-    nargs = code.co_argcount
+    arg_names = unpacked or code.co_varnames[:code.co_argcount]
+    nargs = len(arg_names)
     has_heap_writes = any(op in ("STORE_SUBSCR", "STORE_ATTR") for _, op, _, _ in ops)
 
     arg_kinds, field_names, callable_map = signature
@@ -1400,7 +1455,7 @@ def _compile_stencil_impl(fn, code, decoded, frame, signature, allow_vdict, batc
     arg_guards = []
 
     for i in range(nargs):
-        nm = code.co_varnames[i]
+        nm = arg_names[i]
         kind = arg_kinds[i]
         if kind == ST_ARG_I64:
             s = alloc_slot(1)
@@ -1546,7 +1601,7 @@ def _compile_stencil_impl(fn, code, decoded, frame, signature, allow_vdict, batc
                        if op in ("STORE_FAST", "DELETE_FAST", "LOAD_FAST_AND_CLEAR")}
             scalar_origins = {s: py for py, kind, s in arg_specs
                               if kind in (ST_ARG_I64, ST_ARG_F64)
-                              and code.co_varnames[py] not in rebound}
+                              and arg_names[py] not in rebound}
         return scalar_origins.get(slot)
 
     def borrow_scalar(slot, py):
@@ -1561,7 +1616,7 @@ def _compile_stencil_impl(fn, code, decoded, frame, signature, allow_vdict, batc
 
     deopts = []  # (pc, locs_tuple, stks_tuple)
     loop_hdr_osr = {}  # for_iter_idx -> deopt_id
-    all_args_i64 = (nargs in (1, 2) and all(k == ST_ARG_I64 for k in arg_kinds))
+    all_args_i64 = (not unpacked and nargs in (1, 2) and all(k == ST_ARG_I64 for k in arg_kinds))
     # Interpreter resume PC for each top-level op (includes EXTENDED_ARG prefixes; None for split halves).
     idx_start_pc = {}
     for _o, _j in offset_to_idx.items():
@@ -1665,6 +1720,8 @@ def _compile_stencil_impl(fn, code, decoded, frame, signature, allow_vdict, batc
     deferred_lists = []
     dirty_field_mask = 0
     local_arr_slots = []
+    boxed_returns = []
+    widened = []
     # A first append can happen through another local or an inlined
     # parameter. All such names refer to the same descriptor slot.
     empty_list_types = {} if typed_lists else None
@@ -2796,9 +2853,19 @@ def _compile_stencil_impl(fn, code, decoded, frame, signature, allow_vdict, batc
                             emit(ST_MOV, sa=vs, sd=ds)
                 elif typ in (T_I64, T_F64, T_BOOL, T_CHAR, T_KEY, T_OBJ_PTR, T_PYOBJ):
                     if nm in c_local_slot:
-                        if c_local_type[nm] != typ:
-                            return False, None
                         dst = c_local_slot[nm]
+                        if c_local_type[nm] != typ:
+                            if (not widen or c_ops is not ops or c_local_type is not local_type
+                                    or standalone or direct_calls is not None or private_lists
+                                    or typ != T_F64 or c_local_type[nm] != T_I64
+                                    or nm in init_arg_slots or has_heap_writes):
+                                return False, None
+                            from ._stencil_graph import promote_zero
+                            header = promote_zero(body_ir, const_inits, dst, val)
+                            if header is None:
+                                return False, None
+                            widened.append(header)
+                            c_local_type[nm] = typ
                     else:
                         dst = alloc_slot(1)
                         if dst is None:
@@ -5790,7 +5857,7 @@ def _compile_stencil_impl(fn, code, decoded, frame, signature, allow_vdict, batc
                     py = (original_scalar(rv) if rt in (T_I64, T_F64) and idx
                           and c_ops[idx - 1][1] == "LOAD_FAST"
                           and init_arg_slots.get(c_ops[idx - 1][3]) == rv else None)
-                    if py is not None and c_ops[idx - 1][3] == code.co_varnames[py]:
+                    if py is not None and c_ops[idx - 1][3] == arg_names[py]:
                         arg_index = next(i for i, (_, _, s) in enumerate(arg_specs) if s == rv)
                         emit(ST_RET_ARG, sa=rv, imm=arg_index)
                     elif rt == T_I64:
@@ -5833,6 +5900,14 @@ def _compile_stencil_impl(fn, code, decoded, frame, signature, allow_vdict, batc
                     elif rt == T_VTUP and len(rv) == 2 and all(t in (T_I64, T_F64) for t, _ in rv):
                         pair_masks.add(sum(1 << k for k, (t, _) in enumerate(rv) if t == T_F64))
                         emit(ST_RET_I64_PAIR, sa=rv[0][1], sb=rv[1][1])
+                    elif rt in _LOCAL_ARRS and not typed_lists:
+                        out_s = alloc_slot(1)
+                        if out_s is None or any(k not in (ST_ARG_I64, ST_ARG_F64) for k in arg_kinds):
+                            return False, None
+                        boxed_returns.append(rv)
+                        helper = ST_HELPER_BOX_INTS if rt == T_I64_ARR_LOCAL else ST_HELPER_BOX_FLOATS
+                        emit(ST_CALL_HELPER, sa=rv, sd=out_s, imm=helper)
+                        emit(ST_RET_PYOBJ, sa=out_s)
                     elif rt in (T_PY_LIST, T_PY_DICT, T_PY_SET, T_PYOBJ):
                         emit(ST_RET_PYOBJ, sa=rv)
                     elif rt == T_VOBJ:
@@ -5893,6 +5968,27 @@ def _compile_stencil_impl(fn, code, decoded, frame, signature, allow_vdict, batc
     if not ok or not body_ir or (vobj_mutated_slots & vobj_aliased_slots):
         return None
 
+    if (unpacked or numeric_input) and not deopts and ST_ARG_I64_SEQ_RO in arg_kinds:
+        from ._stencil_graph import float_only_iteration
+        for i, kind, slot in arg_specs:
+            if (unpacked or i == 0) and kind == ST_ARG_I64_SEQ_RO and float_only_iteration(body_ir, slot * 8):
+                arg_specs[i] = i, ST_ARG_NUMERIC_SEQ_RO, slot
+                break
+
+    if widened:
+        if deopts or len(set(widened)) != 1:
+            return None
+        from ._stencil_graph import guard_nonempty
+        if not guard_nonempty(body_ir, widened[0]):
+            return None
+
+    if boxed_returns:
+        from ._stencil_graph import boxable_list
+        constants = {slot * 8: bits for kind, slot, bits in const_inits if kind == ST_CONST_I64}
+        if (len(boxed_returns) != 1 or deopts or record_lists or text_columns
+                or not boxable_list(body_ir, local_arr_slots, constants)):
+            return None
+
     if record_lists:
         # Expand at the original [] site, even inside a loop or when a
         # branch skips every append. Retarget edges once after expansion.
@@ -5943,6 +6039,12 @@ def _compile_stencil_impl(fn, code, decoded, frame, signature, allow_vdict, batc
         if len(body_ir) >= 3:
             from ._stencil_graph import optimize
             optimize(body_ir)
+            if local_arr_slots and not typed_lists and not text_columns:
+                from ._stencil_graph import virtualize_scratch
+                negative = {slot * 8: (1 << 64) - bits for kind, slot, bits in const_inits
+                            if kind == ST_CONST_I64 and bits >= 1 << 63}
+                next_slot += virtualize_scratch(body_ir, local_arr_slots, nonnegative_constants,
+                                                negative, next_slot, STENCIL_MAX_INSTS - len(prologue))
     shift = len(prologue)
     if shift + len(body_ir) > STENCIL_MAX_INSTS:
         return None
@@ -5981,6 +6083,12 @@ def _compile_stencil_impl(fn, code, decoded, frame, signature, allow_vdict, batc
         if len(extra) == 8:
             extra += ((), 0)
         extra += ((code, batch),)
+    if unpacked:
+        if deopts or len(arg_specs) != nargs or len(extra) != 8:
+            return None
+        arg_specs = [((0, i, nargs), kind, slot) for i, kind, slot in arg_specs]
+        # A field is not a frame argument for the feedback compiler.
+        seq_subscrs.clear()
     spec = (tuple(arg_specs), max(next_slot, 1), final_instrs, guard_flags, ret_pc, extra)
     if private_lists:
         from ._stencil_dependencies import hosted_list_spec
@@ -6124,6 +6232,94 @@ def _object_layouts(code, kinds, usage, frame, arg0):
     return layouts
 
 
+def _retry_buffer_stores(fn, code, decoded, frame, usage, arg0):
+    """Resolve writes hidden by stack shuffles after ordinary lowering fails.
+
+    Restrict new paths to guarded raw buffers. Reboxing a writable Python
+    list could change the identity of elements that were never touched.
+    """
+    # Local list mutations cannot change the argument signature. Avoid a
+    # second full usage scan (and adapter discovery) for such functions.
+    ops = decoded[0]
+    candidates = set(code.co_varnames[:code.co_argcount]) - usage[1]
+    if not candidates or not any(
+            op == "STORE_SUBSCR" and _stack_origin(ops, i, 2) in candidates
+            for i, (_, op, _, _) in enumerate(ops)):
+        return None
+    if not _supports_reordering():
+        return None
+    traced = _analyze_usage(code, ops, trace_stores=True)
+    added = traced[1] - usage[1]
+    if not added:
+        return None
+    signature = (_extract_live_arg_types(code, traced, frame) if frame is not None
+                 else _infer_arg_types_static(code, traced, arg0=arg0))
+    if signature is None or signature[0] is None:
+        return None
+    kinds = signature[0]
+    if any(kind not in (ST_ARG_F64, ST_ARG_I64, ST_ARG_I64_SEQ_RO, ST_ARG_I64_SEQ_RW,
+                        ST_ARG_F64_SEQ_RO, ST_ARG_F64_SEQ_RW) for kind in kinds):
+        return None
+    if any(kind not in (ST_ARG_I64_SEQ_RW, ST_ARG_F64_SEQ_RW)
+           for name, kind in zip(code.co_varnames, kinds) if name in added):
+        return None
+    result = _compile_stencil_impl(fn, code, decoded, frame, signature, False)
+    if result is None:
+        return None
+    spec = result[0]
+    flags, pc, extra = spec[3:]
+    if flags & ST_GUARD_DISJOINT:
+        return result
+    if len(extra) == 8:
+        extra += ((), 0, (code, None))
+    elif len(extra) == 12 and extra[10] is None:
+        extra = (*extra[:10], (code, None), extra[11])
+    else:
+        return None
+    return ((*spec[:3], flags | ST_GUARD_DISJOINT, pc, extra), *result[1:])
+
+
+def _unpack_inputs(fn, code, decoded, sample):
+    """Bind one leading exact tuple unpack as guarded, independent inputs.
+
+    Preserve bytecode offsets, jump indices and the original function object.
+    Every invocation checks the tuple and all fields before executing the body.
+    """
+    ops, offsets, pc = decoded
+    width = len(sample)
+    stop = 3 + width
+    if (code.co_argcount != 1 or not 2 <= width <= 16 or len(ops) <= stop
+            or ops[0][1] != "NOP" or ops[1][1] != "LOAD_FAST"
+            or ops[1][3] != code.co_varnames[0] or ops[2][1] != "UNPACK_SEQUENCE"
+            or ops[2][2] != width or any(r[1] != "STORE_FAST" for r in ops[3:stop])):
+        return
+    names = tuple(r[3] for r in ops[3:stop])
+    if (len(set(names)) != width or code.co_varnames[0] in names or code.co_cellvars
+            or any(op in ("STORE_SUBSCR", "STORE_ATTR", "DELETE_SUBSCR", "MAKE_FUNCTION")
+                   or ("FAST" in op and name == code.co_varnames[0])
+                   or ("JUMP" in op and name < ops[stop][0])
+                   for _, op, _, name in ops[stop:])):
+        return
+    kinds = []
+    for item in sample:
+        if type(item) is int:
+            kinds.append(ST_ARG_I64)
+        elif type(item) is float:
+            kinds.append(ST_ARG_F64)
+        elif (type(item) is list or type(item) is tuple) and item:
+            if type(item[0]) is int:
+                kinds.append(ST_ARG_I64_SEQ_RO)
+            elif type(item[0]) is float:
+                kinds.append(ST_ARG_F64_SEQ_RO)
+            else:
+                return
+        else:
+            return
+    lowered = [(r[0], "NOP", 0, None) for r in ops[:stop]] + ops[stop:]
+    return _compile_stencil_impl(fn, code, (lowered, offsets, pc), None,
+                                 (kinds, (), {}), False, unpacked=names)
+
+
 def _compile_stencil_auto(fn, frame=None, arg_kinds=None, *, require_loop=False, arg0=None, _plan=None):
     code = getattr(fn, "__code__", None)
     if _plan is not None and _plan.code_ref() is not code:
@@ -6132,6 +6328,11 @@ def _compile_stencil_auto(fn, frame=None, arg_kinds=None, *, require_loop=False,
     if decoded is None:
         return None
     ops = decoded[0]
+    if (arg_kinds is None and code.co_argcount == 1 and len(ops) > 3
+            and ops[2][1] == "UNPACK_SEQUENCE"):
+        sample = frame.f_locals.get(code.co_varnames[0]) if frame is not None else arg0
+        if type(sample) is tuple:
+            return _unpack_inputs(fn, code, decoded, sample)
     usage = _plan.usage if _plan is not None else None
     if usage is None:
         usage = _analyze_usage(code, ops)
@@ -6150,6 +6351,18 @@ def _compile_stencil_auto(fn, frame=None, arg_kinds=None, *, require_loop=False,
         signature = _extract_live_arg_types(code, usage, frame) if frame is not None else None
         if signature is None or signature[0] is None:
             signature = _infer_arg_types_static(code, usage, arg0=arg0)
+            # An unannotated reduction often has no floating constants.
+            # An exact sequence sample selects a specialization only. The
+            # entry path still checks every element on every invocation.
+            if (signature[0] and signature[0][0] == ST_ARG_I64_SEQ_RO
+                    and (type(arg0) is list or type(arg0) is tuple) and arg0
+                    and type(arg0[0]) is float):
+                signature[0][0] = ST_ARG_F64_SEQ_RO
+            elif (signature[0] and (len(signature[0]) == 1 or "zip" in code.co_names)
+                  and all(k == ST_ARG_F64_SEQ_RO for k in signature[0])
+                  and (type(arg0) is list or type(arg0) is tuple) and arg0
+                  and type(arg0[0]) is int):
+                signature[0][:] = [ST_ARG_I64_SEQ_RO] * code.co_argcount
     else:
         fields = usage[5]
         names = tuple(sorted(next(iter(fields.values())))) if len(fields) == 1 else ()
@@ -6169,8 +6382,19 @@ def _compile_stencil_auto(fn, frame=None, arg_kinds=None, *, require_loop=False,
                          op == "LOAD_GLOBAL" and name in ("dict", "set")
                          for _, op, arg, name in ops)
     modes = (True, False) if has_containers else (False,)
+    sampled = (type(arg0) is list or type(arg0) is tuple) and bool(arg0)
+    # Without evidence, float sequence inference is speculative. Keep the
+    # established integer retry ahead of any *new* widened float variant.
+    defer_widening = (arg_kinds is None and frame is None and ST_ARG_F64_SEQ_RO in kinds
+                      and not (sampled and type(arg0[0]) is float))
+    numeric_input = (sampled and arg_kinds is None and kinds == [ST_ARG_I64_SEQ_RO])
     for use_vd in modes:
-        res = _compile_stencil_impl(fn, code, decoded, frame, signature, use_vd)
+        res = _compile_stencil_impl(fn, code, decoded, frame, signature, use_vd,
+                                    widen=not defer_widening, numeric_input=numeric_input)
+        if res is not None:
+            return res
+    if arg_kinds is None and any(op == "STORE_SUBSCR" for _, op, _, _ in ops):
+        res = _retry_buffer_stores(fn, code, decoded, frame, usage, arg0)
         if res is not None:
             return res
     # Only retry failed scalar loops that build a list and call a Python
@@ -6219,6 +6443,8 @@ def _compile_stencil_auto(fn, frame=None, arg_kinds=None, *, require_loop=False,
         res = _compile_stencil_impl(fn, code, decoded, None, (alt, field_names, callable_map), use_vd)
         if res is not None:
             return res
+    if defer_widening:
+        return _compile_stencil_impl(fn, code, decoded, None, signature, False)
     return None
 
 
@@ -6302,19 +6528,9 @@ def _direct_range(ops, fi):
     argc = ops[fi-2][3]
     if argc not in (1, 2, 3):
         return False
-    pos = fi - 3
-    for _ in range(argc):
-        if pos < 1:
-            return False
-        if ops[pos][1] in ("LOAD_FAST", "LOAD_CONST"):
-            pos -= 1
-        elif (pos >= 3 and ops[pos][1] == "CALL" and ops[pos][3] == 1
-              and ops[pos-1][1] == "LOAD_FAST" and ops[pos-2][1] == "LOAD_GLOBAL"
-              and ops[pos-2][3] == "len"):
-            pos -= 3
-        else:
-            return False
-    return ops[pos][1] == "LOAD_GLOBAL" and ops[pos][3] == "range"
+    # Bounds have already run in Python before the backedge. Trace through
+    # their expressions without re-evaluating them or assuming pure calls.
+    return _stack_origin(ops, fi - 2, argc + 1, global_callee=True) == "range"
 
 
 def prefer_closed_form(code, loops):
@@ -6555,3 +6771,33 @@ def compile_range_regions(fn, *, _plan=None, reductions=True):
         if len(loops) >= 8:
             break
     return tuple(loops) if loops else None
+
+
+def install_numeric_variants(adapter, fn, spec, plan=None):
+    """Bound dispatch to two homogeneous read-only sequence signatures.
+
+    Use the ordinary installer for all other functions. Both variants are
+    independently lowered from the same bytecode, including arithmetic,
+    overflow and return type. Keep the public six-field spec unchanged.
+    """
+    args, _, rows, flags, pc, extra = spec
+    pair = getattr(adapter, "install_stencil_pair", None)
+    if (pair is not None and 1 <= len(args) <= 4 and len(rows) <= 96
+            and len(extra) == 8 and not any(extra[i] for i in (0, 1, 2, 3, 5, 6, 7))
+            and args[0][1] in (ST_ARG_I64_SEQ_RO, ST_ARG_F64_SEQ_RO)
+            and all(src == i and kind == args[0][1] for i, (src, kind, _) in enumerate(args))
+            and rows[-1][0] in (ST_RET_I64, ST_RET_F64)
+            and any(row[0] in (ST_SEQ_NEXT, ST_ARR_LOAD) for row in rows)):
+        other = ST_ARG_F64_SEQ_RO if args[0][1] == ST_ARG_I64_SEQ_RO else ST_ARG_I64_SEQ_RO
+        try:
+            result = _compile_stencil_auto(fn, arg_kinds=[other] * len(args),
+                                           require_loop=True, _plan=plan)
+            if result is not None:
+                alt = result[0]
+                if (alt[3:5] == (flags, pc) and len(alt[5]) == 8
+                        and not any(alt[5][i] for i in (0, 1, 2, 3, 5, 6, 7))):
+                    return pair((fn, *spec), (fn, *alt))
+        except (ValueError, TypeError, OverflowError, MemoryError):
+            # An optional second layout must not evict a working first one.
+            pass
+    return adapter.install_stencil(fn, *spec)

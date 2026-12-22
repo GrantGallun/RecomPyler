@@ -486,6 +486,10 @@ Use it on single-threaded workloads without tracing, concurrent mutation
 or code that observes intermediate loop state. This path uses CPython 3.14
 line monitoring and remains opt-in.
 
+### Finding missed optimizations
+
+Use the [coverage audit](docs/COVERAGE-AUDIT-2026-12-15.md) to rank functions by estimated uncovered time, replay failed compilation attempts and compare two portable builds on your own scripts or the bundled suites.
+
 ### 12-Workload Pure-Python Suite (`tools/bench_suite.py`)
 Run the benchmark from stock CPython to compare it with a portable build.
 
