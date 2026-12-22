@@ -106,6 +106,13 @@ ST_ISUB_MASK = 76
 ST_IMUL_MASK = 77
 ST_ILSHIFT_MASK = 78
 ST_RET_ARG = 79
+# Link-time operation only. Never assign it a hosted stencil table index.
+ST_DIRECT_CALL = -1
+ST_LOCAL_APPEND = -2
+ST_LOCAL_RANGE = -3
+ST_LOCAL_POP = -4
+ST_LOCAL_CLEAR = -5
+ST_LOCAL_REVERSE = -6
 
 # (producer, consumer, truncation) -> (native template, commutative consumer).
 _MASKED_RULES = {
@@ -307,6 +314,11 @@ ST_HELPER_DICT_GETITEM_OBJ_F64 = 80
 ST_HELPER_LOCAL_FILL = 81
 ST_HELPER_LOCAL_APPEND = 82
 ST_HELPER_I64_ROW = 83
+ST_HELPER_LOCAL_RANGE = 84
+ST_HELPER_LOCAL_POP = 85
+ST_HELPER_LOCAL_CLEAR = 86
+ST_HELPER_LOCAL_REVERSE = 87
+ST_NATIVE_CALL = 90  # four arities, with or without a read-only array
 
 # OSR value kinds (sync with _typed_stencil_rt.h)
 ST_OSR_I64 = 0
@@ -354,6 +366,7 @@ ST_GUARD_SET = 32768
 ST_GUARD_DICT = 65536
 ST_GUARD_BATCH_BUFFERS = 131072
 ST_GUARD_DISJOINT = 262144
+ST_GUARD_PRIVATE_LISTS = 1048576
 ST_RESUME_PAIR = 524288
 
 # C math table IDs (sync with _typed_stencil_rt.h)
@@ -363,6 +376,8 @@ _MATH_1_IDS = {
     "cos": (2, math.cos),
     "log": (3, math.log),
 }
+NATIVE_MATH = frozenset(("sqrt", "fabs", *_MATH_1_IDS))
+ARRAY_MODULE, ARRAY_CTOR = object(), object()
 _MATH_BUILTIN_BY_OBJ = {
     math.sqrt: "sqrt",
     math.exp: "exp",
@@ -409,6 +424,7 @@ T_I64_ROWS = "i64_rows"
 T_OBJ_LIST = "obj_list"
 T_OBJ_PTR = "obj_ptr"
 T_SINGLE_LIST = "single_list"
+T_EMPTY_LOCAL = "empty_local"
 T_I64_PAIR = "i64_pair"
 T_VTUP = "vtup"
 T_CMP = "cmp"
@@ -422,6 +438,10 @@ T_GENEXPR = "genexpr"
 T_LISTCOMP_BUILD = "listcomp_build"
 T_LISTCOMP_STREAM = "listcomp_stream"
 T_SAVED_LOCAL = "saved_local"
+T_PRINT_PARTS = "print_parts"
+T_TEXT_INPUT = "text_input"
+T_TEXT_REPEAT = "text_repeat"
+T_TEXT_ITER = "text_iter"
 T_ZIP_STREAM = "zip_stream"
 T_ENUM_STREAM = "enum_stream"
 T_MAP_STREAM = "map_stream"
@@ -452,12 +472,18 @@ T_SEQ_SLICE_ITER = "seq_slice_iter"
 T_VSTR = "vstr"
 T_VBYTES = "vbytes"
 T_CONST_VSTR = "const_vstr"
+_PRIVATE_TEXT = (T_CONST_VSTR, T_TEXT_INPUT, T_TEXT_REPEAT)
 T_CONST_VBYTES = "const_vbytes"
 T_VSTR_SPLIT_STREAM = "vstr_split_stream"
 T_VSTR_SPLIT_ITER = "vstr_split_iter"
 T_DICT_VIEW = "dict_view"
 T_DICT_ITER = "dict_iter"
 T_SET_ITER = "set_iter"
+T_ROWS = "private_rows"
+T_ROW_BUILDER = "row_builder"
+T_ROW_VIEW = "row_view"
+T_KEY = "string_key"
+T_KEY_ARR = "string_key_array"
 T_VDICT = "vdict"
 T_VSET = "vset"
 T_VDICT_VIEW = "vdict_view"
@@ -466,6 +492,7 @@ T_CONST_KWNAMES = "const_kwnames"
 T_VOBJ_CLS = "vobj_cls"
 T_VOBJ = "vobj"
 T_SELF_FN = "self_fn"
+T_DIRECT_FN = "direct_fn"
 
 
 def _len_local(ops, pos):
@@ -486,6 +513,16 @@ def _is_inlineable_fn(obj, limit=256):
         and not obj.__code__.co_freevars
         and not obj.__code__.co_exceptiontable
     )
+
+
+class ClosedRecord:
+    """A source-checked class layout used only by the closed script planner."""
+
+    __slots__ = ("fields", "methods")
+
+    def __init__(self, fields, methods):
+        self.fields = fields
+        self.methods = methods
 
 
 def _inspect_vobj_class_stencil(cls):
@@ -634,6 +671,43 @@ def _single_stream_loop(ops, param, *, nested_indices=None):
             backedge = op == "JUMP_BACKWARD" and target == head
         return backedge
     return _straight_line_consumer(ops, start)
+
+
+def _private_stream_consumer(producer):
+    """Prove that a numeric list transform can feed one complete traversal."""
+    ops, stop = producer.ops, producer.end
+    if producer.source[0] != T_SEQ_ITER or stop + 4 >= len(ops):
+        return False
+    # PEP 709 stores the result, then restores the shadowed loop variable.
+    start = producer.start
+    if (ops[start][1] != "STORE_FAST" or ops[stop - 2][1] != "LIST_APPEND"
+            or ops[stop + 2][1] != "STORE_FAST" or ops[stop + 3][1] != "STORE_FAST"
+            or ops[stop + 3][3] != ops[start][3]):
+        return False
+    dest = ops[stop + 2][3]
+    tail = ops[stop + 4:]
+    if (not _single_stream_loop(tail, dest)
+            or any(op == "LOAD_FAST_CHECK" and name == dest for _, op, _, name in tail)):
+        return False
+    use = next(i for i, row in enumerate(tail) if row[1] == "LOAD_FAST" and row[3] == dest)
+    consumer_end = producer.indices[tail[use + 2][3]]
+    # Neither side can call user code, mutate any container or branch.
+    # A checked arithmetic failure restarts the original script before print.
+    expression = ops[start + 1:stop - 2]
+    captures = {name for _, op, _, name in expression if op == "LOAD_FAST"}
+    captures.discard(ops[start][3])
+    if any(producer.types.get(name) not in (T_I64, T_F64) for name in captures):
+        return False
+    pure = {"LOAD_FAST", "LOAD_CONST", "BINARY_OP", "UNARY_NEGATIVE", "NOP"}
+    for _, op, _, name in expression:
+        if op not in pure and not (op == "LOAD_GLOBAL" and name == "abs" or op == "CALL" and name == 1):
+            return False
+    for _, op, _, name in ops[stop + 4:consumer_end - 1]:
+        if op == "STORE_FAST" and name in captures:
+            return False
+        if op not in pure and op not in ("STORE_FAST", "GET_ITER", "FOR_ITER"):
+            return False
+    return True
 
 
 def _record_columns(ops, indices, namespace):
@@ -1235,7 +1309,7 @@ class _StencilPlan:
         return self.decoded
 
 
-def _prepare_stencil(code, require_loop, plan):
+def _prepare_stencil(code, require_loop, plan, *, map_comprehensions=False):
     """Recheck eligibility even when the instruction stream is available."""
     if code is None or len(code.co_code) > STENCIL_MAX_CODE:
         return None
@@ -1251,8 +1325,9 @@ def _prepare_stencil(code, require_loop, plan):
     if not ops or ret_pc is None:
         return None
     if code.co_exceptiontable:
-        # Allow PEP 709 list-comprehension cleanup only.
-        if not any(op == "LIST_APPEND" for _, op, _, _ in ops):
+        # Allow PEP 709 comprehension cleanup only.
+        if not any(op == "LIST_APPEND" or (map_comprehensions and op == "MAP_ADD")
+                   for _, op, _, _ in ops):
             return None
         if any(op in ("PUSH_EXC_INFO", "CHECK_EXC_MATCH", "BEFORE_WITH", "WITH_EXCEPT_START", "SETUP_FINALLY")
                for _, op, _, _ in ops):
@@ -1269,9 +1344,19 @@ def _prepare_stencil(code, require_loop, plan):
     return ops, offset_to_idx, ret_pc
 
 
-def _compile_stencil_impl(fn, code, decoded, frame, signature, allow_vdict, batch=None, *, pack_records=()):
+def _compile_stencil_impl(fn, code, decoded, frame, signature, allow_vdict, batch=None, *,
+                          pack_records=(), direct_calls=None, private_lists=False, standalone=False, builders=None):
     """Each attempt owns its type information and emitted instructions."""
     ops, offset_to_idx, ret_pc = decoded
+    typed_lists = private_lists or direct_calls is not None
+    inline_codes = {} if private_lists else None
+    # Nested calls are confined to a closed program. The hosted guards
+    # currently account for just one missing Python frame.
+    inline_limit = 8 if standalone else (1 if private_lists else 2)
+    active_helpers = set() if standalone else None
+    private_containers = _LOCAL_ARRS + (T_EMPTY_LOCAL,)
+    if standalone:
+        private_containers += (T_VDICT, T_VSET, T_VOBJ, T_RECORDS, T_KEY_ARR, T_ROWS) + _PRIVATE_TEXT
     nargs = code.co_argcount
     has_heap_writes = any(op in ("STORE_SUBSCR", "STORE_ATTR") for _, op, _, _ in ops)
 
@@ -1296,9 +1381,13 @@ def _compile_stencil_impl(fn, code, decoded, frame, signature, allow_vdict, batc
 
     next_slot = 0
 
+    # Closed launcher plans can reuse dead slots after all branches have
+    # been resolved. Keep hosted frames and their deopt locations unchanged.
+    virtual_limit = STENCIL_MAX_SLOTS * (4 if standalone else 1)
+
     def alloc_slot(count=1):
         nonlocal next_slot
-        if next_slot + count > STENCIL_MAX_SLOTS:
+        if next_slot + count > virtual_limit:
             return None
         s = next_slot
         next_slot += count
@@ -1345,7 +1434,9 @@ def _compile_stencil_impl(fn, code, decoded, frame, signature, allow_vdict, batc
                 ST_ARG_I64_SEQ_RO: T_I64_ARR_RO,
                 ST_ARG_I64_SEQ_RW: T_I64_ARR_RW,
             }
-            local_type[nm] = tmap[kind]
+            # The closed launcher decodes a Windows text argument to a
+            # read-only column of Python code points, including non-BMP text.
+            local_type[nm] = T_TEXT_INPUT if standalone and kind == ST_ARG_I64_SEQ_RO else tmap[kind]
             arg_specs.append((i, kind, s))
         elif kind == ST_ARG_I64_ROWS:
             s = alloc_slot(2)
@@ -1532,7 +1623,7 @@ def _compile_stencil_impl(fn, code, decoded, frame, signature, allow_vdict, batc
         live = set()
         if live_stack:
             for st_t, st_v in live_stack:
-                if st_t in (T_I64, T_F64, T_CHAR, T_OBJ_PTR, T_PYOBJ, T_BOOL):
+                if st_t in (T_I64, T_F64, T_CHAR, T_KEY, T_OBJ_PTR, T_PYOBJ, T_BOOL):
                     live.add(st_v)
                 elif st_t in (T_COMPLEX, T_I64_PAIR):
                     live.add(st_v[0])
@@ -1574,6 +1665,41 @@ def _compile_stencil_impl(fn, code, decoded, frame, signature, allow_vdict, batc
     deferred_lists = []
     dirty_field_mask = 0
     local_arr_slots = []
+    # A first append can happen through another local or an inlined
+    # parameter. All such names refer to the same descriptor slot.
+    empty_list_types = {} if typed_lists else None
+    record_lists = {} if standalone else None
+    text_columns = {} if standalone else None
+
+    def text_width(text):
+        return text + 1 if isinstance(text, int) else get_const_slot(T_I64, len(text))
+
+    def text_column(text):
+        # A private array of code points is shared across all copies and
+        # all traversals. Each iterator has its own cursor and repeat count.
+        if isinstance(text, int):
+            return text  # pre-bound argv descriptor
+        if text not in text_columns:
+            if len(text) > 512 or len(local_arr_slots) >= STENCIL_MAX_LOCAL_ARRS:
+                return None
+            base = alloc_slot(2)
+            zero = get_const_slot(T_I64, 0)
+            char = alloc_slot(1)
+            if base is None or zero is None or char is None:
+                return None
+            add_local_array(base, T_I64)
+            text_columns[text] = base, zero, char
+        return text_columns[text][0]
+
+    def add_local_array(slot, element):
+        # The hosted adapter needs just the base slot. The standalone linker
+        # also verifies the element type at each borrowed call boundary.
+        if not typed_lists:
+            local_arr_slots.append(slot)
+        else:
+            kind = ST_ARG_I64_SEQ_RW if element == T_I64 else ST_ARG_F64_SEQ_RW
+            local_arr_slots.append((slot, kind))
+
     synth_fb = {}
     extra_fbs = {}
     synth_calls = {}  # bytecode_offset -> callable obj (for Tier-2 higher-order specialization)
@@ -1688,6 +1814,58 @@ def _compile_stencil_impl(fn, code, decoded, frame, signature, allow_vdict, batc
             if len(_cand) <= 4:
                 vdict_safe_locals.update(_cand)
     dict_val_type = {}
+    dict_key_type = {}
+    key_pattern = None
+    literal_keys = {}
+
+    def string_key(kind, value):
+        # A fixed prefix and suffix around one canonical decimal field
+        # give an injective encoding. Do not expose it as a Python number.
+        nonlocal key_pattern
+        if kind == T_KEY:
+            return value
+        if kind == T_PRINT_PARTS:
+            fields = [i for i, p in enumerate(value) if isinstance(p, tuple)]
+            if len(fields) != 1 or literal_keys:
+                return None
+            i = fields[0]
+            typ, slot, precision = value[i]
+            pattern = ("".join(value[:i]), "".join(value[i + 1:]))
+            if typ != T_I64 or precision or key_pattern not in (None, pattern):
+                return None
+            key_pattern = pattern
+            return slot
+        if kind != T_CONST_VSTR:
+            return None
+        if key_pattern is None:
+            return get_const_slot(T_I64, literal_keys.setdefault(value, len(literal_keys)))
+        prefix, suffix = key_pattern
+        if not value.startswith(prefix) or not value.endswith(suffix):
+            return None
+        digits = value[len(prefix):len(value) - len(suffix)]
+        if not 1 <= len(digits) <= 20:
+            return None
+        try:
+            number = int(digits)
+        except ValueError:
+            return None
+        if str(number) != digits or not -(1 << 63) <= number < (1 << 63):
+            return None
+        return get_const_slot(T_I64, _i64_bits(number))
+
+    def map_key(base, kind, value):
+        if not standalone:
+            return value if kind == T_I64 else None
+        domain = T_I64 if kind == T_I64 else T_KEY
+        if dict_key_type.setdefault(base, domain) != domain:
+            return None
+        return value if domain == T_I64 else string_key(kind, value)
+
+    def element_kind(kind):
+        if kind == T_KEY_ARR:
+            return T_KEY
+        return T_F64 if kind in _F64_ARRS else T_I64
+
     has_float_ctx_outer = any(type(c) is float for c in code.co_consts)
     object_key_writes = set()
     if has_caller_mut:
@@ -1715,7 +1893,7 @@ def _compile_stencil_impl(fn, code, decoded, frame, signature, allow_vdict, batc
                      yield_cb=None, freevars=None,
                      idx_start=0, idx_end=None, init_stack=(),
                      continue_op=None, outer_jump_cb=None,
-                     is_genexpr=False):
+                     is_genexpr=False, row_builders=None, recursive=None):
         nonlocal guard_flags, dirty_field_mask, ret_pc
         if idx_end is None:
             idx_end = len(c_ops)
@@ -1732,6 +1910,15 @@ def _compile_stencil_impl(fn, code, decoded, frame, signature, allow_vdict, batc
         inline_ret_jumps = []
         inline_ret_type = None
         stack = None
+
+        def private_map_target(idx, *, is_set=False):
+            if idx + 1 >= idx_end or c_ops[idx + 1][1] != "STORE_FAST":
+                return False
+            # Closed programs can only borrow handles across inlined calls.
+            # They cannot return a map, save an alias or iterate a set.
+            name = c_ops[idx + 1][3]
+            return standalone or (depth == 0 and name in vdict_safe_locals
+                                  and not (is_set and name in iterated_locals))
 
         def emit(st_id, sa=0, sb=0, sd=0, imm=0, target_op=None):
             idx_ir = len(body_ir)
@@ -1941,24 +2128,137 @@ def _compile_stencil_impl(fn, code, decoded, frame, signature, allow_vdict, batc
                 return (rtype, ret_slot)
             return None
 
+        # A top-level closed helper can use the larger entry budget. The
+        # same total slot, instruction and recursion limits still apply.
+        helper_budget = STENCIL_MAX_CODE if standalone and not depth else 256
+        fresh_record = None
+        literal_records = {}
+
+        def record_view(records, row):
+            # Use column/row locations instead of copying fields. A nested
+            # loop or independent subscript may refer to this same element.
+            cls, fields, arrays = records
+            return T_VOBJ, (cls, fields, tuple((typ, (base, row)) for typ, base in arrays))
+
+        def append_fresh_record(records, record):
+            cls, fields, values = record
+            if isinstance(records, int):
+                # The first append specializes the empty descriptor. Keep
+                # its first column in place so all existing aliases agree.
+                slot = records
+                if slot not in record_lists:
+                    if (slot in empty_list_types
+                            or len(local_arr_slots) + len(fields) - 1 > STENCIL_MAX_LOCAL_ARRS):
+                        return False
+                    arrays = []
+                    for i, (typ, _) in enumerate(values):
+                        if typ not in (T_I64, T_F64):
+                            return False
+                        if i == 0:
+                            base = slot
+                            if typ == T_F64:
+                                pos = local_arr_slots.index((slot, ST_ARG_I64_SEQ_RW))
+                                local_arr_slots[pos] = (slot, ST_ARG_F64_SEQ_RW)
+                        else:
+                            base = alloc_slot(2)
+                            if base is None:
+                                return False
+                            add_local_array(base, typ)
+                        arrays.append((typ, base))
+                    record_lists[slot] = (cls, fields, tuple(arrays))
+                    empty_list_types[slot] = T_RECORDS
+                records = record_lists[slot]
+            if records[0] is not cls:
+                return False
+            for (expected, base), (typ, value) in zip(records[2], values):
+                if expected != typ or isinstance(value, tuple):
+                    return False
+                emit(ST_LOCAL_APPEND, sa=base, sb=value)
+            return True
+
         def pack_comprehension(producer):
-            # A new cursor for each traversal reads a fixed snapshot. Only
-            # the producer can write these columns, and a miss restarts
-            # before the wrapper has published any observable state.
+            # The standalone path builds eagerly, including empty ranges.
+            # A fresh record uses the same descriptor expansion as append.
             columns = []
+            if standalone:
+                if len(local_arr_slots) >= STENCIL_MAX_LOCAL_ARRS:
+                    return None
+                base = alloc_slot(2)
+                zero = get_const_slot(T_I64, 0)
+                if base is None or zero is None:
+                    return None
+                init = emit(ST_INIT_FILL, sa=base, sb=zero, sd=zero)
+                source, value = producer.source
+                if source == T_SEQ_ITER:
+                    _, seq, cursor = value
+                    stop, from_zero = seq + 1, True
+                else:
+                    cursor, stop, from_zero = value
+                if from_zero:
+                    emit(ST_MOV, sa=zero, sd=cursor)
+                hdr = len(body_ir)
+                stores = []
+
+                def append_item(kind, value):
+                    first = len(body_ir)
+                    if columns or len(local_arr_slots) >= STENCIL_MAX_LOCAL_ARRS:
+                        return False
+                    if kind == T_VOBJ:
+                        add_local_array(base, T_I64)
+                        if not append_fresh_record(base, value):
+                            return False
+                        columns.append((T_RECORDS, record_lists[base]))
+                    elif kind in (T_PRINT_PARTS, T_KEY, T_CONST_VSTR):
+                        slot = string_key(kind, value)
+                        if slot is None:
+                            return False
+                        add_local_array(base, T_I64)
+                        emit(ST_LOCAL_APPEND, sa=base, sb=slot)
+                        columns.append((T_KEY_ARR, base))
+                    elif kind in (T_I64, T_F64):
+                        add_local_array(base, kind)
+                        emit(ST_LOCAL_APPEND, sa=base, sb=value)
+                        columns.append((T_I64_ARR_LOCAL if kind == T_I64 else T_F64_ARR_LOCAL, base))
+                    else:
+                        return False
+                    stores.extend(range(first, len(body_ir)))
+                    return True
+
+                if not emit_iterable_reduce((T_LISTCOMP_STREAM, producer), append_item) or not columns:
+                    return None
+                # range(stop) without a filter has an exact extent and
+                # supplies the destination index. Use the same checked
+                # fill and store operations as an explicit sized list.
+                # Any control flow that can skip an append keeps growth.
+                # Sequence iteration observes the current length at each
+                # header. If the body resizes the source, grow the result.
+                stable = source == T_RANGE or not any(
+                    row[0] in (ST_LOCAL_APPEND, ST_LOCAL_POP, ST_LOCAL_CLEAR)
+                    and row[1] == seq * 8 for row in body_ir[hdr:])
+                if (from_zero and stable and body_ir[hdr][0] == ST_RANGE_NEXT and stores
+                        and all(body_ir[j][0] == ST_LOCAL_APPEND for j in stores)
+                        and all("JUMP" not in op and op != "FOR_ITER"
+                                for _, op, _, _ in producer.ops[producer.start:producer.end - 1])):
+                    body_ir[init][2] = stop * 8
+                    for j in stores:
+                        _, dest, item, _, _, _ = body_ir[j]
+                        body_ir[j] = [ST_ARR_STORE, dest, body_ir[hdr][3], item, 0, 0]
+                return columns[0]
 
             def append_record(kind, record):
                 if kind != T_VOBJ or columns:
                     return False
                 cls, fields, values = record
-                if cls not in plain_records or len(local_arr_slots) + len(fields) > STENCIL_MAX_LOCAL_ARRS:
+                if len(local_arr_slots) + len(fields) > STENCIL_MAX_LOCAL_ARRS:
+                    return False
+                if cls not in plain_records:
                     return False
                 arrays = []
                 for typ, value in values:
                     base = alloc_slot(2)
                     if base is None:
                         return False
-                    local_arr_slots.append(base)
+                    add_local_array(base, typ)
                     arrays.append((typ, base))
                     emit(ST_CALL_HELPER, sa=base, sb=value, imm=ST_HELPER_LOCAL_APPEND)
                 columns.append((cls, fields, tuple(arrays)))
@@ -1979,7 +2279,16 @@ def _compile_stencil_impl(fn, code, decoded, frame, signature, allow_vdict, batc
                     return False
                 it_v.consumed = True
 
+                indexed = standalone and it_v.source[0] == T_SEQ_ITER
+
                 def _on_lc_elem(et, es):
+                    if indexed:
+                        array_t, array_s, _ = it_v.source[1]
+                        elem = alloc_slot(1)
+                        if elem is None:
+                            return False
+                        emit(ST_ARR_LOAD, sa=array_s, sb=es, sd=elem)
+                        et, es = element_kind(array_t), elem
                     ok_lc, _ = compile_body(
                         it_v.ops, it_v.indices, dict(it_v.slots), dict(it_v.types),
                         depth=depth + 1, fb_dict=None, record_be=False,
@@ -1991,6 +2300,10 @@ def _compile_stencil_impl(fn, code, decoded, frame, signature, allow_vdict, batc
                     )
                     return ok_lc
 
+                if indexed:
+                    _, array_s, cursor = it_v.source[1]
+                    source = T_RANGE, (cursor, array_s + 1, True)
+                    return emit_iterable_reduce(source, _on_lc_elem)
                 return emit_iterable_reduce(it_v.source, _on_lc_elem)
             if it_t == T_ENUM_STREAM:
                 inner_iter, start_s = it_v
@@ -2100,7 +2413,7 @@ def _compile_stencil_impl(fn, code, decoded, frame, signature, allow_vdict, batc
                 for ex in exits:
                     body_ir[ex][5] = end_pos
                 return True
-            if it_t in _ALL_ARRS or it_t == T_SEQ_ITER:
+            if it_t in _ALL_ARRS or it_t in (T_SEQ_ITER, T_KEY_ARR):
                 if it_t == T_SEQ_ITER:
                     arr_t, arr_s, cur_s = it_v
                 else:
@@ -2113,7 +2426,7 @@ def _compile_stencil_impl(fn, code, decoded, frame, signature, allow_vdict, batc
                 emit(ST_MOV, sa=zero_s, sd=cur_s)
                 hdr = len(body_ir)
                 br_exit = emit(ST_SEQ_NEXT, sa=arr_s, sb=cur_s, sd=elem_s)
-                elem_t = T_F64 if arr_t in _F64_ARRS else T_I64
+                elem_t = element_kind(arr_t)
                 if not on_elem(elem_t, elem_s):
                     return False
                 emit(ST_POLL_BREAKER)
@@ -2198,6 +2511,15 @@ def _compile_stencil_impl(fn, code, decoded, frame, signature, allow_vdict, batc
             elif stack is None:
                 continue
 
+            if literal_records:
+                # A packed row may only consume a constructor that has never
+                # left its original stack position or acquired another owner.
+                if idx in entry_stacks or op in ("COPY", "SWAP"):
+                    literal_records.clear()
+                else:
+                    literal_records = {i: v for i, v in literal_records.items()
+                                       if i < len(stack) and stack[i] is v}
+
             if len(body_ir) >= STENCIL_MAX_INSTS - 32:
                 return False, None
 
@@ -2230,7 +2552,7 @@ def _compile_stencil_impl(fn, code, decoded, frame, signature, allow_vdict, batc
                     if re_s is None or im_s is None:
                         return False, None
                     stack.append((T_COMPLEX, (re_s, im_s)))
-                elif tv is str and argval.isascii():
+                elif tv is str and (standalone or argval.isascii()):
                     stack.append((T_CONST_VSTR, argval))
                 elif tv is bytes:
                     stack.append((T_CONST_VBYTES, argval))
@@ -2240,6 +2562,18 @@ def _compile_stencil_impl(fn, code, decoded, frame, signature, allow_vdict, batc
                     stack.append((T_CONST_SLICE, (argval.start, argval.stop)))
                 elif argval is None:
                     stack.append((T_NONE, -1))
+                elif standalone and tv is tuple and 1 <= len(argval) <= 4 and all(
+                        type(x) in (int, float) for x in argval):
+                    fields = []
+                    for x in argval:
+                        if type(x) is int and not -(1 << 63) <= x < (1 << 63):
+                            return False, None
+                        kind = T_I64 if type(x) is int else T_F64
+                        slot = get_const_slot(kind, _i64_bits(x) if kind == T_I64 else _f64_bits(x))
+                        if slot is None:
+                            return False, None
+                        fields.append((kind, slot))
+                    stack.append((T_VTUP, tuple(fields)))
                 elif tv is tuple and len(argval) > 0 and all(type(x) is str for x in argval):
                     stack.append((T_CONST_KWNAMES, argval))
                 elif (tv is CodeType and (
@@ -2253,11 +2587,29 @@ def _compile_stencil_impl(fn, code, decoded, frame, signature, allow_vdict, batc
                 else:
                     return False, None
 
-            elif op == "LOAD_FAST":
+            elif op == "LOAD_FAST" or (standalone and depth == 0 and op == "LOAD_FAST_CHECK"):
                 nm = argval
+                if op == "LOAD_FAST_CHECK":
+                    # After PEP 709 restores a shadowed local, CPython can
+                    # still request a checked read. Only accept a definite
+                    # binding in the entry block. A loop may run zero times.
+                    bound = nm in code.co_varnames[:code.co_argcount]
+                    for _, prev, _, name in c_ops[:idx]:
+                        if "JUMP" in prev or prev in ("FOR_ITER", "LOAD_FAST_AND_CLEAR"):
+                            break
+                        if prev == "STORE_FAST" and name == nm:
+                            bound = True
+                    if not bound or any(prev == "DELETE_FAST" and name == nm
+                                        for _, prev, _, name in c_ops[:idx]):
+                        return False, None
                 if nm not in c_local_slot:
                     return False, None
-                stack.append((c_local_type[nm], c_local_slot[nm]))
+                typ, slot = c_local_type[nm], c_local_slot[nm]
+                if typ == T_EMPTY_LOCAL:
+                    typ = empty_list_types.get(slot, typ)
+                    if typ == T_RECORDS:
+                        slot = record_lists[slot]
+                stack.append((typ, slot))
 
             elif op == "LOAD_FAST_AND_CLEAR":
                 nm = argval
@@ -2303,7 +2655,7 @@ def _compile_stencil_impl(fn, code, decoded, frame, signature, allow_vdict, batc
                     one = get_const_slot(T_I64, 1)
                     if arr_slot is None or one is None:
                         return False, None
-                    local_arr_slots.append(arr_slot)
+                    add_local_array(arr_slot, et)
                     emit(ST_INIT_FILL, sa=arr_slot, sb=one, sd=es)
                     c_local_slot[nm] = arr_slot
                     c_local_type[nm] = T_I64_ARR_LOCAL if et == T_I64 else T_F64_ARR_LOCAL
@@ -2318,12 +2670,17 @@ def _compile_stencil_impl(fn, code, decoded, frame, signature, allow_vdict, batc
                     emit(ST_MOV, sa=val + 1, sd=dst + 1)
                     c_local_slot[nm] = dst
                     c_local_type[nm] = typ
-                elif typ in _LOCAL_ARRS or typ in _STREAM_TYPES or typ == T_RECORDS:
+                elif (typ in _LOCAL_ARRS or typ in _STREAM_TYPES or typ in (T_RECORDS, T_EMPTY_LOCAL, T_KEY_ARR, T_ROWS, T_ROW_VIEW, T_ROW_BUILDER)
+                      or (standalone and typ in _PRIVATE_TEXT)
+                      or (direct_calls is not None and typ in _WRITABLE_ARRS)):
                     if nm in c_local_slot:
                         return False, None
                     c_local_slot[nm] = val
                     c_local_type[nm] = typ
                 elif typ in (T_PY_LIST, T_PY_DICT, T_PY_SET, T_VDICT, T_VSET):
+                    if (standalone and typ in (T_VDICT, T_VSET)
+                            and c_ops[idx - 1][1] not in ("BUILD_MAP", "CALL", "POP_ITER")):
+                        return False, None
                     if nm in c_local_slot:
                         return False, None
                     c_local_slot[nm] = val
@@ -2401,6 +2758,13 @@ def _compile_stencil_impl(fn, code, decoded, frame, signature, allow_vdict, batc
                     if val in ephemeral_vstr_slots:
                         ephemeral_vstr_slots.add(dst)
                 elif typ == T_VOBJ:
+                    if standalone:
+                        # Closed records own slots from construction. A binding
+                        # aliases those slots, including across inlined calls.
+                        if nm in c_local_slot:
+                            return False, None
+                        c_local_type[nm], c_local_slot[nm] = typ, val
+                        continue
                     cls_o, flds_o, elems_o = val
                     src_slots = tuple(es for _et, es in elems_o)
                     is_alias_copy = any(
@@ -2430,7 +2794,7 @@ def _compile_stencil_impl(fn, code, decoded, frame, signature, allow_vdict, batc
                     for (_dt, ds), (_vt, vs) in zip(d_elems, elems_o):
                         if vs != ds:
                             emit(ST_MOV, sa=vs, sd=ds)
-                elif typ in (T_I64, T_F64, T_BOOL, T_CHAR, T_OBJ_PTR, T_PYOBJ):
+                elif typ in (T_I64, T_F64, T_BOOL, T_CHAR, T_KEY, T_OBJ_PTR, T_PYOBJ):
                     if nm in c_local_slot:
                         if c_local_type[nm] != typ:
                             return False, None
@@ -2459,8 +2823,12 @@ def _compile_stencil_impl(fn, code, decoded, frame, signature, allow_vdict, batc
 
             elif op == "LOAD_GLOBAL":
                 name = argval
-                if name in ("range", "ord", "abs", "len", "list", "sum", "max", "min", "any", "all",
+                if direct_calls is not None and name in direct_calls:
+                    stack.append((T_DIRECT_FN, name))
+                elif name in ("range", "ord", "abs", "len", "list", "sum", "max", "min", "any", "all",
                             "zip", "enumerate", "map", "filter", "isinstance", "set", "dict"):
+                    stack.append((T_GLOBAL, name))
+                elif standalone and not depth and name == "str" and "str" not in fn_globals:
                     stack.append((T_GLOBAL, name))
                 elif name == "complex" and fn_globals.get("complex", complex) is complex:
                     if not add_gguard("complex", complex):
@@ -2478,16 +2846,20 @@ def _compile_stencil_impl(fn, code, decoded, frame, signature, allow_vdict, batc
                     if not add_gguard(name, fn):
                         return False, None
                     stack.append((T_SELF_FN, nargs))
+                elif standalone and fn_globals.get(name) is ARRAY_MODULE:
+                    stack.append((ARRAY_MODULE, None))
+                elif standalone and fn_globals.get(name) is ARRAY_CTOR:
+                    stack.append((T_GLOBAL, "array"))
                 elif fn_globals.get(name) is math:
-                    if not add_gguard(name, math):
+                    if not standalone and not add_gguard(name, math):
                         return False, None
                     stack.append((T_MATH_MOD, name))
                 elif name == "sqrt" and fn_globals.get("sqrt") is math_sqrt:
-                    if not add_gguard("sqrt", math_sqrt):
+                    if not standalone and not add_gguard("sqrt", math_sqrt):
                         return False, None
                     stack.append((T_GLOBAL, "sqrt"))
                 elif name == "fabs" and fn_globals.get("fabs") is math.fabs:
-                    if not add_gguard("fabs", math.fabs):
+                    if not standalone and not add_gguard("fabs", math.fabs):
                         return False, None
                     stack.append((T_GLOBAL, "fabs"))
                 elif name == "isqrt" and fn_globals.get("isqrt") is math.isqrt:
@@ -2499,15 +2871,18 @@ def _compile_stencil_impl(fn, code, decoded, frame, signature, allow_vdict, batc
                         return False, None
                     stack.append((T_GLOBAL, name))
                 elif name in _MATH_1_IDS and fn_globals.get(name) is _MATH_1_IDS[name][1]:
-                    if not add_gguard(name, _MATH_1_IDS[name][1]):
+                    if not standalone and not add_gguard(name, _MATH_1_IDS[name][1]):
                         return False, None
                     stack.append((T_GLOBAL, name))
                 else:
                     cand = fn_globals.get(name)
-                    budget = 1024 if pack_records and not depth else 256
-                    if depth < 2 and cand is not fn and _is_inlineable_fn(cand, budget) and cand.__globals__ is fn_globals:
+                    budget = 1024 if pack_records and not depth and not standalone else helper_budget
+                    if (depth < inline_limit and cand is not fn and _is_inlineable_fn(cand, budget)
+                            and cand.__globals__ is fn_globals):
                         stack.append((T_USER_FN, (name, cand)))
-                    elif type(cand) is type:
+                    elif standalone and type(cand) is ClosedRecord and depth < inline_limit:
+                        stack.append((T_VOBJ_CLS, cand))
+                    elif not standalone and type(cand) is type:
                         if not add_gguard(name, cand):
                             return False, None
                         stack.append((T_EXACT_TYPE, cand))
@@ -2565,7 +2940,40 @@ def _compile_stencil_impl(fn, code, decoded, frame, signature, allow_vdict, batc
             elif op == "BUILD_LIST":
                 if argval == 0:
                     nxt_op = c_ops[idx + 1][1] if idx + 1 < idx_end else ""
-                    if nxt_op in ("STORE_FAST", "RETURN_VALUE"):
+                    if typed_lists and nxt_op == "STORE_FAST":
+                        name = c_ops[idx + 1][3]
+                        if row_builders and name in row_builders:
+                            # Prefix offsets start at zero. Publishing each
+                            # completed row appends the current data length.
+                            base = alloc_slot(4)
+                            zero = get_const_slot(T_I64, 0)
+                            one = get_const_slot(T_I64, 1)
+                            if None in (base, zero, one) or len(local_arr_slots) + 2 > STENCIL_MAX_LOCAL_ARRS:
+                                return False, None
+                            add_local_array(base, T_I64)
+                            add_local_array(base + 2, T_I64)
+                            emit(ST_INIT_FILL, sa=base, sb=one, sd=zero)
+                            emit(ST_INIT_FILL, sa=base + 2, sb=zero, sd=zero)
+                            stack.append((T_ROWS, base))
+                            continue
+                        if row_builders and name in row_builders.values():
+                            owner = next(k for k, v in row_builders.items() if v == name)
+                            if c_local_type.get(owner) != T_ROWS:
+                                return False, None
+                            stack.append((T_ROW_BUILDER, c_local_slot[owner]))
+                            continue
+                        if len(local_arr_slots) >= STENCIL_MAX_LOCAL_ARRS:
+                            return False, None
+                        arr_slot = alloc_slot(2)
+                        zero = get_const_slot(T_I64, 0)
+                        if arr_slot is None or zero is None:
+                            return False, None
+                        # An empty list has no observable element type until
+                        # its first append.
+                        add_local_array(arr_slot, T_I64)
+                        emit(ST_INIT_FILL, sa=arr_slot, sb=zero, sd=zero)
+                        stack.append((T_EMPTY_LOCAL, arr_slot))
+                    elif nxt_op in ("STORE_FAST", "RETURN_VALUE"):
                         dst = alloc_slot(1)
                         if dst is None:
                             return False, None
@@ -2573,6 +2981,22 @@ def _compile_stencil_impl(fn, code, decoded, frame, signature, allow_vdict, batc
                         stack.append((T_PY_LIST, dst))
                     else:
                         stack.append((T_LISTCOMP_BUILD, None))
+                elif (standalone and len(stack) >= argval
+                      and all(literal_records.get(i) is stack[i]
+                              for i in range(len(stack) - argval, len(stack)))):
+                    if len(local_arr_slots) >= STENCIL_MAX_LOCAL_ARRS:
+                        return False, None
+                    base = alloc_slot(2)
+                    zero = get_const_slot(T_I64, 0)
+                    if base is None or zero is None:
+                        return False, None
+                    add_local_array(base, T_I64)
+                    emit(ST_INIT_FILL, sa=base, sb=zero, sd=zero)
+                    for _, value in stack[-argval:]:
+                        if not append_fresh_record(base, value):
+                            return False, None
+                    del stack[-argval:]
+                    stack.append((T_RECORDS, record_lists[base]))
                 elif argval == 1 and stack:
                     et, es = stack.pop()
                     if et not in (T_I64, T_F64):
@@ -2581,10 +3005,21 @@ def _compile_stencil_impl(fn, code, decoded, frame, signature, allow_vdict, batc
                 else:
                     return False, None
 
+            elif standalone and op == "MAP_ADD":
+                if argval != 2 or len(stack) < 4 or stack[-4][0] != T_VDICT:
+                    return False, None
+                vt, value = stack.pop()
+                kt, key = stack.pop()
+                base = stack[-2][1]
+                key = map_key(base, kt, key)
+                if key is None or vt not in (T_I64, T_F64) or dict_val_type.setdefault(base, vt) != vt:
+                    return False, None
+                emit(ST_CALL_HELPER, sa=base, sb=key, sd=value, imm=ST_HELPER_VDICT_SET)
+
             elif op == "BUILD_MAP":
-                virtual = (depth == 0 and idx + 1 < idx_end
-                           and c_ops[idx + 1][1] == "STORE_FAST"
-                           and c_ops[idx + 1][3] in vdict_safe_locals)
+                virtual = private_map_target(idx) or (standalone and not argval
+                          and idx + 2 < idx_end and c_ops[idx + 1][1] == "SWAP"
+                          and c_ops[idx + 2][1] == "FOR_ITER")
                 dst = alloc_slot(1)
                 if dst is None:
                     return False, None
@@ -2598,7 +3033,8 @@ def _compile_stencil_impl(fn, code, decoded, frame, signature, allow_vdict, batc
                     for pos in range(start, len(stack), 2):
                         kt, key = stack[pos]
                         vt, value = stack[pos + 1]
-                        if (kt != T_I64 or vt not in (T_I64, T_F64)
+                        key = map_key(dst, kt, key)
+                        if (key is None or vt not in (T_I64, T_F64)
                                 or dict_val_type.setdefault(dst, vt) != vt):
                             return False, None
                         emit(ST_CALL_HELPER, sa=dst, sb=key, sd=value, imm=ST_HELPER_VDICT_SET)
@@ -2668,6 +3104,9 @@ def _compile_stencil_impl(fn, code, decoded, frame, signature, allow_vdict, batc
                 if yield_cb is None or argval != 2 or not stack:
                     return False, None
                 yt, yv = stack.pop()
+                if (standalone and yt == T_VOBJ and (fresh_record is None
+                        or fresh_record[0] != idx or fresh_record[1] is not yv)):
+                    return False, None
                 if not yield_cb(yt, yv):
                     return False, None
 
@@ -2679,6 +3118,8 @@ def _compile_stencil_impl(fn, code, decoded, frame, signature, allow_vdict, batc
                 items.reverse()
                 if cnt == 2 and items[0][0] == T_I64 and items[1][0] == T_I64:
                     stack.append((T_I64_PAIR, (items[0][1], items[1][1])))
+                elif standalone and cnt <= 4 and all(t == T_ROWS for t, _ in items):
+                    stack.append((T_VTUP, tuple(items)))
                 elif cnt <= 4 and all(t in (T_I64, T_F64, T_BOOL, T_CHAR) for t, _ in items):
                     stack.append((T_VTUP, tuple(items)))
                 elif all(t in (T_I64, T_F64, T_BOOL, T_STR, T_OBJ_LIST) + _ALL_ARRS for t, _ in items):
@@ -2721,9 +3162,14 @@ def _compile_stencil_impl(fn, code, decoded, frame, signature, allow_vdict, batc
                 if not stack:
                     return False, None
                 ot, os = stack.pop()
+                if standalone and ot is ARRAY_MODULE and argval == "array":
+                    stack.append((T_GLOBAL, "array"))
+                    continue
                 if ot == T_MATH_MOD and argval in _MATH_MOD_ATTRS:
                     mfn = getattr(math, argval)
-                    if not add_mguard(math, argval, mfn):
+                    if standalone and argval not in NATIVE_MATH:
+                        return False, None
+                    if not standalone and not add_mguard(math, argval, mfn):
                         return False, None
                     stack.append((T_GLOBAL, argval))
                     continue
@@ -2733,7 +3179,26 @@ def _compile_stencil_impl(fn, code, decoded, frame, signature, allow_vdict, batc
                 if ot == T_VOBJ:
                     _vcls, vflds, velems = os
                     if argval in vflds:
-                        stack.append(velems[vflds.index(argval)])
+                        field = velems[vflds.index(argval)]
+                        if standalone:
+                            # An expression can read a field, call a mutating
+                            # method and still need the value from before it.
+                            temp = get_temp_slot(("field", depth, len(stack)), stack)
+                            if field[0] is None or temp is None:
+                                return False, None
+                            if isinstance(field[1], tuple):
+                                base, row = field[1]
+                                emit(ST_ARR_LOAD, sa=base, sb=row, sd=temp)
+                            else:
+                                emit(ST_MOV, sa=field[1], sd=temp)
+                            field = (field[0], temp)
+                        stack.append(field)
+                        continue
+                    if standalone:
+                        mfn = _vcls.methods.get(argval)
+                        if argval == "__init__" or depth >= inline_limit or not _is_inlineable_fn(mfn):
+                            return False, None
+                        stack.append((T_BOUND_METHOD, (T_VOBJ, os, mfn)))
                         continue
                     mfn = _vcls.__dict__.get(argval)
                     if (depth < 3 and _is_inlineable_fn(mfn) and mfn.__globals__ is fn_globals
@@ -2751,8 +3216,12 @@ def _compile_stencil_impl(fn, code, decoded, frame, signature, allow_vdict, batc
                 if ot == T_F64 and argval == "is_integer":
                     stack.append((T_FLOAT_ISINT, os))
                     continue
-                if ot in _LOCAL_ARRS and argval == "append":
-                    stack.append((T_BOUND_METHOD, (ot, os, "append")))
+                if standalone and ot in (T_RECORDS, T_ROWS, T_ROW_BUILDER) and argval == "append":
+                    stack.append((T_BOUND_METHOD, (ot, os, argval)))
+                    continue
+                if ((ot in _LOCAL_ARRS or ot == T_EMPTY_LOCAL)
+                        and (argval == "append" or (private_lists and argval in ("pop", "clear", "reverse")))):
+                    stack.append((T_BOUND_METHOD, (ot, os, argval)))
                     continue
                 if ot == T_PY_LIST and argval == "append":
                     stack.append((T_BOUND_METHOD, (T_PY_LIST, os, "append")))
@@ -2802,12 +3271,21 @@ def _compile_stencil_impl(fn, code, decoded, frame, signature, allow_vdict, batc
                     _vcls, vflds, velems = os
                     if _vcls in plain_records or argval not in vflds:
                         return False, None
-                    ft, fs = velems[vflds.index(argval)]
-                    if vt != ft:
+                    field = vflds.index(argval)
+                    ft, fs = velems[field]
+                    if standalone and ft is None and vt in (T_I64, T_F64, T_BOOL):
+                        # Only the unconditional constructor stores encounter
+                        # untyped fields. Later writes must keep this type.
+                        velems[field] = (vt, fs)
+                    elif vt != ft:
                         return False, None
-                    if vs != fs:
+                    if standalone and isinstance(fs, tuple):
+                        base, row = fs
+                        emit(ST_ARR_STORE, sa=base, sb=row, sd=vs)
+                    elif vs != fs:
                         emit(ST_MOV, sa=vs, sd=fs)
-                    vobj_mutated_slots.add(fs)
+                    if not standalone:
+                        vobj_mutated_slots.add(fs)
                     continue
                 if ot != T_OBJ_PTR or argval not in field_index or vt not in (T_I64, T_F64):
                     return False, None
@@ -2829,7 +3307,10 @@ def _compile_stencil_impl(fn, code, decoded, frame, signature, allow_vdict, batc
                 it, islot = stack.pop()
                 ct, cslot = stack.pop()
                 vt, vslot = stack.pop()
-                if ct == T_VDICT and it == T_I64 and vt in (T_I64, T_F64):
+                if ct == T_VDICT and vt in (T_I64, T_F64):
+                    islot = map_key(cslot, it, islot)
+                    if islot is None:
+                        return False, None
                     prev_vt = dict_val_type.get(cslot)
                     if prev_vt is not None and prev_vt != vt:
                         return False, None
@@ -2927,6 +3408,8 @@ def _compile_stencil_impl(fn, code, decoded, frame, signature, allow_vdict, batc
                 if it != T_I64 or ct not in _WRITABLE_ARRS:
                     return False, None
                 if ct in _F64_ARRS:
+                    if typed_lists and vt != T_F64:
+                        return False, None  # Python list stores must preserve the element type.
                     if vt not in (T_I64, T_F64):
                         return False, None
                     if vt == T_I64:
@@ -2975,8 +3458,108 @@ def _compile_stencil_impl(fn, code, decoded, frame, signature, allow_vdict, batc
                 lt, ls = stack.pop()
                 bop = arg
 
+                if standalone and bop == 5 and (
+                        lt in (T_CONST_VSTR, T_TEXT_INPUT) and rt == T_I64
+                        or rt in (T_CONST_VSTR, T_TEXT_INPUT) and lt == T_I64):
+                    text, count = (rs, ls) if lt == T_I64 else (ls, rs)
+                    # Capture at the multiplication, before count can change.
+                    zero = get_const_slot(T_I64, 0)
+                    width = text_width(text)
+                    times = alloc_slot(2)
+                    if None in (zero, width, times):
+                        return False, None
+                    emit(ST_MOV, sa=count, sd=times)
+                    skip = emit(ST_BR_IGE, sa=times, sb=zero)
+                    emit(ST_MOV, sa=zero, sd=times)
+                    body_ir[skip][5] = len(body_ir)
+                    emit(ST_IMUL, sa=times, sb=width, sd=times + 1)
+                    stack.append((T_TEXT_REPEAT, (text, times, times + 1)))
+                    continue
+
                 # Subscript: arr[i], arr[const_slice], vtup[const_i], or obj_list[i]
                 if bop == 26:
+                    if standalone and lt in (T_ROWS, T_ROW_VIEW) and rt == T_I64:
+                        one = get_const_slot(T_I64, 1)
+                        zero = get_const_slot(T_I64, 0)
+                        pos = alloc_slot(1)
+                        if None in (one, zero, pos):
+                            return False, None
+                        if lt == T_ROWS:
+                            base = ls
+                            start = alloc_slot(2)
+                            if start is None:
+                                return False, None
+                            length = start + 1
+                            emit(ST_ISUB, sa=base + 1, sb=one, sd=length)
+                        else:
+                            base, start, length = ls
+                        # Normalize once against the logical extent. Never
+                        # let an invalid index address the adjoining row.
+                        emit(ST_MOV, sa=rs, sd=pos)
+                        nonnegative = emit(ST_BR_IGE, sa=pos, sb=zero)
+                        emit(ST_IADD, sa=pos, sb=length, sd=pos)
+                        valid = emit(ST_BR_IGE, sa=pos, sb=zero)
+                        emit(ST_DEOPT)
+                        body_ir[valid][5] = body_ir[nonnegative][5] = len(body_ir)
+                        valid = emit(ST_BR_ILT, sa=pos, sb=length)
+                        emit(ST_DEOPT)
+                        body_ir[valid][5] = len(body_ir)
+                        if lt == T_ROWS:
+                            emit(ST_ARR_LOAD, sa=base, sb=pos, sd=start)
+                            emit(ST_IADD, sa=pos, sb=one, sd=pos)
+                            emit(ST_ARR_LOAD, sa=base, sb=pos, sd=length)
+                            emit(ST_ISUB, sa=length, sb=start, sd=length)
+                            stack.append((T_ROW_VIEW, (base, start, length)))
+                        else:
+                            emit(ST_IADD, sa=pos, sb=start, sd=pos)
+                            dst = get_temp_slot(("row_item", depth, len(stack)), stack)
+                            if dst is None:
+                                return False, None
+                            emit(ST_ARR_LOAD, sa=base + 2, sb=pos, sd=dst)
+                            stack.append((T_I64, dst))
+                        continue
+                    if standalone and lt in _PRIVATE_TEXT and rt == T_I64:
+                        text = ls[0] if lt == T_TEXT_REPEAT else ls
+                        width = text_width(text)
+                        length = ls[2] if lt == T_TEXT_REPEAT else width
+                        base = text_column(text)
+                        pos = alloc_slot(1)
+                        if None in (width, length, base, pos):
+                            return False, None
+                        # Check Python bounds against the full virtual text
+                        # before wrapping into the single stored copy.
+                        emit(ST_INEG, sa=length, sd=pos)
+                        valid = emit(ST_BR_IGE, sa=rs, sb=pos)
+                        emit(ST_DEOPT)
+                        body_ir[valid][5] = len(body_ir)
+                        valid = emit(ST_BR_ILT, sa=rs, sb=length)
+                        emit(ST_DEOPT)
+                        body_ir[valid][5] = len(body_ir)
+                        emit(ST_IMOD, sa=rs, sb=width, sd=pos)
+                        emit(ST_ARR_LOAD, sa=base, sb=pos, sd=pos)
+                        stack.append((T_CHAR, pos))
+                        continue
+                    if standalone and lt == T_RECORDS and rt == T_I64:
+                        # Capture the index even if its local is later rebound.
+                        # The checked load must run even for a discarded result.
+                        row = alloc_slot()
+                        probe = get_temp_slot(("record_index", depth), stack)
+                        if row is None or probe is None:
+                            return False, None
+                        emit(ST_MOV, sa=rs, sd=row)
+                        first = ls[2][0][1]
+                        emit(ST_ARR_LOAD, sa=first, sb=row, sd=probe)
+                        # Normalize now: a later append must not retarget a
+                        # reference obtained through a negative index.
+                        if i64_const_val.get(rs, -1) < 0:
+                            zero = get_const_slot(T_I64, 0)
+                            if zero is None:
+                                return False, None
+                            skip = emit(ST_BR_IGE, sa=row, sb=zero)
+                            emit(ST_IADD, sa=row, sb=first + 1, sd=row)
+                            body_ir[skip][5] = len(body_ir)
+                        stack.append(record_view(ls, row))
+                        continue
                     if lt in (T_VTUP, T_I64_PAIR) and rt == T_I64 and rs in i64_const_val:
                         elems = ls if lt == T_VTUP else ((T_I64, ls[0]), (T_I64, ls[1]))
                         cidx = i64_const_val[rs]
@@ -3021,11 +3604,14 @@ def _compile_stencil_impl(fn, code, decoded, frame, signature, allow_vdict, batc
                         emit(ST_ISUB, sa=hi_s, sb=lo_s, sd=dst_v + 1)
                         stack.append((lt, dst_v))
                         continue
-                    if lt == T_VDICT and rt == T_I64:
+                    if lt == T_VDICT:
+                        rs = map_key(ls, rt, rs)
+                        if rs is None:
+                            return False, None
                         dst = get_temp_slot(("vdgi", depth, len(stack)), stack)
                         if dst is None:
                             return False, None
-                        dvt = dict_val_type.get(ls, T_I64)
+                        dvt = dict_val_type.setdefault(ls, T_I64)
                         emit(ST_CALL_HELPER, sa=ls, sb=rs, sd=dst, imm=ST_HELPER_VDICT_GETITEM)
                         stack.append((dvt, dst))
                         continue
@@ -3084,7 +3670,7 @@ def _compile_stencil_impl(fn, code, decoded, frame, signature, allow_vdict, batc
                         emit(ST_CALL_HELPER, sa=ls, sb=rs, sd=dst, imm=ST_HELPER_I64_ROW)
                         stack.append((T_I64_ARR_RO, dst))
                         continue
-                    if lt in _ALL_ARRS:
+                    if lt in _ALL_ARRS or lt == T_KEY_ARR:
                         dst = get_temp_slot(("al", depth, len(stack)), stack)
                         if dst is None:
                             return False, None
@@ -3094,7 +3680,7 @@ def _compile_stencil_impl(fn, code, decoded, frame, signature, allow_vdict, batc
                                 fb_dict[off] = "BINARY_OP_SUBSCR_LIST_INT"
                             elif depth == 0 and ls in slot_to_py_arg:
                                 seq_subscrs.append((off, slot_to_py_arg[ls], False))
-                        stack.append((T_F64 if lt in _F64_ARRS else T_I64, dst))
+                        stack.append((element_kind(lt), dst))
                         continue
                     if lt == T_OBJ_LIST:
                         dst = get_temp_slot(("ol", depth, len(stack), ls), stack)
@@ -3124,8 +3710,8 @@ def _compile_stencil_impl(fn, code, decoded, frame, signature, allow_vdict, batc
                     arr_slot = alloc_slot(2)
                     if arr_slot is None:
                         return False, None
-                    local_arr_slots.append(arr_slot)
-                    if i64_const_val.get(n_slot, 1025) <= 1024:
+                    add_local_array(arr_slot, et)
+                    if typed_lists or i64_const_val.get(n_slot, 1025) <= 1024:
                         emit(ST_INIT_FILL, sa=arr_slot, sb=n_slot, sd=es)
                     else:
                         emit(ST_CALL_HELPER, sa=arr_slot, sb=n_slot, sd=es, imm=ST_HELPER_LOCAL_FILL)
@@ -3292,7 +3878,10 @@ def _compile_stencil_impl(fn, code, decoded, frame, signature, allow_vdict, batc
                     emit(ST_SET_HAS_I64, sa=rs, sb=ls, sd=dst)
                     if fb_dict is not None:
                         fb_dict[off] = "CONTAINS_OP_SET"
-                elif rt in (T_VDICT, T_VSET) and lt == T_I64:
+                elif rt == T_VDICT or (rt == T_VSET and lt == T_I64):
+                    ls = map_key(rs, lt, ls)
+                    if ls is None:
+                        return False, None
                     emit(ST_CALL_HELPER, sa=rs, sb=ls, sd=dst, imm=ST_HELPER_VDICT_HAS)
                 elif rt == T_PY_DICT and lt in (T_PYOBJ, T_I64):
                     hid = ST_HELPER_DICT_HAS_OBJ if lt == T_PYOBJ else ST_HELPER_DICT_HAS_I64
@@ -3324,6 +3913,15 @@ def _compile_stencil_impl(fn, code, decoded, frame, signature, allow_vdict, batc
                 rt, rs = stack.pop()
                 lt, ls = stack.pop()
                 cmp_str = argval
+                if standalone and T_CHAR in (lt, rt):
+                    # Single-character strings order by Unicode code point.
+                    if lt == T_CONST_VSTR and len(ls) == 1:
+                        lt, ls = T_CHAR, get_const_slot(T_I64, ord(ls))
+                    if rt == T_CONST_VSTR and len(rs) == 1:
+                        rt, rs = T_CHAR, get_const_slot(T_I64, ord(rs))
+                    if lt != T_CHAR or rt != T_CHAR or ls is None or rs is None:
+                        return False, None
+                    lt = rt = T_I64
                 if cmp_str in ("==", "!="):
                     if ((lt == T_VSTR and rt in (T_CONST_VSTR, T_VSTR))
                             or (lt == T_VBYTES and rt in (T_CONST_VBYTES, T_VBYTES))
@@ -3537,6 +4135,38 @@ def _compile_stencil_impl(fn, code, decoded, frame, signature, allow_vdict, batc
                             bound[pi] = cval
                     return bound
 
+                if callee_t == T_DIRECT_FN:
+                    params, positional, kinds, result = direct_calls[callee_v]
+                    if kw_names and any(k in params[:positional] for k in kw_names):
+                        return False, None
+                    bound = _bind_args(params, (), call_args, kw_names)
+                    if bound is None or result not in (T_I64, T_F64, T_NONE):
+                        return False, None
+                    borrow = {T_I64_ARR_LOCAL: T_I64_ARR_RW, T_F64_ARR_LOCAL: T_F64_ARR_RW}
+                    if tuple(borrow.get(t, t) for t, _ in bound) != kinds:
+                        return False, None
+                    dst = get_temp_slot(("direct", depth, len(stack)), stack)
+                    if dst is None:
+                        return False, None
+                    # Keep every input live through this barrier. The linker
+                    # copies them to an independent frame before writing dst.
+                    emit(ST_DIRECT_CALL, sd=dst, imm=(callee_v, tuple(s for _, s in bound)))
+                    stack.append((result, -1 if result == T_NONE else dst))
+                    continue
+
+                constructing = None
+                if standalone and callee_t == T_VOBJ_CLS:
+                    init = callee_v.methods["__init__"]
+                    if (not _is_inlineable_fn(init)
+                            or any(t not in (T_I64, T_F64, T_BOOL) for t, _ in call_args)):
+                        return False, None
+                    base = alloc_slot(len(callee_v.fields))
+                    if base is None:
+                        return False, None
+                    fields = [(None, base + i) for i in range(len(callee_v.fields))]
+                    constructing = (callee_v, callee_v.fields, fields)
+                    callee_t, callee_v = T_BOUND_METHOD, (T_VOBJ, constructing, init)
+
                 if callee_t == T_BOUND_METHOD and callee_v[0] in (T_VOBJ, T_OBJ_PTR):
                     _rt_v, recv_vobj, mfn = callee_v
                     callee_t = T_USER_FN
@@ -3559,13 +4189,61 @@ def _compile_stencil_impl(fn, code, decoded, frame, signature, allow_vdict, batc
 
                 if callee_t == T_BOUND_METHOD:
                     recv_t, recv_s, mname = callee_v
+                    if standalone and recv_t in (T_ROWS, T_ROW_BUILDER) and mname == "append" and argc == 1:
+                        if recv_t == T_ROWS and call_args[0] == (T_ROW_BUILDER, recv_s):
+                            emit(ST_LOCAL_APPEND, sa=recv_s, sb=recv_s + 3)
+                        elif recv_t == T_ROW_BUILDER and call_args[0][0] == T_I64:
+                            emit(ST_LOCAL_APPEND, sa=recv_s + 2, sb=call_args[0][1])
+                        else:
+                            return False, None
+                        stack.append((T_NONE, -1))
+                        continue
+                    if (standalone and recv_t in (T_EMPTY_LOCAL, T_RECORDS) and mname == "append"
+                            and argc == 1 and call_args[0][0] == T_VOBJ):
+                        # A copied object could be observed through another
+                        # reference. Accept only the immediately preceding
+                        # constructor, never a variable or factory return.
+                        value = call_args[0][1]
+                        if (fresh_record is None or fresh_record[0] != idx or fresh_record[1] is not value
+                                or not append_fresh_record(recv_s, value)):
+                            return False, None
+                        stack.append((T_NONE, -1))
+                        continue
+                    if recv_t == T_EMPTY_LOCAL and mname == "append" and argc == 1:
+                        elem = call_args[0][0]
+                        if elem not in (T_I64, T_F64):
+                            return False, None
+                        recv_t = T_I64_ARR_LOCAL if elem == T_I64 else T_F64_ARR_LOCAL
+                        if empty_list_types.setdefault(recv_s, recv_t) != recv_t:
+                            return False, None
+                        if elem == T_F64 and (recv_s, ST_ARG_I64_SEQ_RW) in local_arr_slots:
+                            pos = local_arr_slots.index((recv_s, ST_ARG_I64_SEQ_RW))
+                            local_arr_slots[pos] = (recv_s, ST_ARG_F64_SEQ_RW)
                     if recv_t in _LOCAL_ARRS and mname == "append" and argc == 1:
                         at, av = call_args[0]
                         if at != (T_I64 if recv_t == T_I64_ARR_LOCAL else T_F64):
                             return False, None
-                        emit(ST_CALL_HELPER, sa=recv_s, sb=av, imm=ST_HELPER_LOCAL_APPEND)
+                        if typed_lists:
+                            emit(ST_LOCAL_APPEND, sa=recv_s, sb=av)
+                        else:
+                            emit(ST_CALL_HELPER, sa=recv_s, sb=av, imm=ST_HELPER_LOCAL_APPEND)
                         stack.append((T_NONE, -1))
                         continue
+                    if private_lists and (recv_t in _LOCAL_ARRS or recv_t == T_EMPTY_LOCAL):
+                        if mname in ("clear", "reverse") and argc == 0:
+                            emit(ST_LOCAL_CLEAR if mname == "clear" else ST_LOCAL_REVERSE, sa=recv_s)
+                            stack.append((T_NONE, -1))
+                            continue
+                        if mname == "pop" and recv_t in _LOCAL_ARRS and argc <= 1:
+                            if argc and call_args[0][0] != T_I64:
+                                return False, None
+                            index = call_args[0][1] if argc else get_const_slot(T_I64, _i64_bits(-1))
+                            dst = get_temp_slot(("pop", depth, len(stack)), stack)
+                            if index is None or dst is None:
+                                return False, None
+                            emit(ST_LOCAL_POP, sa=recv_s, sb=index, sd=dst)
+                            stack.append((T_I64 if recv_t == T_I64_ARR_LOCAL else T_F64, dst))
+                            continue
                     if has_caller_mut and mname in ("append", "add"):
                         # Every container mutation needs an exact resume checkpoint right after its POP_TOP.
                         if depth > 0 or idx + 1 >= idx_end or c_ops[idx + 1][1] != "POP_TOP":
@@ -3592,7 +4270,8 @@ def _compile_stencil_impl(fn, code, decoded, frame, signature, allow_vdict, batc
                         continue
                     if recv_t == T_VDICT and mname == "get" and argc == 2:
                         (kt, kv), (dt, dv) = call_args
-                        if kt != T_I64 or dt not in (T_I64, T_F64):
+                        kv = map_key(recv_s, kt, kv)
+                        if kv is None or dt not in (T_I64, T_F64):
                             return False, None
                         prev_vt = dict_val_type.get(recv_s)
                         if prev_vt is not None and prev_vt != dt:
@@ -3823,6 +4502,15 @@ def _compile_stencil_impl(fn, code, decoded, frame, signature, allow_vdict, batc
                     ccode = cfn.__code__
                     if cfn.__globals__ is not fn_globals:
                         return False, None
+                    if private_lists:
+                        if (callee_t != T_USER_FN or (cname is None and not standalone)
+                                or (standalone and cfn in active_helpers and recursive is None)
+                                or cfn.__builtins__ is not fn.__builtins__
+                                or cfn.__defaults__ is not None or cfn.__kwdefaults__ is not None
+                                or (cname is not None and inline_codes.setdefault(cname, ccode) is not ccode)
+                                or any(t not in (T_I64, T_F64, T_BOOL) + private_containers
+                                       for t, _ in call_args)):
+                            return False, None
                     c_pnames = ccode.co_varnames[:ccode.co_argcount]
                     if kw_names and ccode.co_posonlyargcount and any(
                             name in c_pnames[:ccode.co_posonlyargcount] for name in kw_names):
@@ -3832,12 +4520,37 @@ def _compile_stencil_impl(fn, code, decoded, frame, signature, allow_vdict, batc
                     if bound_args is None:
                         return False, None
                     call_args = bound_args
+                    if recursive is not None:
+                        target_fn, signature_args, params, entry, helper = recursive
+                        if cfn is not target_fn or len(call_args) != len(signature_args):
+                            return False, None
+                        skip_array = int(signature_args[0][0] == T_I64_ARR_LOCAL)
+                        if skip_array and call_args[0] != signature_args[0]:
+                            return False, None
+                        scalars = call_args[skip_array:]
+                        if any(t != T_I64 for t, _ in scalars):
+                            return False, None
+                        values = alloc_slot(len(scalars))
+                        result = alloc_slot(1)
+                        if values is None or result is None:
+                            return False, None
+                        for i, (_, slot) in enumerate(scalars):
+                            emit(ST_MOV, sa=slot, sd=values + i)
+                        call = emit(ST_CALL_HELPER, sa=values, sb=params, sd=result, imm=helper)
+                        body_ir[call][5] = entry
+                        stack.append((T_I64, result))
+                        continue
                     has_records = any(t == T_RECORDS for t, _ in call_args)
-                    if not has_records and len(ccode.co_code) > 256:
+                    if not has_records and len(ccode.co_code) > helper_budget:
                         return False, None
                     borrowed = (T_I64_ARR_RO, T_F64_ARR_RO, T_OBJ_PTR)
+                    if private_lists:
+                        # The caller owns the descriptor across this entire
+                        # inlined call. No borrowed Python containers enter it.
+                        borrowed = private_containers
                     streams = [p for p, (t, _) in zip(c_pnames, call_args) if t == T_LISTCOMP_STREAM]
-                    if (streams or has_records) and (len(streams) > 1 or depth or has_heap_writes or has_caller_mut
+                    if (streams or (has_records and not standalone)) and (
+                                    len(streams) > 1 or depth or has_heap_writes or has_caller_mut
                                     or cfn.__builtins__ is not fn.__builtins__
                                     or any(v.source[0] != T_RANGE or not _straight_line_consumer(v.ops, v.end)
                                            for t, v in call_args if t == T_LISTCOMP_STREAM)
@@ -3863,7 +4576,7 @@ def _compile_stencil_impl(fn, code, decoded, frame, signature, allow_vdict, batc
                     if streams and not _single_stream_loop(in_ops, streams[0],
                                                            nested_indices=in_o2i if has_records else None):
                         return False, None
-                    if not batch_call and any(t in borrowed for t, _ in call_args):
+                    if not private_lists and not batch_call and any(t in borrowed for t, _ in call_args):
                         # No stores or escaping aliases through a borrowed view.
                         views = {p for p, (t, _) in zip(c_pnames, call_args)
                                  if t in (T_I64_ARR_RO, T_F64_ARR_RO)}
@@ -3912,14 +4625,55 @@ def _compile_stencil_impl(fn, code, decoded, frame, signature, allow_vdict, batc
                     ret_slot = get_temp_slot(("inret", depth, len(stack)), stack)
                     if ret_slot is None:
                         return False, None
+                    child = None
+                    if (standalone and cname and cname in ccode.co_names
+                            and any(op == "LOAD_GLOBAL" and name == cname for _, op, _, name in in_ops)):
+                        # Each call has its own scalar frame. An optional
+                        # leading integer array is shared read-only. Exclude
+                        # all mutation, other calls and implicit Python state.
+                        if (not call_args or set(ccode.co_names) != {cname}
+                                or any(op.startswith(("BUILD_", "STORE_SUBSCR", "STORE_ATTR", "JUMP_BACKWARD"))
+                                       for _, op, _, _ in in_ops)):
+                            return False, None
+                        skip_array = int(call_args[0][0] == T_I64_ARR_LOCAL)
+                        scalars = call_args[skip_array:]
+                        if not 1 <= len(scalars) <= 4 or any(t != T_I64 for t, _ in scalars):
+                            return False, None
+                        params = in_lslot[c_pnames[skip_array]]
+                        if any(in_lslot[p] != params + i for i, p in enumerate(c_pnames[skip_array:])):
+                            return False, None
+                        helper = ST_NATIVE_CALL + len(scalars) - 1 + 4 * skip_array
+                        call = emit(ST_CALL_HELPER, sa=params, sb=params, sd=ret_slot, imm=helper)
+                        skip = emit(ST_JMP)
+                        entry = len(body_ir)
+                        body_ir[call][5] = entry
+                        child = (cfn, call_args, params, entry, helper)
                     callee_fb = extra_fbs.setdefault(id(ccode), {})
+                    if standalone:
+                        active_helpers.add(cfn)
                     ok, rtype = compile_body(
                         in_ops, in_o2i, in_lslot, in_ltype,
                         depth=depth + 1, fb_dict=callee_fb, record_be=False, inline_ret_slot=ret_slot,
+                        recursive=child,
+                        row_builders=builders.get(ccode.co_name) if builders and fn_globals.get(ccode.co_name) is cfn else None,
                     )
+                    if standalone:
+                        active_helpers.remove(cfn)
                     if not ok or rtype is None:
                         return False, None
-                    if isinstance(rtype, tuple) and rtype[0] in (T_VTUP, T_I64_PAIR, T_COMPLEX, T_VOBJ):
+                    if child is not None:
+                        if rtype != T_I64:
+                            return False, None
+                        emit(ST_RET_I64, sa=ret_slot)
+                        body_ir[skip][5] = len(body_ir)
+                    if constructing is not None:
+                        if rtype != T_NONE or any(t is None for t, _ in constructing[2]):
+                            return False, None
+                        fresh_record = (idx + 1, constructing)
+                        stack.append((T_VOBJ, constructing))
+                        if standalone:
+                            literal_records[len(stack) - 1] = stack[-1]
+                    elif isinstance(rtype, tuple) and rtype[0] in (T_VTUP, T_I64_PAIR, T_COMPLEX, T_VOBJ, T_RECORDS, T_ROWS):
                         stack.append(rtype)
                     elif rtype in (T_I64, T_F64, T_BOOL):
                         stack.append((rtype, ret_slot))
@@ -3941,6 +4695,23 @@ def _compile_stencil_impl(fn, code, decoded, frame, signature, allow_vdict, batc
                         argc = 2
                     else:
                         return False, None
+                if standalone and callee_nm == "array" and argc == 2:
+                    # The closed planner certifies a fresh list expression.
+                    # Its numeric column already has the target representation.
+                    code_kind, typecode = call_args[0]
+                    expected = {"d": T_F64_ARR_LOCAL, "q": T_I64_ARR_LOCAL}
+                    if (code_kind != T_CONST_VSTR or typecode not in expected
+                            or call_args[1][0] != expected[typecode]):
+                        return False, None
+                    stack.append(call_args[1])
+                    continue
+                if (standalone and not depth and callee_nm == "str" and argc == 1
+                        and call_args[0][0] in (T_I64, T_F64, T_BOOL, T_CMP, T_NONE)
+                        and idx + 1 < idx_end and c_ops[idx + 1][1] == "RETURN_VALUE"):
+                    # The only observer of this entry result is print. It
+                    # already applies Python's scalar string conversion.
+                    stack.append(call_args[0])
+                    continue
                 if callee_nm == "complex" and argc in (0, 1, 2):
                     if any(t not in (T_I64, T_F64) for t, _ in call_args):
                         return False, None
@@ -4132,9 +4903,7 @@ def _compile_stencil_impl(fn, code, decoded, frame, signature, allow_vdict, batc
                     dst = alloc_slot(1)
                     if dst is None:
                         return False, None
-                    if (depth == 0 and idx + 1 < idx_end
-                            and c_ops[idx + 1][1] == "STORE_FAST"
-                            and c_ops[idx + 1][3] in vdict_safe_locals):
+                    if private_map_target(idx):
                         emit(ST_CALL_HELPER, sd=dst, imm=ST_HELPER_VDICT_NEW)
                         stack.append((T_VDICT, dst))
                     else:
@@ -4145,10 +4914,7 @@ def _compile_stencil_impl(fn, code, decoded, frame, signature, allow_vdict, batc
                     dst = alloc_slot(1)
                     if dst is None:
                         return False, None
-                    if (depth == 0 and idx + 1 < idx_end
-                            and c_ops[idx + 1][1] == "STORE_FAST"
-                            and c_ops[idx + 1][3] in vdict_safe_locals
-                            and c_ops[idx + 1][3] not in iterated_locals):
+                    if private_map_target(idx, is_set=True):
                         emit(ST_CALL_HELPER, sd=dst, imm=ST_HELPER_VSET_NEW)
                         stack.append((T_VSET, dst))
                     else:
@@ -4156,7 +4922,9 @@ def _compile_stencil_impl(fn, code, decoded, frame, signature, allow_vdict, batc
                         stack.append((T_PY_SET, dst))
                 elif callee_nm == "list" and argc == 1:
                     at, av = call_args[0]
-                    if at != T_RANGE or not av[2]:  # only 1-arg list(range(n))
+                    if at not in (T_RANGE, T_RANGE_STEP):
+                        return False, None
+                    if not private_lists and (at != T_RANGE or not av[2]):
                         return False, None
                     if len(local_arr_slots) >= STENCIL_MAX_LOCAL_ARRS:
                         return False, None
@@ -4164,8 +4932,15 @@ def _compile_stencil_impl(fn, code, decoded, frame, signature, allow_vdict, batc
                     arr_slot = alloc_slot(2)
                     if arr_slot is None:
                         return False, None
-                    local_arr_slots.append(arr_slot)
-                    emit(ST_INIT_RANGE, sa=arr_slot, sb=av[1])
+                    add_local_array(arr_slot, T_I64)
+                    if private_lists:
+                        # Range lowering already owns adjacent start/stop slots.
+                        step = av[1] if at == T_RANGE_STEP else get_const_slot(T_I64, 1)
+                        if step is None:
+                            return False, None
+                        emit(ST_LOCAL_RANGE, sa=arr_slot, sb=av[0], sd=step)
+                    else:
+                        emit(ST_INIT_RANGE, sa=arr_slot, sb=av[1])
                     stack.append((T_I64_ARR_LOCAL, arr_slot))
                 elif callee_nm == "zip" and argc in (2, 3):
                     if any(t not in (_ALL_ARRS + (T_RANGE, T_STR, T_OBJ_LIST, T_SEQ_ITER, T_STR_ITER))
@@ -4175,7 +4950,7 @@ def _compile_stencil_impl(fn, code, decoded, frame, signature, allow_vdict, batc
                     stack.append((T_ZIP_STREAM, tuple(call_args)))
                 elif callee_nm == "enumerate" and argc in (1, 2):
                     seq_item = call_args[0]
-                    if seq_item[0] not in (_ALL_ARRS + (T_RANGE, T_STR, T_OBJ_LIST) + _STREAM_TYPES):
+                    if seq_item[0] not in (_ALL_ARRS + (T_RANGE, T_STR, T_OBJ_LIST, T_KEY_ARR) + _STREAM_TYPES):
                         return False, None
                     if argc == 2:
                         if call_args[1][0] != T_I64:
@@ -4185,7 +4960,8 @@ def _compile_stencil_impl(fn, code, decoded, frame, signature, allow_vdict, batc
                         start_s = get_const_slot(T_I64, 0)
                         if start_s is None:
                             return False, None
-                    guard_flags |= ST_GUARD_ENUMERATE
+                    if not standalone:
+                        guard_flags |= ST_GUARD_ENUMERATE
                     stack.append((T_ENUM_STREAM, (seq_item, start_s)))
                 elif callee_nm == "map" and argc == 2:
                     fn_item, seq_item = call_args
@@ -4206,6 +4982,12 @@ def _compile_stencil_impl(fn, code, decoded, frame, signature, allow_vdict, batc
                 elif callee_nm == "len" and argc == 1:
                     at, av = call_args[0]
                     guard_flags |= ST_GUARD_LEN
+                    if standalone and at in _PRIVATE_TEXT:
+                        length = av[2] if at == T_TEXT_REPEAT else text_width(av)
+                        if length is None:
+                            return False, None
+                        stack.append((T_I64, length))
+                        continue
                     if at == T_LISTCOMP_STREAM:
                         cnt_s = alloc_slot(1)
                         zero_s = get_const_slot(T_I64, 0)
@@ -4221,7 +5003,22 @@ def _compile_stencil_impl(fn, code, decoded, frame, signature, allow_vdict, batc
                         if not emit_iterable_reduce((at, av), _on_len_elem):
                             return False, None
                         stack.append((T_I64, cnt_s))
-                    elif at in _ALL_ARRS or at in (T_I64_ROWS, T_OBJ_LIST, T_PYOBJ_LIST, T_VSTR, T_VBYTES):
+                    elif standalone and at == T_ROW_VIEW:
+                        stack.append((T_I64, av[2]))
+                    elif standalone and at == T_ROWS:
+                        one = get_const_slot(T_I64, 1)
+                        dst = alloc_slot(1)
+                        if one is None or dst is None:
+                            return False, None
+                        emit(ST_ISUB, sa=av + 1, sb=one, sd=dst)
+                        stack.append((T_I64, dst))
+                    elif standalone and at == T_RECORDS:
+                        dst = get_temp_slot(("ln", depth, len(stack)), stack)
+                        if dst is None:
+                            return False, None
+                        emit(ST_MOV, sa=av[2][0][1] + 1, sd=dst)
+                        stack.append((T_I64, dst))
+                    elif at in _ALL_ARRS or at in (T_KEY_ARR, T_EMPTY_LOCAL, T_I64_ROWS, T_OBJ_LIST, T_PYOBJ_LIST, T_VSTR, T_VBYTES):
                         dst = get_temp_slot(("ln", depth, len(stack)), stack)
                         if dst is None:
                             return False, None
@@ -4268,9 +5065,14 @@ def _compile_stencil_impl(fn, code, decoded, frame, signature, allow_vdict, batc
                     stack.append((T_BOOL, dst))
                 elif callee_nm == "ord" and argc == 1:
                     at, av = call_args[0]
-                    if at != T_CHAR:
+                    if standalone and at == T_CONST_VSTR and len(av) == 1:
+                        av = get_const_slot(T_I64, ord(av))
+                        if av is None:
+                            return False, None
+                    elif at != T_CHAR:
                         return False, None
-                    guard_flags |= ST_GUARD_ORD
+                    if not standalone:
+                        guard_flags |= ST_GUARD_ORD
                     stack.append((T_I64, av))
                 elif callee_nm == "abs" and argc == 1:
                     at, av = call_args[0]
@@ -4454,13 +5256,24 @@ def _compile_stencil_impl(fn, code, decoded, frame, signature, allow_vdict, batc
                 it_t, it_v = stack.pop()
                 if it_t in (T_RANGE, T_RANGE_STEP) or it_t in _STREAM_TYPES:
                     stack.append((it_t, it_v))
+                elif standalone and it_t in _PRIVATE_TEXT:
+                    text = it_v[0] if it_t == T_TEXT_REPEAT else it_v
+                    base = text_column(text)
+                    cursor = alloc_slot(2)
+                    times = it_v[1] if it_t == T_TEXT_REPEAT else get_const_slot(T_I64, 1)
+                    zero = get_const_slot(T_I64, 0)
+                    if None in (base, cursor, times, zero):
+                        return False, None
+                    emit(ST_MOV, sa=base + 1, sd=cursor)
+                    emit(ST_MOV, sa=zero, sd=cursor + 1)
+                    stack.append((T_TEXT_ITER, (base, cursor, times, zero)))
                 elif it_t == T_STR:
                     zero_s = get_const_slot(T_I64, 0)
                     if zero_s is None:
                         return False, None
                     emit(ST_MOV, sa=zero_s, sd=it_v + 1)
                     stack.append((T_STR_ITER, it_v))
-                elif it_t in _ALL_ARRS or it_t == T_PYOBJ_LIST:
+                elif it_t in _ALL_ARRS or it_t in (T_PYOBJ_LIST, T_KEY_ARR):
                     cur_s = iter_alloc.get(idx)
                     if cur_s is None:
                         cur_s = alloc_slot(1)
@@ -4505,6 +5318,8 @@ def _compile_stencil_impl(fn, code, decoded, frame, signature, allow_vdict, batc
                     # real Python set if the local analysis missed an iterator.
                     return False, None
                 elif it_t == T_VDICT:
+                    if standalone and dict_key_type.setdefault(it_v, T_I64) != T_I64:
+                        return False, None
                     state_s = iter_alloc.get(idx)
                     if state_s is None:
                         state_s = alloc_slot(4)
@@ -4515,6 +5330,8 @@ def _compile_stencil_impl(fn, code, decoded, frame, signature, allow_vdict, batc
                     stack.append((T_VDICT_ITER, ("keys", state_s, T_I64)))
                 elif it_t == T_VDICT_VIEW:
                     d_slot, vkind = it_v
+                    if standalone and vkind != "values" and dict_key_type.setdefault(d_slot, T_I64) != T_I64:
+                        return False, None
                     state_s = iter_alloc.get(idx)
                     if state_s is None:
                         state_s = alloc_slot(4)
@@ -4522,7 +5339,7 @@ def _compile_stencil_impl(fn, code, decoded, frame, signature, allow_vdict, batc
                             return False, None
                         iter_alloc[idx] = state_s
                     emit(ST_CALL_HELPER, sa=d_slot, sd=state_s, imm=ST_HELPER_VDICT_ITER_INIT)
-                    dvt = dict_val_type.get(d_slot, T_I64)
+                    dvt = T_I64 if vkind == "keys" else dict_val_type.setdefault(d_slot, T_I64)
                     stack.append((T_VDICT_ITER, (vkind, state_s, dvt)))
                 elif it_t == T_PY_DICT:
                     state_s = iter_alloc.get(idx)
@@ -4535,6 +5352,8 @@ def _compile_stencil_impl(fn, code, decoded, frame, signature, allow_vdict, batc
                     stack.append((T_DICT_ITER, ("keys", state_s, T_I64)))
                 elif it_t == T_DICT_VIEW:
                     d_slot, vkind = it_v
+                    if standalone and vkind != "values" and dict_key_type.setdefault(d_slot, T_I64) != T_I64:
+                        return False, None
                     state_s = iter_alloc.get(idx)
                     if state_s is None:
                         state_s = alloc_slot(4)
@@ -4579,7 +5398,7 @@ def _compile_stencil_impl(fn, code, decoded, frame, signature, allow_vdict, batc
                 # PEP 709 non-escaping list comprehension deforestation:
                 # `[expr for x in src [if cond]]` -> virtual T_LISTCOMP_STREAM!
                 if (len(stack) >= 2 and stack[-2][0] == T_LISTCOMP_BUILD
-                        and not has_heap_writes
+                        and (standalone or not has_heap_writes)
                         and it_t in ((T_RANGE, T_STR_ITER, T_SEQ_ITER, T_OBJ_ITER) + _STREAM_TYPES)):
                     has_append = False
                     lc_ok = True
@@ -4608,8 +5427,13 @@ def _compile_stencil_impl(fn, code, decoded, frame, signature, allow_vdict, batc
                         stack.pop()  # T_LISTCOMP_BUILD
                         producer = _ListComprehension(src_iter, c_ops, c_off_to_idx, idx, target_idx,
                                                       c_local_slot, c_local_type, freevars)
-                        if pack_records and not depth and idx in pack_records:
-                            if it_t != T_RANGE:
+                        if standalone and not depth and _private_stream_consumer(producer):
+                            deferred_lists.append(producer)
+                            lc_stream = (T_LISTCOMP_STREAM, producer)
+                        elif standalone or (pack_records and not depth and idx in pack_records):
+                            if standalone and depth:
+                                return False, None
+                            if it_t != T_RANGE and not (standalone and it_t == T_SEQ_ITER):
                                 return False, None
                             lc_stream = pack_comprehension(producer)
                             if lc_stream is None:
@@ -4691,6 +5515,9 @@ def _compile_stencil_impl(fn, code, decoded, frame, signature, allow_vdict, batc
                     (cls, fields, arrays), cur_s = it_v
                     record_loop_locals[cur_s] = set(c_local_slot)
                     emit(ST_RANGE_NEXT, sa=cur_s, sb=arrays[0][1] + 1, sd=item_s, target_op=target_idx)
+                    if standalone:
+                        stack.append(record_view(it_v[0], item_s))
+                        continue
                     values = []
                     for typ, base in arrays:
                         value = alloc_slot()
@@ -4711,13 +5538,21 @@ def _compile_stencil_impl(fn, code, decoded, frame, signature, allow_vdict, batc
                         fb_dict[off] = "FOR_ITER_RANGE"
                     emit(ST_RANGE_STEP_NEXT, sa=s_cs, sb=s_step, sd=item_s, target_op=target_idx)
                     stack.append((T_I64, item_s))
+                elif it_t == T_TEXT_ITER:
+                    base, cursor, times, zero = it_v
+                    more = emit(ST_BR_ILT, sa=cursor, sb=base + 1)
+                    emit(ST_RANGE_NEXT, sa=cursor + 1, sb=times, sd=item_s, target_op=target_idx)
+                    emit(ST_MOV, sa=zero, sd=cursor)
+                    body_ir[more][5] = len(body_ir)
+                    emit(ST_SEQ_NEXT, sa=base, sb=cursor, sd=item_s, target_op=target_idx)
+                    stack.append((T_CHAR, item_s))
                 elif it_t == T_STR_ITER:
                     emit(ST_STR_NEXT, sa=it_v, sb=it_v + 2, sd=item_s, target_op=target_idx)
                     stack.append((T_CHAR, item_s))
                 elif it_t == T_SEQ_ITER:
                     arr_t, arr_s, cur_s = it_v
                     emit(ST_SEQ_NEXT, sa=arr_s, sb=cur_s, sd=item_s, target_op=target_idx)
-                    stack.append((T_F64 if arr_t in _F64_ARRS else T_I64, item_s))
+                    stack.append((element_kind(arr_t), item_s))
                 elif it_t == T_PYOBJ_ITER:
                     arr_s, cur_s = it_v
                     if fb_dict is not None:
@@ -4734,7 +5569,7 @@ def _compile_stencil_impl(fn, code, decoded, frame, signature, allow_vdict, batc
                         for_idx_slot[idx] = idx_s
                     emit(ST_RANGE_NEXT, sa=cur_s, sb=hi_s, sd=idx_s, target_op=target_idx)
                     emit(ST_ARR_LOAD, sa=arr_s, sb=idx_s, sd=item_s)
-                    stack.append((T_F64 if arr_t in _F64_ARRS else T_I64, item_s))
+                    stack.append((element_kind(arr_t), item_s))
                 elif it_t == T_VSTR_SPLIT_ITER:
                     is_b, state_s, sep_s = it_v
                     tok_s = for_idx_slot.get(idx)
@@ -4827,7 +5662,7 @@ def _compile_stencil_impl(fn, code, decoded, frame, signature, allow_vdict, batc
                     return False, None
 
             elif op == "POP_ITER":
-                if not stack or stack[-1][0] not in ((T_RANGE, T_RANGE_STEP, T_STR_ITER, T_SEQ_ITER, T_SEQ_SLICE_ITER, T_VSTR_SPLIT_ITER, T_DICT_ITER, T_VDICT_ITER, T_SET_ITER, T_PYOBJ_ITER, T_OBJ_ITER, T_RECORD_ITER, T_NONE) + _STREAM_TYPES):
+                if not stack or stack[-1][0] not in ((T_RANGE, T_RANGE_STEP, T_TEXT_ITER, T_STR_ITER, T_SEQ_ITER, T_SEQ_SLICE_ITER, T_VSTR_SPLIT_ITER, T_DICT_ITER, T_VDICT_ITER, T_SET_ITER, T_PYOBJ_ITER, T_OBJ_ITER, T_RECORD_ITER, T_NONE) + _STREAM_TYPES):
                     return False, None
                 kind, state = stack.pop()
                 if kind == T_RECORD_ITER:
@@ -4851,6 +5686,41 @@ def _compile_stencil_impl(fn, code, decoded, frame, signature, allow_vdict, batc
                 # CPython 3.14 always follows YIELD_VALUE with RESUME 5; POP_TOP.
                 stack.append((T_NONE, -1))
 
+            elif standalone and op in ("FORMAT_SIMPLE", "FORMAT_WITH_SPEC"):
+                precision = 0
+                if op == "FORMAT_WITH_SPEC":
+                    if len(stack) < 2 or stack[-1][0] != T_CONST_VSTR or stack[-2][0] != T_F64:
+                        return False, None
+                    spec = stack.pop()[1]
+                    if (not 3 <= len(spec) <= 4 or spec[0] != "." or spec[-1] != "f"
+                            or not spec[1:-1].isdecimal() or int(spec[1:-1]) > 17):
+                        return False, None
+                    precision = int(spec[1:-1]) + 1
+                if not stack or stack[-1][0] not in (T_I64, T_F64, T_BOOL):
+                    return False, None
+                kind, src = stack.pop()
+                # Snapshot now. Subsequent fields can reuse temporaries or
+                # call an inlined method which changes the source value.
+                slot = alloc_slot(1)
+                if slot is None:
+                    return False, None
+                emit(ST_MOV, sa=src, sd=slot)
+                stack.append((T_PRINT_PARTS, ((kind, slot, precision),)))
+
+            elif standalone and op == "BUILD_STRING":
+                if not 1 <= argval <= len(stack):
+                    return False, None
+                parts = []
+                for kind, value in stack[-argval:]:
+                    if kind == T_CONST_VSTR:
+                        parts.append(value)
+                    elif kind == T_PRINT_PARTS:
+                        parts.extend(value)
+                    else:
+                        return False, None
+                del stack[-argval:]
+                stack.append((T_PRINT_PARTS, tuple(parts)))
+
             elif op == "RETURN_VALUE":
                 if not stack:
                     return False, None
@@ -4867,7 +5737,30 @@ def _compile_stencil_impl(fn, code, decoded, frame, signature, allow_vdict, batc
                         return False, None
                     inline_ret_type = (rt, rv)
                 elif inline_ret_slot is not None:
-                    if rt in (T_VTUP, T_I64_PAIR, T_COMPLEX, T_VOBJ):
+                    if standalone and (rt == T_ROWS or (rt == T_VTUP and all(t == T_ROWS for t, _ in rv))):
+                        if inline_ret_type is not None or idx != idx_end - 1:
+                            return False, None
+                        inline_ret_type = rt, rv
+                    elif standalone and rt in (T_VTUP, T_I64_PAIR):
+                        # Different return paths must agree on the shape and
+                        # write into the same fresh slots before the join.
+                        fields = rv if rt == T_VTUP else tuple((T_I64, v) for v in rv)
+                        kinds = tuple(t for t, _ in fields)
+                        if any(t not in (T_I64, T_F64, T_BOOL) for t in kinds):
+                            return False, None
+                        if inline_ret_type is None:
+                            base = alloc_slot(len(fields))
+                            if base is None:
+                                return False, None
+                            inline_ret_type = T_VTUP, tuple((t, base + i) for i, t in enumerate(kinds))
+                        if (inline_ret_type[0] != T_VTUP
+                                or tuple(t for t, _ in inline_ret_type[1]) != kinds):
+                            return False, None
+                        for (_, src), (_, dst) in zip(fields, inline_ret_type[1]):
+                            emit(ST_MOV, sa=src, sd=dst)
+                        if idx < idx_end - 1:
+                            inline_ret_jumps.append(emit(ST_JMP))
+                    elif rt in (T_VTUP, T_I64_PAIR, T_COMPLEX, T_VOBJ) or (standalone and rt == T_RECORDS):
                         if inline_ret_type is not None or idx < idx_end - 1:
                             return False, None
                         inline_ret_type = (rt, rv)
@@ -4904,6 +5797,32 @@ def _compile_stencil_impl(fn, code, decoded, frame, signature, allow_vdict, batc
                         emit(ST_RET_I64, sa=rv)
                     elif rt == T_F64:
                         emit(ST_RET_F64, sa=rv)
+                    elif standalone and rt == T_PRINT_PARTS:
+                        # RET_NONE leaves the complete slot vector in place.
+                        # The launcher validates the typed output before print.
+                        emit(ST_RET_NONE, imm=rv)
+                    elif standalone and rt in (T_VTUP, T_I64_PAIR):
+                        fields = rv if rt == T_VTUP else tuple((T_I64, v) for v in rv)
+                        parts = ["("]
+                        for kind, slot in fields:
+                            if kind not in (T_I64, T_F64, T_BOOL):
+                                return False, None
+                            if len(parts) > 1:
+                                parts.append(", ")
+                            parts.append((kind, slot, 0))
+                        parts.append(",)" if len(fields) == 1 else ")")
+                        emit(ST_RET_NONE, imm=tuple(parts))
+                    elif standalone and rt == T_CMP:
+                        # Materialize a comparison only at the output boundary.
+                        cmp, left, right, kind = rv
+                        zero = get_const_slot(T_I64, 0)
+                        one = get_const_slot(T_I64, 1)
+                        if zero is None or one is None:
+                            return False, None
+                        branch = emit((_I_CMP if kind == T_I64 else _F_CMP)[cmp], sa=left, sb=right)
+                        emit(ST_RET_BOOL, sa=zero)
+                        body_ir[branch][5] = len(body_ir)
+                        emit(ST_RET_BOOL, sa=one)
                     elif rt == T_BOOL:
                         emit(ST_RET_BOOL, sa=rv)
                     elif rt == T_NONE:
@@ -4918,7 +5837,7 @@ def _compile_stencil_impl(fn, code, decoded, frame, signature, allow_vdict, batc
                         emit(ST_RET_PYOBJ, sa=rv)
                     elif rt == T_VOBJ:
                         vcls, _vflds, velems = rv
-                        if vcls in plain_records:
+                        if standalone or vcls in plain_records:
                             return False, None
                         nv = len(velems)
                         base = alloc_slot(nv + 1)
@@ -4974,16 +5893,43 @@ def _compile_stencil_impl(fn, code, decoded, frame, signature, allow_vdict, batc
     if not ok or not body_ir or (vobj_mutated_slots & vobj_aliased_slots):
         return None
 
+    if record_lists:
+        # Expand at the original [] site, even inside a loop or when a
+        # branch skips every append. Retarget edges once after expansion.
+        offsets = []
+        expanded = []
+        for row in body_ir:
+            offsets.append(len(expanded))
+            expanded.append(row)
+            if row[1] // 8 not in record_lists:
+                continue
+            if row[0] in (ST_LOCAL_CLEAR, ST_LOCAL_REVERSE):
+                return None  # Existing element references would become stale.
+            if row[0] == ST_INIT_FILL:
+                for _, base in record_lists[row[1] // 8][2][1:]:
+                    expanded.append([ST_INIT_FILL, base * 8, *row[2:]])
+        offsets.append(len(expanded))
+        for row in expanded:
+            if row[5] >= 0:
+                row[5] = offsets[row[5]]
+        body_ir = expanded
+
     prologue = [
         (st_id, 0, 0, slot * 8, bits, 0)
         for st_id, slot, bits in const_inits
     ]
+    if text_columns:
+        for text, (base, zero, char) in text_columns.items():
+            prologue.append((ST_INIT_FILL, base * 8, zero * 8, zero * 8, 0, 0))
+            for c in text:
+                prologue.append((ST_CONST_I64, 0, 0, char * 8, ord(c), 0))
+                prologue.append((ST_LOCAL_APPEND, base * 8, char * 8, 0, 0, 0))
     # Only fuse within whole-function restart programs until partial resume
     # metadata also certifies the lifetime of intermediate slots.
     if not deopts:
         nonnegative_constants = {slot * 8: bits for kind, slot, bits in const_inits
                                  if kind == ST_CONST_I64 and 0 <= bits < (1 << 63)}
-        if (not local_arr_slots and ST_ARG_F64_SEQ_RW in arg_kinds
+        if (direct_calls is None and not local_arr_slots and ST_ARG_F64_SEQ_RW in arg_kinds
                 and len(body_ir) >= 18
                 and _supports_reordering()):
             from ._stencil_interchange import interchange_ranges
@@ -5036,7 +5982,14 @@ def _compile_stencil_impl(fn, code, decoded, frame, signature, allow_vdict, batc
             extra += ((), 0)
         extra += ((code, batch),)
     spec = (tuple(arg_specs), max(next_slot, 1), final_instrs, guard_flags, ret_pc, extra)
-    if ((guard_flags & ~ST_GUARD_ABS) == (ST_GUARD_RANGE | ST_GUARD_LEN)
+    if private_lists:
+        from ._stencil_dependencies import hosted_list_spec
+        spec = hosted_list_spec(spec, code, inline_codes, standalone=standalone)
+        if standalone:
+            return spec
+        if spec is None:
+            return None
+    if (direct_calls is None and (guard_flags & ~ST_GUARD_ABS) == (ST_GUARD_RANGE | ST_GUARD_LEN)
             and ST_ARG_F64_SEQ_RW in arg_kinds and len(extra) == 8 and not deopts):
         spec = _with_vector_plan(spec)
     extra_fb_items = {cid: tuple(fb.items()) for cid, fb in extra_fbs.items() if fb}
@@ -5220,6 +6173,17 @@ def _compile_stencil_auto(fn, frame=None, arg_kinds=None, *, require_loop=False,
         res = _compile_stencil_impl(fn, code, decoded, frame, signature, use_vd)
         if res is not None:
             return res
+    # Only retry failed scalar loops that build a list and call a Python
+    # helper. The ordinary lowering keeps priority for existing fast paths.
+    if (type(fn) is FunctionType and type(fn.__globals__) is dict
+            and all(k in (ST_ARG_I64, ST_ARG_F64) for k in kinds)
+            and (("list" in code.co_names and "range" in code.co_names)
+                 or any(op == "BUILD_LIST" and n in (0, 1) for _, op, n, _ in ops))
+            and any(op in ("FOR_ITER", "JUMP_BACKWARD") for _, op, _, _ in ops)
+            and any(type(fn.__globals__.get(name)) is FunctionType for name in code.co_names)):
+        res = _compile_stencil_impl(fn, code, decoded, frame, signature, False, private_lists=True)
+        if res is not None:
+            return res
     if (all(k in (ST_ARG_I64, ST_ARG_F64) for k in kinds)
             and any(op == "LIST_APPEND" for _, op, _, _ in ops)
             and any(type(fn.__globals__.get(name)) is type for name in code.co_names)
@@ -5256,6 +6220,29 @@ def _compile_stencil_auto(fn, frame=None, arg_kinds=None, *, require_loop=False,
         if res is not None:
             return res
     return None
+
+
+def compile_print_entry(fn, kinds, *, comprehensions=False, builders=None):
+    """Lower a scalar CLI entry in a statically closed namespace."""
+    code = fn.__code__
+    decoded = _prepare_stencil(code, False, None, map_comprehensions=comprehensions)
+    if (decoded is None or len(kinds) != code.co_argcount
+            or (code.co_exceptiontable and not comprehensions)
+            or any(k not in (ST_ARG_I64, ST_ARG_F64, ST_ARG_I64_SEQ_RO) for k in kinds)):
+        return None
+    return _compile_stencil_impl(fn, code, decoded, None, (kinds, (), {}),
+                                 False, private_lists=True, standalone=True, builders=builders)
+
+
+def compile_linkable_stencil(fn, arg_kinds, direct_calls):
+    """Build a closed scalar function for the AOT linker, without runtime probes."""
+    code = fn.__code__
+    decoded = _prepare_stencil(code, False, None)
+    if decoded is None or len(arg_kinds) != code.co_argcount:
+        return None
+    result = _compile_stencil_impl(fn, code, decoded, None, (arg_kinds, (), {}), False,
+                                   direct_calls=direct_calls)
+    return None if result is None else result[0]
 
 
 def compile_stencil(fn, frame=None, arg_kinds=None, *, require_loop=False, arg0=None):

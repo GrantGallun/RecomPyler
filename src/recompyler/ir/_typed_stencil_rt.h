@@ -19,7 +19,12 @@
 #include "internal/pycore_setobject.h"
 #include "internal/pycore_range.h"
 #include "_typed_stencils_gen.h"
-#include "_typed_stencil_fusion.h"
+#define RC_ST_POLL_MASK (_PY_EVAL_EVENTS_MASK & ~(uintptr_t)_PY_GIL_DROP_REQUEST_BIT)
+#include "_typed_stencil_core.h"
+
+static PyObject *rc_fusion_stats(const RcFusionStats *s) {
+    return Py_BuildValue("(IIIII)", s->groups, s->ops, s->loads, s->stores, s->bytes);
+}
 
 typedef char _rc_assert_dict_ma_used[offsetof(PyDictObject, ma_used) == 16 ? 1 : -1];
 typedef char _rc_assert_var_ob_size[offsetof(PyVarObject, ob_size) == 16 ? 1 : -1];
@@ -64,14 +69,7 @@ enum {
     ST_GUARD_BATCH_BUFFERS = 131072,
     ST_GUARD_DISJOINT  = 262144, /* reordered loops need independent storage */
     ST_RESUME_PAIR = 524288, /* deliver a numeric pair to UNPACK_SEQUENCE */
-};
-
-enum {
-    ST_MATH_EXP = 0,
-    ST_MATH_SIN = 1,
-    ST_MATH_COS = 2,
-    ST_MATH_LOG = 3,
-    ST_MATH_COUNT = 4,
+    ST_GUARD_PRIVATE_LISTS = 1048576,
 };
 
 enum {
@@ -139,27 +137,11 @@ enum {
     ST_HELPER_MATH_CEIL            = 61,
     ST_HELPER_MATH_TRUNC           = 62,
     ST_HELPER_MATH_ATAN2           = 63,
-    ST_HELPER_VDICT_NEW            = 64,
-    ST_HELPER_VSET_NEW             = 65,
-    ST_HELPER_VSET_ADD             = 66,
-    ST_HELPER_VDICT_HAS            = 67,
-    ST_HELPER_VDICT_LEN            = 68,
-    ST_HELPER_VDICT_GET            = 69,
-    ST_HELPER_VDICT_SET            = 70,
-    ST_HELPER_VDICT_GETITEM        = 71,
-    ST_HELPER_VDICT_INC_I64        = 72,
-    ST_HELPER_VDICT_INC_F64        = 73,
-    ST_HELPER_VDICT_ITER_INIT      = 74,
-    ST_HELPER_VDICT_NEXT_KEY       = 75,
-    ST_HELPER_VDICT_NEXT_VAL       = 76,
-    ST_HELPER_VDICT_NEXT_ITEM      = 77,
     ST_HELPER_SET_LEN              = 78,
     ST_HELPER_DICT_GETITEM_OBJ_I64 = 79,
     ST_HELPER_DICT_GETITEM_OBJ_F64 = 80,
-    ST_HELPER_LOCAL_FILL           = 81,
-    ST_HELPER_LOCAL_APPEND         = 82,
     ST_HELPER_I64_ROW              = 83,
-    ST_HELPER_COUNT                = 84,
+    ST_HELPER_COUNT                = ST_HELPER_LOCAL_REVERSE + 1,
 };
 
 enum {
@@ -171,35 +153,19 @@ enum {
     ST_OSR_LIST_ITER  = 5,
 };
 
-#define STENCIL_MAX_SLOTS      128
-#define STENCIL_MAX_ARGS       16
 /* Two immutable snapshots per owner, at most 256 KiB of packed data plus
    the two strong tuple references. Tiny inputs are cheaper to repack. */
 #define STENCIL_PACK_SLOTS     2
 #define STENCIL_PACK_MIN_WORDS 64
 #define STENCIL_PACK_MAX_WORDS 16384
-#define STENCIL_MAX_INSTS      4096
 #define STENCIL_MAX_GGUARDS    16
 #define STENCIL_MAX_FIELDS     16
-#define STENCIL_MAX_LOCAL_ARRS 8
-#define STENCIL_LOCAL_ARR_CAP  1024
 #define STENCIL_MAX_DEOPTS     16
 #define STENCIL_MAX_OSR_LOCALS 16
 #define STENCIL_MAX_OSR_STACK  4
 #define ST_SLOT_OWNED_LO       128
 #define ST_SLOT_OWNED_HI       129
 #define ST_SLOT_OSR_ID         130
-#define ST_SLOT_EXEC_CTX       131
-
-static double rc_st_exp(double x) { return exp(x); }
-static double rc_st_sin(double x) { return sin(x); }
-static double rc_st_cos(double x) { return cos(x); }
-static double rc_st_log(double x) { return log(x); }
-
-typedef double (*StencilMathFn1)(double);
-static const StencilMathFn1 STENCIL_MATH_FNS[ST_MATH_COUNT] = {
-    rc_st_exp, rc_st_sin, rc_st_cos, rc_st_log,
-};
 
 typedef struct {
     uint8_t py_slot;
@@ -592,83 +558,30 @@ static void stencil_release_args(StencilOwner *self, StencilArgState *states, in
     }
 }
 
-typedef int64_t (*StencilTrampolineFn)(void *entry_pc, int64_t *slots, uintptr_t *breaker);
-typedef int64_t (*StencilHelperFn)(int64_t *slots, int64_t off_a, int64_t off_b, int64_t off_d);
-
-#define STENCIL_MAX_VDICTS     4
-#define ST_VDICT_INLINE_CAP    16
-
-typedef struct {
-    int64_t *keys;
-    int64_t *vals;
-    int32_t *index;
-    int32_t cap;
-    int32_t used;
-    int32_t dense_cap;
-    uint8_t is_set;
-    uint8_t on_heap;
-    int64_t inline_keys[ST_VDICT_INLINE_CAP];
-    int64_t inline_vals[ST_VDICT_INLINE_CAP];
-    int32_t inline_index[ST_VDICT_INLINE_CAP];
-} StencilVDict;
+#define RC_MAP_ALLOC PyMem_Malloc
+#define RC_MAP_FREE PyMem_Free
+#include "_typed_stencil_maps.h"
+#undef RC_MAP_FREE
+#undef RC_MAP_ALLOC
 
 typedef struct {
+    RcMapStorage maps;  /* shared helper context prefix */
     StencilOwner *self;
     PyThreadState *thread;
     uintptr_t *brk;
     int rec_depth;
     int max_depth;
-    int n_vdicts;
-    int64_t *grown[STENCIL_MAX_LOCAL_ARRS];
-    int64_t capacity[STENCIL_MAX_LOCAL_ARRS];
-    StencilVDict vdicts[STENCIL_MAX_VDICTS];
+    RcListStorage lists;
 } StencilExecCtx;
 
-/* The small initial allocation is shared by all local arrays. Only an
-   overflowing vector gets its own buffer. References use the same slot
-   pair so growth never leaves a stale pointer in an alias. */
-static int64_t *rc_st_reserve(int64_t *slots, int st, int64_t need, int preserve) {
+static RcListStorage *rc_st_storage(int64_t *slots) {
     StencilExecCtx *ctx = (StencilExecCtx *)(uintptr_t)slots[ST_SLOT_EXEC_CTX];
-    if (!ctx || ctx->rec_depth || need < 0 || need > PY_SSIZE_T_MAX / 8) return NULL;
-    for (int k = 0; k < ctx->self->n_local_arrs; k++) {
-        if (ctx->self->local_arr_slots[k] != st) continue;
-        int64_t *data = (int64_t *)(uintptr_t)slots[st];
-        int64_t cap = ctx->capacity[k];
-        if (need <= cap) return data;
-        int64_t next = cap <= PY_SSIZE_T_MAX / 16 && cap * 2 > need ? cap * 2 : need;
-        int copy = preserve && !ctx->grown[k];
-        int64_t *buf = (int64_t *)PyMem_Realloc(ctx->grown[k], (size_t)next * 8);
-        if (!buf) return NULL;
-        if (copy) memcpy(buf, data, (size_t)cap * 8);
-        ctx->grown[k] = buf;
-        ctx->capacity[k] = next;
-        slots[st] = (int64_t)(uintptr_t)buf;
-        return buf;
-    }
-    return NULL;
+    return ctx && !ctx->rec_depth ? &ctx->lists : NULL;
 }
 
-static int64_t rc_st_local_fill(int64_t *slots, int64_t a, int64_t b, int64_t d) {
-    int st = (int)(a >> 3);
-    int64_t n = slots[b >> 3], item = slots[d >> 3];
-    if (n < 0) n = 0;
-    int64_t *data = rc_st_reserve(slots, st, n, 0);
-    if (!data) return -1;
-    for (int64_t j = 0; j < n; j++) data[j] = item;
-    slots[st+1] = n;
-    return 0;
-}
-
-static int64_t rc_st_local_append(int64_t *slots, int64_t a, int64_t b, int64_t d) {
-    int st = (int)(a >> 3);
-    int64_t n = slots[st+1];
-    if (n < 0 || n >= PY_SSIZE_T_MAX / 8) return -1;
-    int64_t *data = rc_st_reserve(slots, st, n+1, 1);
-    if (!data) return -1;
-    data[n] = slots[b >> 3];
-    slots[st+1] = n+1;
-    return 0;
-}
+#define RC_ST_REALLOC PyMem_Realloc
+#include "_typed_stencil_lists.h"
+#undef RC_ST_REALLOC
 
 static inline int rc_st_unbox_i64(PyObject *obj, int64_t *out) {
     if (!PyLong_CheckExact(obj)) return 0;
@@ -816,17 +729,6 @@ static int64_t rc_st_i64_row(int64_t *slots, int64_t a, int64_t b, int64_t d) {
     int64_t *rows = (int64_t *)(uintptr_t)slots[a >> 3];
     memcpy(slots + (d >> 3), rows + 2*index, 16);
     return 0;
-}
-
-static void rc_st_vdict_release_all(StencilExecCtx *ctx) {
-    for (int i = 0; i < ctx->n_vdicts; i++) {
-        if (ctx->vdicts[i].on_heap && ctx->vdicts[i].keys) {
-            PyMem_Free(ctx->vdicts[i].keys);
-            ctx->vdicts[i].keys = NULL;
-            ctx->vdicts[i].on_heap = 0;
-        }
-    }
-    ctx->n_vdicts = 0;
 }
 
 static inline int rc_st_is_owned(const int64_t *slots, int idx) {
@@ -2182,254 +2084,6 @@ static int64_t rc_st_math_atan2(int64_t *slots, int64_t off_a, int64_t off_b, in
     return 0;
 }
 
-static inline uint32_t rc_st_vdict_hash(int64_t k) {
-    return (uint32_t)(((uint64_t)k * 11400714819323198485ULL) >> 32);
-}
-
-static int rc_st_vdict_grow(StencilVDict *vd) {
-    int32_t new_cap = vd->cap * 2;
-    if (new_cap <= 0 || new_cap > (1 << 24)) return 0;
-    int32_t new_dense = new_cap;
-    size_t keys_sz = (size_t)new_dense * sizeof(int64_t);
-    size_t vals_sz = vd->is_set ? 0 : ((size_t)new_dense * sizeof(int64_t));
-    size_t idx_sz  = (size_t)new_cap * sizeof(int32_t);
-    uint8_t *blk = (uint8_t *)PyMem_Malloc(keys_sz + vals_sz + idx_sz);
-    if (!blk) return 0;
-    int64_t *nk = (int64_t *)blk;
-    int64_t *nv = vd->is_set ? NULL : (int64_t *)(blk + keys_sz);
-    int32_t *ni = (int32_t *)(blk + keys_sz + vals_sz);
-    memcpy(nk, vd->keys, (size_t)vd->used * sizeof(int64_t));
-    if (!vd->is_set) memcpy(nv, vd->vals, (size_t)vd->used * sizeof(int64_t));
-    memset(ni, 0xFF, idx_sz);
-    uint32_t mask = (uint32_t)(new_cap - 1);
-    for (int32_t i = 0; i < vd->used; i++) {
-        uint32_t h = rc_st_vdict_hash(nk[i]) & mask;
-        while (ni[h] >= 0) h = (h + 1) & mask;
-        ni[h] = i;
-    }
-    if (vd->on_heap && vd->keys) PyMem_Free(vd->keys);
-    vd->keys = nk;
-    vd->vals = nv;
-    vd->index = ni;
-    vd->cap = new_cap;
-    vd->dense_cap = new_dense;
-    vd->on_heap = 1;
-    return 1;
-}
-
-static inline int32_t rc_st_vdict_find(const StencilVDict *vd, int64_t key, uint32_t *out_slot) {
-    uint32_t mask = (uint32_t)(vd->cap - 1);
-    uint32_t h = rc_st_vdict_hash(key) & mask;
-    const int32_t *index = vd->index;
-    const int64_t *keys = vd->keys;
-    for (;;) {
-        int32_t idx = index[h];
-        if (idx < 0) {
-            if (out_slot) *out_slot = h;
-            return -1;
-        }
-        if (keys[idx] == key) {
-            if (out_slot) *out_slot = h;
-            return idx;
-        }
-        h = (h + 1) & mask;
-    }
-}
-
-static int64_t rc_st_vdict_new_impl(int64_t *slots, int64_t off_d, uint8_t is_set) {
-    StencilExecCtx *ctx = (StencilExecCtx *)(uintptr_t)slots[ST_SLOT_EXEC_CTX];
-    if (!ctx || ctx->n_vdicts >= STENCIL_MAX_VDICTS) return -1;
-    StencilVDict *vd = &ctx->vdicts[ctx->n_vdicts++];
-    vd->keys = vd->inline_keys;
-    vd->vals = is_set ? NULL : vd->inline_vals;
-    vd->index = vd->inline_index;
-    vd->cap = ST_VDICT_INLINE_CAP;
-    vd->used = 0;
-    vd->dense_cap = ST_VDICT_INLINE_CAP;
-    vd->is_set = is_set;
-    vd->on_heap = 0;
-    memset(vd->inline_index, 0xFF, sizeof(vd->inline_index));
-    slots[off_d >> 3] = (int64_t)(uintptr_t)vd;
-    return 0;
-}
-
-static int64_t rc_st_vdict_new(int64_t *slots, int64_t off_a, int64_t off_b, int64_t off_d) {
-    (void)off_a; (void)off_b;
-    return rc_st_vdict_new_impl(slots, off_d, 0);
-}
-
-static int64_t rc_st_vset_new(int64_t *slots, int64_t off_a, int64_t off_b, int64_t off_d) {
-    (void)off_a; (void)off_b;
-    return rc_st_vdict_new_impl(slots, off_d, 1);
-}
-
-static int64_t rc_st_vset_add(int64_t *slots, int64_t off_a, int64_t off_b, int64_t off_d) {
-    (void)off_d;
-    StencilVDict *vd = (StencilVDict *)(uintptr_t)slots[off_a >> 3];
-    int64_t k = slots[off_b >> 3];
-    uint32_t slot;
-    if (rc_st_vdict_find(vd, k, &slot) >= 0) return 0;
-    if ((vd->used + 1) * 3 > vd->cap * 2) {
-        if (!rc_st_vdict_grow(vd)) return -1;
-        rc_st_vdict_find(vd, k, &slot);
-    }
-    int32_t idx = vd->used++;
-    vd->keys[idx] = k;
-    vd->index[slot] = idx;
-    return 0;
-}
-
-static int64_t rc_st_vdict_has(int64_t *slots, int64_t off_a, int64_t off_b, int64_t off_d) {
-    StencilVDict *vd = (StencilVDict *)(uintptr_t)slots[off_a >> 3];
-    int64_t k = slots[off_b >> 3];
-    slots[off_d >> 3] = (rc_st_vdict_find(vd, k, NULL) >= 0) ? 1 : 0;
-    return 0;
-}
-
-static int64_t rc_st_vdict_len(int64_t *slots, int64_t off_a, int64_t off_b, int64_t off_d) {
-    (void)off_b;
-    StencilVDict *vd = (StencilVDict *)(uintptr_t)slots[off_a >> 3];
-    slots[off_d >> 3] = (int64_t)vd->used;
-    return 0;
-}
-
-static int64_t rc_st_vdict_get(int64_t *slots, int64_t off_a, int64_t off_b, int64_t off_d) {
-    StencilVDict *vd = (StencilVDict *)(uintptr_t)slots[off_a >> 3];
-    int64_t k = slots[off_b >> 3];
-    int32_t idx = rc_st_vdict_find(vd, k, NULL);
-    if (idx >= 0) slots[off_d >> 3] = vd->vals[idx];
-    return 0;
-}
-
-static int64_t rc_st_vdict_set(int64_t *slots, int64_t off_a, int64_t off_b, int64_t off_d) {
-    StencilVDict *vd = (StencilVDict *)(uintptr_t)slots[off_a >> 3];
-    int64_t k = slots[off_b >> 3];
-    int64_t v = slots[off_d >> 3];
-    uint32_t slot;
-    int32_t idx = rc_st_vdict_find(vd, k, &slot);
-    if (idx >= 0) {
-        vd->vals[idx] = v;
-        return 0;
-    }
-    if ((vd->used + 1) * 3 > vd->cap * 2) {
-        if (!rc_st_vdict_grow(vd)) return -1;
-        rc_st_vdict_find(vd, k, &slot);
-    }
-    idx = vd->used++;
-    vd->keys[idx] = k;
-    vd->vals[idx] = v;
-    vd->index[slot] = idx;
-    return 0;
-}
-
-static int64_t rc_st_vdict_getitem(int64_t *slots, int64_t off_a, int64_t off_b, int64_t off_d) {
-    StencilVDict *vd = (StencilVDict *)(uintptr_t)slots[off_a >> 3];
-    int64_t k = slots[off_b >> 3];
-    int32_t idx = rc_st_vdict_find(vd, k, NULL);
-    if (idx < 0) return -1; /* KeyError bailout */
-    slots[off_d >> 3] = vd->vals[idx];
-    return 0;
-}
-
-static int64_t rc_st_vdict_inc_i64(int64_t *slots, int64_t off_a, int64_t off_b, int64_t off_d) {
-    StencilVDict *vd = (StencilVDict *)(uintptr_t)slots[off_a >> 3];
-    int64_t k = slots[off_b >> 3];
-    int64_t delta = slots[off_d >> 3];
-    uint32_t slot;
-    int32_t idx = rc_st_vdict_find(vd, k, &slot);
-    if (idx >= 0) {
-        int64_t cv = vd->vals[idx];
-        if ((delta > 0 && cv > INT64_MAX - delta) || (delta < 0 && cv < INT64_MIN - delta))
-            return -1;
-        vd->vals[idx] = cv + delta;
-        return 0;
-    }
-    if ((vd->used + 1) * 3 > vd->cap * 2) {
-        if (!rc_st_vdict_grow(vd)) return -1;
-        rc_st_vdict_find(vd, k, &slot);
-    }
-    idx = vd->used++;
-    vd->keys[idx] = k;
-    vd->vals[idx] = delta;
-    vd->index[slot] = idx;
-    return 0;
-}
-
-static int64_t rc_st_vdict_inc_f64(int64_t *slots, int64_t off_a, int64_t off_b, int64_t off_d) {
-    StencilVDict *vd = (StencilVDict *)(uintptr_t)slots[off_a >> 3];
-    int64_t k = slots[off_b >> 3];
-    double delta;
-    memcpy(&delta, &slots[off_d >> 3], 8);
-    uint32_t slot;
-    int32_t idx = rc_st_vdict_find(vd, k, &slot);
-    if (idx >= 0) {
-        double cv;
-        memcpy(&cv, &vd->vals[idx], 8);
-        cv += delta;
-        memcpy(&vd->vals[idx], &cv, 8);
-        return 0;
-    }
-    if ((vd->used + 1) * 3 > vd->cap * 2) {
-        if (!rc_st_vdict_grow(vd)) return -1;
-        rc_st_vdict_find(vd, k, &slot);
-    }
-    idx = vd->used++;
-    vd->keys[idx] = k;
-    memcpy(&vd->vals[idx], &delta, 8);
-    vd->index[slot] = idx;
-    return 0;
-}
-
-static int64_t rc_st_vdict_iter_init(int64_t *slots, int64_t off_a, int64_t off_b, int64_t off_d) {
-    (void)off_b;
-    StencilVDict *vd = (StencilVDict *)(uintptr_t)slots[off_a >> 3];
-    int st = (int)(off_d >> 3);
-    slots[st]     = (int64_t)(uintptr_t)vd;
-    slots[st + 1] = 0;
-    slots[st + 2] = (int64_t)vd->used;
-    slots[st + 3] = 0;
-    return 0;
-}
-
-static int64_t rc_st_vdict_next_key(int64_t *slots, int64_t off_a, int64_t off_b, int64_t off_d) {
-    (void)off_b;
-    int st = (int)(off_a >> 3);
-    StencilVDict *vd = (StencilVDict *)(uintptr_t)slots[st];
-    if ((int64_t)vd->used != slots[st + 2]) return -1;
-    int64_t pos = slots[st + 1];
-    if (pos >= vd->used) { slots[st + 3] = 1; return 0; }
-    slots[off_d >> 3] = vd->keys[pos];
-    slots[st + 1] = pos + 1;
-    slots[st + 3] = 0;
-    return 0;
-}
-
-static int64_t rc_st_vdict_next_val(int64_t *slots, int64_t off_a, int64_t off_b, int64_t off_d) {
-    (void)off_b;
-    int st = (int)(off_a >> 3);
-    StencilVDict *vd = (StencilVDict *)(uintptr_t)slots[st];
-    if ((int64_t)vd->used != slots[st + 2]) return -1;
-    int64_t pos = slots[st + 1];
-    if (pos >= vd->used) { slots[st + 3] = 1; return 0; }
-    slots[off_d >> 3] = vd->vals[pos];
-    slots[st + 1] = pos + 1;
-    slots[st + 3] = 0;
-    return 0;
-}
-
-static int64_t rc_st_vdict_next_item(int64_t *slots, int64_t off_a, int64_t off_b, int64_t off_d) {
-    int st = (int)(off_a >> 3);
-    StencilVDict *vd = (StencilVDict *)(uintptr_t)slots[st];
-    if ((int64_t)vd->used != slots[st + 2]) return -1;
-    int64_t pos = slots[st + 1];
-    if (pos >= vd->used) { slots[st + 3] = 1; return 0; }
-    slots[off_d >> 3] = vd->keys[pos];
-    slots[off_b >> 3] = vd->vals[pos];
-    slots[st + 1] = pos + 1;
-    slots[st + 3] = 0;
-    return 0;
-}
-
 static const StencilHelperFn STENCIL_HELPERS[ST_HELPER_COUNT] = {
     rc_st_list_new,
     rc_st_dict_new,
@@ -2495,26 +2149,17 @@ static const StencilHelperFn STENCIL_HELPERS[ST_HELPER_COUNT] = {
     rc_st_math_ceil,
     rc_st_math_trunc,
     rc_st_math_atan2,
-    rc_st_vdict_new,
-    rc_st_vset_new,
-    rc_st_vset_add,
-    rc_st_vdict_has,
-    rc_st_vdict_len,
-    rc_st_vdict_get,
-    rc_st_vdict_set,
-    rc_st_vdict_getitem,
-    rc_st_vdict_inc_i64,
-    rc_st_vdict_inc_f64,
-    rc_st_vdict_iter_init,
-    rc_st_vdict_next_key,
-    rc_st_vdict_next_val,
-    rc_st_vdict_next_item,
+    RC_MAP_HELPERS,
     rc_st_set_len,
     rc_st_dict_getitem_obj_i64,
     rc_st_dict_getitem_obj_f64,
     rc_st_local_fill,
     rc_st_local_append,
     rc_st_i64_row,
+    rc_st_local_range,
+    rc_st_local_pop,
+    rc_st_local_clear,
+    rc_st_local_reverse,
 };
 
 /* Locals, evaluation stack entries and normal numeric results share the
@@ -2616,6 +2261,15 @@ static int stencil_dispatch(PyThreadState *thread, _PyInterpreterFrame *frame, i
     if (thread->current_frame != frame || !tier0_unobserved(thread, code) ||
         !stencil_guards_ok(self, frame))
         return Py_RP_DECLINE;
+    if (self->guard_flags & ST_GUARD_PRIVATE_LISTS) {
+        if (thread->py_recursion_remaining <= 1) return Py_RP_DECLINE;
+        for (int i = 0; i < self->n_helpers; ++i) {
+            PyFunctionObject *fn = (PyFunctionObject *)self->helpers[i].function;
+            if (fn->func_globals != frame->f_globals || fn->func_builtins != frame->f_builtins ||
+                !tier0_unobserved(thread, (PyCodeObject *)fn->func_code))
+                return Py_RP_DECLINE;
+        }
+    }
     if (self->guard_flags & ST_GUARD_BATCH_BUFFERS) {
         if (thread->py_recursion_remaining <= 1 || self->n_helpers != 1 ||
             !self->orig_len || !PyCFunction_Check(self->orig_len) ||
@@ -2632,11 +2286,14 @@ static int stencil_dispatch(PyThreadState *thread, _PyInterpreterFrame *frame, i
     slots[ST_SLOT_OSR_ID] = -1;
     StencilExecCtx exec_ctx;
     exec_ctx.self = self;
+    exec_ctx.lists.count = self->n_local_arrs;
+    exec_ctx.lists.indices = self->local_arr_slots;
     exec_ctx.thread = thread;
     exec_ctx.brk = &thread->eval_breaker;
     exec_ctx.rec_depth = 0;
-    exec_ctx.n_vdicts = 0;
-    memset(exec_ctx.grown, 0, sizeof(exec_ctx.grown));
+    exec_ctx.maps.n_vdicts = 0;
+    exec_ctx.maps.reuse = 0;
+    memset(exec_ctx.lists.grown, 0, sizeof(exec_ctx.lists.grown));
     exec_ctx.max_depth = (thread->py_recursion_remaining > 48)
         ? ((thread->py_recursion_remaining - 32 < 100) ? (thread->py_recursion_remaining - 32) : 100)
         : 0;
@@ -2958,9 +2615,10 @@ static int stencil_dispatch(PyThreadState *thread, _PyInterpreterFrame *frame, i
     if (self->n_local_arrs > 0) {
         local_mem = (int64_t *)PyMem_Malloc((size_t)self->n_local_arrs * STENCIL_LOCAL_ARR_CAP * sizeof(int64_t));
         if (!local_mem) goto cleanup;
+        exec_ctx.lists.scratch = local_mem;
         for (int k = 0; k < self->n_local_arrs; k++) {
             uint8_t st = self->local_arr_slots[k];
-            exec_ctx.capacity[k] = STENCIL_LOCAL_ARR_CAP;
+            exec_ctx.lists.capacity[k] = STENCIL_LOCAL_ARR_CAP;
             slots[st]     = (int64_t)(uintptr_t)(local_mem + (size_t)k * STENCIL_LOCAL_ARR_CAP);
             slots[st + 1] = 0;
         }
@@ -3119,21 +2777,14 @@ static int stencil_dispatch(PyThreadState *thread, _PyInterpreterFrame *frame, i
     frame->instr_ptr = _PyCode_CODE(code) + self->ret_pc / 2;
 
 cleanup:
-    if (exec_ctx.n_vdicts) rc_st_vdict_release_all(&exec_ctx);
+    if (exec_ctx.maps.n_vdicts) rc_st_vdict_release_all(&exec_ctx.maps);
     if (slots[ST_SLOT_OWNED_LO] || slots[ST_SLOT_OWNED_HI]) rc_st_release_owned(slots);
     if (local_mem) {
-        for (int k = 0; k < self->n_local_arrs; k++) PyMem_Free(exec_ctx.grown[k]);
+        for (int k = 0; k < self->n_local_arrs; k++) PyMem_Free(exec_ctx.lists.grown[k]);
         PyMem_Free(local_mem);
     }
     stencil_release_args(self, astate, status == Py_RP_RETURN);
     return status;
-}
-
-static int stencil_is_terminator(int st_id) {
-    return st_id == ST_RET_I64 || st_id == ST_RET_F64 ||
-           st_id == ST_RET_NONE || st_id == ST_RET_I64_PAIR ||
-           st_id == ST_RET_BOOL || st_id == ST_RET_PYOBJ || st_id == ST_RET_ARG ||
-           st_id == ST_DEOPT || st_id == ST_JMP;
 }
 
 /* One validator, layout and relocation path for whole functions and
@@ -3161,7 +2812,6 @@ static unsigned char *rc_st_stitch(PyObject *instrs_obj, int n_slots, int restar
     }
 
     int max_off = (n_slots - 1) * 8;
-    size_t code_start = RC_ST_ENTRY;
 
     for (Py_ssize_t i = 0; i < n_insts; i++) {
         PyObject *item = PySequence_Fast_GET_ITEM(inst_seq, i);
@@ -3175,17 +2825,13 @@ static unsigned char *rc_st_stitch(PyObject *instrs_obj, int n_slots, int restar
             goto fail_parse;
         }
         const StencilDesc *desc = &STENCIL_DESCS[st_id];
-        if ((desc->off_a[0] >= 0 && (off_a < 0 || off_a > max_off || (off_a & 7))) ||
-            (desc->off_a8[0] >= 0 && (off_a < 0 || off_a > max_off - 8 || (off_a & 7))) ||
-            (desc->off_b[0] >= 0 && (off_b < 0 || off_b > max_off || (off_b & 7))) ||
-            (desc->off_c >= 0 && ((uint32_t)imm64 > (uint32_t)max_off || (imm64 & 7))) ||
-            (desc->off_mask >= 0 && ((imm64 >> 32) > (uint32_t)max_off || ((imm64 >> 32) & 7))) ||
-            (desc->off_d[0] >= 0 && (off_d < 0 || off_d > max_off || (off_d & 7))) ||
-            (desc->rel_branch >= 0 && (target < 0 || target >= n_insts)) ||
+        if (!rc_st_operands_ok(desc, max_off, (int)n_insts, off_a, off_b, off_d, imm64, target) ||
             (st_id == ST_CALL_F64_1 && imm64 >= ST_MATH_COUNT) ||
-            (st_id == ST_CALL_HELPER && imm64 >= ST_HELPER_LOCAL_FILL && imm64 <= ST_HELPER_I64_ROW &&
-                (off_a > max_off - 8 || (imm64 == ST_HELPER_I64_ROW && off_d > max_off - 8))) ||
-            (st_id == ST_CALL_HELPER && imm64 >= ST_HELPER_COUNT)) {
+            (st_id == ST_CALL_HELPER && imm64 >= ST_HELPER_LOCAL_FILL && imm64 <= ST_HELPER_LOCAL_REVERSE &&
+                (off_a > max_off - 8 || (imm64 == ST_HELPER_I64_ROW && off_d > max_off - 8) ||
+                 (imm64 == ST_HELPER_LOCAL_RANGE && off_b > max_off - 8))) ||
+            (st_id == ST_CALL_HELPER && (imm64 >= ST_HELPER_COUNT ||
+                !rc_st_map_span_ok(imm64, off_a, off_d, max_off)))) {
             PyErr_SetString(PyExc_ValueError, "stencil operand out of bounds");
             goto fail_parse;
         }
@@ -3219,13 +2865,7 @@ static unsigned char *rc_st_stitch(PyObject *instrs_obj, int n_slots, int restar
         return NULL;
     }
 
-    memcpy(mem, STENCIL_TRAMPOLINE_CODE, sizeof(STENCIL_TRAMPOLINE_CODE));
-    if (code_start > sizeof(STENCIL_TRAMPOLINE_CODE)) {
-        memset(mem + sizeof(STENCIL_TRAMPOLINE_CODE), 0xCC,
-               code_start - sizeof(STENCIL_TRAMPOLINE_CODE));
-    }
-
-    rc_f_decline_stub(mem);
+    rc_st_init_code(mem);
     uint8_t inst_needs_gil = 0;
     for (Py_ssize_t i = 0; i < n_insts; i++) {
         const RcStInst *pi = &insts[i];
@@ -3246,50 +2886,16 @@ static unsigned char *rc_st_stitch(PyObject *instrs_obj, int n_slots, int restar
             }
             inst_needs_gil = 1;
         }
-        unsigned char *dst = mem + offsets[i];
-        memcpy(dst, STENCIL_CODE_BLOB + desc->code_off, desc->code_len);
-        /* Masked arithmetic packs the addend and mask slot offsets into the immediate field. */
-        if (desc->off_c >= 0) {
-            int32_t offset = (int32_t)(uint32_t)pi->imm64;
-            memcpy(dst + desc->off_c, &offset, sizeof(offset));
-        }
-        if (desc->off_mask >= 0) {
-            int32_t mask = (int32_t)(pi->imm64 >> 32);
-            memcpy(dst + desc->off_mask, &mask, sizeof(mask));
-        }
-        for (int k = 0; k < 4; k++) {
-            if (desc->off_a[k] >= 0) { int32_t v = (int32_t)pi->off_a; memcpy(dst + desc->off_a[k], &v, 4); }
-            if (desc->off_a8[k] >= 0) { int32_t v = (int32_t)(pi->off_a + 8); memcpy(dst + desc->off_a8[k], &v, 4); }
-        }
-        for (int k = 0; k < 2; k++) {
-            if (desc->off_b[k] >= 0) { int32_t v = (int32_t)pi->off_b; memcpy(dst + desc->off_b[k], &v, 4); }
-            if (desc->off_d[k] >= 0) { int32_t v = (int32_t)pi->off_d; memcpy(dst + desc->off_d[k], &v, 4); }
-        }
+        uint64_t v = pi->imm64;
         if (desc->off_imm >= 0) {
-            uint64_t v = (uint64_t)pi->imm64;
-            if (pi->st_id == ST_POLL_BREAKER) v = (uint64_t)(_PY_EVAL_EVENTS_MASK & ~(uintptr_t)_PY_GIL_DROP_REQUEST_BIT);
+            if (pi->st_id == ST_POLL_BREAKER) v = (uint64_t)RC_ST_POLL_MASK;
             else if (pi->st_id == ST_INIT_RANGE || pi->st_id == ST_INIT_FILL) v = (uint64_t)STENCIL_LOCAL_ARR_CAP;
             else if (pi->st_id == ST_CALL_F64_1) v = (uint64_t)(uintptr_t)STENCIL_MATH_FNS[pi->imm64];
             else if (pi->st_id == ST_SET_HAS_I64) v = (uint64_t)(uintptr_t)&PyLong_Type;
             else if (pi->st_id == ST_ISINSTANCE_EXACT) v = (uint64_t)(uintptr_t)&PyType_IsSubtype;
             else if (pi->st_id == ST_CALL_HELPER) v = (uint64_t)(uintptr_t)STENCIL_HELPERS[pi->imm64];
-            memcpy(dst + desc->off_imm, &v, 8);
         }
-        if (desc->rel_next0 >= 0) {
-            intptr_t from = (intptr_t)(offsets[i] + (size_t)desc->rel_next0 + 4);
-            int32_t rel = (int32_t)((intptr_t)offsets[i + 1] - from);
-            memcpy(dst + desc->rel_next0, &rel, 4);
-        }
-        if (desc->rel_next1 >= 0) {
-            intptr_t from = (intptr_t)(offsets[i] + (size_t)desc->rel_next1 + 4);
-            int32_t rel = (int32_t)((intptr_t)offsets[i + 1] - from);
-            memcpy(dst + desc->rel_next1, &rel, 4);
-        }
-        if (desc->rel_branch >= 0) {
-            intptr_t from = (intptr_t)(offsets[i] + (size_t)desc->rel_branch + 4);
-            int32_t rel = (int32_t)((intptr_t)offsets[pi->target] - from);
-            memcpy(dst + desc->rel_branch, &rel, 4);
-        }
+        rc_st_patch(mem, offsets, (int)i, pi, v);
     }
     PyMem_Free(insts);
     PyMem_Free(offsets);
@@ -3468,7 +3074,8 @@ static PyObject *install_stencil(PyObject *module, PyObject *args) {
     self->n_args = (int)n_args;
     self->n_deopts = 0;
     self->deopts = NULL;
-    self->needs_gil = inst_needs_gil || (guard_flags & (ST_GUARD_BATCH_BUFFERS | ST_GUARD_DISJOINT));
+    self->needs_gil = inst_needs_gil ||
+        (guard_flags & (ST_GUARD_BATCH_BUFFERS | ST_GUARD_DISJOINT | ST_GUARD_PRIVATE_LISTS));
     int pack_slots = 0;
     for (int i = 0; i < (int)n_args; i++) {
         self->args[i] = parsed_args[i];
@@ -3650,6 +3257,20 @@ static PyObject *install_stencil(PyObject *module, PyObject *args) {
     for (int i = 0; i < self->n_args; i++) stencil_guard_helper(self, self->arg_guard_objs[i]);
     /* Installation can happen after a Python function has changed its
        __code__. The dispatch guards only cover changes after installation. */
+    if (guard_flags & ST_GUARD_PRIVATE_LISTS) {
+        int valid = self->n_helpers > 0 && self->n_helpers == self->n_gguards &&
+            PyTuple_CheckExact(update_codes) && PyTuple_GET_SIZE(update_codes) == self->n_helpers + 1 &&
+            PyTuple_GET_ITEM(update_codes, 0) == (PyObject *)code;
+        for (int i = 0; valid && i < self->n_helpers; ++i) {
+            valid = PyTuple_GET_ITEM(update_codes, i + 1) == self->helpers[i].code &&
+                    self->helpers[i].defaults == NULL;
+        }
+        if (!valid) {
+            Py_DECREF(self);
+            PyErr_SetString(PyExc_ValueError, "stale private list stencil code");
+            return NULL;
+        }
+    }
     if (guard_flags & (ST_GUARD_BATCH_BUFFERS | ST_GUARD_DISJOINT)) {
         if (!PyTuple_CheckExact(update_codes) || PyTuple_GET_SIZE(update_codes) != 2 ||
             PyTuple_GET_ITEM(update_codes, 0) != (PyObject *)code ||

@@ -93,7 +93,13 @@ _UNSET = object()
 _POLY = object()
 
 
-def _starts_import(raw, offset):
+def _starts_import(code, offset):
+    raw = code.co_code
+    # A module docstring is a constant assignment before the import
+    # prologue. Match only this pair so other first statements still run
+    # under monitoring. Both the entry and first LINE callback see it.
+    if offset == 2 and code.co_names[:1] == ("__doc__",) and raw[2:6] == b"\x52\x00\x74\x00":
+        offset = 6
     # CPython 3.14 emits LOAD_SMALL_INT level, LOAD_CONST fromlist, IMPORT_NAME.
     return raw[offset:offset + 6:2] == b"\x5e\x52\x49"
 
@@ -558,6 +564,18 @@ def _record_bindings(adapter, fn, names, methods):
 
 def _record_recipe(adapter, fn, spec):
     args, _, _, flags, _, extra = spec
+    if flags & getattr(adapter, "STENCIL_PRIVATE_LISTS", 0):
+        # Persist fingerprints only. Live code references are reconstructed
+        # after verifying the helper definitions in the new interpreter.
+        names = tuple(name for name, _ in extra[0])
+        bindings = _record_bindings(adapter, fn, names, ())
+        if bindings is None or fn.__code__ is not extra[10][0]:
+            return None
+        current, _, digest = bindings
+        for (_, obj), (_, original), code in zip(current, extra[0], extra[10][1:], strict=True):
+            if obj is not original or obj.__code__ is not code:
+                return None
+        return names, (), digest, ()
     allowed = 1 | 8 | getattr(adapter, "STENCIL_RESUME_PAIR", 0)  # range, len, pair continuation
     if (len(extra) not in (8, 10) or flags & ~allowed or extra[4][1] != 1
             or not extra[6] or any(extra[i] for i in (1, 2, 5, 7))
@@ -587,9 +605,14 @@ def _publish_stencil(adapter, directory, code, spec, record):
     extra = spec[5]
     # Feedback is local to an installation. Only store relocatable operands.
     payload = marshal.dumps((*spec[:5], extra[3], extra[7], record))
+    _publish_recipe(adapter, path, key, payload)
+
+
+def _publish_recipe(adapter, path, key, payload):
+    """Seal and atomically publish either kind of relocatable stencil."""
     blob = adapter.stencil_recipe(sha256(payload).digest() + payload, key, True)
     if blob is None:
-        return
+        return False
     os.makedirs(os.path.dirname(path), exist_ok=True)
     tmp = f"{path}.{os.getpid()}.{time_ns()}"
     stream = open(tmp, "xb")
@@ -599,6 +622,8 @@ def _publish_stencil(adapter, directory, code, spec, record):
         os.replace(tmp, path)
     except OSError:
         os.unlink(tmp)
+        return False
+    return True
 
 
 def _load_stencil(adapter, directory, fn):
@@ -614,10 +639,20 @@ def _load_stencil(adapter, directory, fn):
         globals_now = guards = tail = ()
         if record is not None:
             names, methods, digest, tail = record
+            private_lists = flags & getattr(adapter, "STENCIL_PRIVATE_LISTS", 0)
+            if private_lists:
+                helpers = tuple(fn.__globals__.get(name) for name in names)
+                if any(type(h) is not FunctionType for h in helpers):
+                    return None
+                codes = (code, *(h.__code__ for h in helpers))
             bindings = _record_bindings(adapter, fn, names, methods)
             if bindings is None or bindings[2] != digest:
                 return None
             globals_now, guards, _ = bindings
+            if private_lists:
+                if any(obj is not helper for (_, obj), helper in zip(globals_now, helpers)):
+                    return None
+                tail = ((), 0, codes)
         if fn.__code__ is not code:
             return None
         extra = (globals_now, (), 0, arrays, bytearray(8), (), guards, exits, *tail)
@@ -694,7 +729,7 @@ def _restore_layouts(adapter, pack, script, *, use_recipes=True):
     return handles
 
 
-def arm(adapter, script, cache_dir, paths, *, jit="auto", stats=False):
+def arm(adapter, script, cache_dir, paths, *, jit="auto", stats=False, module=None):
     """Set up warm delivery, Tier-0 C kernels, auto Tier-1 JIT, and exit training."""
     if sys._jit.is_enabled():
         return
@@ -712,7 +747,9 @@ def arm(adapter, script, cache_dir, paths, *, jit="auto", stats=False):
         jit_mode = "auto"
     try:
         policy = _dependency_policy()
-        directory = _run_directory(adapter, script, cache_dir, policy)
+        # The same source can see different imports and globals under -m.
+        identity = policy if module is None else (policy, module)
+        directory = _run_directory(adapter, script, cache_dir, identity)
         if directory is None:
             return
         source_stamp = file_stamp(script)
@@ -992,13 +1029,14 @@ def arm(adapter, script, cache_dir, paths, *, jit="auto", stats=False):
                         # Packed constructors depend on live classes, even when
                         # their producer takes no object arguments. Replan them
                         # alongside other warm entries using this process's types.
-                        if (any(kind == ST_ARG_I64_ROWS for _, kind, _ in sspec[0])
+                        private_lists = sspec[3] & getattr(adapter, "STENCIL_PRIVATE_LISTS", 0)
+                        if (private_lists or any(kind == ST_ARG_I64_ROWS for _, kind, _ in sspec[0])
                                 or (sspec[5][3] and any(g[1] == "__init__" for g in sspec[5][6]))
                                 or (len(sspec[-1]) == 10 and len(sspec[-1][8]) > 1)):
                             _remember_layout(code, handle, caller_code, frame)
                         if use_recipes and code.co_filename == script and len(recipes) < 16:
                             record = None
-                            if sspec[5][6]:
+                            if sspec[5][6] or private_lists:
                                 try:
                                     record = _record_recipe(adapter, fn, sspec)
                                 except Exception:
@@ -1284,7 +1322,7 @@ def arm(adapter, script, cache_dir, paths, *, jit="auto", stats=False):
     def script_line(code, line):
         if in_imports and code is root:
             offset = sys._getframe(1).f_lasti
-            if not _starts_import(code.co_code, offset):
+            if not _starts_import(code, offset):
                 resume_sampling(code)
 
     def on_call(code, offset, callable_obj, arg0):
@@ -1433,7 +1471,7 @@ def arm(adapter, script, cache_dir, paths, *, jit="auto", stats=False):
                 root = code
                 use_call = jit_mode != "off" or has_fast_tier0
                 local_ev = events.PY_RETURN | (events.CALL if use_call else 0)
-                if jit_mode == "auto" and policy == "auto" and _starts_import(code.co_code, offset + 2):
+                if jit_mode == "auto" and policy == "auto" and _starts_import(code, offset + 2):
                     in_imports = True
                     monitor.register_callback(tool, events.LINE, script_line)
                     monitor.set_events(tool, 0)
@@ -1636,20 +1674,66 @@ def arm_console(adapter, script):
     arm(adapter, os.path.abspath(script), None, sys.path)
 
 
-def run(adapter, script, arguments, cache_dir=None, *, jit="auto", stats=False):
+def _interpreter_prefix():
+    # Only the part before argv[1:] can contain the launcher. In particular,
+    # a driver can take "-m recompyler" as arguments for a child process.
     original = sys.orig_argv
-    module = next((index for index in range(1, len(original) - 1)
-                   if original[index:index + 2] == ["-m", "recompyler"]), None)
+    at = len(original) - len(sys.argv)
+    if at >= 2 and original[at - 1:at + 1] == ["-m", "recompyler"]:
+        at -= 1
+    return original[:max(1, at)]
+
+
+def run_module(name, arguments, *, jit="auto", stats=False):
+    """Run a package or module in the real __main__, using -m lookup semantics."""
+    import runpy
+    try:
+        from _recompyler_adapter import adapter
+    except ImportError:
+        adapter = None
+
+    sys.orig_argv = [*_interpreter_prefix(), "-m", name, *arguments]
+    sys.argv = ["-m", *arguments]
+    if not sys.flags.safe_path:
+        sys.path[:1] = [os.getcwd()]
+    # Package initialization can inspect __main__ and retain its identity.
+    # Clear launcher state before resolution, then execute the loader's code
+    # exactly once, including relative imports and SystemExit.
+    namespace = vars(sys.modules["__main__"])
+    namespace.clear()
+    namespace.update(__name__="__main__", __doc__=None, __package__=None,
+                     __loader__=None, __spec__=None, __builtins__=sys.modules["builtins"])
+    sys.audit("cpython.run_module", name)
+    try:
+        fullname, spec, code = runpy._get_module_details(name, runpy._Error)
+    except runpy._Error as exc:
+        raise SystemExit(f"{sys.executable}: {exc}") from None
+    sys.argv[0] = spec.origin
+    # Never bind file-based feedback to an archive member, synthetic code,
+    # or an unrelated source file selected by a custom loader.
+    from _frozen_importlib_external import SourceFileLoader
+    file_entry = (type(spec.loader) is SourceFileLoader and type(spec.origin) is str
+                  and type(code) is CodeType and code.co_filename == spec.origin
+                  and spec.origin.endswith(".py") and os.path.isfile(spec.origin))
+    if file_entry and adapter is not None and hasattr(adapter, "run_file"):
+        try:
+            arm(adapter, spec.origin, None, sys.path, jit=jit, stats=stats, module=fullname)
+        except _MISS:
+            pass
+    elif stats or os.environ.get("RECOMPYLER_STATS") == "1":
+        print("[recompyler] mode=module-passthrough accelerated=0", file=sys.stderr)
+    runpy._run_code(code, namespace, None, "__main__", spec)
+    return 0
+
+
+def run(adapter, script, arguments, cache_dir=None, *, jit="auto", stats=False):
+    prefix = _interpreter_prefix()
     paths = sys.path[not sys.flags.safe_path:]
-    if module is not None:
-        sys.orig_argv = [*original[:module], script, *arguments]
+    sys.orig_argv = [*prefix, script, *arguments]
     sys.argv = [script, *arguments]
     script = os.path.abspath(script)
     if not sys.flags.safe_path:
-        if module is not None:
-            sys.path[0] = os.path.dirname(script)
-        else:
-            sys.path.insert(0, os.path.dirname(script))
+        sys.path[:1] = [os.path.dirname(script)]
     # runpy executed the CLI in the same module site initialization can
     # already have referenced. Remove CLI globals while keeping its identity.
     namespace = vars(sys.modules["__main__"])
@@ -1660,5 +1744,5 @@ def run(adapter, script, arguments, cache_dir=None, *, jit="auto", stats=False):
         arm(adapter, script, cache_dir, paths, jit=jit, stats=stats)
     except _MISS:
         pass
-    skip_first_line = module is not None and "-x" in original[1:module]
+    skip_first_line = "-x" in prefix[1:]
     return adapter.run_file(script, skip_first_line)

@@ -12,6 +12,7 @@ Usage:
     python tools/build_release.py [--minimal] [--no-zip] [--out-dir dist]
 """
 import argparse
+from hashlib import sha256
 import os
 from pathlib import Path
 import shutil
@@ -35,10 +36,12 @@ LAUNCHER_C = r"""
 #include <wchar.h>
 #include <stdio.h>
 #include <stdlib.h>
+#include "native_run.h"
 
 typedef int (*PyMainFn)(int, wchar_t **);
 
 int wmain(int argc, wchar_t **argv) {
+    if (rc_native_run(argc, argv, 0)) return fflush(stdout) == 0 && !ferror(stdout) ? 0 : 1;
     wchar_t exe_path[MAX_PATH * 4];
     DWORD n = GetModuleFileNameW(NULL, exe_path, MAX_PATH * 4);
     if (n == 0 || n >= MAX_PATH * 4) return 2;
@@ -102,7 +105,7 @@ import os
 import sys
 
 _SUBCOMMANDS = frozenset(("run", "session", "tune", "profile", "compile", "map", "benchmark", "doctor", "cache"))
-_FAST_FLAGS = frozenset(("--jit", "--no-jit", "--fast", "--strict-np-reduce", "--stats"))
+_FAST_FLAGS = frozenset(("--jit", "--no-jit", "--fast", "--strict-np-reduce", "--stats", "--native"))
 
 
 def _fast_main():
@@ -113,6 +116,7 @@ def _fast_main():
         jit_mode = "auto"
         show_stats = False
         fast_mode = False
+        native = os.environ.get("RECOMPYLER_NATIVE_RUN") == "1"
         strict_np = False
         idx = 1
         while idx < len(args) and args[idx] in _FAST_FLAGS:
@@ -127,6 +131,8 @@ def _fast_main():
                 strict_np = True
             elif fl == "--stats":
                 show_stats = True
+            elif fl == "--native":
+                native = True
             idx += 1
         if idx < len(args) and not args[idx].startswith("-") and os.path.isfile(args[idx]):
             if fast_mode:
@@ -135,6 +141,19 @@ def _fast_main():
                 os.environ["RECOMPYLER_STRICT_NP_REDUCE"] = "1"
             from _recompyler_adapter import adapter
             from _recompyler_run import run
+            if (native and jit_mode == "auto" and not fast_mode and not strict_np
+                    and not os.environ.get("PYTHONPATH")
+                    and os.environ.get("RECOMPYLER_STENCIL_CACHE") != "0"
+                    and adapter.plan_pending()):
+                try:
+                    from _native_run import prepare
+                    prepared = prepare(adapter, args[idx], bytes.fromhex("@NATIVE_ABI@"))
+                except Exception:
+                    prepared = False
+                if show_stats:
+                    print("[recompyler] native_plan=" + ("saved" if prepared else "unavailable"), file=sys.stderr)
+                if prepared and adapter.launch_prepared():
+                    return 0
             report = None
             if (jit_mode != "off" and os.environ.get("RECOMPYLER_ARRAY_LOOPS") == "1"
                     and os.environ.get("RECOMPYLER_IMPORT_PACK") != "0"):
@@ -173,6 +192,18 @@ def _find_vcvars():
     return None
 
 
+def _native_abi():
+    digest = sha256(b"recompyler-native-run-v2")
+    sources = [ROOT / "tools" / name for name in
+               ("build_release.py", "_native_run.py", "native_run.h", "native_simd.h", "native_float.cpp")]
+    sources.append(ROOT / "src/recompyler/_instruction_stream.py")
+    sources.extend(sorted((ROOT / "src/recompyler").glob("_stencil*.py")))
+    sources.extend(sorted((ROOT / "src/recompyler/ir").glob("_typed_stencil*.h")))
+    for path in sources:
+        digest.update(sha256(path.read_bytes().replace(b"\r\n", b"\n")).digest())
+    return digest.digest()
+
+
 def _compile_launcher(out_exe: Path, fork_dir: Path):
     vcvars = _find_vcvars()
     if vcvars is None:
@@ -185,6 +216,9 @@ def _compile_launcher(out_exe: Path, fork_dir: Path):
             str(Path(tmp) / "startup_modules.h"),
         ], check=True)
         src = Path(tmp) / "recompyler_launcher.c"
+        (Path(tmp) / "native_abi.h").write_text(
+            "static const unsigned char rc_native_abi[32] = {" +
+            ",".join(map(str, _native_abi())) + "};\n", encoding="ascii")
         src.write_text(LAUNCHER_C, encoding="utf-8")
         manifest = Path(tmp) / "launcher.manifest"
         manifest.write_text(
@@ -193,9 +227,11 @@ def _compile_launcher(out_exe: Path, fork_dir: Path):
             '<longPathAware xmlns="http://schemas.microsoft.com/SMI/2016/WindowsSettings">true</longPathAware>'
             '</windowsSettings></application></assembly>', encoding="utf-8",
         )
-        cmd = (f'call "{vcvars}" >nul && cl.exe /nologo /O2 /MD '
+        cmd = (f'call "{vcvars}" >nul && cl.exe /nologo /O2 /MT /std:c++17 '
+               f'"{ROOT / "tools/native_float.cpp"}" '
                f'/I"{fork_dir / "Include"}" /I"{fork_dir / "PC"}" "{src}" /Fe:"{out_exe}" '
-               f'/link /SUBSYSTEM:CONSOLE /MANIFEST:EMBED /MANIFESTINPUT:"{manifest}"')
+               f'/I"{ROOT / "tools"}" /I"{ROOT / "src/recompyler/ir"}" /I"{tmp}" '
+               f'/link bcrypt.lib /SUBSYSTEM:CONSOLE /MANIFEST:EMBED /MANIFESTINPUT:"{manifest}"')
         res = subprocess.run(f'cmd.exe /d /s /c "{cmd}"', shell=True, cwd=tmp, capture_output=True, text=True)
         if res.returncode != 0:
             print(f"  [warn] cl.exe failed ({res.returncode}): {res.stdout}\n{res.stderr}")
@@ -288,7 +324,9 @@ def build_release(fork_dir: Path, out_dir: Path, *, minimal=False, make_zip=True
     )
     shutil.copy2(ROOT / "src" / "_recompyler_adapter.py", site_dir / "_recompyler_adapter.py")
     shutil.copy2(ROOT / "src" / "_recompyler_run.py", site_dir / "_recompyler_run.py")
-    (site_dir / "_recompyler_entry.py").write_text(ENTRY_PY, encoding="utf-8")
+    shutil.copy2(ROOT / "tools/_native_run.py", site_dir / "_native_run.py")
+    (site_dir / "_recompyler_entry.py").write_text(
+        ENTRY_PY.replace("@NATIVE_ABI@", _native_abi().hex()), encoding="utf-8")
     shutil.copy2(pyd_src, site_dir / pyd_src.name)
     if stamp_src.is_file():
         shutil.copy2(stamp_src, site_dir / stamp_src.name)
@@ -304,6 +342,7 @@ def build_release(fork_dir: Path, out_dir: Path, *, minimal=False, make_zip=True
          str(site_dir / "_recompyler_entry.py"),
          str(site_dir / "_recompyler_adapter.py"),
          str(site_dir / "_recompyler_run.py"),
+         str(site_dir / "_native_run.py"),
          str(site_dir / "recompyler")],
         check=True,
     )
@@ -343,9 +382,14 @@ def build_release(fork_dir: Path, out_dir: Path, *, minimal=False, make_zip=True
         encoding="utf-8",
     )
     shutil.copy2(ROOT / "README.md", bundle_dir / "README.md")
+    (bundle_dir / "docs").mkdir(exist_ok=True)
+    for guide in ("NATIVE-RUN-2026-12-14.md", "STANDALONE-2026-12-14.md"):
+        shutil.copy2(ROOT / "docs" / guide, bundle_dir / "docs" / guide)
     ex_dir = bundle_dir / "examples"
     ex_dir.mkdir(exist_ok=True)
-    for ex_name in ("workload.py",):
+    for ex_name in ("workload.py", "sum.py", "prime_sieve.py", "linked_checksum.py",
+                    "integral.py", "sparse_counts.py", "graph_walk.py", "particle.py", "particle_cloud.py",
+                    "particle_batch.py", "squared_error.py", "deviations.py", "text_scan.py"):
         src_ex = ROOT / "examples" / ex_name
         if src_ex.is_file():
             shutil.copy2(src_ex, ex_dir / ex_name)
@@ -358,7 +402,8 @@ def build_release(fork_dir: Path, out_dir: Path, *, minimal=False, make_zip=True
     clean_env = {
         k: v for k, v in os.environ.items()
         if k.upper() not in ("PYTHONPATH", "PYTHONHOME", "PYTHONOPTIMIZE",
-                             "RECOMPYLER_LIBRARY_CACHE", "RECOMPYLER_CACHE")
+                             "RECOMPYLER_LIBRARY_CACHE", "RECOMPYLER_CACHE", "RECOMPYLER_NATIVE_RUN",
+                             "RECOMPYLER_STENCIL_CACHE")
     }
     clean_env["PYTHONNOUSERSITE"] = "1"
     with tempfile.TemporaryDirectory() as tmp:
@@ -382,6 +427,13 @@ def build_release(fork_dir: Path, out_dir: Path, *, minimal=False, make_zip=True
         print("      smoke run stderr:", r1.stderr.strip())
         assert "stencils=1(f_gen)" in r1.stderr, f"expected stencil hit, got: {r1.stderr}"
 
+        # The packaged runtime must resolve module names and forward stdin.
+        formatted = subprocess.run([launcher.resolve(), "run", "--stats", "-m", "json.tool", "--compact"],
+                                   env=clean_env, cwd=tmp, input=b'{"answer": 42}',
+                                   capture_output=True, check=True, timeout=30)
+        assert formatted.stdout.strip() == b'{"answer":42}', formatted
+        print("      module launch OK")
+
         # Shorthand `recompyler smoke.py`
         r2 = subprocess.run([str(launcher), str(smoke)], env=clean_env, capture_output=True, text=True, check=True)
         assert r2.stdout == r1.stdout, "shorthand output mismatch"
@@ -389,6 +441,31 @@ def build_release(fork_dir: Path, out_dir: Path, *, minimal=False, make_zip=True
                                  input="[]\n[]\n", env=clean_env, capture_output=True,
                                  text=True, check=True, timeout=30)
         assert session.stdout == r1.stdout * 2, "session output mismatch"
+        if has_exe:
+            # An isolated copy cannot load the bundled interpreter. Require
+            # an actual warm hit, including growth of both private lists.
+            numeric = Path(tmp) / "numeric.py"
+            numeric.write_bytes((ROOT / "examples/prime_sieve.py").read_bytes() +
+                                b"\nimport sys\nprint(main(int(sys.argv[1])))\n")
+            isolated = Path(tmp) / "only-launcher.exe"
+            shutil.copy2(launcher, isolated)
+            for program, size, expected in ((launcher, "10", "17"), (isolated, "1000000", "37550402023")):
+                proc = subprocess.run([program, "run", "--native", "--stats", numeric, size],
+                                      env=clean_env, capture_output=True, text=True, timeout=30)
+                assert proc.returncode == 0 and proc.stdout.strip() == expected, proc.stderr
+                if program == isolated:
+                    assert "mode=native-run" in proc.stderr, proc.stderr
+            particles = ROOT / "examples/particle_batch.py"
+            particle_args = ["2049", "3", "0.01"]
+            expected = subprocess.check_output([sys.executable, particles, *particle_args],
+                                               env=clean_env, text=True, timeout=30)
+            for program, simd in ((launcher, "0"), (isolated, "1")):
+                proc = subprocess.run([program, "run", "--native", "--stats", particles, *particle_args],
+                                      env=dict(clean_env, RECOMPYLER_STENCIL_SIMD=simd),
+                                      capture_output=True, text=True, timeout=30)
+                assert proc.returncode == 0 and proc.stdout == expected, proc.stderr
+                assert ("simd_loops=0 " if simd == "0" else "simd_loops=4 ") in proc.stderr, proc.stderr
+            print("      native-run: isolated launcher passed, including SIMD and ordered sum")
         # A background python.exe can publish a pack beyond MAX_PATH. The
         # foreground launcher must see it on hosts that support long paths.
         if has_exe:

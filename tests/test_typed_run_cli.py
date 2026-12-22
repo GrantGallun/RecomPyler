@@ -44,6 +44,49 @@ def invoke(directory, script, *args, plain=False, flags=(), startup=None):
     )
 
 
+def test_private_list_recipe_checks_live_helper_code(tmp_path, monkeypatch):
+    script = tmp_path / "app.py"
+    script.write_text("""\
+def bump(xs, i):
+    xs[i & 255] += 1
+
+def alternate(xs, i):
+    xs[i & 255] += 2
+
+def score(xs):
+    result = 0
+    for item in xs:
+        result += item * item
+    return result
+
+def run(n):
+    counts = [0] * 256
+    for i in range(n):
+        bump(counts, i)
+    return score(counts)
+
+import sys
+if sys.argv[1:] == ["replace"]:
+    bump.__code__ = alternate.__code__
+print(run(65536))
+if sys.argv[1:] == ["warm"]:
+    assert "recompyler._stencil_compile" not in sys.modules
+""")
+    monkeypatch.setenv("RECOMPYLER_ENTRY_STATS", "1")
+    monkeypatch.delenv("RECOMPYLER_STENCIL_CACHE", raising=False)
+    cold = invoke(tmp_path, script)
+    assert cold.returncode == 0 and b"stencils=1(run)" in cold.stderr, cold.stderr
+    assert cold.stdout == invoke(tmp_path, script, plain=True).stdout
+    wait_for_publication(tmp_path)
+    warm = invoke(tmp_path, script, "warm")
+    assert (warm.returncode, warm.stdout) == (0, cold.stdout), warm.stderr
+    assert b"stencil_reused=1" in warm.stderr and b"hits=1" in warm.stderr
+    changed = invoke(tmp_path, script, "replace")
+    expected = invoke(tmp_path, script, "replace", plain=True)
+    assert (changed.returncode, changed.stdout) == (0, expected.stdout), changed.stderr
+    assert changed.stdout != cold.stdout and b"stencil_reused=" not in changed.stderr
+
+
 def test_call_monitor_does_not_probe_user_objects(tmp_path):
     (tmp_path / "app.py").write_text("""\
 import math
@@ -1173,7 +1216,8 @@ for finder in sys.meta_path:
 
 
 @pytest.mark.parametrize("policy", ["auto", "full"])
-def test_leading_import_monitoring_resumes_before_implicit_call(tmp_path, monkeypatch, policy):
+@pytest.mark.parametrize("prefix", ["", '"module docstring"\n', '"doc"\nfrom __future__ import annotations\n'])
+def test_leading_import_monitoring_resumes_before_implicit_call(tmp_path, monkeypatch, policy, prefix):
     monkeypatch.setenv("RECOMPYLER_DEPENDENCIES", policy)
     (tmp_path / "helper.py").write_text("""\
 import sys
@@ -1185,7 +1229,7 @@ class Probe:
         return bool(m.get_events(tool))
 probe = Probe()
 """)
-    (tmp_path / "app.py").write_text("""\
+    (tmp_path / "app.py").write_text(prefix + """\
 import sys
 from helper import probe, at_import
 after = probe + 1

@@ -639,6 +639,25 @@ static PyObject *stencil_recipe(PyObject *module, PyObject *args) {
     LocalFree(out.pbData);
     return result;
 }
+
+/* Only the portable launcher provides this one-shot callback. The launcher
+   rechecks source bytes and authenticates the published plan itself. */
+static PyObject *plan_pending(PyObject *module, PyObject *Py_UNUSED(ignored)) {
+    typedef int (*Pending)(void);
+    Pending pending = (Pending)GetProcAddress(GetModuleHandleW(NULL), "recompyler_plan_pending_v1");
+    return PyBool_FromLong(pending && pending());
+}
+
+static PyObject *launch_prepared(PyObject *module, PyObject *Py_UNUSED(ignored)) {
+    typedef int (*Launch)(void);
+    Launch launch = (Launch)GetProcAddress(GetModuleHandleW(NULL), "recompyler_launch_prepared_v1");
+    int status = launch ? launch() : 0;
+    if (status < 0) {
+        PyErr_SetString(PyExc_OSError, "unable to write the native result");
+        return NULL;
+    }
+    return PyBool_FromLong(status);
+}
 #endif
 
 static PyObject *runtime_stats(PyObject *module, PyObject *Py_UNUSED(ignored)) {
@@ -655,6 +674,8 @@ static PyMethodDef methods[]={
 #ifdef MS_WINDOWS
     {"open_warm_cache",warm_open,METH_VARARGS,NULL},
     {"stencil_recipe",stencil_recipe,METH_VARARGS,NULL},
+    {"plan_pending",plan_pending,METH_NOARGS,NULL},
+    {"launch_prepared",launch_prepared,METH_NOARGS,NULL},
     {"stencil_type_version",stencil_type_version,METH_O,NULL},
     {"run_file",typed_run_file,METH_VARARGS,NULL},
     {"run_cache_build",typed_run_build,METH_NOARGS,NULL},
@@ -689,6 +710,7 @@ PyMODINIT_FUNC PyInit__fork_entry_native(void) {
                    PyModule_AddIntConstant(result, "STENCIL_SIMD_PLAN", 2) < 0 ||
                    PyModule_AddIntConstant(result, "ARRAY_SIMD_PREFIX", 1) < 0 ||
                    PyModule_AddIntConstant(result, "STENCIL_RESUME_PAIR", ST_RESUME_PAIR) < 0 ||
+                   PyModule_AddIntConstant(result, "STENCIL_PRIVATE_LISTS", ST_GUARD_PRIVATE_LISTS) < 0 ||
                    PyModule_AddIntConstant(result, "STENCIL_GUARDED_UPDATES",
                                           ST_GUARD_DISJOINT | ST_GUARD_BATCH_BUFFERS) < 0 ||
                    PyModule_AddStringConstant(result, "FRAME_CACHE_ABI", RC_WARM_FRAME_ABI) < 0 ||

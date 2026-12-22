@@ -15,10 +15,6 @@ typedef struct {
     unsigned groups, ops, loads, stores, bytes, loops;
 } RcFusionStats;
 
-static PyObject *rc_fusion_stats(const RcFusionStats *s) {
-    return Py_BuildValue("(IIIII)", s->groups, s->ops, s->loads, s->stores, s->bytes);
-}
-
 enum { RC_F_BARRIER, RC_F_COPY, RC_F_INT, RC_F_DOUBLE };
 enum {
     RC_F_CHECK = 1, RC_F_COMMUTE = 2, RC_F_UNARY = 4, RC_F_MASK = 8,
@@ -446,7 +442,7 @@ static int rc_f_loop(RcStInst *v, int i, size_t *offsets, size_t *offset,
     RcStInst *poll = &v[end-2], *tail = &v[end-1];
     offsets[end-2] = pos;
     p = poll->bytes;
-    uint64_t mask = (uint64_t)(_PY_EVAL_EVENTS_MASK & ~(uintptr_t)_PY_GIL_DROP_REQUEST_BIT);
+    uint64_t mask = (uint64_t)RC_ST_POLL_MASK;
     *p++ = 0x48; *p++ = 0xb8;
     memcpy(p, &mask, 8); p += 8;
     *p++ = 0x48; *p++ = 0x85; *p++ = 0x45; *p++ = 0;    /* test [rbp],rax */

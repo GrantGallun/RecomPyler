@@ -10,10 +10,18 @@ import pytest
 ROOT=Path(__file__).resolve().parents[1]
 
 
+def _build_tree(tmp_path):
+    shutil.copy2(ROOT / 'setup.py', tmp_path / 'setup.py')
+    package = tmp_path / 'src/recompyler'
+    (package / 'ir').mkdir(parents=True)
+    # The patched interpreter loads this module as part of setup.py.
+    shutil.copy2(ROOT / 'src/recompyler/ir/_fork_entry_build.py', package / 'ir')
+    return package
+
+
 @pytest.mark.parametrize('source_present',[True,False])
 def test_incremental_native_build_refreshes_stamp_and_header_dependencies(tmp_path,source_present):
-    shutil.copy2(ROOT/'setup.py',tmp_path/'setup.py')
-    package=tmp_path/'src/recompyler';package.mkdir(parents=True)
+    package = _build_tree(tmp_path)
     (package/'__init__.py').write_text('')
     policy=package/'compiler.py';policy.write_text('POLICY = 1\n')
     loader=package/'_rploader.c'
@@ -88,8 +96,7 @@ PyMODINIT_FUNC PyInit__helper(void){PyObject *m=PyModule_Create(&module);if(m)Py
 
 
 def test_optional_native_first_build_can_use_source_fallback(tmp_path):
-    shutil.copy2(ROOT/'setup.py',tmp_path/'setup.py')
-    package=tmp_path/'src/recompyler';package.mkdir(parents=True)
+    package = _build_tree(tmp_path)
     (package/'__init__.py').write_text('VALUE = 71\n')
     (package/'_helper.c').write_text('#error literal optional first build failure\n')
     script=textwrap.dedent("""

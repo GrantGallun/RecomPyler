@@ -21,6 +21,79 @@ recompyler cache info                # inspect cached native artifacts
 recompyler cache clean               # clear compiled cache
 ```
 
+### Interpreter-free repeat launches (experimental)
+
+On Windows x64 the portable launcher can cache a closed numeric script
+and run it again without loading Python. Use this for trusted scripts
+that do not depend on Python startup hooks.
+
+```powershell
+recompyler run --native --stats examples/sum.py 1000000
+recompyler run --native --stats examples/sum.py 2000000
+recompyler run --native --stats examples/integral.py 1000000 1.0
+recompyler run --native --stats examples/sparse_counts.py 1000000
+recompyler run --native --stats examples/graph_walk.py 250000
+recompyler run --native --stats examples/particle.py 1000000 0.001
+recompyler run --native --stats examples/particle_cloud.py 250000 0.01
+recompyler run --native --stats examples/particle_batch.py 60000 60 0.01
+recompyler run --native --stats examples/squared_error.py 50000 60 0.01
+recompyler run --native --stats examples/deviations.py 1000000 7.0123
+recompyler run --native --stats examples/text_scan.py map-42 100000
+```
+
+The first invocation uses Python to prepare a plan. Look for
+`mode=native-cold` when that plan runs immediately, then `mode=native-run`
+on a warm hit. Integer, float and Unicode inputs can change between runs.
+Private numeric lists, fresh records and `array.array` inputs built from
+fresh comprehensions or repeated singleton lists can stay native.
+The examples cover sparse dictionary counts, a graph walk with a list
+and a set, a mutable particle, and a list of particles. The particle
+examples use ordinary Python classes with numeric fields and methods.
+Eligible loops over numeric lists and object fields use AVX2.
+`simd_loops` and `simd_items` count actual vectorized work.
+Use `RECOMPYLER_STENCIL_SIMD=0` to compare with the scalar path.
+The environment variable `RECOMPYLER_NATIVE_RUN=1` enables the same behavior for ordinary
+`run` commands and direct `.py` launches. Unsupported scripts still use
+Python. See the [example, limits and timings](docs/NATIVE-RUN-2026-12-14.md).
+
+### Run a module or package
+
+Use the same module name and arguments you would give Python with `-m`.
+The portable launcher uses the bundled interpreter. Install third-party
+packages where that interpreter can find them.
+
+```powershell
+recompyler -m json.tool config.json
+recompyler run --stats -m markdown -x tables README.md
+```
+
+A package runs its own `__main__.py`. Options after the module name belong to
+the program. File-backed modules and directly executed scripts keep separate
+compilation caches, even when they use the same source file.
+
+### Interpreter-free numeric executables (experimental)
+
+From the checkout, compile a closed module of typed functions on Windows x64
+using CPython 3.14, llvmlite and MSVC. The resulting executable runs without Python.
+
+```powershell
+python tools/build_standalone.py examples/linked_checksum.py --check
+python tools/build_standalone.py examples/linked_checksum.py -o checksum.exe
+.\checksum.exe 12000 42
+```
+
+The example prints `2966759866`. The compiler accepts numeric arguments,
+private mutable arrays, locally allocated numeric lists with `append`, and
+direct calls between functions in the module.
+Native guard failures exit the process. See the [standalone guide](docs/STANDALONE-2026-12-14.md)
+for the supported subset, array file format, benchmarks and exit codes.
+
+Ordinary `recompyler run` also recognizes some numeric loops that create
+lists and pass them to helpers in the same module. It can inline the helpers,
+keep the lists in native storage and cache the plan without annotations or
+a separate build. The [launcher measurements](docs/STANDALONE-2026-12-14.md#automatic-list-compilation-in-run)
+cover a sieve and a histogram, including startup costs.
+
 ### Repeated jobs and state isolation
 
 Use `session` for a trusted, repeatable script when startup and imports take
@@ -262,6 +335,22 @@ On stock CPython, `recompyler` supports `profile`, `map`, `run --plan`, and `opt
 ## Measured Speedups
 
 Measured on Windows x86-64 (CPython 3.14.4 PGO baseline, zero CLI flags):
+
+### Unmodified command-line programs
+
+From a source checkout, run the standard-library and installed module entry
+points with identical arguments, input and files. Install Markdown, Pygments,
+charset-normalizer and tqdm for the full panel, or select only the four
+standard-library cases. The launcher uses the Python runtime for these programs.
+
+```sh
+python tools/bench_modules.py --launcher dist/recompyler-0.2.0-win-amd64/recompyler.exe --pairs 8
+python tools/bench_modules.py --launcher dist/recompyler-0.2.0-win-amd64/recompyler.exe --cases base64 json.tool ast tokenize
+```
+
+The benchmark checks exit status and stdout bytes on each launch. It measures
+the first launch with an empty cache and compares median repeat times against
+stock Python in alternating order. A ratio above 1 means RecomPyler was faster.
 
 ### Installed package workloads
 

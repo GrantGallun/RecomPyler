@@ -255,6 +255,8 @@ def library_exit_status(report):
 
 def main(argv=None):
     arguments = sys.argv[1:] if argv is None else list(argv)
+    if argv is None and arguments[:1] == ["-m"]:
+        arguments = ["run", *arguments]
     if arguments[:1] == ["session"]:
         session_args = quick_session(arguments)
         if session_args is not None:
@@ -295,12 +297,20 @@ def main(argv=None):
             elif fl == "--stats":
                 show_stats = True
             script_idx += 1
-        if script_idx < len(arguments) and not arguments[script_idx].startswith("-") and isfile(arguments[script_idx]):
+        as_module = argv is None and arguments[script_idx:script_idx + 1] == ["-m"]
+        if as_module and (script_idx + 1 == len(arguments) or arguments[script_idx + 1].startswith("-")):
+            print("recompyler run -m requires a module name", file=sys.stderr)
+            return 2
+        if as_module or (script_idx < len(arguments) and not arguments[script_idx].startswith("-")
+                         and isfile(arguments[script_idx])):
             if fast_mode:
                 os.environ["RECOMPYLER_FAST"] = "1"
             if strict_np_reduce:
                 os.environ["RECOMPYLER_STRICT_NP_REDUCE"] = "1"
             forwarded = arguments[script_idx + 1:]
+            if as_module:
+                from _recompyler_run import run_module
+                return run_module(forwarded[0], forwarded[1:], jit=jit_mode, stats=show_stats)
             if argv is None:
                 status = fork_run(arguments[script_idx], forwarded, jit=jit_mode, stats=show_stats)
                 if status is not None:
@@ -368,7 +378,10 @@ def main(argv=None):
     deps.add_argument("--plan", type=Path, help="a JSON report from recompyler profile, for calls and times")
     deps.add_argument("--json", type=Path, help="also save the map as JSON")
     deps.add_argument("script", type=Path)
-    run = commands.add_parser("run", help="run a script with automatic native compilation and fusion")
+    run = commands.add_parser("run", help="run a script with automatic native compilation and fusion",
+                              epilog="Use run [--stats] -m package.module [args...] to launch a module. "
+                                     "The portable Windows launcher also accepts run --native for "
+                                     "closed numeric scripts. Warm hits skip Python startup and site hooks.")
     run.add_argument("--plan", type=Path, help="a JSON report from recompyler profile")
     run.add_argument("--cache-dir", type=Path, help="library decision and native artifact cache")
     run.add_argument("--library-package", action="append", default=[], help="limit opt-in imports to this package (repeatable)")
