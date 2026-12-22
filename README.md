@@ -21,6 +21,44 @@ recompyler cache info                # inspect cached native artifacts
 recompyler cache clean               # clear compiled cache
 ```
 
+### Asynchronous JIT (experimental Windows fork)
+
+```sh
+recompyler run --async-jit --stats examples/integral.py 20000000 1.0
+```
+
+Use this mode to try live optimization on CPU-bound programs that run for
+several seconds. `RECOMPYLER_JIT=async` also selects it for ordinary script
+and module launches. The default stays unchanged. This mode currently
+bypasses normal warm packs, foreground stencils and exit training. A
+program that already benefits from those paths can run substantially slower.
+
+A broker samples the launching Python thread every 25 ms while idle.
+Three observations of the same code make it eligible. A one-time local
+monitoring callback loads support modules and verifies the compiler build
+on the application thread. The broker snapshots eligible module functions
+and methods. One private, lower-priority process runs the existing typed
+compiler. The compiler receives bytecode and feedback without importing
+the application. It returns relocatable images through the same 4 MiB
+shared mapping. A pipe hands ownership back and forth with a sequence
+number, length and checksum. Only one job can be outstanding.
+
+The runtime checks the source, live function, code and dependencies,
+then registers entries under the GIL. It links through the usual guarded
+loader at a function start or loop backedge, including inside the first
+call. The interpreter continues on a miss. Shared bytes are copied before
+reuse. Registrations stay owned until shutdown, which cancels unfinished
+work. This first version tries up to 16 distinct code objects once each.
+It does not replace one running native version with another, optimize
+generator resumes or persist results across processes.
+
+With `--stats`, `sent` counts compiler requests, `installed` counts
+registered functions, `loaded` counts linked entries and `hits` counts
+native completions. `first_ms` measures time to first registration from
+broker setup. `pending=1` means the program finished with work in flight.
+Compare whole-process time and output against the default and plain Python.
+A high hit count alone says little about elapsed time.
+
 ### Interpreter-free repeat launches (experimental)
 
 On Windows x64 the portable launcher can cache a closed numeric script
@@ -39,6 +77,11 @@ recompyler run --native --stats examples/particle_batch.py 60000 60 0.01
 recompyler run --native --stats examples/squared_error.py 50000 60 0.01
 recompyler run --native --stats examples/deviations.py 1000000 7.0123
 recompyler run --native --stats examples/text_scan.py map-42 100000
+# For local package linking in this PowerShell session
+$env:PYTHONNOUSERSITE = "1"
+$env:PYTHONDONTWRITEBYTECODE = "1"
+recompyler run --native --stats examples/calibrate.py 135 3
+recompyler run --native --stats examples/calibrate.py 112 3
 ```
 
 The first invocation uses Python to prepare a plan. Look for
@@ -46,7 +89,10 @@ The first invocation uses Python to prepare a plan. Look for
 on a warm hit. Integer, float and Unicode inputs can change between runs.
 Private numeric lists, fresh records and `array.array` inputs built from
 fresh comprehensions or repeated singleton lists can stay native.
-The examples cover sparse dictionary counts, a graph walk with a list
+The calibration example links a local package, including a relative
+import. The launcher verifies all linked sources before each native hit.
+See [native eligibility and fallback](docs/NATIVE-ENGINE.md) for details.
+Other examples cover sparse dictionary counts, a graph walk with a list
 and a set, a mutable particle, and a list of particles. The particle
 examples use ordinary Python classes with numeric fields and methods.
 Eligible loops over numeric lists and object fields use AVX2.
@@ -55,6 +101,25 @@ Use `RECOMPYLER_STENCIL_SIMD=0` to compare with the scalar path.
 The environment variable `RECOMPYLER_NATIVE_RUN=1` enables the same behavior for ordinary
 `run` commands and direct `.py` launches. Unsupported scripts still use
 Python. See the [example, limits and timings](docs/NATIVE-RUN-2026-12-14.md).
+
+### Persistent native engine (experimental Windows x64)
+
+For repeated jobs from one host, keep a private worker alive across scripts.
+The worker reuses verified machine code with fresh data for every call.
+Planning and Python fallback run in isolated child processes.
+
+```python
+from pathlib import Path
+from recompyler.engine import NativeEngine
+
+with NativeEngine(Path("recompyler.exe").resolve()) as engine:
+    for size in ("10", "40", "100"):
+        result = engine.run("examples/sum.py", [size], timeout=10)
+        print(result.route, result.returncode, result.stdout, result.stderr)
+```
+
+Use trusted, noninteractive scripts that can skip Python startup hooks.
+See [worker lifetime, isolation and protocol](docs/NATIVE-ENGINE.md).
 
 ### Run a module or package
 
@@ -150,6 +215,7 @@ All modes run with the caller's permissions.
 
 ```powershell
 recompyler session --native --stats --repeat 12 calculation.py
+recompyler session --native --library-package mylib --stats --repeat 5 client.py
 recompyler session --state local --native --arrays --jobs inputs.jsonl simulation.py
 ```
 
@@ -158,6 +224,22 @@ shared and local sessions. Auto mode includes this path. The default shared
 session still requires the flag. The compiler watches calls to script functions,
 retains decoded bytecode and removes each job's native bindings before the
 next request. No job is repeated for profiling.
+
+Native sessions automatically plan dependencies from the script's imports.
+As the script imports modules and defines functions, the compiler prepares
+eligible library entries and application callers before their first use.
+Simple numeric helpers can inline across module boundaries. Live guards
+check bindings, code, defaults and supported module constants. Imported
+packages keep their normal initialization order and installed files.
+
+Use `--library-package NAME` to narrow library entry discovery to a module
+and its descendants, or to name a dynamically imported package. Repeat the
+flag for more packages. Runtime call discovery still covers unresolved
+targets within that scope. Discovery is bounded and can miss late target
+changes. Process jobs skip this session path. With `--stats`, `direct_hits`
+counts whole native calls prepared before invocation. `library_direct_hits`
+counts the library subset and `library_whole_hits` also includes entries
+found at runtime. Inlined helpers execute within their caller.
 
 Eligible loops can inline simple Python helpers reading integer or float
 sequences and plain or slotted float fields. Guards check the actual arguments,

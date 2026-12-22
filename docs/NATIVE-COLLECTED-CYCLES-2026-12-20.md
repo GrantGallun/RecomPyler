@@ -1,0 +1,31 @@
+# Collected numeric cycles and indexed loop carries
+
+December 20, 2026 · Windows x64 · Diagnostic build
+
+The [offline scan](../.cache/listbound/mixbind_rescan.log) checked 159 pinned sources. The compiler accepts 139, up from [138](NATIVE-REPEATED-REFERENCES-2026-12-20.md). The new program is `mixed_method`. Eleven older plans changed and 127 stayed byte-identical. The [final scan](../.cache/listbound/mixbind_gate.log) reproduced the same 139 plan hashes after the loop fix.
+
+## What changed
+
+The [initial probe](../.cache/listbound/mixbind_probe.log) isolated a source order restriction. [Stateless methods](../src/recompyler/_native_methods.py) now use the [shared setup check](../src/recompyler/_native_order.py) for closed numeric initialization and updates before a class. Setup and edits retain their order. Aliases that could overlap, shadowing, imports after initialization and user lookups block the transformation. The [method change alone](../.cache/listbound/mixbind_methods_only.log) preserved the prior 138 plans.
+
+The [cycle pass](../src/recompyler/_native_cycles.py) shares [numeric expression and filter checks](../src/recompyler/_native_tree.py) with [generator lowering](../src/recompyler/_native_generators.py). It can evaluate a read-only call once per row of a private numeric table and repeat the result list with any partial final period. Rows may be unpacked or read through checked signed projections. Scalar positions must agree across all rows. The pass preserves construction of unused inputs at the original site and excludes observable identity, callbacks and mutation. The table width is 1 through 12, with at least one complete period and at most 65,535 trips. A named sample list handles the [one-element case](../.cache/listbound/mixbind_single.log). The [planner](../tools/_native_run.py) can retry ordinary loop compilation if the speculative form exceeds its resources.
+
+[Live probes](../.cache/listbound/mixbind_live_initial.log) exposed an integer seed followed by a dynamically numeric store in a range loop. The [store trace](../.cache/listbound/mixbind_diagnose.log) showed why seeding with a float appeared to succeed. That conversion could lose integer precision before the first float. The [compiler](../src/recompyler/_stencil_compile.py) now uses the existing bounded loop retry to carry both the value and its numeric type. A dominating preheader copies the seed once before the first advance. Backedges and continue skip initialization. Existing successful integer loops skip the retry.
+
+## Evidence and limits
+
+- [Disabling collection](../.cache/listbound/mixbind_work.log) reproduced the eleven earlier plans and the method-only plan. Across these twelve programs, the planned number of calls fell from 384 to 26. Instructions fell from 2,058 to 1,751 and payload bytes from 58,152 to 49,532. Two indexed cases grew from 161 to 165 instructions each. Whole-process speed remains unmeasured.
+- [Fresh and standalone launches](../.cache/listbound/mixbind_check.log) matched expected output hashes for all twelve. The [reused worker](../.cache/listbound/mixbind_worker.log) matched 41 additions since Entryproof and eleven changed programs.
+- [Replay checks](../.cache/listbound/mixbind_replay.log) covered seven failed guards in 19 calls across six inputs, including setup edits, conversion, division, bounds, overflow and missing arguments. [Custom multiplication controls](../.cache/listbound/mixbind_hold.log) kept the pinned program and three variants hosted, preserving prints and exceptions.
+- [Indexed loops](../.cache/listbound/mixbind_joins.log) matched Python in 108 comparisons over twelve independent variants. Two extra controls with break and conditional entry still declined. The [launcher tests](../tests/test_native_run.py) cover seeds beyond 2^53, late floats, zero trips, reverse iteration, continue and recovery. The [cycle tests](../tests/test_native_cycles.py) cover shape, observable effects and fallback.
+- [Independent programs](../.cache/listbound/mixbind_independent.log) matched stock in 40 fresh and 80 executable-only comparisons during development. The [cycle suite](../.cache/listbound/mixbind_unit.log) passed 53 cases. The last [indexed run](../.cache/listbound/mixbind_indexed.log) passed all four targeted cases.
+- The [predicate probes](../.cache/listbound/mixbind_returns.log) still show four wrong results in six on Entryproof and none on this candidate. Recheck [inlined returns](NATIVE-INLINE-RETURNS-2026-12-20.md) first in a production build.
+- The [twenty first refusals](../.cache/listbound/mixbind_remainder.log) include ten unsupported imports, four observable drivers, three class layouts, two unbound module names and one list case. Next trace slot use for distinct literal columns and check dominance for more loop exits.
+
+## Reproduction
+
+Use the reduced distribution in `.cache/listbound/mixbind/dist` with the matching frame provider and adapter in `.cache/listbound/mxhost`. The launcher uses /Od. Keep the verified releases and earlier scratch directories intact. Reserve a fresh prefix before staging again. See the [stage](../.cache/listbound/mixbind_stage.log), [freeze](../.cache/listbound/mixbind_freeze.log), [link](../.cache/listbound/mixbind_link.log) and [adapter checks](../.cache/listbound/mixbind_host.log).
+
+Gaming checks used serial idle jobs configured for 1% CPU and 64 MiB. Windows reported a peak of 65.0 MiB on an earlier failed live run. The final rerun passed bytecode and four indexed checks before available system memory fell to 81 MiB.
+
+After memory recovered the remaining 204 selected tests passed under the same limits. These covered [cycle rules](../.cache/listbound/mixbind_final_unit.log), [callbacks](../.cache/listbound/mixbind_final_callback.log), [mixed reductions](../.cache/listbound/mixbind_final_mixed.log), [admission](../.cache/listbound/mixbind_final_admit.log), [floating reductions](../.cache/listbound/mixbind_final_floats.log), [scan layout](../.cache/listbound/mixbind_final_scans.log) and [launcher cycles](../.cache/listbound/mixbind_final_cycle.log). All [120 independent comparisons](../.cache/listbound/mixbind_final_independent.log) also passed on the final diagnostic build. Production build, release audit and timings against stock, bundled and previous releases remain open.

@@ -1,0 +1,3569 @@
+{
+  "stdout_sha256": {
+    "chain": "3c532d4ddfed9a9b9a4ce7e183d17506b3246c11f489f94c0295d6e5bce58cc2",
+    "dateutil": "f61e8d02518185d9da25404cc722bf14bb503765061225dc742517d808042053",
+    "engine": "eabefd67b66cbca44d9d230b519d0998187922457cb6d545826b6f2a6d69cf93",
+    "huffman": "d787a0775d8cd35bf5dc9e928bdbf8d39d6cef1e0acea0eb455f06cd4565fcbc",
+    "jinja2": "4ff5824e9382858a98a80cf8912c725ccdc021a4cbcf27f86eac943eb7893d36",
+    "markdown": "23646d2f09d648fbcdba025e51ff3928f6c4b8b2986b4147cb314a5fd4f099d0",
+    "merge_sort": "c72bf941b4c92be32acbe80374dd9bc4581795b0d7bcab17f4c8a64acfef53de",
+    "networkx": "b6181a0b794615d18e12558ec685ecd3c71d7f9f5cf6033327bbb70ef2143472",
+    "openpyxl": "660b34ecade80c108b89e15e4de035369af59b7d891e60132e1464cc2506e78c",
+    "packaging": "64e90002f53e05f261832cbc37fa6b30a35086c342124c0ab407784b002805ed",
+    "pygments": "d94b63f9d0ccd1a449b24584e185c2ec0828c89376bf843f5d8093bf7b574a1e",
+    "pypdf": "b4e93df0c0bb53ebd631557d8dd3adfebbe02226baced9ddc3a0c9362197581c",
+    "qrcodegen": "e5be549cb694ef20c968498c134e81b1206cfcffc55fcfa51ae0010fefebbec3",
+    "sortedlist": "4e83bf9fd305a760994716dd2cf35314c31888cd0290419c8b60fb908e9d666b",
+    "sudoku": "14e5fddbeda79b613c1f1b87d4e51d5939ed9864b62b05128b68d04eacfb06c4",
+    "sunfish": "2cf2661d5a152073077e1bcbece25a922a7d5c769d88ea2f96a440e46882badf",
+    "p001": "dc13e947ec65f0ae10739882e602647dc9184f81d4ecfd49173b268e6310214b",
+    "p015": "1cf9dd7d401f114f79bcaf7cca4c94b88cc52310c8b04bf3335879a8e87e09c0",
+    "p043": "c71ccf0e274e2e0c1d3955debf2b52d14c0e9440acda8afb1ba4c16990b0f9c7",
+    "p049": "11bd8d031082fac749893486ba8cf387313653e7dc396ee6f1f63a236c342cfd",
+    "p051": "aa88fd516f4170f75b04956f593c6f55100b8a551d2b4b6b273e9ce9719f5999",
+    "p063": "4c50d27c5031d7f039fe61dbd05b1e84b02d76786f79c569be88aa04c95aa417",
+    "p071": "e526d5d631aeac68b4af0c83d3e594f4ed98d652793203e54a0d709d6f932d75",
+    "p076": "82e67bfe07b6594c78e2ef92d6a62c5b9a009b476b2b75995233e5482324ce46"
+  },
+  "library": {
+    "chain": {
+      "ms": {
+        "stock": [
+          68.3232,
+          73.3492,
+          61.7808,
+          60.982,
+          80.3521,
+          96.0423
+        ],
+        "bundled": [
+          62.9503,
+          75.853,
+          80.869,
+          73.5448,
+          52.9248,
+          67.8571
+        ],
+        "default": [
+          73.3145,
+          57.5537,
+          55.0869,
+          102.9262,
+          78.8239,
+          56.0761
+        ]
+      },
+      "first_default_ms": 66.1419,
+      "route": "warm-cache",
+      "entries": [
+        "[recompyler] warm_phases registered=1 loaded=1 functions_loaded=1 rejected=0 delivery_ns=677100 hook_ns=16500 pack_ns=185800 signature_ns=455600 register_ns=19200 load_ns=295900 code_ns=63200 payload_ns=163800 checksum_ns=6500 resolve_ns=50100 map_ns=16000 close_ns=0",
+        "[recompyler] entry='accumulate' line=11 event=start pc=4 attempts=2669 deopts=3 retired=0",
+        "[recompyler] mode=warm-cache modules=[chain] hits=2666 deopts=3 wall=58.6ms"
+      ],
+      "hot": [
+        {
+          "file": "chain.py",
+          "line": 69,
+          "name": "build",
+          "baseline_calls": 1,
+          "self_pct": 54.484,
+          "sites": []
+        },
+        {
+          "file": "runme.py",
+          "line": 1,
+          "name": "<module>",
+          "baseline_calls": 1,
+          "self_pct": 10.195,
+          "sites": []
+        },
+        {
+          "file": "chain.py",
+          "line": 24,
+          "name": "compile_next",
+          "baseline_calls": 2669,
+          "self_pct": 9.031,
+          "sites": []
+        },
+        {
+          "file": "chain.py",
+          "line": 11,
+          "name": "accumulate",
+          "baseline_calls": 5590,
+          "self_pct": 4.794,
+          "sites": [
+            {
+              "event": "start",
+              "pc": 4,
+              "attempts": 2669,
+              "deopts": 3,
+              "retired": 0
+            }
+          ]
+        },
+        {
+          "file": "encoder.py",
+          "line": 207,
+          "name": "iterencode",
+          "baseline_calls": 1,
+          "self_pct": 4.522,
+          "sites": []
+        },
+        {
+          "file": "chain.py",
+          "line": 55,
+          "name": "compile",
+          "baseline_calls": 1,
+          "self_pct": 1.762,
+          "sites": []
+        },
+        {
+          "file": "~",
+          "line": 0,
+          "name": "<built-in method nt.stat>",
+          "baseline_calls": 34,
+          "self_pct": 1.461,
+          "sites": []
+        },
+        {
+          "file": "~",
+          "line": 0,
+          "name": "<method 'keys' of 'dict' objects>",
+          "baseline_calls": 2669,
+          "self_pct": 1.46,
+          "sites": []
+        },
+        {
+          "file": "~",
+          "line": 0,
+          "name": "<built-in method builtins.compile>",
+          "baseline_calls": 1,
+          "self_pct": 1.279,
+          "sites": []
+        },
+        {
+          "file": "~",
+          "line": 0,
+          "name": "<method 'values' of 'dict' objects>",
+          "baseline_calls": 2669,
+          "self_pct": 0.921,
+          "sites": []
+        },
+        {
+          "file": "~",
+          "line": 0,
+          "name": "<built-in method builtins.next>",
+          "baseline_calls": 2669,
+          "self_pct": 0.842,
+          "sites": []
+        },
+        {
+          "file": "~",
+          "line": 0,
+          "name": "<built-in method builtins.len>",
+          "baseline_calls": 5979,
+          "self_pct": 0.722,
+          "sites": []
+        },
+        {
+          "file": "~",
+          "line": 0,
+          "name": "<function Random.seed at 0x000001EDA06EF1C0>",
+          "baseline_calls": 1,
+          "self_pct": 0.669,
+          "sites": []
+        },
+        {
+          "file": "~",
+          "line": 0,
+          "name": "<built-in method builtins.iter>",
+          "baseline_calls": 2669,
+          "self_pct": 0.667,
+          "sites": []
+        },
+        {
+          "file": "~",
+          "line": 0,
+          "name": "<built-in method _codecs.charmap_encode>",
+          "baseline_calls": 2,
+          "self_pct": 0.567,
+          "sites": []
+        }
+      ]
+    },
+    "engine": {
+      "ms": {
+        "stock": [
+          74.3666,
+          70.019,
+          79.0139,
+          74.9675,
+          72.7251,
+          69.3913
+        ],
+        "bundled": [
+          104.4599,
+          84.9508,
+          69.9757,
+          92.8818,
+          90.7288,
+          89.8491
+        ],
+        "default": [
+          82.3178,
+          67.066,
+          86.0324,
+          77.7595,
+          87.3776,
+          88.2779
+        ]
+      },
+      "first_default_ms": 85.9425,
+      "route": "warm-passthrough",
+      "entries": [
+        "[recompyler] mode=warm-passthrough accelerated=0 wall=53.8ms"
+      ],
+      "hot": [
+        {
+          "file": "engine.py",
+          "line": 59,
+          "name": "build_topo",
+          "baseline_calls": 55550,
+          "self_pct": 26.773,
+          "sites": []
+        },
+        {
+          "file": "engine.py",
+          "line": 5,
+          "name": "__init__",
+          "baseline_calls": 47630,
+          "self_pct": 19.126,
+          "sites": []
+        },
+        {
+          "file": "engine.py",
+          "line": 13,
+          "name": "__add__",
+          "baseline_calls": 15840,
+          "self_pct": 13.388,
+          "sites": []
+        },
+        {
+          "file": "engine.py",
+          "line": 24,
+          "name": "__mul__",
+          "baseline_calls": 7920,
+          "self_pct": 8.297,
+          "sites": []
+        },
+        {
+          "file": "runme.py",
+          "line": 1,
+          "name": "<module>",
+          "baseline_calls": 1,
+          "self_pct": 6.643,
+          "sites": []
+        },
+        {
+          "file": "engine.py",
+          "line": 54,
+          "name": "backward",
+          "baseline_calls": 110,
+          "self_pct": 6.345,
+          "sites": []
+        },
+        {
+          "file": "~",
+          "line": 0,
+          "name": "<method 'add' of 'set' objects>",
+          "baseline_calls": 47630,
+          "self_pct": 4.231,
+          "sites": []
+        },
+        {
+          "file": "~",
+          "line": 0,
+          "name": "<method 'append' of 'list' objects>",
+          "baseline_calls": 47749,
+          "self_pct": 3.608,
+          "sites": []
+        },
+        {
+          "file": "engine.py",
+          "line": 45,
+          "name": "relu",
+          "baseline_calls": 7920,
+          "self_pct": 3.472,
+          "sites": []
+        },
+        {
+          "file": "engine.py",
+          "line": 17,
+          "name": "_backward",
+          "baseline_calls": 15840,
+          "self_pct": 2.04,
+          "sites": []
+        },
+        {
+          "file": "~",
+          "line": 0,
+          "name": "<built-in method builtins.isinstance>",
+          "baseline_calls": 23763,
+          "self_pct": 1.778,
+          "sites": []
+        },
+        {
+          "file": "engine.py",
+          "line": 28,
+          "name": "_backward",
+          "baseline_calls": 7920,
+          "self_pct": 1.397,
+          "sites": []
+        },
+        {
+          "file": "engine.py",
+          "line": 48,
+          "name": "_backward",
+          "baseline_calls": 7920,
+          "self_pct": 1.178,
+          "sites": []
+        },
+        {
+          "file": "engine.py",
+          "line": 9,
+          "name": "<lambda>",
+          "baseline_calls": 15950,
+          "self_pct": 0.784,
+          "sites": []
+        },
+        {
+          "file": "~",
+          "line": 0,
+          "name": "<built-in method builtins.compile>",
+          "baseline_calls": 1,
+          "self_pct": 0.481,
+          "sites": []
+        }
+      ]
+    },
+    "merge_sort": {
+      "ms": {
+        "stock": [
+          88.2362,
+          91.4189,
+          85.9969,
+          92.2782,
+          121.6985,
+          108.2847
+        ],
+        "bundled": [
+          74.6824,
+          92.3145,
+          96.011,
+          118.3102,
+          107.429,
+          85.527
+        ],
+        "default": [
+          75.6277,
+          100.368,
+          118.094,
+          120.3214,
+          75.754,
+          75.9101
+        ]
+      },
+      "first_default_ms": 85.6253,
+      "route": "warm-passthrough",
+      "entries": [
+        "[recompyler] mode=warm-passthrough accelerated=0 wall=72.0ms"
+      ],
+      "hot": [
+        {
+          "file": "merge_sort.py",
+          "line": 40,
+          "name": "merge",
+          "baseline_calls": 29999,
+          "self_pct": 40.049,
+          "sites": []
+        },
+        {
+          "file": "~",
+          "line": 0,
+          "name": "<method 'pop' of 'list' objects>",
+          "baseline_calls": 392306,
+          "self_pct": 23.422,
+          "sites": []
+        },
+        {
+          "file": "merge_sort.py",
+          "line": 19,
+          "name": "merge_sort",
+          "baseline_calls": 59999,
+          "self_pct": 16.501,
+          "sites": []
+        },
+        {
+          "file": "~",
+          "line": 0,
+          "name": "<method 'append' of 'list' objects>",
+          "baseline_calls": 392373,
+          "self_pct": 12.639,
+          "sites": []
+        },
+        {
+          "file": "~",
+          "line": 0,
+          "name": "<built-in method builtins.len>",
+          "baseline_calls": 90103,
+          "self_pct": 2.61,
+          "sites": []
+        },
+        {
+          "file": "~",
+          "line": 0,
+          "name": "<method 'extend' of 'list' objects>",
+          "baseline_calls": 59998,
+          "self_pct": 2.345,
+          "sites": []
+        },
+        {
+          "file": "runme.py",
+          "line": 1,
+          "name": "<module>",
+          "baseline_calls": 1,
+          "self_pct": 0.436,
+          "sites": []
+        },
+        {
+          "file": "~",
+          "line": 0,
+          "name": "<built-in method builtins.print>",
+          "baseline_calls": 1,
+          "self_pct": 0.328,
+          "sites": []
+        },
+        {
+          "file": "~",
+          "line": 0,
+          "name": "<built-in method _codecs.charmap_encode>",
+          "baseline_calls": 2,
+          "self_pct": 0.191,
+          "sites": []
+        },
+        {
+          "file": "~",
+          "line": 0,
+          "name": "<built-in method builtins.compile>",
+          "baseline_calls": 1,
+          "self_pct": 0.178,
+          "sites": []
+        },
+        {
+          "file": "~",
+          "line": 0,
+          "name": "<built-in method marshal.loads>",
+          "baseline_calls": 1,
+          "self_pct": 0.155,
+          "sites": []
+        },
+        {
+          "file": "~",
+          "line": 0,
+          "name": "<built-in method builtins.__build_class__>",
+          "baseline_calls": 39,
+          "self_pct": 0.13,
+          "sites": []
+        },
+        {
+          "file": "~",
+          "line": 0,
+          "name": "<built-in method nt.stat>",
+          "baseline_calls": 9,
+          "self_pct": 0.095,
+          "sites": []
+        },
+        {
+          "file": "typing.py",
+          "line": 1286,
+          "name": "__setattr__",
+          "baseline_calls": 291,
+          "self_pct": 0.067,
+          "sites": []
+        },
+        {
+          "file": "typing.py",
+          "line": 1,
+          "name": "<module>",
+          "baseline_calls": 1,
+          "self_pct": 0.058,
+          "sites": []
+        }
+      ]
+    },
+    "huffman": {
+      "ms": {
+        "stock": [
+          60.257,
+          60.6544,
+          54.9446,
+          79.1943,
+          66.4847,
+          54.8243
+        ],
+        "bundled": [
+          62.926,
+          54.4977,
+          64.0739,
+          54.1697,
+          68.1891,
+          53.5688
+        ],
+        "default": [
+          62.2083,
+          59.8358,
+          74.7979,
+          57.453,
+          55.8162,
+          55.911
+        ]
+      },
+      "first_default_ms": 65.8451,
+      "route": "warm-cache",
+      "entries": [
+        "[recompyler] warm_phases registered=1 loaded=1 functions_loaded=1 rejected=0 delivery_ns=634700 hook_ns=14400 pack_ns=426800 signature_ns=178200 register_ns=15300 load_ns=126900 code_ns=9000 payload_ns=33800 checksum_ns=12500 resolve_ns=61600 map_ns=20300 close_ns=0",
+        "[recompyler] entry='HuffmanEncoder.encode' line=18 event=start pc=0 attempts=16 deopts=16 retired=1",
+        "[recompyler] mode=warm-cache modules=[huffman] hits=0 deopts=16 retired=1 wall=42.7ms"
+      ],
+      "hot": [
+        {
+          "file": "huffman.py",
+          "line": 18,
+          "name": "encode",
+          "baseline_calls": 5500,
+          "self_pct": 77.692,
+          "sites": [
+            {
+              "event": "start",
+              "pc": 0,
+              "attempts": 16,
+              "deopts": 16,
+              "retired": 1
+            }
+          ]
+        },
+        {
+          "file": "runme.py",
+          "line": 1,
+          "name": "<module>",
+          "baseline_calls": 1,
+          "self_pct": 3.521,
+          "sites": []
+        },
+        {
+          "file": "~",
+          "line": 0,
+          "name": "<built-in method builtins.compile>",
+          "baseline_calls": 2,
+          "self_pct": 2.441,
+          "sites": []
+        },
+        {
+          "file": "runme.py",
+          "line": 5,
+          "name": "<genexpr>",
+          "baseline_calls": 5501,
+          "self_pct": 2.251,
+          "sites": []
+        },
+        {
+          "file": "~",
+          "line": 0,
+          "name": "<built-in method _codecs.charmap_encode>",
+          "baseline_calls": 2,
+          "self_pct": 1.903,
+          "sites": []
+        },
+        {
+          "file": "~",
+          "line": 0,
+          "name": "<built-in method nt.stat>",
+          "baseline_calls": 12,
+          "self_pct": 1.739,
+          "sites": []
+        },
+        {
+          "file": "~",
+          "line": 0,
+          "name": "<method 'join' of 'bytes' objects>",
+          "baseline_calls": 1,
+          "self_pct": 1.683,
+          "sites": []
+        },
+        {
+          "file": "~",
+          "line": 0,
+          "name": "<built-in method builtins.len>",
+          "baseline_calls": 11076,
+          "self_pct": 1.68,
+          "sites": []
+        },
+        {
+          "file": "~",
+          "line": 0,
+          "name": "<built-in method fromhex>",
+          "baseline_calls": 5500,
+          "self_pct": 1.519,
+          "sites": []
+        },
+        {
+          "file": "~",
+          "line": 0,
+          "name": "<method 'encode' of 'str' objects>",
+          "baseline_calls": 5500,
+          "self_pct": 1.3,
+          "sites": []
+        },
+        {
+          "file": "~",
+          "line": 0,
+          "name": "<built-in method _io.open_code>",
+          "baseline_calls": 5,
+          "self_pct": 0.701,
+          "sites": []
+        },
+        {
+          "file": "~",
+          "line": 0,
+          "name": "<built-in method builtins.print>",
+          "baseline_calls": 1,
+          "self_pct": 0.631,
+          "sites": []
+        },
+        {
+          "file": "<frozen importlib._bootstrap_external>",
+          "line": 239,
+          "name": "cache_from_source",
+          "baseline_calls": 6,
+          "self_pct": 0.341,
+          "sites": []
+        },
+        {
+          "file": "~",
+          "line": 0,
+          "name": "<method 'hex' of 'bytes' objects>",
+          "baseline_calls": 1,
+          "self_pct": 0.333,
+          "sites": []
+        },
+        {
+          "file": "<frozen importlib._bootstrap_external>",
+          "line": 101,
+          "name": "_path_join",
+          "baseline_calls": 30,
+          "self_pct": 0.314,
+          "sites": []
+        }
+      ]
+    },
+    "sudoku": {
+      "ms": {
+        "stock": [
+          63.7861,
+          66.2339,
+          72.9057,
+          99.7391,
+          62.8899,
+          73.9423
+        ],
+        "bundled": [
+          61.9023,
+          104.4519,
+          62.5638,
+          62.7131,
+          63.647,
+          62.9889
+        ],
+        "default": [
+          63.3407,
+          96.86,
+          116.1068,
+          94.9708,
+          76.3287,
+          69.459
+        ]
+      },
+      "first_default_ms": 77.1901,
+      "route": "warm-cache",
+      "entries": [
+        "[recompyler] warm_phases registered=4 loaded=6 functions_loaded=4 rejected=0 delivery_ns=1086200 hook_ns=20100 pack_ns=700200 signature_ns=296100 register_ns=69800 load_ns=683400 code_ns=41000 payload_ns=73100 checksum_ns=28100 resolve_ns=243900 map_ns=315100 close_ns=0",
+        "[recompyler] entry='grid_values' line=42 event=start pc=0 attempts=16 deopts=16 retired=1",
+        "[recompyler] entry='eliminate' line=60 event=start pc=4 attempts=16 deopts=16 retired=1",
+        "[recompyler] entry='eliminate' line=60 event=backedge pc=464 attempts=64 deopts=43 retired=1",
+        "[recompyler] entry='search' line=100 event=start pc=2 attempts=64 deopts=44 retired=1",
+        "[recompyler] entry='search.<locals>.<genexpr>' line=107 event=start pc=6 attempts=180 deopts=0 retired=0",
+        "[recompyler] entry='search.<locals>.<genexpr>' line=107 event=resume pc=106 attempts=8868 deopts=0 retired=0",
+        "[recompyler] mode=warm-cache modules=[sudoku] hits=9089 deopts=119 retired=4 wall=73.7ms"
+      ],
+      "hot": [
+        {
+          "file": "sudoku.py",
+          "line": 60,
+          "name": "eliminate",
+          "baseline_calls": 67368,
+          "self_pct": 57.123,
+          "sites": [
+            {
+              "event": "start",
+              "pc": 4,
+              "attempts": 16,
+              "deopts": 16,
+              "retired": 1
+            },
+            {
+              "event": "backedge",
+              "pc": 464,
+              "attempts": 64,
+              "deopts": 43,
+              "retired": 1
+            }
+          ]
+        },
+        {
+          "file": "sudoku.py",
+          "line": 71,
+          "name": "<genexpr>",
+          "baseline_calls": 64740,
+          "self_pct": 12.713,
+          "sites": []
+        },
+        {
+          "file": "~",
+          "line": 0,
+          "name": "<built-in method builtins.len>",
+          "baseline_calls": 188582,
+          "self_pct": 10.018,
+          "sites": []
+        },
+        {
+          "file": "sudoku.py",
+          "line": 51,
+          "name": "assign",
+          "baseline_calls": 10140,
+          "self_pct": 5.426,
+          "sites": []
+        },
+        {
+          "file": "~",
+          "line": 0,
+          "name": "<method 'replace' of 'str' objects>",
+          "baseline_calls": 31237,
+          "self_pct": 3.091,
+          "sites": []
+        },
+        {
+          "file": "sudoku.py",
+          "line": 55,
+          "name": "<genexpr>",
+          "baseline_calls": 16260,
+          "self_pct": 2.607,
+          "sites": []
+        },
+        {
+          "file": "sudoku.py",
+          "line": 107,
+          "name": "<genexpr>",
+          "baseline_calls": 9048,
+          "self_pct": 2.461,
+          "sites": [
+            {
+              "event": "start",
+              "pc": 6,
+              "attempts": 180,
+              "deopts": 0,
+              "retired": 0
+            },
+            {
+              "event": "resume",
+              "pc": 106,
+              "attempts": 8868,
+              "deopts": 0,
+              "retired": 0
+            }
+          ]
+        },
+        {
+          "file": "~",
+          "line": 0,
+          "name": "<built-in method builtins.compile>",
+          "baseline_calls": 1,
+          "self_pct": 0.913,
+          "sites": []
+        },
+        {
+          "file": "sudoku.py",
+          "line": 148,
+          "name": "unitsolved",
+          "baseline_calls": 648,
+          "self_pct": 0.854,
+          "sites": []
+        },
+        {
+          "file": "sudoku.py",
+          "line": 100,
+          "name": "search",
+          "baseline_calls": 324,
+          "self_pct": 0.756,
+          "sites": [
+            {
+              "event": "start",
+              "pc": 2,
+              "attempts": 64,
+              "deopts": 44,
+              "retired": 1
+            }
+          ]
+        },
+        {
+          "file": "~",
+          "line": 0,
+          "name": "<built-in method builtins.min>",
+          "baseline_calls": 180,
+          "self_pct": 0.744,
+          "sites": []
+        },
+        {
+          "file": "sudoku.py",
+          "line": 32,
+          "name": "parse_grid",
+          "baseline_calls": 24,
+          "self_pct": 0.487,
+          "sites": []
+        },
+        {
+          "file": "sudoku.py",
+          "line": 148,
+          "name": "<genexpr>",
+          "baseline_calls": 6480,
+          "self_pct": 0.462,
+          "sites": []
+        },
+        {
+          "file": "sudoku.py",
+          "line": 104,
+          "name": "<genexpr>",
+          "baseline_calls": 2796,
+          "self_pct": 0.348,
+          "sites": []
+        },
+        {
+          "file": "runme.py",
+          "line": 5,
+          "name": "<genexpr>",
+          "baseline_calls": 1968,
+          "self_pct": 0.284,
+          "sites": []
+        }
+      ]
+    },
+    "qrcodegen": {
+      "ms": {
+        "stock": [
+          98.0398,
+          111.3944,
+          108.1283,
+          100.9606,
+          118.0579,
+          140.9464
+        ],
+        "bundled": [
+          117.0891,
+          99.8499,
+          129.9094,
+          95.1175,
+          149.7397,
+          102.2169
+        ],
+        "default": [
+          107.6352,
+          101.6814,
+          94.3921,
+          102.2217,
+          143.172,
+          116.5258
+        ]
+      },
+      "first_default_ms": 143.3944,
+      "route": "warm-cache",
+      "entries": [
+        "[recompyler] warm_phases registered=9 loaded=11 functions_loaded=9 rejected=0 delivery_ns=6976300 hook_ns=18200 pack_ns=6717600 signature_ns=198400 register_ns=42100 load_ns=717500 code_ns=219400 payload_ns=211500 checksum_ns=104700 resolve_ns=96500 map_ns=177800 close_ns=0",
+        "[recompyler] entry='QrCode.encode_segments' line=72 event=backedge pc=1652 attempts=4 deopts=0 retired=0",
+        "[recompyler] entry='QrCode.get_size' line=213 event=start pc=0 attempts=216 deopts=2 retired=0",
+        "[recompyler] entry='QrCode._draw_format_bits' line=259 event=backedge pc=166 attempts=40 deopts=0 retired=0",
+        "[recompyler] entry='QrCode._draw_finder_pattern' line=309 event=backedge pc=142 attempts=0 deopts=0 retired=0",
+        "[recompyler] entry='QrCode._draw_finder_pattern' line=309 event=backedge pc=150 attempts=8 deopts=1 retired=0",
+        "[recompyler] entry='QrCode._draw_finder_pattern' line=309 event=backedge pc=204 attempts=0 deopts=0 retired=0",
+        "[recompyler] entry='QrCode._draw_finder_pattern' line=309 event=backedge pc=212 attempts=6 deopts=2 retired=0",
+        "[recompyler] entry='QrCode._draw_finder_pattern' line=309 event=backedge pc=314 attempts=2 deopts=1 retired=0",
+        "[recompyler] entry='QrCode._draw_finder_pattern' line=309 event=backedge pc=322 attempts=0 deopts=0 retired=0",
+        "[recompyler] entry='QrCode._draw_alignment_pattern' line=320 event=backedge pc=194 attempts=24 deopts=0 retired=0",
+        "[recompyler] entry='QrCode._set_function_module' line=328 event=start pc=0 attempts=48 deopts=16 retired=1",
+        "[recompyler] entry='QrCode._get_num_raw_data_modules' line=490 event=start pc=0 attempts=64 deopts=0 retired=0",
+        "[recompyler] entry='QrSegment.get_mode' line=797 event=start pc=0 attempts=44 deopts=2 retired=0",
+        "[recompyler] entry='QrSegment.get_num_chars' line=801 event=start pc=0 attempts=40 deopts=2 retired=0",
+        "[recompyler] mode=warm-cache modules=[qrcodegen] hits=470 deopts=26 retired=1 wall=102.8ms"
+      ],
+      "hot": [
+        {
+          "file": "qrcodegen.py",
+          "line": 412,
+          "name": "_get_penalty_score",
+          "baseline_calls": 32,
+          "self_pct": 19.989,
+          "sites": []
+        },
+        {
+          "file": "qrcodegen.py",
+          "line": 398,
+          "name": "_apply_mask",
+          "baseline_calls": 68,
+          "self_pct": 16.985,
+          "sites": []
+        },
+        {
+          "file": "qrcodegen.py",
+          "line": 553,
+          "name": "_reed_solomon_multiply",
+          "baseline_calls": 18040,
+          "self_pct": 10.901,
+          "sites": []
+        },
+        {
+          "file": "qrcodegen.py",
+          "line": 588,
+          "name": "_finder_penalty_add_history",
+          "baseline_calls": 94404,
+          "self_pct": 8.675,
+          "sites": []
+        },
+        {
+          "file": "qrcodegen.py",
+          "line": 568,
+          "name": "_finder_penalty_count_patterns",
+          "baseline_calls": 48898,
+          "self_pct": 4.688,
+          "sites": []
+        },
+        {
+          "file": "~",
+          "line": 0,
+          "name": "<built-in method builtins.compile>",
+          "baseline_calls": 2,
+          "self_pct": 4.168,
+          "sites": []
+        },
+        {
+          "file": "~",
+          "line": 0,
+          "name": "<method 'appendleft' of 'collections.deque' objects>",
+          "baseline_calls": 94404,
+          "self_pct": 3.901,
+          "sites": []
+        },
+        {
+          "file": "~",
+          "line": 0,
+          "name": "<built-in method builtins.sum>",
+          "baseline_calls": 32,
+          "self_pct": 3.714,
+          "sites": []
+        },
+        {
+          "file": "qrcodegen.py",
+          "line": 375,
+          "name": "_draw_codewords",
+          "baseline_calls": 4,
+          "self_pct": 3.605,
+          "sites": []
+        },
+        {
+          "file": "qrcodegen.py",
+          "line": 465,
+          "name": "<genexpr>",
+          "baseline_calls": 89920,
+          "self_pct": 2.638,
+          "sites": []
+        },
+        {
+          "file": "qrcodegen.py",
+          "line": 541,
+          "name": "_reed_solomon_compute_remainder",
+          "baseline_calls": 20,
+          "self_pct": 2.579,
+          "sites": []
+        },
+        {
+          "file": "qrcodegen.py",
+          "line": 622,
+          "name": "<lambda>",
+          "baseline_calls": 22472,
+          "self_pct": 1.045,
+          "sites": []
+        },
+        {
+          "file": "qrcodegen.py",
+          "line": 628,
+          "name": "<lambda>",
+          "baseline_calls": 22472,
+          "self_pct": 0.996,
+          "sites": []
+        },
+        {
+          "file": "qrcodegen.py",
+          "line": 629,
+          "name": "<lambda>",
+          "baseline_calls": 22472,
+          "self_pct": 0.991,
+          "sites": []
+        },
+        {
+          "file": "runme.py",
+          "line": 4,
+          "name": "<genexpr>",
+          "baseline_calls": 11240,
+          "self_pct": 0.908,
+          "sites": []
+        }
+      ]
+    },
+    "sortedlist": {
+      "ms": {
+        "stock": [
+          99.2132,
+          104.7466,
+          103.8736,
+          104.3755,
+          120.8958,
+          134.5065
+        ],
+        "bundled": [
+          103.5316,
+          107.0408,
+          101.8366,
+          92.0892,
+          95.3406,
+          116.9021
+        ],
+        "default": [
+          113.0014,
+          141.0596,
+          113.2649,
+          96.1068,
+          122.7099,
+          107.0659
+        ]
+      },
+      "first_default_ms": 120.9454,
+      "route": "warm-cache",
+      "entries": [
+        "[recompyler] warm_phases registered=6 loaded=7 functions_loaded=6 rejected=0 delivery_ns=644200 hook_ns=14400 pack_ns=412700 signature_ns=175500 register_ns=41600 load_ns=454800 code_ns=40500 payload_ns=150500 checksum_ns=60900 resolve_ns=135500 map_ns=116700 close_ns=0",
+        "[recompyler] entry='SortedList.add' line=193 event=start pc=0 attempts=55000 deopts=2 retired=0",
+        "[recompyler] entry='SortedList._expand' line=228 event=start pc=0 attempts=32118 deopts=47 retired=1",
+        "[recompyler] entry='SortedList._delete' line=400 event=backedge pc=374 attempts=7994 deopts=0 retired=0",
+        "[recompyler] entry='SortedList._pos' line=533 event=start pc=0 attempts=8000 deopts=2 retired=0",
+        "[recompyler] entry='SortedList._pos' line=533 event=backedge pc=576 attempts=2 deopts=0 retired=0",
+        "[recompyler] entry='SortedList.__len__' line=1075 event=start pc=0 attempts=8001 deopts=2 retired=0",
+        "[recompyler] entry='SortedList.pop' line=1231 event=start pc=0 attempts=8000 deopts=2 retired=0",
+        "[recompyler] mode=warm-cache modules=[sortedlist] hits=119060 deopts=55 retired=1 wall=70.9ms"
+      ],
+      "hot": [
+        {
+          "file": "sortedlist.py",
+          "line": 193,
+          "name": "add",
+          "baseline_calls": 55000,
+          "self_pct": 21.569,
+          "sites": [
+            {
+              "event": "start",
+              "pc": 0,
+              "attempts": 55000,
+              "deopts": 2,
+              "retired": 0
+            }
+          ]
+        },
+        {
+          "file": "~",
+          "line": 0,
+          "name": "<built-in method _bisect.insort_right>",
+          "baseline_calls": 54985,
+          "self_pct": 16.561,
+          "sites": []
+        },
+        {
+          "file": "~",
+          "line": 0,
+          "name": "<built-in method builtins.compile>",
+          "baseline_calls": 1,
+          "self_pct": 9.826,
+          "sites": []
+        },
+        {
+          "file": "runme.py",
+          "line": 1,
+          "name": "<module>",
+          "baseline_calls": 1,
+          "self_pct": 9.255,
+          "sites": []
+        },
+        {
+          "file": "sortedlist.py",
+          "line": 228,
+          "name": "_expand",
+          "baseline_calls": 55005,
+          "self_pct": 8.413,
+          "sites": [
+            {
+              "event": "start",
+              "pc": 0,
+              "attempts": 32118,
+              "deopts": 47,
+              "retired": 1
+            }
+          ]
+        },
+        {
+          "file": "~",
+          "line": 0,
+          "name": "<built-in method builtins.len>",
+          "baseline_calls": 158941,
+          "self_pct": 7.247,
+          "sites": []
+        },
+        {
+          "file": "~",
+          "line": 0,
+          "name": "<built-in method _bisect.bisect_right>",
+          "baseline_calls": 54999,
+          "self_pct": 4.537,
+          "sites": []
+        },
+        {
+          "file": "sortedlist.py",
+          "line": 400,
+          "name": "_delete",
+          "baseline_calls": 8000,
+          "self_pct": 2.864,
+          "sites": [
+            {
+              "event": "backedge",
+              "pc": 374,
+              "attempts": 7994,
+              "deopts": 0,
+              "retired": 0
+            }
+          ]
+        },
+        {
+          "file": "sortedlist.py",
+          "line": 1231,
+          "name": "pop",
+          "baseline_calls": 8000,
+          "self_pct": 2.822,
+          "sites": [
+            {
+              "event": "start",
+              "pc": 0,
+              "attempts": 8000,
+              "deopts": 2,
+              "retired": 0
+            }
+          ]
+        },
+        {
+          "file": "sortedlist.py",
+          "line": 533,
+          "name": "_pos",
+          "baseline_calls": 8000,
+          "self_pct": 2.49,
+          "sites": [
+            {
+              "event": "start",
+              "pc": 0,
+              "attempts": 8000,
+              "deopts": 2,
+              "retired": 0
+            },
+            {
+              "event": "backedge",
+              "pc": 576,
+              "attempts": 2,
+              "deopts": 0,
+              "retired": 0
+            }
+          ]
+        },
+        {
+          "file": "~",
+          "line": 0,
+          "name": "<built-in method builtins.exec>",
+          "baseline_calls": 16,
+          "self_pct": 2.326,
+          "sites": []
+        },
+        {
+          "file": "~",
+          "line": 0,
+          "name": "<built-in method nt.stat>",
+          "baseline_calls": 57,
+          "self_pct": 1.818,
+          "sites": []
+        },
+        {
+          "file": "~",
+          "line": 0,
+          "name": "<built-in method builtins.print>",
+          "baseline_calls": 2,
+          "self_pct": 1.172,
+          "sites": []
+        },
+        {
+          "file": "~",
+          "line": 0,
+          "name": "<built-in method marshal.loads>",
+          "baseline_calls": 9,
+          "self_pct": 0.913,
+          "sites": []
+        },
+        {
+          "file": "<frozen importlib._bootstrap_external>",
+          "line": 101,
+          "name": "_path_join",
+          "baseline_calls": 185,
+          "self_pct": 0.72,
+          "sites": []
+        }
+      ]
+    },
+    "sunfish": {
+      "ms": {
+        "stock": [
+          1118.8809,
+          1045.3177,
+          1075.063,
+          1139.7609,
+          1023.3986,
+          1213.1012
+        ],
+        "bundled": [
+          1171.1687,
+          1033.6102,
+          1078.5357,
+          1106.3323,
+          1132.1228,
+          1180.3985
+        ],
+        "default": [
+          1089.6973,
+          1031.7289,
+          1098.8867,
+          1216.3404,
+          1201.8369,
+          1224.0541
+        ]
+      },
+      "first_default_ms": 1539.5039,
+      "route": "warm-cache",
+      "entries": [
+        "[recompyler] warm_phases registered=5 loaded=7 functions_loaded=5 rejected=0 delivery_ns=952300 hook_ns=17000 pack_ns=658000 signature_ns=225000 register_ns=52300 load_ns=532000 code_ns=132000 payload_ns=63200 checksum_ns=20700 resolve_ns=268400 map_ns=58500 close_ns=0",
+        "[recompyler] entry='Position.move.<locals>.<lambda>' line=257 event=start pc=0 attempts=49737 deopts=0 retired=0",
+        "[recompyler] entry='Position.value' line=282 event=start pc=0 attempts=16 deopts=16 retired=1",
+        "[recompyler] entry='Position.king_capture.<locals>.<genexpr>' line=309 event=start pc=6 attempts=16 deopts=16 retired=1",
+        "[recompyler] entry='Searcher.bound.<locals>.moves' line=420 event=resume pc=88 attempts=21704 deopts=0 retired=0",
+        "[recompyler] entry='Searcher.bound.<locals>.moves' line=420 event=resume pc=214 attempts=34 deopts=0 retired=0",
+        "[recompyler] entry='Searcher.bound.<locals>.moves.<locals>.<genexpr>' line=444 event=start pc=6 attempts=16 deopts=16 retired=1",
+        "[recompyler] entry='Searcher.bound.<locals>.moves.<locals>.<genexpr>' line=444 event=resume pc=100 attempts=97740 deopts=0 retired=0",
+        "[recompyler] mode=warm-cache modules=[sunfish] hits=169215 deopts=48 retired=3 wall=1241.3ms"
+      ],
+      "hot": [
+        {
+          "file": "sunfish.py",
+          "line": 217,
+          "name": "gen_moves",
+          "baseline_calls": 787108,
+          "self_pct": 40.85,
+          "sites": []
+        },
+        {
+          "file": "sunfish.py",
+          "line": 282,
+          "name": "value",
+          "baseline_calls": 786161,
+          "self_pct": 16.334,
+          "sites": [
+            {
+              "event": "start",
+              "pc": 0,
+              "attempts": 16,
+              "deopts": 16,
+              "retired": 1
+            }
+          ]
+        },
+        {
+          "file": "sunfish.py",
+          "line": 444,
+          "name": "<genexpr>",
+          "baseline_calls": 120313,
+          "self_pct": 12.264,
+          "sites": [
+            {
+              "event": "start",
+              "pc": 6,
+              "attempts": 16,
+              "deopts": 16,
+              "retired": 1
+            },
+            {
+              "event": "resume",
+              "pc": 100,
+              "attempts": 97740,
+              "deopts": 0,
+              "retired": 0
+            }
+          ]
+        },
+        {
+          "file": "sunfish.py",
+          "line": 329,
+          "name": "bound",
+          "baseline_calls": 24737,
+          "self_pct": 8.437,
+          "sites": []
+        },
+        {
+          "file": "~",
+          "line": 0,
+          "name": "<built-in method __new__ of type object at 0x00007FFA8D948D90>",
+          "baseline_calls": 861315,
+          "self_pct": 5.677,
+          "sites": []
+        },
+        {
+          "file": "~",
+          "line": 0,
+          "name": "<built-in method builtins.abs>",
+          "baseline_calls": 1099335,
+          "self_pct": 3.958,
+          "sites": []
+        },
+        {
+          "file": "sunfish.py",
+          "line": 255,
+          "name": "move",
+          "baseline_calls": 24752,
+          "self_pct": 2.51,
+          "sites": []
+        },
+        {
+          "file": "~",
+          "line": 0,
+          "name": "<built-in method builtins.sorted>",
+          "baseline_calls": 22573,
+          "self_pct": 1.648,
+          "sites": []
+        },
+        {
+          "file": "sunfish.py",
+          "line": 420,
+          "name": "moves",
+          "baseline_calls": 77846,
+          "self_pct": 1.512,
+          "sites": [
+            {
+              "event": "resume",
+              "pc": 88,
+              "attempts": 21704,
+              "deopts": 0,
+              "retired": 0
+            },
+            {
+              "event": "resume",
+              "pc": 214,
+              "attempts": 34,
+              "deopts": 0,
+              "retired": 0
+            }
+          ]
+        },
+        {
+          "file": "sunfish.py",
+          "line": 249,
+          "name": "rotate",
+          "baseline_calls": 24805,
+          "self_pct": 1.204,
+          "sites": []
+        },
+        {
+          "file": "~",
+          "line": 0,
+          "name": "<method 'swapcase' of 'str' objects>",
+          "baseline_calls": 24805,
+          "self_pct": 1.009,
+          "sites": []
+        },
+        {
+          "file": "sunfish.py",
+          "line": 257,
+          "name": "<lambda>",
+          "baseline_calls": 49737,
+          "self_pct": 0.896,
+          "sites": [
+            {
+              "event": "start",
+              "pc": 0,
+              "attempts": 49737,
+              "deopts": 0,
+              "retired": 0
+            }
+          ]
+        },
+        {
+          "file": "~",
+          "line": 0,
+          "name": "<method 'get' of 'dict' objects>",
+          "baseline_calls": 47459,
+          "self_pct": 0.634,
+          "sites": []
+        },
+        {
+          "file": "~",
+          "line": 0,
+          "name": "<built-in method builtins.max>",
+          "baseline_calls": 112880,
+          "self_pct": 0.627,
+          "sites": []
+        },
+        {
+          "file": "sunfish.py",
+          "line": 418,
+          "name": "<lambda>",
+          "baseline_calls": 33016,
+          "self_pct": 0.572,
+          "sites": []
+        }
+      ]
+    },
+    "packaging": {
+      "ms": {
+        "stock": [
+          89.9756,
+          93.0004,
+          102.7421,
+          82.8626,
+          85.0813,
+          85.3786
+        ],
+        "bundled": [
+          81.3826,
+          85.9798,
+          80.3398,
+          69.4745,
+          74.601,
+          100.9674
+        ],
+        "default": [
+          116.8422,
+          69.527,
+          130.4489,
+          101.2951,
+          70.8502,
+          80.3068
+        ]
+      },
+      "first_default_ms": 88.3151,
+      "route": "cold",
+      "entries": [
+        "[recompyler] mode=cold accelerated=0 wall=71.6ms"
+      ],
+      "hot": [
+        {
+          "file": "version.py",
+          "line": 404,
+          "name": "__init__",
+          "baseline_calls": 9500,
+          "self_pct": 21.67,
+          "sites": []
+        },
+        {
+          "file": "~",
+          "line": 0,
+          "name": "<method 'group' of 're.Match' objects>",
+          "baseline_calls": 95000,
+          "self_pct": 9.07,
+          "sites": []
+        },
+        {
+          "file": "version.py",
+          "line": 848,
+          "name": "__str__",
+          "baseline_calls": 9500,
+          "self_pct": 8.818,
+          "sites": []
+        },
+        {
+          "file": "version.py",
+          "line": 592,
+          "name": "__lt__",
+          "baseline_calls": 56544,
+          "self_pct": 8.569,
+          "sites": []
+        },
+        {
+          "file": "runme.py",
+          "line": 1,
+          "name": "<module>",
+          "baseline_calls": 1,
+          "self_pct": 6.638,
+          "sites": []
+        },
+        {
+          "file": "~",
+          "line": 0,
+          "name": "<method 'fullmatch' of 're.Pattern' objects>",
+          "baseline_calls": 9500,
+          "self_pct": 6.094,
+          "sites": []
+        },
+        {
+          "file": "~",
+          "line": 0,
+          "name": "<built-in method builtins.sorted>",
+          "baseline_calls": 3,
+          "self_pct": 5.155,
+          "sites": []
+        },
+        {
+          "file": "version.py",
+          "line": 1104,
+          "name": "_parse_letter_version",
+          "baseline_calls": 28500,
+          "self_pct": 4.521,
+          "sites": []
+        },
+        {
+          "file": "~",
+          "line": 0,
+          "name": "<method 'join' of 'str' objects>",
+          "baseline_calls": 19137,
+          "self_pct": 3.67,
+          "sites": []
+        },
+        {
+          "file": "version.py",
+          "line": 1157,
+          "name": "_cmpkey",
+          "baseline_calls": 9500,
+          "self_pct": 2.462,
+          "sites": []
+        },
+        {
+          "file": "~",
+          "line": 0,
+          "name": "<built-in method builtins.isinstance>",
+          "baseline_calls": 57497,
+          "self_pct": 2.391,
+          "sites": []
+        },
+        {
+          "file": "~",
+          "line": 0,
+          "name": "<built-in method nt.stat>",
+          "baseline_calls": 42,
+          "self_pct": 1.775,
+          "sites": []
+        },
+        {
+          "file": "~",
+          "line": 0,
+          "name": "<method 'issuperset' of 'frozenset' objects>",
+          "baseline_calls": 9500,
+          "self_pct": 1.732,
+          "sites": []
+        },
+        {
+          "file": "~",
+          "line": 0,
+          "name": "<method 'split' of 'str' objects>",
+          "baseline_calls": 9500,
+          "self_pct": 1.507,
+          "sites": []
+        },
+        {
+          "file": "~",
+          "line": 0,
+          "name": "<method 'get' of 'dict' objects>",
+          "baseline_calls": 9559,
+          "self_pct": 0.966,
+          "sites": []
+        }
+      ]
+    },
+    "openpyxl": {
+      "ms": {
+        "stock": [
+          344.7116,
+          346.9891,
+          386.5514,
+          364.4176,
+          307.5251,
+          322.249
+        ],
+        "bundled": [
+          570.0028,
+          427.4794,
+          471.3902,
+          493.9707,
+          377.1578,
+          392.4767
+        ],
+        "default": [
+          475.6811,
+          537.3316,
+          484.2726,
+          576.6168,
+          486.6426,
+          663.2081
+        ]
+      },
+      "first_default_ms": 568.523,
+      "route": "tier0",
+      "entries": [
+        "[recompyler] mode=tier0 stencils=1(from_tree[lc]) compile=4.8ms wall=407.9ms"
+      ],
+      "hot": [
+        {
+          "file": "~",
+          "line": 0,
+          "name": "<built-in method builtins.compile>",
+          "baseline_calls": 107,
+          "self_pct": 31.868,
+          "sites": []
+        },
+        {
+          "file": "~",
+          "line": 0,
+          "name": "<built-in method nt.stat>",
+          "baseline_calls": 1368,
+          "self_pct": 8.355,
+          "sites": []
+        },
+        {
+          "file": "worksheet.py",
+          "line": 641,
+          "name": "append",
+          "baseline_calls": 2200,
+          "self_pct": 3.31,
+          "sites": []
+        },
+        {
+          "file": "~",
+          "line": 0,
+          "name": "<built-in method _io.open_code>",
+          "baseline_calls": 420,
+          "self_pct": 3.114,
+          "sites": []
+        },
+        {
+          "file": "cell.py",
+          "line": 108,
+          "name": "__init__",
+          "baseline_calls": 30800,
+          "self_pct": 3.099,
+          "sites": []
+        },
+        {
+          "file": "~",
+          "line": 0,
+          "name": "<built-in method _winapi._mimetypes_read_windows_registry>",
+          "baseline_calls": 1,
+          "self_pct": 2.775,
+          "sites": []
+        },
+        {
+          "file": "~",
+          "line": 0,
+          "name": "<built-in method _imp.create_dynamic>",
+          "baseline_calls": 14,
+          "self_pct": 1.915,
+          "sites": []
+        },
+        {
+          "file": "<frozen importlib._bootstrap_external>",
+          "line": 101,
+          "name": "_path_join",
+          "baseline_calls": 2716,
+          "self_pct": 1.875,
+          "sites": []
+        },
+        {
+          "file": "~",
+          "line": 0,
+          "name": "<built-in method marshal.loads>",
+          "baseline_calls": 224,
+          "self_pct": 1.8,
+          "sites": []
+        },
+        {
+          "file": "~",
+          "line": 0,
+          "name": "<method 'read' of '_io.BufferedReader' objects>",
+          "baseline_calls": 323,
+          "self_pct": 1.318,
+          "sites": []
+        },
+        {
+          "file": "worksheet.py",
+          "line": 448,
+          "name": "<genexpr>",
+          "baseline_calls": 33000,
+          "self_pct": 1.203,
+          "sites": []
+        },
+        {
+          "file": "~",
+          "line": 0,
+          "name": "<built-in method builtins.isinstance>",
+          "baseline_calls": 85284,
+          "self_pct": 1.192,
+          "sites": []
+        },
+        {
+          "file": "~",
+          "line": 0,
+          "name": "<built-in method builtins.__build_class__>",
+          "baseline_calls": 925,
+          "self_pct": 1.154,
+          "sites": []
+        },
+        {
+          "file": "~",
+          "line": 0,
+          "name": "<built-in method _imp.exec_dynamic>",
+          "baseline_calls": 14,
+          "self_pct": 1.071,
+          "sites": []
+        },
+        {
+          "file": "worksheet.py",
+          "line": 446,
+          "name": "<genexpr>",
+          "baseline_calls": 33000,
+          "self_pct": 1.056,
+          "sites": []
+        }
+      ]
+    },
+    "jinja2": {
+      "ms": {
+        "stock": [
+          137.4028,
+          131.3025,
+          156.775,
+          133.6116,
+          191.7946,
+          174.1709
+        ],
+        "bundled": [
+          155.3617,
+          122.9656,
+          145.6024,
+          138.2147,
+          188.8181,
+          184.9768
+        ],
+        "default": [
+          144.0755,
+          125.2611,
+          137.5769,
+          157.6033,
+          178.6584,
+          172.4227
+        ]
+      },
+      "first_default_ms": 167.6293,
+      "route": "warm-passthrough",
+      "entries": [
+        "[recompyler] mode=warm-passthrough accelerated=0 wall=112.0ms"
+      ],
+      "hot": [
+        {
+          "file": "~",
+          "line": 0,
+          "name": "<built-in method builtins.compile>",
+          "baseline_calls": 9,
+          "self_pct": 15.476,
+          "sites": []
+        },
+        {
+          "file": "<template>",
+          "line": 4,
+          "name": "root",
+          "baseline_calls": 72001,
+          "self_pct": 14.456,
+          "sites": []
+        },
+        {
+          "file": "~",
+          "line": 0,
+          "name": "<built-in method builtins.getattr>",
+          "baseline_calls": 37797,
+          "self_pct": 5.982,
+          "sites": []
+        },
+        {
+          "file": "environment.py",
+          "line": 485,
+          "name": "getattr",
+          "baseline_calls": 36000,
+          "self_pct": 5.127,
+          "sites": []
+        },
+        {
+          "file": "~",
+          "line": 0,
+          "name": "<built-in method nt.stat>",
+          "baseline_calls": 298,
+          "self_pct": 4.698,
+          "sites": []
+        },
+        {
+          "file": "__init__.py",
+          "line": 24,
+          "name": "escape",
+          "baseline_calls": 18000,
+          "self_pct": 4.358,
+          "sites": []
+        },
+        {
+          "file": "~",
+          "line": 0,
+          "name": "<method 'join' of 'str' objects>",
+          "baseline_calls": 919,
+          "self_pct": 3.992,
+          "sites": []
+        },
+        {
+          "file": "__init__.py",
+          "line": 122,
+          "name": "__new__",
+          "baseline_calls": 18000,
+          "self_pct": 3.916,
+          "sites": []
+        },
+        {
+          "file": "~",
+          "line": 0,
+          "name": "<built-in method builtins.round>",
+          "baseline_calls": 18000,
+          "self_pct": 3.492,
+          "sites": []
+        },
+        {
+          "file": "filters.py",
+          "line": 214,
+          "name": "do_upper",
+          "baseline_calls": 18000,
+          "self_pct": 2.98,
+          "sites": []
+        },
+        {
+          "file": "~",
+          "line": 0,
+          "name": "<built-in method _imp.create_dynamic>",
+          "baseline_calls": 5,
+          "self_pct": 2.118,
+          "sites": []
+        },
+        {
+          "file": "~",
+          "line": 0,
+          "name": "<built-in method marshal.loads>",
+          "baseline_calls": 45,
+          "self_pct": 2.079,
+          "sites": []
+        },
+        {
+          "file": "filters.py",
+          "line": 1148,
+          "name": "do_round",
+          "baseline_calls": 18000,
+          "self_pct": 1.96,
+          "sites": []
+        },
+        {
+          "file": "~",
+          "line": 0,
+          "name": "<built-in method __new__ of type object at 0x00007FFA8D948D90>",
+          "baseline_calls": 18318,
+          "self_pct": 1.92,
+          "sites": []
+        },
+        {
+          "file": "runme.py",
+          "line": 1,
+          "name": "<module>",
+          "baseline_calls": 1,
+          "self_pct": 1.692,
+          "sites": []
+        }
+      ]
+    },
+    "dateutil": {
+      "ms": {
+        "stock": [
+          115.6592,
+          141.1199,
+          141.3366,
+          139.9325,
+          123.8819,
+          121.092
+        ],
+        "bundled": [
+          142.5417,
+          119.9292,
+          115.3312,
+          151.4386,
+          144.1044,
+          109.8266
+        ],
+        "default": [
+          167.034,
+          109.573,
+          135.2448,
+          120.4445,
+          154.8784,
+          126.6423
+        ]
+      },
+      "first_default_ms": 146.8606,
+      "route": "warm-cache",
+      "entries": [
+        "[recompyler] warm_phases registered=1 loaded=0 functions_loaded=0 rejected=0 delivery_ns=1202200 hook_ns=14600 pack_ns=743200 signature_ns=412800 register_ns=31600 load_ns=0 code_ns=0 payload_ns=0 checksum_ns=0 resolve_ns=0 map_ns=0 close_ns=0",
+        "[recompyler] entry='parserinfo._convert' line=309 event=backedge pc=136 attempts=0 deopts=0 retired=0",
+        "[recompyler] mode=warm-cache modules=[dateutil.parser._parser] hits=0 wall=144.3ms"
+      ],
+      "hot": [
+        {
+          "file": "_parser.py",
+          "line": 77,
+          "name": "get_token",
+          "baseline_calls": 27000,
+          "self_pct": 13.797,
+          "sites": []
+        },
+        {
+          "file": "_parser.py",
+          "line": 666,
+          "name": "_parse",
+          "baseline_calls": 1800,
+          "self_pct": 9.616,
+          "sites": []
+        },
+        {
+          "file": "_parser.py",
+          "line": 875,
+          "name": "_parse_numeric_token",
+          "baseline_calls": 5400,
+          "self_pct": 4.118,
+          "sites": []
+        },
+        {
+          "file": "~",
+          "line": 0,
+          "name": "<built-in method builtins.compile>",
+          "baseline_calls": 4,
+          "self_pct": 3.27,
+          "sites": []
+        },
+        {
+          "file": "_parser.py",
+          "line": 208,
+          "name": "isnum",
+          "baseline_calls": 42616,
+          "self_pct": 2.677,
+          "sites": []
+        },
+        {
+          "file": "_parser.py",
+          "line": 199,
+          "name": "split",
+          "baseline_calls": 1800,
+          "self_pct": 2.446,
+          "sites": []
+        },
+        {
+          "file": "_parser.py",
+          "line": 189,
+          "name": "__next__",
+          "baseline_calls": 27000,
+          "self_pct": 2.413,
+          "sites": []
+        },
+        {
+          "file": "_parser.py",
+          "line": 428,
+          "name": "append",
+          "baseline_calls": 5400,
+          "self_pct": 2.307,
+          "sites": []
+        },
+        {
+          "file": "~",
+          "line": 0,
+          "name": "<built-in method nt.stat>",
+          "baseline_calls": 174,
+          "self_pct": 2.293,
+          "sites": []
+        },
+        {
+          "file": "_parser.py",
+          "line": 456,
+          "name": "_resolve_from_stridxs",
+          "baseline_calls": 1800,
+          "self_pct": 2.233,
+          "sites": []
+        },
+        {
+          "file": "~",
+          "line": 0,
+          "name": "<method 'lower' of 'str' objects>",
+          "baseline_calls": 54887,
+          "self_pct": 2.198,
+          "sites": []
+        },
+        {
+          "file": "_parser.py",
+          "line": 203,
+          "name": "isword",
+          "baseline_calls": 34200,
+          "self_pct": 2.168,
+          "sites": []
+        },
+        {
+          "file": "~",
+          "line": 0,
+          "name": "<built-in method builtins.len>",
+          "baseline_calls": 55394,
+          "self_pct": 2.015,
+          "sites": []
+        },
+        {
+          "file": "~",
+          "line": 0,
+          "name": "<method 'read' of '_io.StringIO' objects>",
+          "baseline_calls": 46216,
+          "self_pct": 1.942,
+          "sites": []
+        },
+        {
+          "file": "_parser.py",
+          "line": 1056,
+          "name": "_could_be_tzname",
+          "baseline_calls": 7200,
+          "self_pct": 1.874,
+          "sites": []
+        }
+      ]
+    },
+    "markdown": {
+      "ms": {
+        "stock": [
+          123.4877,
+          150.0961,
+          138.8148,
+          136.9007,
+          166.8126,
+          116.0827
+        ],
+        "bundled": [
+          136.1078,
+          136.0941,
+          139.2949,
+          129.6922,
+          122.1325,
+          121.9965
+        ],
+        "default": [
+          179.2108,
+          148.5209,
+          171.703,
+          151.9044,
+          124.1791,
+          117.4973
+        ]
+      },
+      "first_default_ms": 192.0353,
+      "route": "warm-cache",
+      "entries": [
+        "[recompyler] warm_phases registered=1 loaded=1 functions_loaded=1 rejected=0 delivery_ns=657300 hook_ns=13300 pack_ns=438000 signature_ns=186400 register_ns=19600 load_ns=65100 code_ns=8800 payload_ns=10200 checksum_ns=4300 resolve_ns=29500 map_ns=14800 close_ns=0",
+        "[recompyler] entry='Registry.__iter__' line=325 event=start pc=0 attempts=16 deopts=16 retired=1",
+        "[recompyler] mode=warm-cache modules=[markdown.util] hits=0 deopts=16 retired=1 wall=131.2ms"
+      ],
+      "hot": [
+        {
+          "file": "~",
+          "line": 0,
+          "name": "<built-in method builtins.compile>",
+          "baseline_calls": 14,
+          "self_pct": 19.192,
+          "sites": []
+        },
+        {
+          "file": "treeprocessors.py",
+          "line": 253,
+          "name": "__applyPattern",
+          "baseline_calls": 23040,
+          "self_pct": 10.765,
+          "sites": []
+        },
+        {
+          "file": "~",
+          "line": 0,
+          "name": "<built-in method nt.stat>",
+          "baseline_calls": 182,
+          "self_pct": 4.36,
+          "sites": []
+        },
+        {
+          "file": "util.py",
+          "line": 337,
+          "name": "__getitem__",
+          "baseline_calls": 23520,
+          "self_pct": 4.139,
+          "sites": []
+        },
+        {
+          "file": "treeprocessors.py",
+          "line": 120,
+          "name": "__handleInline",
+          "baseline_calls": 1920,
+          "self_pct": 3.364,
+          "sites": []
+        },
+        {
+          "file": "~",
+          "line": 0,
+          "name": "<built-in method builtins.isinstance>",
+          "baseline_calls": 94366,
+          "self_pct": 3.136,
+          "sites": []
+        },
+        {
+          "file": "treeprocessors.py",
+          "line": 172,
+          "name": "__processPlaceholders",
+          "baseline_calls": 2400,
+          "self_pct": 2.623,
+          "sites": []
+        },
+        {
+          "file": "~",
+          "line": 0,
+          "name": "<method 'finditer' of 're.Pattern' objects>",
+          "baseline_calls": 23040,
+          "self_pct": 2.418,
+          "sites": []
+        },
+        {
+          "file": "serializers.py",
+          "line": 118,
+          "name": "_serialize_html",
+          "baseline_calls": 2401,
+          "self_pct": 2.322,
+          "sites": []
+        },
+        {
+          "file": "_parser.py",
+          "line": 512,
+          "name": "_parse",
+          "baseline_calls": 333,
+          "self_pct": 1.663,
+          "sites": []
+        },
+        {
+          "file": "treeprocessors.py",
+          "line": 343,
+          "name": "run",
+          "baseline_calls": 1,
+          "self_pct": 1.479,
+          "sites": []
+        },
+        {
+          "file": "~",
+          "line": 0,
+          "name": "<method 'search' of 're.Pattern' objects>",
+          "baseline_calls": 4322,
+          "self_pct": 1.47,
+          "sites": []
+        },
+        {
+          "file": "~",
+          "line": 0,
+          "name": "<built-in method marshal.loads>",
+          "baseline_calls": 24,
+          "self_pct": 1.418,
+          "sites": []
+        },
+        {
+          "file": "~",
+          "line": 0,
+          "name": "<method 'append' of 'list' objects>",
+          "baseline_calls": 33296,
+          "self_pct": 1.346,
+          "sites": []
+        },
+        {
+          "file": "core.py",
+          "line": 302,
+          "name": "is_block_level",
+          "baseline_calls": 3842,
+          "self_pct": 1.165,
+          "sites": []
+        }
+      ]
+    },
+    "pygments": {
+      "ms": {
+        "stock": [
+          184.4475,
+          211.0133,
+          138.0953,
+          183.7415,
+          143.0346,
+          185.8589
+        ],
+        "bundled": [
+          131.4525,
+          127.4241,
+          141.0912,
+          142.0587,
+          171.6788,
+          152.5614
+        ],
+        "default": [
+          174.64,
+          155.071,
+          158.9277,
+          153.454,
+          127.7765,
+          198.9018
+        ]
+      },
+      "first_default_ms": 162.0971,
+      "route": "warm-passthrough",
+      "entries": [
+        "[recompyler] mode=warm-passthrough accelerated=0 wall=174.2ms"
+      ],
+      "hot": [
+        {
+          "file": "~",
+          "line": 0,
+          "name": "<method 'match' of 're.Pattern' objects>",
+          "baseline_calls": 394374,
+          "self_pct": 24.816,
+          "sites": []
+        },
+        {
+          "file": "lexer.py",
+          "line": 702,
+          "name": "get_tokens_unprocessed",
+          "baseline_calls": 13021,
+          "self_pct": 18.786,
+          "sites": []
+        },
+        {
+          "file": "~",
+          "line": 0,
+          "name": "<built-in method nt.stat>",
+          "baseline_calls": 353,
+          "self_pct": 6.275,
+          "sites": []
+        },
+        {
+          "file": "~",
+          "line": 0,
+          "name": "<built-in method builtins.compile>",
+          "baseline_calls": 8,
+          "self_pct": 5.97,
+          "sites": []
+        },
+        {
+          "file": "html.py",
+          "line": 839,
+          "name": "_format_lines",
+          "baseline_calls": 1241,
+          "self_pct": 4.305,
+          "sites": []
+        },
+        {
+          "file": "_parser.py",
+          "line": 512,
+          "name": "_parse",
+          "baseline_calls": 764,
+          "self_pct": 2.711,
+          "sites": []
+        },
+        {
+          "file": "~",
+          "line": 0,
+          "name": "<built-in method marshal.loads>",
+          "baseline_calls": 49,
+          "self_pct": 2.484,
+          "sites": []
+        },
+        {
+          "file": "_compiler.py",
+          "line": 248,
+          "name": "_optimize_charset",
+          "baseline_calls": 197,
+          "self_pct": 2.085,
+          "sites": []
+        },
+        {
+          "file": "<frozen importlib._bootstrap_external>",
+          "line": 101,
+          "name": "_path_join",
+          "baseline_calls": 896,
+          "self_pct": 1.767,
+          "sites": []
+        },
+        {
+          "file": "_compiler.py",
+          "line": 39,
+          "name": "_compile",
+          "baseline_calls": 893,
+          "self_pct": 1.271,
+          "sites": []
+        },
+        {
+          "file": "~",
+          "line": 0,
+          "name": "<built-in method _io.open_code>",
+          "baseline_calls": 67,
+          "self_pct": 1.267,
+          "sites": []
+        },
+        {
+          "file": "lexer.py",
+          "line": 269,
+          "name": "streamer",
+          "baseline_calls": 13021,
+          "self_pct": 1.039,
+          "sites": []
+        },
+        {
+          "file": "~",
+          "line": 0,
+          "name": "<method 'read' of '_io.BufferedReader' objects>",
+          "baseline_calls": 59,
+          "self_pct": 1.004,
+          "sites": []
+        },
+        {
+          "file": "~",
+          "line": 0,
+          "name": "<built-in method builtins.__build_class__>",
+          "baseline_calls": 201,
+          "self_pct": 0.908,
+          "sites": []
+        },
+        {
+          "file": "~",
+          "line": 0,
+          "name": "<method 'append' of 'list' objects>",
+          "baseline_calls": 24794,
+          "self_pct": 0.887,
+          "sites": []
+        }
+      ]
+    },
+    "pypdf": {
+      "ms": {
+        "stock": [
+          312.0724,
+          299.3084,
+          283.0465,
+          287.0967,
+          270.0991,
+          330.8737
+        ],
+        "bundled": [
+          249.1966,
+          323.5911,
+          269.647,
+          254.4188,
+          299.2701,
+          227.3789
+        ],
+        "default": [
+          280.4219,
+          274.3677,
+          282.5189,
+          277.9975,
+          346.0607,
+          243.4052
+        ]
+      },
+      "first_default_ms": 288.6004,
+      "route": "warm-cache",
+      "entries": [
+        "[recompyler] warm_phases registered=1 loaded=0 functions_loaded=0 rejected=0 delivery_ns=753600 hook_ns=14100 pack_ns=426400 signature_ns=297300 register_ns=15800 load_ns=0 code_ns=0 payload_ns=0 checksum_ns=0 resolve_ns=0 map_ns=0 close_ns=0",
+        "[recompyler] entry='rev_encoding' line=18 event=backedge pc=130 attempts=0 deopts=0 retired=0",
+        "[recompyler] mode=warm-cache modules=[pypdf._codecs] hits=0 wall=297.2ms"
+      ],
+      "hot": [
+        {
+          "file": "~",
+          "line": 0,
+          "name": "<built-in method builtins.compile>",
+          "baseline_calls": 49,
+          "self_pct": 14.817,
+          "sites": []
+        },
+        {
+          "file": "~",
+          "line": 0,
+          "name": "<built-in method nt.stat>",
+          "baseline_calls": 828,
+          "self_pct": 7.973,
+          "sites": []
+        },
+        {
+          "file": "~",
+          "line": 0,
+          "name": "<built-in method marshal.loads>",
+          "baseline_calls": 132,
+          "self_pct": 3.108,
+          "sites": []
+        },
+        {
+          "file": "~",
+          "line": 0,
+          "name": "<built-in method nt._path_exists>",
+          "baseline_calls": 658,
+          "self_pct": 2.716,
+          "sites": []
+        },
+        {
+          "file": "~",
+          "line": 0,
+          "name": "<built-in method builtins.isinstance>",
+          "baseline_calls": 46578,
+          "self_pct": 2.488,
+          "sites": []
+        },
+        {
+          "file": "~",
+          "line": 0,
+          "name": "<built-in method builtins.exec>",
+          "baseline_calls": 174,
+          "self_pct": 2.295,
+          "sites": []
+        },
+        {
+          "file": "~",
+          "line": 0,
+          "name": "<built-in method _io.open_code>",
+          "baseline_calls": 184,
+          "self_pct": 2.02,
+          "sites": []
+        },
+        {
+          "file": "~",
+          "line": 0,
+          "name": "<built-in method _imp.create_dynamic>",
+          "baseline_calls": 12,
+          "self_pct": 2.004,
+          "sites": []
+        },
+        {
+          "file": "<frozen importlib._bootstrap_external>",
+          "line": 101,
+          "name": "_path_join",
+          "baseline_calls": 1898,
+          "self_pct": 1.993,
+          "sites": []
+        },
+        {
+          "file": "_data_structures.py",
+          "line": 1542,
+          "name": "read_object",
+          "baseline_calls": 6461,
+          "self_pct": 1.879,
+          "sites": []
+        },
+        {
+          "file": "typing.py",
+          "line": 2027,
+          "name": "__instancecheck__",
+          "baseline_calls": 27165,
+          "self_pct": 1.835,
+          "sites": []
+        },
+        {
+          "file": "_utils.py",
+          "line": 247,
+          "name": "read_until_regex",
+          "baseline_calls": 4154,
+          "self_pct": 1.464,
+          "sites": []
+        },
+        {
+          "file": "_base.py",
+          "line": 887,
+          "name": "unnumber",
+          "baseline_calls": 2310,
+          "self_pct": 1.453,
+          "sites": []
+        },
+        {
+          "file": "_base.py",
+          "line": 849,
+          "name": "renumber",
+          "baseline_calls": 2311,
+          "self_pct": 1.393,
+          "sites": []
+        },
+        {
+          "file": "~",
+          "line": 0,
+          "name": "<method 'read' of '_io.BytesIO' objects>",
+          "baseline_calls": 56019,
+          "self_pct": 1.283,
+          "sites": []
+        }
+      ]
+    },
+    "networkx": {
+      "ms": {
+        "stock": [
+          324.5295,
+          310.1583,
+          329.1285,
+          272.7065,
+          295.4994,
+          298.3196
+        ],
+        "bundled": [
+          253.0384,
+          355.4876,
+          416.9365,
+          369.8774,
+          328.3342,
+          287.7512
+        ],
+        "default": [
+          301.3954,
+          433.5747,
+          334.9116,
+          353.674,
+          260.6652,
+          274.8636
+        ]
+      },
+      "first_default_ms": 298.0484,
+      "route": "warm-passthrough",
+      "entries": [
+        "[recompyler] mode=warm-passthrough accelerated=0 wall=308.5ms"
+      ],
+      "hot": [
+        {
+          "file": "~",
+          "line": 0,
+          "name": "<built-in method nt.stat>",
+          "baseline_calls": 1385,
+          "self_pct": 10.809,
+          "sites": []
+        },
+        {
+          "file": "weighted.py",
+          "line": 784,
+          "name": "_dijkstra_multisource",
+          "baseline_calls": 4,
+          "self_pct": 10.445,
+          "sites": []
+        },
+        {
+          "file": "~",
+          "line": 0,
+          "name": "<built-in method builtins.compile>",
+          "baseline_calls": 24,
+          "self_pct": 8.666,
+          "sites": []
+        },
+        {
+          "file": "~",
+          "line": 0,
+          "name": "<built-in method _io.open>",
+          "baseline_calls": 438,
+          "self_pct": 3.972,
+          "sites": []
+        },
+        {
+          "file": "weighted.py",
+          "line": 78,
+          "name": "<lambda>",
+          "baseline_calls": 101120,
+          "self_pct": 3.559,
+          "sites": []
+        },
+        {
+          "file": "~",
+          "line": 0,
+          "name": "<built-in method _io.open_code>",
+          "baseline_calls": 365,
+          "self_pct": 3.372,
+          "sites": []
+        },
+        {
+          "file": "~",
+          "line": 0,
+          "name": "<built-in method marshal.loads>",
+          "baseline_calls": 329,
+          "self_pct": 3.165,
+          "sites": []
+        },
+        {
+          "file": "graph.py",
+          "line": 986,
+          "name": "add_edges_from",
+          "baseline_calls": 2,
+          "self_pct": 2.506,
+          "sites": []
+        },
+        {
+          "file": "<frozen importlib._bootstrap_external>",
+          "line": 101,
+          "name": "_path_join",
+          "baseline_calls": 2589,
+          "self_pct": 2.321,
+          "sites": []
+        },
+        {
+          "file": "~",
+          "line": 0,
+          "name": "<method 'get' of 'dict' objects>",
+          "baseline_calls": 115953,
+          "self_pct": 2.178,
+          "sites": []
+        },
+        {
+          "file": "backends.py",
+          "line": 218,
+          "name": "__new__",
+          "baseline_calls": 1329,
+          "self_pct": 1.863,
+          "sites": []
+        },
+        {
+          "file": "~",
+          "line": 0,
+          "name": "<method 'read' of '_io.BufferedReader' objects>",
+          "baseline_calls": 348,
+          "self_pct": 1.818,
+          "sites": []
+        },
+        {
+          "file": "~",
+          "line": 0,
+          "name": "<built-in method builtins.exec>",
+          "baseline_calls": 366,
+          "self_pct": 1.729,
+          "sites": []
+        },
+        {
+          "file": "~",
+          "line": 0,
+          "name": "<built-in method builtins.getattr>",
+          "baseline_calls": 57450,
+          "self_pct": 1.576,
+          "sites": []
+        },
+        {
+          "file": "__init__.py",
+          "line": 334,
+          "name": "__new__",
+          "baseline_calls": 440,
+          "self_pct": 1.569,
+          "sites": []
+        }
+      ]
+    }
+  },
+  "program": {
+    "p043": {
+      "ms": {
+        "stock": [
+          1621.6025,
+          1606.3441
+        ],
+        "default": [
+          2352.7329,
+          2403.0734
+        ],
+        "native": [
+          2322.6149,
+          2317.302
+        ]
+      },
+      "first_ms": {
+        "stock": 1667.3419,
+        "default": 1988.2161,
+        "native": 1971.9888
+      },
+      "route": [
+        "[recompyler] native_plan=cached-unsupported",
+        "[recompyler] mode=warm-cache modules=[__main__] hits=6228354 wall=2292.6ms"
+      ],
+      "entries": [
+        "[recompyler] warm_phases registered=1 loaded=2 functions_loaded=1 rejected=0 delivery_ns=220312700 hook_ns=14500 pack_ns=656000 signature_ns=382800 register_ns=219259400 load_ns=78600 code_ns=9500 payload_ns=17300 checksum_ns=7100 resolve_ns=24800 map_ns=25400 close_ns=0",
+        "[recompyler] entry='is_substring_divisible.<locals>.<genexpr>' line=22 event=start pc=6 attempts=3628800 deopts=0 retired=0",
+        "[recompyler] entry='is_substring_divisible.<locals>.<genexpr>' line=22 event=resume pc=184 attempts=2599554 deopts=0 retired=0",
+        "[recompyler] mode=warm-cache modules=[__main__] hits=6228354 wall=2248.9ms"
+      ]
+    },
+    "p051": {
+      "ms": {
+        "stock": [
+          1988.5472,
+          2172.448
+        ],
+        "default": [
+          1916.2589,
+          1816.9687
+        ],
+        "native": [
+          2913.1062,
+          1930.5986
+        ]
+      },
+      "first_ms": {
+        "stock": 1949.81,
+        "default": 3398.1669,
+        "native": 3372.6802
+      },
+      "route": [
+        "[recompyler] native_plan=unavailable",
+        "[recompyler] mode=warm-cache modules=[__main__, eulerlib] hits=3784358 deopts=80 retired=5 wall=1885.7ms"
+      ],
+      "entries": [
+        "[recompyler] warm_phases registered=5 loaded=8 functions_loaded=5 rejected=0 delivery_ns=737700 hook_ns=23100 pack_ns=503700 signature_ns=177000 register_ns=33900 load_ns=886800 code_ns=26400 payload_ns=262400 checksum_ns=183700 resolve_ns=391000 map_ns=193300 close_ns=0",
+        "[recompyler] entry='list_primality' line=44 event=backedge pc=166 attempts=153 deopts=0 retired=0",
+        "[recompyler] entry='list_primality' line=44 event=backedge pc=240 attempts=16 deopts=16 retired=1",
+        "[recompyler] entry='list_primality' line=44 event=backedge pc=248 attempts=16 deopts=16 retired=1",
+        "[recompyler] entry='compute' line=12 event=backedge pc=122 attempts=11316 deopts=0 retired=0",
+        "[recompyler] entry='compute' line=12 event=backedge pc=670 attempts=16 deopts=16 retired=1",
+        "[recompyler] entry='do_mask' line=36 event=start pc=0 attempts=16 deopts=16 retired=1",
+        "[recompyler] entry='add_mask' line=40 event=start pc=0 attempts=16 deopts=16 retired=1",
+        "[recompyler] entry='to_number' line=44 event=start pc=0 attempts=3772889 deopts=0 retired=0",
+        "[recompyler] entry='to_number' line=44 event=backedge pc=48 attempts=0 deopts=0 retired=0",
+        "[recompyler] mode=warm-cache modules=[__main__, eulerlib] hits=3784358 deopts=80 retired=5 wall=1729.8ms"
+      ]
+    },
+    "p049": {
+      "ms": {
+        "stock": [
+          184.5081,
+          266.1575
+        ],
+        "default": [
+          202.0929,
+          234.4444
+        ],
+        "native": [
+          193.0255,
+          213.2285
+        ]
+      },
+      "first_ms": {
+        "stock": 204.5905,
+        "default": 274.2892,
+        "native": 243.3747
+      },
+      "route": [
+        "[recompyler] native_plan=unavailable",
+        "[recompyler] mode=cold accelerated=0 compile=0.9ms wall=171.4ms"
+      ]
+    },
+    "p063": {
+      "ms": {
+        "stock": [
+          25.2167,
+          24.797
+        ],
+        "default": [
+          27.2298,
+          25.3792
+        ],
+        "native": [
+          28.5529,
+          26.3061
+        ]
+      },
+      "first_ms": {
+        "stock": 18.1415,
+        "default": 43.8255,
+        "native": 39.2025
+      },
+      "route": [
+        "[recompyler] native_plan=cached-unsupported",
+        "[recompyler] mode=cold accelerated=0 compile=2.4ms wall=4.0ms"
+      ]
+    },
+    "p015": {
+      "ms": {
+        "stock": [
+          20.8233,
+          31.252
+        ],
+        "default": [
+          19.9173,
+          22.5793
+        ],
+        "native": [
+          25.0767,
+          27.524
+        ]
+      },
+      "first_ms": {
+        "stock": 20.4632,
+        "default": 24.446,
+        "native": 38.4004
+      },
+      "route": [
+        "[recompyler] native_plan=cached-unsupported",
+        "[recompyler] mode=cold accelerated=0 compile=0.0ms wall=1.5ms"
+      ]
+    },
+    "p071": {
+      "ms": {
+        "stock": [
+          96.3583,
+          92.5052
+        ],
+        "default": [
+          135.1143,
+          111.751
+        ],
+        "native": [
+          12.1192,
+          10.8137
+        ]
+      },
+      "first_ms": {
+        "stock": 105.2927,
+        "default": 96.5141,
+        "native": 42.4944
+      },
+      "route": [
+        "[recompyler] mode=native-run instructions=30 fusion_groups=3 hits=1 simd_loops=0 simd_items=0"
+      ],
+      "confirmation_ms": {
+        "stock": [
+          109.5672,
+          106.9467,
+          112.9592,
+          115.1393,
+          93.4547,
+          106.6326,
+          85.8555,
+          89.0608,
+          121.0188,
+          122.3689,
+          86.9598,
+          87.3064
+        ],
+        "default": [
+          111.3154,
+          91.1794,
+          27.5189,
+          18.9623,
+          28.501,
+          19.3633,
+          18.7762,
+          28.3738,
+          18.648,
+          19.391,
+          21.8358,
+          18.3462
+        ],
+        "native": [
+          10.8588,
+          10.6098,
+          11.0486,
+          11.2139,
+          10.1205,
+          13.3566,
+          10.969,
+          10.8516,
+          9.894,
+          10.82,
+          10.0208,
+          10.3434
+        ]
+      },
+      "first_native_ms": 40.6633,
+      "default_modes": [
+        "cold",
+        "cold",
+        "cold",
+        "warm-cache",
+        "warm-cache",
+        "warm-cache",
+        "warm-cache",
+        "warm-cache",
+        "warm-cache",
+        "warm-cache",
+        "warm-cache",
+        "warm-cache",
+        "warm-cache"
+      ]
+    },
+    "p076": {
+      "ms": {
+        "stock": [
+          20.141,
+          25.0485
+        ],
+        "default": [
+          22.7979,
+          27.0463
+        ],
+        "native": [
+          24.9094,
+          22.9088
+        ]
+      },
+      "first_ms": {
+        "stock": 17.8147,
+        "default": 27.4847,
+        "native": 38.4937
+      },
+      "route": [
+        "[recompyler] native_plan=cached-unsupported",
+        "[recompyler] mode=cold accelerated=0 compile=1.8ms wall=3.9ms"
+      ]
+    },
+    "p001": {
+      "ms": {
+        "stock": [
+          19.9484,
+          18.3266
+        ],
+        "default": [
+          25.0295,
+          30.1114
+        ],
+        "native": [
+          7.8615,
+          10.3515
+        ]
+      },
+      "first_ms": {
+        "stock": 25.3987,
+        "default": 27.1978,
+        "native": 36.2551
+      },
+      "route": [
+        "[recompyler] mode=native-run instructions=23 fusion_groups=0 hits=1 simd_loops=0 simd_items=0"
+      ],
+      "confirmation_ms": {
+        "stock": [
+          19.7838,
+          17.7294,
+          19.6346,
+          19.2166,
+          18.0055,
+          19.1477,
+          17.4642,
+          19.3089,
+          25.0761,
+          25.7209,
+          20.5917,
+          18.2673
+        ],
+        "default": [
+          19.5956,
+          38.8051,
+          21.7354,
+          23.1197,
+          21.0513,
+          21.3296,
+          20.3869,
+          17.6899,
+          26.2967,
+          17.7077,
+          28.2772,
+          16.9452
+        ],
+        "native": [
+          7.3269,
+          10.4151,
+          9.8694,
+          7.4886,
+          7.8572,
+          8.5712,
+          7.891,
+          7.0475,
+          6.882,
+          10.9334,
+          11.86,
+          7.3298
+        ]
+      },
+      "first_native_ms": 49.2356,
+      "default_modes": [
+        "cold",
+        "cold",
+        "cold",
+        "cold",
+        "cold",
+        "cold",
+        "warm-cache",
+        "warm-cache",
+        "warm-cache",
+        "warm-cache",
+        "warm-cache",
+        "warm-cache",
+        "warm-cache"
+      ]
+    }
+  },
+  "trial": {
+    "chain": {
+      "ms": {
+        "bypass": [
+          53.4467,
+          53.3114,
+          60.894,
+          53.3576,
+          55.5147,
+          55.5895,
+          53.3221,
+          52.818
+        ],
+        "native": [
+          57.996,
+          75.6765,
+          77.8389,
+          56.2382,
+          54.1196,
+          59.5448,
+          72.4411,
+          53.4267
+        ]
+      },
+      "checked": [
+        [
+          "[recompyler] mode=tuned-passthrough accelerated=0 wall=37.2ms"
+        ],
+        [
+          "[recompyler] mode=warm-cache modules=[chain] hits=2666 deopts=3 wall=36.7ms"
+        ]
+      ]
+    },
+    "dateutil": {
+      "ms": {
+        "bypass": [
+          104.8026,
+          98.1439,
+          99.2951,
+          97.7164,
+          101.5661,
+          96.7577,
+          99.0583,
+          99.6097
+        ],
+        "native": [
+          109.9682,
+          106.6102,
+          104.8972,
+          99.742,
+          102.8319,
+          108.51,
+          108.9124,
+          99.1399
+        ]
+      },
+      "checked": [
+        [
+          "[recompyler] mode=tuned-passthrough accelerated=0 wall=90.1ms"
+        ],
+        [
+          "[recompyler] mode=warm-cache modules=[dateutil.parser._parser] hits=0 wall=90.0ms"
+        ]
+      ]
+    },
+    "huffman": {
+      "ms": {
+        "bypass": [
+          55.2485,
+          55.5519,
+          60.9078,
+          54.8797,
+          54.2376,
+          56.2488,
+          56.5034,
+          57.8982
+        ],
+        "native": [
+          55.9899,
+          59.0346,
+          54.3161,
+          60.6283,
+          55.1515,
+          56.5378,
+          57.9412,
+          63.9966
+        ]
+      },
+      "checked": [
+        [
+          "[recompyler] mode=tuned-passthrough accelerated=0 wall=37.8ms"
+        ],
+        [
+          "[recompyler] mode=warm-cache modules=[huffman] hits=0 deopts=16 retired=1 wall=37.3ms"
+        ]
+      ]
+    },
+    "markdown": {
+      "ms": {
+        "bypass": [
+          119.5205,
+          117.2647,
+          117.5559,
+          114.4988,
+          114.1421,
+          114.6683,
+          115.2599,
+          115.8226
+        ],
+        "native": [
+          114.1545,
+          118.9164,
+          123.1123,
+          122.6585,
+          114.8363,
+          116.6997,
+          122.4128,
+          132.6155
+        ]
+      },
+      "checked": [
+        [
+          "[recompyler] mode=tuned-passthrough accelerated=0 wall=94.1ms"
+        ],
+        [
+          "[recompyler] mode=warm-cache modules=[markdown.util] hits=0 deopts=16 retired=1 wall=92.2ms"
+        ]
+      ]
+    },
+    "pypdf": {
+      "ms": {
+        "bypass": [
+          215.948,
+          217.6659,
+          213.937,
+          232.6845,
+          227.6433,
+          231.9866,
+          219.965,
+          214.6819
+        ],
+        "native": [
+          220.6284,
+          221.3405,
+          218.4672,
+          248.2482,
+          241.584,
+          236.1413,
+          247.8808,
+          219.7435
+        ]
+      },
+      "checked": [
+        [
+          "[recompyler] mode=tuned-passthrough accelerated=0 wall=182.6ms"
+        ],
+        [
+          "[recompyler] mode=warm-cache modules=[pypdf._codecs] hits=0 wall=210.1ms"
+        ]
+      ]
+    },
+    "qrcodegen": {
+      "ms": {
+        "bypass": [
+          103.9997,
+          93.123,
+          97.7522,
+          93.9995,
+          93.1767,
+          94.2864,
+          93.277,
+          94.2714
+        ],
+        "native": [
+          106.1027,
+          100.3431,
+          93.7005,
+          93.8493,
+          99.7088,
+          96.4516,
+          95.2098,
+          99.0587
+        ]
+      },
+      "checked": [
+        [
+          "[recompyler] mode=tuned-passthrough accelerated=0 wall=75.9ms"
+        ],
+        [
+          "[recompyler] mode=warm-cache modules=[qrcodegen] hits=470 deopts=26 retired=1 wall=75.1ms"
+        ]
+      ]
+    },
+    "sortedlist": {
+      "ms": {
+        "bypass": [
+          94.5823,
+          83.8923,
+          91.6044,
+          89.6552,
+          81.1454,
+          83.4367,
+          83.2988,
+          83.1129
+        ],
+        "native": [
+          90.7393,
+          92.6677,
+          93.0826,
+          89.9292,
+          87.5565,
+          86.1747,
+          94.0461,
+          91.4678
+        ]
+      },
+      "checked": [
+        [
+          "[recompyler] mode=tuned-passthrough accelerated=0 wall=63.1ms"
+        ],
+        [
+          "[recompyler] mode=warm-cache modules=[sortedlist] hits=119060 deopts=55 retired=1 wall=69.5ms"
+        ]
+      ]
+    },
+    "sudoku": {
+      "ms": {
+        "bypass": [
+          61.8933,
+          61.0593,
+          60.7465,
+          61.2102,
+          59.7353,
+          59.2733,
+          60.6197,
+          61.693
+        ],
+        "native": [
+          63.269,
+          61.755,
+          61.8572,
+          60.9928,
+          61.594,
+          61.713,
+          61.4842,
+          61.4274
+        ]
+      },
+      "checked": [
+        [
+          "[recompyler] mode=tuned-passthrough accelerated=0 wall=44.5ms"
+        ],
+        [
+          "[recompyler] mode=warm-cache modules=[sudoku] hits=9089 deopts=119 retired=4 wall=45.3ms"
+        ]
+      ]
+    },
+    "sunfish": {
+      "ms": {
+        "bypass": [
+          859.4938,
+          861.9678,
+          929.5175,
+          866.0342,
+          893.2296,
+          910.5348,
+          894.7938,
+          858.7238
+        ],
+        "native": [
+          905.1616,
+          929.4595,
+          903.1213,
+          874.749,
+          983.1141,
+          965.152,
+          1113.2745,
+          916.8143
+        ]
+      },
+      "checked": [
+        [
+          "[recompyler] mode=tuned-passthrough accelerated=0 wall=835.6ms"
+        ],
+        [
+          "[recompyler] mode=warm-cache modules=[sunfish] hits=169215 deopts=48 retired=3 wall=869.3ms"
+        ]
+      ]
+    },
+    "p043": {
+      "ms": {
+        "bypass": [
+          1661.1464,
+          1692.7315,
+          1760.0673,
+          1767.4145,
+          1713.2835
+        ],
+        "native": [
+          2264.2702,
+          2333.7529,
+          2470.1942,
+          2338.2345,
+          2321.1388
+        ]
+      },
+      "checked": [
+        [
+          "[recompyler] mode=tuned-passthrough accelerated=0 wall=1766.4ms"
+        ],
+        [
+          "[recompyler] mode=warm-cache modules=[__main__] hits=6228354 wall=2132.8ms"
+        ]
+      ]
+    },
+    "p051": {
+      "ms": {
+        "bypass": [
+          2332.3642,
+          2256.545,
+          2213.0441,
+          2259.2935,
+          2328.719
+        ],
+        "native": [
+          1834.9823,
+          1988.2718,
+          2042.9498,
+          2062.6514,
+          1723.0842
+        ]
+      },
+      "checked": [
+        [
+          "[recompyler] mode=tuned-passthrough accelerated=0 wall=2347.8ms"
+        ],
+        [
+          "[recompyler] mode=warm-cache modules=[__main__, eulerlib] hits=3784358 deopts=80 retired=5 wall=1838.6ms"
+        ]
+      ]
+    }
+  },
+  "imports": {
+    "markdown": {
+      "plain": [
+        137.7779,
+        125.5754,
+        145.7105,
+        170.5639,
+        158.2803,
+        114.5283
+      ],
+      "plain_pyc": [
+        105.7543,
+        127.0543,
+        159.0146,
+        130.515,
+        107.7403,
+        90.8883
+      ],
+      "default": [
+        160.035,
+        179.5122,
+        135.8743,
+        141.6193,
+        196.1989,
+        156.0433
+      ],
+      "default_pyc": [
+        261.0322,
+        132.0744,
+        168.4591,
+        163.4165,
+        102.3327,
+        122.6391
+      ]
+    },
+    "networkx": {
+      "plain": [
+        395.8755,
+        334.3164,
+        255.8205,
+        312.3785,
+        332.2659,
+        342.7018
+      ],
+      "plain_pyc": [
+        340.5129,
+        341.9049,
+        219.4815,
+        261.2511,
+        357.2149,
+        310.8494
+      ],
+      "default": [
+        328.2651,
+        377.7858,
+        342.082,
+        306.3628,
+        325.8284,
+        330.7715
+      ],
+      "default_pyc": [
+        1591.5151,
+        250.6886,
+        272.7102,
+        266.3024,
+        332.987,
+        216.601
+      ]
+    },
+    "openpyxl": {
+      "plain": [
+        402.1192,
+        385.544,
+        473.1088,
+        524.5032,
+        433.361,
+        407.9234
+      ],
+      "plain_pyc": [
+        387.7844,
+        285.6737,
+        269.1515,
+        284.8505,
+        296.9127,
+        228.4277
+      ],
+      "default": [
+        538.913,
+        479.9549,
+        523.6743,
+        410.1095,
+        463.1616,
+        471.9967
+      ],
+      "default_pyc": [
+        1415.4264,
+        296.904,
+        291.9646,
+        269.3004,
+        268.1594,
+        359.1564
+      ]
+    },
+    "pypdf": {
+      "plain": [
+        236.1532,
+        244.7985,
+        282.3866,
+        314.7726,
+        219.9434,
+        255.8979
+      ],
+      "plain_pyc": [
+        257.6742,
+        164.0617,
+        255.8049,
+        172.2026,
+        211.1826,
+        195.638
+      ],
+      "default": [
+        289.0419,
+        211.1896,
+        284.69,
+        250.7813,
+        342.6981,
+        265.8578
+      ],
+      "default_pyc": [
+        820.111,
+        199.37,
+        252.3895,
+        167.276,
+        300.2205,
+        213.4103
+      ]
+    }
+  },
+  "three_way": {
+    "p043": {
+      "ms": {
+        "native": [
+          1987.184,
+          1975.1252,
+          1984.8297,
+          1978.5425,
+          2018.1717,
+          2010.7298
+        ],
+        "excluded": [
+          2266.5011,
+          2256.4408,
+          2179.5584,
+          2229.5406,
+          2233.0243,
+          2337.9901
+        ],
+        "bypass": [
+          1581.5945,
+          1467.2688,
+          1462.8834,
+          1482.5331,
+          1497.8615,
+          1529.148
+        ]
+      },
+      "checked": [
+        [
+          "[recompyler] warm_phases registered=1 loaded=2 functions_loaded=1 rejected=0 delivery_ns=199132600 hook_ns=12700 pack_ns=385000 signature_ns=179700 register_ns=198555200 load_ns=84000 code_ns=11800 payload_ns=20100 checksum_ns=8300 resolve_ns=28100 map_ns=21500 close_ns=0",
+          "[recompyler] entry='is_substring_divisible.<locals>.<genexpr>' line=22 event=start pc=6 attempts=3628800 deopts=0 retired=0",
+          "[recompyler] entry='is_substring_divisible.<locals>.<genexpr>' line=22 event=resume pc=184 attempts=2599554 deopts=0 retired=0",
+          "[recompyler] mode=warm-cache modules=[__main__] hits=6228354 wall=2020.9ms"
+        ],
+        [
+          "[recompyler] warm_phases registered=0 loaded=0 functions_loaded=0 rejected=0 delivery_ns=171790500 hook_ns=15700 pack_ns=376100 signature_ns=187800 register_ns=171210900 load_ns=0 code_ns=0 payload_ns=0 checksum_ns=0 resolve_ns=0 map_ns=0 close_ns=0",
+          "[recompyler] mode=warm-cache modules=[__main__] hits=0 excluded=1 wall=2213.4ms"
+        ],
+        [
+          "[recompyler] mode=tuned-passthrough accelerated=0 wall=1490.3ms"
+        ]
+      ]
+    }
+  }
+}

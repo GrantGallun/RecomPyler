@@ -1,0 +1,2850 @@
+{
+  "rows": {
+    "n091": {
+      "improvement": "nested captured ranges and helper predicate",
+      "repo": "nayuki/Project-Euler-solutions",
+      "commit": "12f3dbc66ab9b7905c6cfe6f2fb4810583307923",
+      "path": "python/p091.py",
+      "sha256": "1de93410f598addc76c4636b91b0e0cb41bbd4dd594c9d8c8845274d406b9125",
+      "entry": "compute",
+      "targets": [
+        "LOAD_NAME",
+        "STORE_DEREF",
+        "STORE_NAME"
+      ],
+      "executed": {
+        "<module>": {
+          "LOAD_CONST": 4,
+          "MAKE_FUNCTION": 2,
+          "STORE_NAME": 2,
+          "LOAD_NAME": 3,
+          "COMPARE_OP": 1,
+          "POP_JUMP_IF_FALSE": 1,
+          "NOT_TAKEN": 1,
+          "PUSH_NULL": 2,
+          "CALL": 2,
+          "POP_TOP": 1,
+          "RETURN_VALUE": 1
+        },
+        "compute": {
+          "LOAD_SMALL_INT": 1,
+          "STORE_DEREF": 1,
+          "LOAD_GLOBAL": 3,
+          "LOAD_FAST_BORROW": 2,
+          "BUILD_TUPLE": 1,
+          "LOAD_CONST": 1,
+          "MAKE_FUNCTION": 1,
+          "SET_FUNCTION_ATTRIBUTE": 1,
+          "LOAD_DEREF": 1,
+          "CALL": 4,
+          "GET_ITER": 1,
+          "STORE_FAST": 1,
+          "RETURN_VALUE": 1
+        },
+        "compute.<locals>.<genexpr>": {
+          "LOAD_FAST": 1,
+          "FOR_ITER": 4,
+          "STORE_FAST": 4,
+          "LOAD_GLOBAL": 4,
+          "LOAD_DEREF": 3,
+          "CALL": 4,
+          "GET_ITER": 3,
+          "LOAD_FAST_BORROW_LOAD_FAST_BORROW": 4,
+          "BINARY_OP": 2,
+          "COMPARE_OP": 1,
+          "POP_JUMP_IF_TRUE": 2,
+          "NOT_TAKEN": 2,
+          "JUMP_BACKWARD": 6,
+          "TO_BOOL": 1,
+          "LOAD_SMALL_INT": 1,
+          "YIELD_VALUE": 1,
+          "POP_TOP": 1,
+          "POP_ITER": 4,
+          "LOAD_CONST": 1,
+          "RETURN_VALUE": 1
+        },
+        "is_right_triangle": {
+          "LOAD_FAST_BORROW": 7,
+          "LOAD_SMALL_INT": 6,
+          "BINARY_OP": 14,
+          "STORE_FAST": 3,
+          "LOAD_FAST_BORROW_LOAD_FAST_BORROW": 5,
+          "COMPARE_OP": 3,
+          "COPY": 2,
+          "TO_BOOL": 2,
+          "POP_JUMP_IF_TRUE": 2,
+          "NOT_TAKEN": 2,
+          "POP_TOP": 2,
+          "RETURN_VALUE": 1
+        }
+      },
+      "stdout": "14234\r\n",
+      "before": [
+        {
+          "routes": [
+            "child",
+            "child",
+            "child",
+            "child"
+          ],
+          "ms": [
+            901.2583,
+            831.5171,
+            806.4363,
+            782.7607
+          ]
+        },
+        {
+          "routes": [
+            "child",
+            "child",
+            "child",
+            "child"
+          ],
+          "ms": [
+            819.1195,
+            755.7881,
+            789.1201,
+            842.678
+          ]
+        },
+        {
+          "routes": [
+            "child",
+            "child",
+            "child",
+            "child"
+          ],
+          "ms": [
+            879.6448,
+            805.0856,
+            871.9763,
+            882.4274
+          ]
+        },
+        {
+          "routes": [
+            "child",
+            "child",
+            "child",
+            "child"
+          ],
+          "ms": [
+            915.6462,
+            868.1146,
+            1143.3803,
+            955.4837
+          ]
+        }
+      ],
+      "after": [
+        {
+          "routes": [
+            "child",
+            "native",
+            "reused",
+            "reused"
+          ],
+          "ms": [
+            177.0077,
+            157.028,
+            103.7114,
+            98.927
+          ]
+        },
+        {
+          "routes": [
+            "child",
+            "native",
+            "reused",
+            "reused"
+          ],
+          "ms": [
+            150.0103,
+            114.7258,
+            99.7034,
+            128.5193
+          ]
+        },
+        {
+          "routes": [
+            "child",
+            "native",
+            "reused",
+            "reused"
+          ],
+          "ms": [
+            160.428,
+            113.3278,
+            110.5487,
+            122.0003
+          ]
+        },
+        {
+          "routes": [
+            "child",
+            "native",
+            "reused",
+            "reused"
+          ],
+          "ms": [
+            161.3211,
+            118.3358,
+            116.1589,
+            119.9301
+          ]
+        }
+      ],
+      "compute": [
+        {
+          "python": [
+            960.5985,
+            809.5566
+          ],
+          "native": [
+            113.5308,
+            116.1239
+          ],
+          "hz": 10000000,
+          "excluded_entries": 2
+        },
+        {
+          "native": [
+            98.7231,
+            107.8994
+          ],
+          "hz": 10000000,
+          "excluded_entries": 2,
+          "python": [
+            889.1215,
+            833.3006
+          ]
+        },
+        {
+          "python": [
+            878.0657,
+            936.6172
+          ],
+          "native": [
+            127.8115,
+            102.5379
+          ],
+          "hz": 10000000,
+          "excluded_entries": 2
+        },
+        {
+          "native": [
+            143.7485,
+            97.7641
+          ],
+          "hz": 10000000,
+          "excluded_entries": 2,
+          "python": [
+            890.7308,
+            757.536
+          ]
+        }
+      ],
+      "before_resident": false,
+      "before_cold_ms": 890.45155,
+      "before_warm_ms": 846.55045,
+      "after_resident": true,
+      "after_cold_ms": 160.87455,
+      "after_warm_ms": 115.19292499999999,
+      "runtime": "3.14.4 (heads/rp/entry-toll-2-dirty:8adb6a2, Nov 19 2026, 11:56:33) [MSC v.1944 64 bit (AMD64)]",
+      "python_ms": 873.1442999999999,
+      "native_ms": 115.001025,
+      "compute_ratio": 7.592491458228307
+    },
+    "n120": {
+      "improvement": "conditional term in a reduction",
+      "repo": "nayuki/Project-Euler-solutions",
+      "commit": "12f3dbc66ab9b7905c6cfe6f2fb4810583307923",
+      "path": "python/p120.py",
+      "sha256": "0fa5031f60fc4762f771c11a6e71dcaa5805235349c348f33d7faecce6b4bc92",
+      "entry": "compute",
+      "targets": [
+        "LOAD_NAME",
+        "STORE_NAME"
+      ],
+      "executed": {
+        "<module>": {
+          "LOAD_CONST": 3,
+          "MAKE_FUNCTION": 1,
+          "STORE_NAME": 1,
+          "LOAD_NAME": 3,
+          "COMPARE_OP": 1,
+          "POP_JUMP_IF_FALSE": 1,
+          "NOT_TAKEN": 1,
+          "PUSH_NULL": 2,
+          "CALL": 2,
+          "POP_TOP": 1,
+          "RETURN_VALUE": 1
+        },
+        "compute": {
+          "LOAD_GLOBAL": 3,
+          "LOAD_CONST": 2,
+          "MAKE_FUNCTION": 1,
+          "LOAD_SMALL_INT": 1,
+          "CALL": 4,
+          "GET_ITER": 1,
+          "STORE_FAST": 1,
+          "LOAD_FAST_BORROW": 1,
+          "RETURN_VALUE": 1
+        },
+        "compute.<locals>.<genexpr>": {
+          "LOAD_FAST": 1,
+          "FOR_ITER": 1,
+          "STORE_FAST_LOAD_FAST": 1,
+          "LOAD_FAST_LOAD_FAST": 1,
+          "LOAD_SMALL_INT": 4,
+          "BINARY_OP": 3,
+          "COMPARE_OP": 1,
+          "POP_JUMP_IF_FALSE": 1,
+          "NOT_TAKEN": 1,
+          "JUMP_FORWARD": 1,
+          "YIELD_VALUE": 1,
+          "POP_TOP": 1,
+          "JUMP_BACKWARD": 1,
+          "POP_ITER": 1,
+          "LOAD_CONST": 1,
+          "RETURN_VALUE": 1
+        }
+      },
+      "stdout": "333082500\r\n",
+      "before": [
+        {
+          "routes": [
+            "child",
+            "child",
+            "child",
+            "child"
+          ],
+          "ms": [
+            42.4935,
+            31.9734,
+            44.3221,
+            35.1329
+          ]
+        },
+        {
+          "routes": [
+            "child",
+            "child",
+            "child",
+            "child"
+          ],
+          "ms": [
+            58.6422,
+            54.3752,
+            33.3665,
+            44.2377
+          ]
+        },
+        {
+          "routes": [
+            "child",
+            "child",
+            "child",
+            "child"
+          ],
+          "ms": [
+            57.9382,
+            48.8602,
+            32.4999,
+            40.3951
+          ]
+        },
+        {
+          "routes": [
+            "child",
+            "child",
+            "child",
+            "child"
+          ],
+          "ms": [
+            44.1999,
+            33.1978,
+            28.9536,
+            28.263
+          ]
+        }
+      ],
+      "after": [
+        {
+          "routes": [
+            "child",
+            "native",
+            "reused",
+            "reused"
+          ],
+          "ms": [
+            43.3786,
+            1.9409,
+            0.3485,
+            0.5888
+          ]
+        },
+        {
+          "routes": [
+            "child",
+            "native",
+            "reused",
+            "reused"
+          ],
+          "ms": [
+            58.4742,
+            3.0765,
+            0.3453,
+            0.3214
+          ]
+        },
+        {
+          "routes": [
+            "child",
+            "native",
+            "reused",
+            "reused"
+          ],
+          "ms": [
+            39.8568,
+            1.8782,
+            0.303,
+            0.287
+          ]
+        },
+        {
+          "routes": [
+            "child",
+            "native",
+            "reused",
+            "reused"
+          ],
+          "ms": [
+            52.8578,
+            2.5852,
+            0.8051,
+            0.3244
+          ]
+        }
+      ],
+      "compute": [
+        {
+          "python": [
+            0.0412,
+            0.0403,
+            0.0397,
+            0.0397,
+            0.0395,
+            0.0394,
+            0.0394,
+            0.0395,
+            0.0394,
+            0.0395,
+            0.0395,
+            0.0395,
+            0.0394,
+            0.0395,
+            0.0393,
+            0.0395,
+            0.0395,
+            0.0519,
+            0.0643,
+            0.0435,
+            0.039,
+            0.0387,
+            0.0386,
+            0.0388,
+            0.0387,
+            0.0385,
+            0.0385,
+            0.0387,
+            0.0386,
+            0.0385,
+            0.0386
+          ],
+          "native": [
+            0.0011,
+            0.0011,
+            0.0011,
+            0.0011,
+            0.0011,
+            0.0011,
+            0.0011,
+            0.0011,
+            0.0011,
+            0.001,
+            0.0023,
+            0.0022,
+            0.0011,
+            0.0012,
+            0.0011,
+            0.0011,
+            0.0011,
+            0.001,
+            0.0019,
+            0.0011,
+            0.0011,
+            0.0011,
+            0.0011,
+            0.0011,
+            0.0011,
+            0.0011,
+            0.0011,
+            0.001,
+            0.0011,
+            0.0011,
+            0.0019
+          ],
+          "hz": 10000000,
+          "excluded_entries": 2
+        },
+        {
+          "native": [
+            0.0011,
+            0.0011,
+            0.0011,
+            0.0011,
+            0.0011,
+            0.0012,
+            0.0011,
+            0.0011,
+            0.0011,
+            0.0011,
+            0.0011,
+            0.0018,
+            0.0011,
+            0.0011,
+            0.0012,
+            0.0011,
+            0.0011,
+            0.0011,
+            0.0011,
+            0.0011,
+            0.0011,
+            0.0011,
+            0.0011,
+            0.0011,
+            0.0011,
+            0.0011,
+            0.0011,
+            0.0014,
+            0.0011,
+            0.0011,
+            0.0012
+          ],
+          "hz": 10000000,
+          "excluded_entries": 2,
+          "python": [
+            0.0438,
+            0.0399,
+            0.0396,
+            0.0394,
+            0.0393,
+            0.0391,
+            0.0392,
+            0.0393,
+            0.0393,
+            0.0393,
+            0.0392,
+            0.0392,
+            0.0477,
+            0.0391,
+            0.0393,
+            0.0563,
+            0.0403,
+            0.0389,
+            0.0388,
+            0.0387,
+            0.0387,
+            0.0386,
+            0.0481,
+            0.0383,
+            0.0383,
+            0.0406,
+            0.0384,
+            0.0384,
+            0.0383,
+            0.0383,
+            0.0383
+          ]
+        },
+        {
+          "python": [
+            0.1213,
+            0.1165,
+            0.0788,
+            0.0392,
+            0.0767,
+            0.0391,
+            0.039,
+            0.039,
+            0.0447,
+            0.1384,
+            0.0392,
+            0.0966,
+            0.0851,
+            0.0402,
+            0.0958,
+            0.0392,
+            0.0447,
+            0.1193,
+            0.0393,
+            0.039,
+            0.039,
+            0.0912,
+            0.1879,
+            0.041,
+            0.0391,
+            0.0391,
+            0.0451,
+            0.0833,
+            0.094,
+            0.0403,
+            0.0392
+          ],
+          "native": [
+            0.0019,
+            0.0011,
+            0.0011,
+            0.0011,
+            0.0011,
+            0.001,
+            0.0011,
+            0.0011,
+            0.0011,
+            0.0011,
+            0.0011,
+            0.0011,
+            0.0011,
+            0.0011,
+            0.0011,
+            0.0011,
+            0.0011,
+            0.0011,
+            0.0011,
+            0.0011,
+            0.0011,
+            0.0011,
+            0.0011,
+            0.0011,
+            0.001,
+            0.0011,
+            0.0011,
+            0.0011,
+            0.0011,
+            0.0011,
+            0.0011
+          ],
+          "hz": 10000000,
+          "excluded_entries": 2
+        },
+        {
+          "native": [
+            0.0011,
+            0.0018,
+            0.001,
+            0.001,
+            0.001,
+            0.0011,
+            0.0011,
+            0.0011,
+            0.0011,
+            0.0011,
+            0.0016,
+            0.0011,
+            0.0011,
+            0.0011,
+            0.0011,
+            0.0018,
+            0.0011,
+            0.0011,
+            0.0011,
+            0.0011,
+            0.0017,
+            0.0011,
+            0.0011,
+            0.0011,
+            0.0011,
+            0.0011,
+            0.0011,
+            0.0011,
+            0.0011,
+            0.0011,
+            0.0011
+          ],
+          "hz": 10000000,
+          "excluded_entries": 2,
+          "python": [
+            0.0775,
+            0.0804,
+            0.0759,
+            0.0782,
+            0.0786,
+            0.0791,
+            0.0785,
+            0.0778,
+            0.0797,
+            0.0785,
+            0.0794,
+            0.0786,
+            0.0827,
+            0.0788,
+            0.0791,
+            0.0777,
+            0.0796,
+            0.0776,
+            0.0807,
+            0.0777,
+            0.0801,
+            0.0783,
+            0.0787,
+            0.0795,
+            0.0838,
+            0.0813,
+            0.0786,
+            0.0794,
+            0.0788,
+            0.0806,
+            0.0827
+          ]
+        }
+      ],
+      "before_resident": false,
+      "before_cold_ms": 51.069050000000004,
+      "before_warm_ms": 37.62479999999999,
+      "after_resident": true,
+      "after_cold_ms": 48.1182,
+      "after_warm_ms": 0.401,
+      "runtime": "3.14.4 (heads/rp/entry-toll-2-dirty:8adb6a2, Nov 19 2026, 11:56:33) [MSC v.1944 64 bit (AMD64)]",
+      "python_ms": 0.04205,
+      "native_ms": 0.0011,
+      "compute_ratio": 38.22727272727272
+    },
+    "n116": {
+      "improvement": "captured helper reduction over seeded arrays",
+      "repo": "nayuki/Project-Euler-solutions",
+      "commit": "12f3dbc66ab9b7905c6cfe6f2fb4810583307923",
+      "path": "python/p116.py",
+      "sha256": "708cee85914b505f4238389ac08622b46142dde28b75255ce725251ae4ca6925",
+      "entry": "compute",
+      "targets": [
+        "LOAD_NAME",
+        "STORE_DEREF",
+        "STORE_NAME"
+      ],
+      "executed": {
+        "<module>": {
+          "LOAD_CONST": 4,
+          "MAKE_FUNCTION": 2,
+          "STORE_NAME": 2,
+          "LOAD_NAME": 3,
+          "COMPARE_OP": 1,
+          "POP_JUMP_IF_FALSE": 1,
+          "NOT_TAKEN": 1,
+          "PUSH_NULL": 2,
+          "CALL": 2,
+          "POP_TOP": 1,
+          "RETURN_VALUE": 1
+        },
+        "compute": {
+          "LOAD_SMALL_INT": 3,
+          "STORE_DEREF": 1,
+          "LOAD_GLOBAL": 3,
+          "LOAD_FAST_BORROW": 1,
+          "BUILD_TUPLE": 1,
+          "LOAD_CONST": 1,
+          "MAKE_FUNCTION": 1,
+          "SET_FUNCTION_ATTRIBUTE": 1,
+          "CALL": 4,
+          "GET_ITER": 1,
+          "RETURN_VALUE": 1
+        },
+        "compute.<locals>.<genexpr>": {
+          "LOAD_FAST": 1,
+          "FOR_ITER": 1,
+          "STORE_FAST": 1,
+          "LOAD_GLOBAL": 1,
+          "LOAD_DEREF": 1,
+          "LOAD_FAST_BORROW": 1,
+          "CALL": 1,
+          "YIELD_VALUE": 1,
+          "POP_TOP": 1,
+          "JUMP_BACKWARD": 1,
+          "POP_ITER": 1,
+          "LOAD_CONST": 1,
+          "RETURN_VALUE": 1
+        },
+        "count_ways": {
+          "LOAD_SMALL_INT": 5,
+          "BUILD_LIST": 2,
+          "LOAD_FAST_BORROW": 4,
+          "BINARY_OP": 12,
+          "STORE_FAST": 2,
+          "LOAD_GLOBAL": 2,
+          "CALL": 2,
+          "GET_ITER": 1,
+          "FOR_ITER": 1,
+          "LOAD_FAST_BORROW_LOAD_FAST_BORROW": 5,
+          "COPY": 4,
+          "SWAP": 4,
+          "STORE_SUBSCR": 2,
+          "COMPARE_OP": 1,
+          "POP_JUMP_IF_TRUE": 1,
+          "NOT_TAKEN": 1,
+          "JUMP_BACKWARD": 2,
+          "POP_ITER": 1,
+          "LOAD_CONST": 1,
+          "RETURN_VALUE": 1
+        }
+      },
+      "stdout": "20492570929\r\n",
+      "before": [
+        {
+          "routes": [
+            "child",
+            "child",
+            "child",
+            "child"
+          ],
+          "ms": [
+            42.353,
+            32.432,
+            33.4647,
+            42.0165
+          ]
+        },
+        {
+          "routes": [
+            "child",
+            "child",
+            "child",
+            "child"
+          ],
+          "ms": [
+            45.322,
+            46.2509,
+            29.7233,
+            45.7016
+          ]
+        },
+        {
+          "routes": [
+            "child",
+            "child",
+            "child",
+            "child"
+          ],
+          "ms": [
+            40.0473,
+            34.75,
+            36.9983,
+            43.0329
+          ]
+        },
+        {
+          "routes": [
+            "child",
+            "child",
+            "child",
+            "child"
+          ],
+          "ms": [
+            48.9917,
+            34.8117,
+            37.1767,
+            33.2808
+          ]
+        }
+      ],
+      "after": [
+        {
+          "routes": [
+            "child",
+            "native",
+            "reused",
+            "reused"
+          ],
+          "ms": [
+            40.7789,
+            2.6078,
+            0.3571,
+            0.3663
+          ]
+        },
+        {
+          "routes": [
+            "child",
+            "native",
+            "reused",
+            "reused"
+          ],
+          "ms": [
+            41.5523,
+            2.2914,
+            0.2828,
+            0.2791
+          ]
+        },
+        {
+          "routes": [
+            "child",
+            "native",
+            "reused",
+            "reused"
+          ],
+          "ms": [
+            52.7373,
+            4.2573,
+            0.4774,
+            0.3033
+          ]
+        },
+        {
+          "routes": [
+            "child",
+            "native",
+            "reused",
+            "reused"
+          ],
+          "ms": [
+            47.9784,
+            2.2137,
+            0.4957,
+            0.3085
+          ]
+        }
+      ],
+      "compute": [
+        {
+          "python": [
+            0.0115,
+            0.0104,
+            0.0098,
+            0.0093,
+            0.0092,
+            0.0093,
+            0.0092,
+            0.0093,
+            0.0092,
+            0.0093,
+            0.0092,
+            0.0092,
+            0.0091,
+            0.0092,
+            0.0092,
+            0.0091,
+            0.0092,
+            0.0092,
+            0.0093,
+            0.0092,
+            0.0092,
+            0.0092,
+            0.0091,
+            0.0091,
+            0.0092,
+            0.0091,
+            0.0092,
+            0.0091,
+            0.0092,
+            0.0091,
+            0.0092
+          ],
+          "native": [
+            0.0009,
+            0.0008,
+            0.0008,
+            0.0008,
+            0.0007,
+            0.0007,
+            0.0007,
+            0.0007,
+            0.0007,
+            0.0007,
+            0.0007,
+            0.0007,
+            0.0007,
+            0.0008,
+            0.0007,
+            0.0008,
+            0.0008,
+            0.0007,
+            0.0007,
+            0.0008,
+            0.0007,
+            0.0007,
+            0.0007,
+            0.0007,
+            0.0009,
+            0.0007,
+            0.0007,
+            0.0007,
+            0.0008,
+            0.0007,
+            0.0007
+          ],
+          "hz": 10000000,
+          "excluded_entries": 2
+        },
+        {
+          "native": [
+            0.0009,
+            0.0009,
+            0.0007,
+            0.0009,
+            0.0007,
+            0.0008,
+            0.0009,
+            0.0008,
+            0.0008,
+            0.0007,
+            0.0007,
+            0.0007,
+            0.0008,
+            0.0007,
+            0.0008,
+            0.0007,
+            0.0008,
+            0.0007,
+            0.0008,
+            0.0007,
+            0.0007,
+            0.0007,
+            0.0008,
+            0.0007,
+            0.0007,
+            0.0007,
+            0.0008,
+            0.0007,
+            0.0007,
+            0.0007,
+            0.0008
+          ],
+          "hz": 10000000,
+          "excluded_entries": 2,
+          "python": [
+            0.0113,
+            0.0102,
+            0.0097,
+            0.0094,
+            0.0093,
+            0.0093,
+            0.0092,
+            0.0094,
+            0.0093,
+            0.0092,
+            0.0093,
+            0.0092,
+            0.0092,
+            0.0092,
+            0.0092,
+            0.0092,
+            0.0092,
+            0.0092,
+            0.0093,
+            0.0093,
+            0.0092,
+            0.0092,
+            0.0092,
+            0.0092,
+            0.0092,
+            0.0091,
+            0.0091,
+            0.0092,
+            0.0092,
+            0.0092,
+            0.0092
+          ]
+        },
+        {
+          "python": [
+            0.0114,
+            0.0103,
+            0.0099,
+            0.0094,
+            0.0094,
+            0.0093,
+            0.0095,
+            0.0094,
+            0.0094,
+            0.0094,
+            0.0093,
+            0.0094,
+            0.0093,
+            0.0094,
+            0.0094,
+            0.0093,
+            0.0094,
+            0.0094,
+            0.0094,
+            0.0093,
+            0.0094,
+            0.0094,
+            0.0093,
+            0.0094,
+            0.0094,
+            0.0094,
+            0.0094,
+            0.0093,
+            0.0094,
+            0.0094,
+            0.0093
+          ],
+          "native": [
+            0.0008,
+            0.0007,
+            0.0007,
+            0.0007,
+            0.0008,
+            0.0007,
+            0.0008,
+            0.0007,
+            0.0007,
+            0.0007,
+            0.0007,
+            0.0007,
+            0.0007,
+            0.0007,
+            0.0007,
+            0.0007,
+            0.0007,
+            0.0008,
+            0.0007,
+            0.0007,
+            0.0008,
+            0.0007,
+            0.0007,
+            0.0007,
+            0.0008,
+            0.0007,
+            0.0007,
+            0.0007,
+            0.0007,
+            0.0007,
+            0.0007
+          ],
+          "hz": 10000000,
+          "excluded_entries": 2
+        },
+        {
+          "native": [
+            0.0008,
+            0.0008,
+            0.0007,
+            0.0007,
+            0.0008,
+            0.0007,
+            0.0007,
+            0.0007,
+            0.0007,
+            0.0007,
+            0.0008,
+            0.0007,
+            0.0007,
+            0.0008,
+            0.0007,
+            0.0007,
+            0.0007,
+            0.0007,
+            0.0007,
+            0.0007,
+            0.0007,
+            0.0008,
+            0.0007,
+            0.0007,
+            0.0007,
+            0.0007,
+            0.0007,
+            0.0008,
+            0.0007,
+            0.0008,
+            0.0007
+          ],
+          "hz": 10000000,
+          "excluded_entries": 2,
+          "python": [
+            0.0112,
+            0.0103,
+            0.0098,
+            0.0093,
+            0.0092,
+            0.0092,
+            0.0092,
+            0.0124,
+            0.0117,
+            0.0151,
+            0.0154,
+            0.0155,
+            0.0153,
+            0.0156,
+            0.0156,
+            0.0156,
+            0.0155,
+            0.0154,
+            0.0159,
+            0.0155,
+            0.0154,
+            0.0157,
+            0.0158,
+            0.016,
+            0.0158,
+            0.0156,
+            0.0162,
+            0.0159,
+            0.0155,
+            0.0154,
+            0.0154
+          ]
+        }
+      ],
+      "before_resident": false,
+      "before_cold_ms": 43.837500000000006,
+      "before_warm_ms": 37.726524999999995,
+      "after_resident": true,
+      "after_cold_ms": 44.76535,
+      "after_warm_ms": 0.376025,
+      "runtime": "3.14.4 (heads/rp/entry-toll-2-dirty:8adb6a2, Nov 19 2026, 11:56:33) [MSC v.1944 64 bit (AMD64)]",
+      "python_ms": 0.0093,
+      "native_ms": 0.0007,
+      "compute_ratio": 13.285714285714285
+    },
+    "n117": {
+      "improvement": "seeded array with sliced reductions",
+      "repo": "nayuki/Project-Euler-solutions",
+      "commit": "12f3dbc66ab9b7905c6cfe6f2fb4810583307923",
+      "path": "python/p117.py",
+      "sha256": "095249fa8fc426d2fcf96863c655ff2a67b4e964fcf3840c39a2a723674bcb90",
+      "entry": "compute",
+      "targets": [
+        "LOAD_NAME",
+        "STORE_NAME"
+      ],
+      "executed": {
+        "<module>": {
+          "LOAD_CONST": 3,
+          "MAKE_FUNCTION": 1,
+          "STORE_NAME": 1,
+          "LOAD_NAME": 3,
+          "COMPARE_OP": 1,
+          "POP_JUMP_IF_FALSE": 1,
+          "NOT_TAKEN": 1,
+          "PUSH_NULL": 2,
+          "CALL": 2,
+          "POP_TOP": 1,
+          "RETURN_VALUE": 1
+        },
+        "compute": {
+          "LOAD_SMALL_INT": 6,
+          "STORE_FAST": 3,
+          "BUILD_LIST": 2,
+          "LOAD_FAST_BORROW": 6,
+          "BINARY_OP": 6,
+          "LOAD_GLOBAL": 5,
+          "CALL": 5,
+          "GET_ITER": 1,
+          "FOR_ITER": 1,
+          "LOAD_FAST_BORROW_LOAD_FAST_BORROW": 1,
+          "COPY": 2,
+          "BINARY_SLICE": 1,
+          "SWAP": 2,
+          "STORE_SUBSCR": 1,
+          "JUMP_BACKWARD": 1,
+          "POP_ITER": 1,
+          "LOAD_CONST": 1,
+          "RETURN_VALUE": 1
+        }
+      },
+      "stdout": "100808458960497\r\n",
+      "before": [
+        {
+          "routes": [
+            "child",
+            "child",
+            "child",
+            "child"
+          ],
+          "ms": [
+            38.4918,
+            31.8669,
+            28.4295,
+            40.1877
+          ]
+        },
+        {
+          "routes": [
+            "child",
+            "child",
+            "child",
+            "child"
+          ],
+          "ms": [
+            55.3329,
+            35.6693,
+            31.5855,
+            30.6503
+          ]
+        },
+        {
+          "routes": [
+            "child",
+            "child",
+            "child",
+            "child"
+          ],
+          "ms": [
+            40.0553,
+            33.897,
+            30.8527,
+            30.593
+          ]
+        },
+        {
+          "routes": [
+            "child",
+            "child",
+            "child",
+            "child"
+          ],
+          "ms": [
+            40.6575,
+            34.8042,
+            33.4343,
+            47.3792
+          ]
+        }
+      ],
+      "after": [
+        {
+          "routes": [
+            "child",
+            "native",
+            "reused",
+            "reused"
+          ],
+          "ms": [
+            40.8323,
+            1.9568,
+            0.3798,
+            0.3352
+          ]
+        },
+        {
+          "routes": [
+            "child",
+            "native",
+            "reused",
+            "reused"
+          ],
+          "ms": [
+            41.1131,
+            2.0549,
+            0.2757,
+            0.2696
+          ]
+        },
+        {
+          "routes": [
+            "child",
+            "native",
+            "reused",
+            "reused"
+          ],
+          "ms": [
+            43.9917,
+            2.0658,
+            0.3046,
+            0.427
+          ]
+        },
+        {
+          "routes": [
+            "child",
+            "native",
+            "reused",
+            "reused"
+          ],
+          "ms": [
+            43.1609,
+            1.9357,
+            0.2971,
+            0.2874
+          ]
+        }
+      ],
+      "compute": [
+        {
+          "python": [
+            0.0093,
+            0.0077,
+            0.0074,
+            0.0068,
+            0.0073,
+            0.0071,
+            0.0062,
+            0.007,
+            0.007,
+            0.0062,
+            0.0071,
+            0.0062,
+            0.007,
+            0.0062,
+            0.007,
+            0.0062,
+            0.0071,
+            0.0062,
+            0.0071,
+            0.0061,
+            0.0071,
+            0.0061,
+            0.0071,
+            0.0062,
+            0.0071,
+            0.0063,
+            0.007,
+            0.0062,
+            0.007,
+            0.0062,
+            0.007
+          ],
+          "native": [
+            0.0007,
+            0.0006,
+            0.0007,
+            0.0007,
+            0.0006,
+            0.0006,
+            0.0006,
+            0.0006,
+            0.0006,
+            0.0007,
+            0.0007,
+            0.0006,
+            0.0006,
+            0.0006,
+            0.0006,
+            0.0006,
+            0.0006,
+            0.0008,
+            0.001,
+            0.0007,
+            0.0007,
+            0.0006,
+            0.0006,
+            0.0006,
+            0.001,
+            0.0006,
+            0.0007,
+            0.0006,
+            0.0007,
+            0.0007,
+            0.0007
+          ],
+          "hz": 10000000,
+          "excluded_entries": 2
+        },
+        {
+          "native": [
+            0.0007,
+            0.0006,
+            0.0006,
+            0.0007,
+            0.0009,
+            0.0007,
+            0.0006,
+            0.0007,
+            0.0008,
+            0.0007,
+            0.0006,
+            0.0006,
+            0.0006,
+            0.0008,
+            0.0006,
+            0.0007,
+            0.0007,
+            0.001,
+            0.001,
+            0.0006,
+            0.0008,
+            0.0006,
+            0.0006,
+            0.0006,
+            0.0006,
+            0.0006,
+            0.0007,
+            0.0007,
+            0.0006,
+            0.0009,
+            0.0007
+          ],
+          "hz": 10000000,
+          "excluded_entries": 2,
+          "python": [
+            0.0157,
+            0.0132,
+            0.0124,
+            0.0117,
+            0.0116,
+            0.0124,
+            0.0119,
+            0.0115,
+            0.0114,
+            0.0121,
+            0.0131,
+            0.0122,
+            0.0108,
+            0.0113,
+            0.0128,
+            0.0115,
+            0.0126,
+            0.0119,
+            0.0128,
+            0.0135,
+            0.0124,
+            0.0115,
+            0.0111,
+            0.014,
+            0.0089,
+            0.0082,
+            0.0065,
+            0.007,
+            0.0063,
+            0.0072,
+            0.0063
+          ]
+        },
+        {
+          "python": [
+            0.0092,
+            0.0088,
+            0.0137,
+            0.008,
+            0.0072,
+            0.0073,
+            0.0072,
+            0.0072,
+            0.0072,
+            0.0074,
+            0.0073,
+            0.0071,
+            0.0072,
+            0.0071,
+            0.0071,
+            0.0072,
+            0.0071,
+            0.0072,
+            0.0072,
+            0.0072,
+            0.0071,
+            0.0072,
+            0.0071,
+            0.0067,
+            0.0077,
+            0.0099,
+            0.0073,
+            0.0072,
+            0.0071,
+            0.0072,
+            0.0072
+          ],
+          "native": [
+            0.0007,
+            0.0006,
+            0.0006,
+            0.0007,
+            0.0006,
+            0.0007,
+            0.0008,
+            0.0007,
+            0.0007,
+            0.0007,
+            0.0006,
+            0.0006,
+            0.0008,
+            0.0006,
+            0.0006,
+            0.0007,
+            0.0006,
+            0.0007,
+            0.001,
+            0.0009,
+            0.0007,
+            0.0007,
+            0.0006,
+            0.0007,
+            0.0006,
+            0.0006,
+            0.0006,
+            0.0006,
+            0.0006,
+            0.0007,
+            0.0008
+          ],
+          "hz": 10000000,
+          "excluded_entries": 2
+        },
+        {
+          "native": [
+            0.0009,
+            0.0006,
+            0.0009,
+            0.0008,
+            0.0009,
+            0.0006,
+            0.0006,
+            0.0007,
+            0.0007,
+            0.0006,
+            0.0007,
+            0.0007,
+            0.0006,
+            0.0007,
+            0.0006,
+            0.0006,
+            0.0006,
+            0.001,
+            0.0006,
+            0.0006,
+            0.0007,
+            0.0007,
+            0.0007,
+            0.0007,
+            0.0007,
+            0.0006,
+            0.0006,
+            0.0006,
+            0.0006,
+            0.0006,
+            0.0007
+          ],
+          "hz": 10000000,
+          "excluded_entries": 2,
+          "python": [
+            0.0099,
+            0.0076,
+            0.0069,
+            0.007,
+            0.0073,
+            0.0066,
+            0.0072,
+            0.0067,
+            0.0071,
+            0.0067,
+            0.0073,
+            0.0065,
+            0.0071,
+            0.0065,
+            0.0072,
+            0.0072,
+            0.0072,
+            0.0071,
+            0.0072,
+            0.0066,
+            0.0072,
+            0.0065,
+            0.0071,
+            0.0065,
+            0.0072,
+            0.0065,
+            0.0069,
+            0.0071,
+            0.0068,
+            0.0069,
+            0.0071
+          ]
+        }
+      ],
+      "before_resident": false,
+      "before_cold_ms": 40.3564,
+      "before_warm_ms": 32.71325,
+      "after_resident": true,
+      "after_cold_ms": 42.137,
+      "after_warm_ms": 0.324875,
+      "runtime": "3.14.4 (heads/rp/entry-toll-2-dirty:8adb6a2, Nov 19 2026, 11:56:33) [MSC v.1944 64 bit (AMD64)]",
+      "python_ms": 0.00715,
+      "native_ms": 0.0007,
+      "compute_ratio": 10.214285714285715
+    },
+    "a0731": {
+      "improvement": "imported binary gcd",
+      "repo": "TheAlgorithms/Python",
+      "commit": "9059f70e80e3be3c987b9e7c20d63f5053b0d440",
+      "path": "project_euler/problem_073/sol1.py",
+      "sha256": "be09bf561a28686a1b7e468ad3bca1a0296ec4afd228b898c5a17f44e6bd4e98",
+      "entry": "solution",
+      "targets": [
+        "IMPORT_FROM",
+        "IMPORT_NAME",
+        "LOAD_NAME",
+        "STORE_NAME"
+      ],
+      "executed": {
+        "<module>": {
+          "LOAD_CONST": 8,
+          "STORE_NAME": 3,
+          "LOAD_SMALL_INT": 1,
+          "IMPORT_NAME": 1,
+          "IMPORT_FROM": 1,
+          "POP_TOP": 2,
+          "MAKE_FUNCTION": 2,
+          "SET_FUNCTION_ATTRIBUTE": 2,
+          "LOAD_NAME": 3,
+          "COMPARE_OP": 1,
+          "POP_JUMP_IF_FALSE": 1,
+          "NOT_TAKEN": 1,
+          "PUSH_NULL": 2,
+          "CALL": 2,
+          "CONVERT_VALUE": 1,
+          "FORMAT_SIMPLE": 1,
+          "BUILD_STRING": 1,
+          "RETURN_VALUE": 1
+        },
+        "solution": {
+          "LOAD_SMALL_INT": 14,
+          "STORE_FAST": 8,
+          "LOAD_GLOBAL": 3,
+          "LOAD_FAST_BORROW": 8,
+          "BINARY_OP": 10,
+          "CALL": 3,
+          "GET_ITER": 2,
+          "FOR_ITER": 2,
+          "COMPARE_OP": 2,
+          "POP_JUMP_IF_FALSE": 1,
+          "NOT_TAKEN": 2,
+          "LOAD_FAST_BORROW_LOAD_FAST_BORROW": 2,
+          "POP_JUMP_IF_TRUE": 1,
+          "JUMP_BACKWARD": 3,
+          "POP_ITER": 2,
+          "RETURN_VALUE": 1
+        }
+      },
+      "stdout": "solution() = 7295372\r\n",
+      "before": [
+        {
+          "routes": [
+            "child",
+            "child",
+            "child",
+            "child"
+          ],
+          "ms": [
+            1062.4272,
+            987.3557,
+            929.8318,
+            870.7623
+          ]
+        },
+        {
+          "routes": [
+            "child",
+            "child",
+            "child",
+            "child"
+          ],
+          "ms": [
+            1068.857,
+            904.5853,
+            954.2493,
+            947.8944
+          ]
+        },
+        {
+          "routes": [
+            "child",
+            "child",
+            "child",
+            "child"
+          ],
+          "ms": [
+            868.4832,
+            988.3825,
+            966.0104,
+            931.0844
+          ]
+        },
+        {
+          "routes": [
+            "child",
+            "child",
+            "child",
+            "child"
+          ],
+          "ms": [
+            952.9351,
+            903.3523,
+            974.1959,
+            895.9167
+          ]
+        }
+      ],
+      "after": [
+        {
+          "routes": [
+            "child",
+            "native",
+            "reused",
+            "reused"
+          ],
+          "ms": [
+            450.7511,
+            355.6846,
+            363.1404,
+            344.8887
+          ]
+        },
+        {
+          "routes": [
+            "child",
+            "native",
+            "reused",
+            "reused"
+          ],
+          "ms": [
+            390.7455,
+            345.3704,
+            350.4415,
+            360.0901
+          ]
+        },
+        {
+          "routes": [
+            "child",
+            "native",
+            "reused",
+            "reused"
+          ],
+          "ms": [
+            410.3845,
+            342.974,
+            355.2356,
+            426.8227
+          ]
+        },
+        {
+          "routes": [
+            "child",
+            "native",
+            "reused",
+            "reused"
+          ],
+          "ms": [
+            420.7573,
+            346.093,
+            341.9215,
+            370.8882
+          ]
+        }
+      ],
+      "compute": [
+        {
+          "python": [
+            541.7848,
+            536.9267
+          ],
+          "native": [
+            432.552,
+            348.292
+          ],
+          "hz": 10000000,
+          "excluded_entries": 2
+        },
+        {
+          "native": [
+            351.6426,
+            334.3466
+          ],
+          "hz": 10000000,
+          "excluded_entries": 2,
+          "python": [
+            581.8296,
+            592.397
+          ]
+        },
+        {
+          "python": [
+            549.0099,
+            602.1622
+          ],
+          "native": [
+            369.5285,
+            375.9034
+          ],
+          "hz": 10000000,
+          "excluded_entries": 2
+        },
+        {
+          "native": [
+            367.5806,
+            341.9749
+          ],
+          "hz": 10000000,
+          "excluded_entries": 2,
+          "python": [
+            586.3388,
+            580.1281
+          ]
+        }
+      ],
+      "before_resident": false,
+      "before_cold_ms": 1007.6811500000001,
+      "before_warm_ms": 941.80185,
+      "after_resident": true,
+      "after_cold_ms": 415.5709,
+      "after_warm_ms": 355.835325,
+      "runtime": "3.14.4 (heads/rp/entry-toll-2-dirty:8adb6a2, Nov 19 2026, 11:56:33) [MSC v.1944 64 bit (AMD64)]",
+      "python_ms": 579.40975,
+      "native_ms": 363.74685,
+      "compute_ratio": 1.5928928319241804
+    },
+    "n030": {
+      "improvement": "decimal digit powers",
+      "repo": "nayuki/Project-Euler-solutions",
+      "commit": "12f3dbc66ab9b7905c6cfe6f2fb4810583307923",
+      "path": "python/p030.py",
+      "sha256": "6d8d5d77d86295d79a3ca875c7d29546f4fb6cdd54bfc48d06eaef0caeadfd50",
+      "entry": "compute",
+      "targets": [
+        "LOAD_NAME",
+        "STORE_NAME"
+      ],
+      "executed": {
+        "<module>": {
+          "LOAD_CONST": 4,
+          "MAKE_FUNCTION": 2,
+          "STORE_NAME": 2,
+          "LOAD_NAME": 3,
+          "COMPARE_OP": 1,
+          "POP_JUMP_IF_FALSE": 1,
+          "NOT_TAKEN": 1,
+          "PUSH_NULL": 2,
+          "CALL": 2,
+          "POP_TOP": 1,
+          "RETURN_VALUE": 1
+        },
+        "compute": {
+          "LOAD_GLOBAL": 3,
+          "LOAD_CONST": 2,
+          "MAKE_FUNCTION": 1,
+          "LOAD_SMALL_INT": 1,
+          "CALL": 4,
+          "GET_ITER": 1,
+          "STORE_FAST": 1,
+          "LOAD_FAST_BORROW": 1,
+          "RETURN_VALUE": 1
+        },
+        "compute.<locals>.<genexpr>": {
+          "LOAD_FAST": 1,
+          "FOR_ITER": 1,
+          "STORE_FAST_LOAD_FAST": 1,
+          "LOAD_GLOBAL": 1,
+          "LOAD_FAST_BORROW": 2,
+          "CALL": 1,
+          "COMPARE_OP": 1,
+          "POP_JUMP_IF_TRUE": 1,
+          "NOT_TAKEN": 1,
+          "JUMP_BACKWARD": 2,
+          "YIELD_VALUE": 1,
+          "POP_TOP": 1,
+          "POP_ITER": 1,
+          "LOAD_CONST": 1,
+          "RETURN_VALUE": 1
+        },
+        "fifth_power_digit_sum": {
+          "LOAD_GLOBAL": 2,
+          "LOAD_CONST": 1,
+          "MAKE_FUNCTION": 1,
+          "LOAD_FAST_BORROW": 1,
+          "CALL": 3,
+          "GET_ITER": 1,
+          "RETURN_VALUE": 1
+        },
+        "fifth_power_digit_sum.<locals>.<genexpr>": {
+          "LOAD_FAST": 1,
+          "FOR_ITER": 1,
+          "STORE_FAST": 1,
+          "LOAD_GLOBAL": 1,
+          "LOAD_FAST_BORROW": 1,
+          "CALL": 1,
+          "LOAD_SMALL_INT": 1,
+          "BINARY_OP": 1,
+          "YIELD_VALUE": 1,
+          "POP_TOP": 1,
+          "JUMP_BACKWARD": 1,
+          "POP_ITER": 1,
+          "LOAD_CONST": 1,
+          "RETURN_VALUE": 1
+        }
+      },
+      "stdout": "443839\r\n",
+      "before": [
+        {
+          "routes": [
+            "child",
+            "child",
+            "child",
+            "child"
+          ],
+          "ms": [
+            647.161,
+            623.3881,
+            584.0229,
+            681.9185
+          ]
+        },
+        {
+          "routes": [
+            "child",
+            "child",
+            "child",
+            "child"
+          ],
+          "ms": [
+            646.6033,
+            692.0013,
+            665.1753,
+            647.2758
+          ]
+        },
+        {
+          "routes": [
+            "child",
+            "child",
+            "child",
+            "child"
+          ],
+          "ms": [
+            721.8898,
+            651.4057,
+            681.2941,
+            592.8642
+          ]
+        },
+        {
+          "routes": [
+            "child",
+            "child",
+            "child",
+            "child"
+          ],
+          "ms": [
+            756.482,
+            624.4761,
+            674.3028,
+            718.2757
+          ]
+        }
+      ],
+      "after": [
+        {
+          "routes": [
+            "child",
+            "native",
+            "reused",
+            "reused"
+          ],
+          "ms": [
+            138.3517,
+            71.8767,
+            67.5815,
+            83.3467
+          ]
+        },
+        {
+          "routes": [
+            "child",
+            "native",
+            "reused",
+            "reused"
+          ],
+          "ms": [
+            145.3074,
+            69.5852,
+            93.0512,
+            93.1588
+          ]
+        },
+        {
+          "routes": [
+            "child",
+            "native",
+            "reused",
+            "reused"
+          ],
+          "ms": [
+            108.3544,
+            67.9632,
+            67.6057,
+            66.5601
+          ]
+        },
+        {
+          "routes": [
+            "child",
+            "native",
+            "reused",
+            "reused"
+          ],
+          "ms": [
+            120.3359,
+            73.1151,
+            69.2152,
+            79.4238
+          ]
+        }
+      ],
+      "compute": [
+        {
+          "python": [
+            690.424,
+            639.496
+          ],
+          "native": [
+            70.205,
+            76.0271
+          ],
+          "hz": 10000000,
+          "excluded_entries": 2
+        },
+        {
+          "native": [
+            69.102,
+            66.7133
+          ],
+          "hz": 10000000,
+          "excluded_entries": 2,
+          "python": [
+            583.2706,
+            547.5758
+          ]
+        },
+        {
+          "python": [
+            638.6636,
+            676.9273
+          ],
+          "native": [
+            66.3156,
+            78.773
+          ],
+          "hz": 10000000,
+          "excluded_entries": 2
+        },
+        {
+          "native": [
+            66.3889,
+            66.3752
+          ],
+          "hz": 10000000,
+          "excluded_entries": 2,
+          "python": [
+            669.2,
+            591.3142
+          ]
+        }
+      ],
+      "before_resident": false,
+      "before_cold_ms": 684.5254,
+      "before_warm_ms": 646.6523500000001,
+      "after_resident": true,
+      "after_cold_ms": 129.3438,
+      "after_warm_ms": 74.8918,
+      "runtime": "3.14.4 (heads/rp/entry-toll-2-dirty:8adb6a2, Nov 19 2026, 11:56:33) [MSC v.1944 64 bit (AMD64)]",
+      "python_ms": 644.0262749999999,
+      "native_ms": 70.225975,
+      "compute_ratio": 9.170770145946708
+    },
+    "a0301": {
+      "improvement": "decimal power lookup",
+      "repo": "TheAlgorithms/Python",
+      "commit": "9059f70e80e3be3c987b9e7c20d63f5053b0d440",
+      "path": "project_euler/problem_030/sol1.py",
+      "sha256": "0507c0e59a305c9c2f10eadfeff4c978b52311d0cbb3408920bd153fcc823c62",
+      "entry": "solution",
+      "targets": [
+        "LOAD_NAME",
+        "STORE_NAME"
+      ],
+      "executed": {
+        "<module>": {
+          "LOAD_CONST": 7,
+          "STORE_NAME": 4,
+          "LOAD_NAME": 5,
+          "PUSH_NULL": 4,
+          "LOAD_SMALL_INT": 2,
+          "CALL": 4,
+          "GET_ITER": 1,
+          "LOAD_FAST_AND_CLEAR": 1,
+          "SWAP": 3,
+          "BUILD_MAP": 1,
+          "FOR_ITER": 1,
+          "STORE_FAST": 2,
+          "LOAD_FAST_BORROW": 2,
+          "BINARY_OP": 1,
+          "MAP_ADD": 1,
+          "JUMP_BACKWARD": 1,
+          "POP_ITER": 1,
+          "MAKE_FUNCTION": 4,
+          "SET_FUNCTION_ATTRIBUTE": 2,
+          "COMPARE_OP": 1,
+          "POP_JUMP_IF_FALSE": 1,
+          "NOT_TAKEN": 1,
+          "POP_TOP": 1,
+          "RETURN_VALUE": 1
+        },
+        "digits_fifth_powers_sum": {
+          "LOAD_GLOBAL": 2,
+          "LOAD_CONST": 1,
+          "MAKE_FUNCTION": 1,
+          "LOAD_FAST_BORROW": 1,
+          "CALL": 3,
+          "GET_ITER": 1,
+          "RETURN_VALUE": 1
+        },
+        "digits_fifth_powers_sum.<locals>.<genexpr>": {
+          "LOAD_FAST": 1,
+          "FOR_ITER": 1,
+          "STORE_FAST": 1,
+          "LOAD_GLOBAL": 1,
+          "LOAD_FAST_BORROW": 1,
+          "BINARY_OP": 1,
+          "YIELD_VALUE": 1,
+          "POP_TOP": 1,
+          "JUMP_BACKWARD": 1,
+          "POP_ITER": 1,
+          "LOAD_CONST": 1,
+          "RETURN_VALUE": 1
+        },
+        "solution": {
+          "LOAD_GLOBAL": 2,
+          "LOAD_CONST": 3,
+          "MAKE_FUNCTION": 1,
+          "CALL": 3,
+          "GET_ITER": 1,
+          "RETURN_VALUE": 1
+        },
+        "solution.<locals>.<genexpr>": {
+          "LOAD_FAST": 1,
+          "FOR_ITER": 1,
+          "STORE_FAST": 1,
+          "LOAD_FAST_BORROW": 3,
+          "LOAD_GLOBAL": 1,
+          "CALL": 1,
+          "COMPARE_OP": 1,
+          "POP_JUMP_IF_TRUE": 1,
+          "NOT_TAKEN": 1,
+          "JUMP_BACKWARD": 2,
+          "YIELD_VALUE": 1,
+          "POP_TOP": 1,
+          "POP_ITER": 1,
+          "LOAD_CONST": 1,
+          "RETURN_VALUE": 1
+        }
+      },
+      "stdout": "443839\r\n",
+      "before": [
+        {
+          "routes": [
+            "child",
+            "child",
+            "child",
+            "child"
+          ],
+          "ms": [
+            414.5446,
+            531.9442,
+            413.9152,
+            460.5224
+          ]
+        },
+        {
+          "routes": [
+            "child",
+            "child",
+            "child",
+            "child"
+          ],
+          "ms": [
+            435.531,
+            429.9503,
+            439.0411,
+            493.6005
+          ]
+        },
+        {
+          "routes": [
+            "child",
+            "child",
+            "child",
+            "child"
+          ],
+          "ms": [
+            417.2915,
+            428.863,
+            380.2586,
+            423.0493
+          ]
+        },
+        {
+          "routes": [
+            "child",
+            "child",
+            "child",
+            "child"
+          ],
+          "ms": [
+            539.2289,
+            444.3181,
+            442.0882,
+            476.8468
+          ]
+        }
+      ],
+      "after": [
+        {
+          "routes": [
+            "child",
+            "native",
+            "reused",
+            "reused"
+          ],
+          "ms": [
+            77.3816,
+            47.7833,
+            38.9785,
+            35.6412
+          ]
+        },
+        {
+          "routes": [
+            "child",
+            "native",
+            "reused",
+            "reused"
+          ],
+          "ms": [
+            118.4631,
+            54.2067,
+            34.353,
+            39.7116
+          ]
+        },
+        {
+          "routes": [
+            "child",
+            "native",
+            "reused",
+            "reused"
+          ],
+          "ms": [
+            100.6973,
+            70.0629,
+            57.4379,
+            32.8261
+          ]
+        },
+        {
+          "routes": [
+            "child",
+            "native",
+            "reused",
+            "reused"
+          ],
+          "ms": [
+            74.9694,
+            34.6639,
+            32.6466,
+            33.0654
+          ]
+        }
+      ],
+      "compute": [
+        {
+          "python": [
+            389.2826,
+            411.5779
+          ],
+          "native": [
+            68.0095,
+            57.3823
+          ],
+          "hz": 10000000,
+          "excluded_entries": 2
+        },
+        {
+          "native": [
+            32.8065,
+            32.1127
+          ],
+          "hz": 10000000,
+          "excluded_entries": 2,
+          "python": [
+            379.581,
+            418.0243
+          ]
+        },
+        {
+          "python": [
+            494.8205,
+            421.9053
+          ],
+          "native": [
+            32.3886,
+            32.7586
+          ],
+          "hz": 10000000,
+          "excluded_entries": 2
+        },
+        {
+          "native": [
+            67.7451,
+            65.8953
+          ],
+          "hz": 10000000,
+          "excluded_entries": 2,
+          "python": [
+            347.1354,
+            419.2539
+          ]
+        }
+      ],
+      "before_resident": false,
+      "before_cold_ms": 426.41125,
+      "before_warm_ms": 448.34315,
+      "after_resident": true,
+      "after_cold_ms": 89.03945,
+      "after_warm_ms": 37.171075,
+      "runtime": "3.14.4 (heads/rp/entry-toll-2-dirty:8adb6a2, Nov 19 2026, 11:56:33) [MSC v.1944 64 bit (AMD64)]",
+      "python_ms": 399.61645,
+      "native_ms": 47.63475,
+      "compute_ratio": 8.389179118185778
+    },
+    "a0341": {
+      "improvement": "imported factorial lookup",
+      "repo": "TheAlgorithms/Python",
+      "commit": "9059f70e80e3be3c987b9e7c20d63f5053b0d440",
+      "path": "project_euler/problem_034/sol1.py",
+      "sha256": "e904bb471d33e0930cb1fccdacb65e39988491353f84f678cb2bb7c91dd49fb6",
+      "entry": "solution",
+      "targets": [
+        "IMPORT_FROM",
+        "IMPORT_NAME",
+        "LOAD_NAME",
+        "STORE_NAME"
+      ],
+      "executed": {
+        "<module>": {
+          "LOAD_CONST": 9,
+          "STORE_NAME": 5,
+          "LOAD_SMALL_INT": 2,
+          "IMPORT_NAME": 1,
+          "IMPORT_FROM": 1,
+          "POP_TOP": 2,
+          "LOAD_NAME": 6,
+          "PUSH_NULL": 5,
+          "CALL": 5,
+          "GET_ITER": 1,
+          "LOAD_FAST_AND_CLEAR": 1,
+          "SWAP": 3,
+          "BUILD_MAP": 1,
+          "FOR_ITER": 1,
+          "STORE_FAST": 2,
+          "LOAD_FAST_BORROW": 2,
+          "MAP_ADD": 1,
+          "JUMP_BACKWARD": 1,
+          "POP_ITER": 1,
+          "MAKE_FUNCTION": 4,
+          "SET_FUNCTION_ATTRIBUTE": 2,
+          "COMPARE_OP": 1,
+          "POP_JUMP_IF_FALSE": 1,
+          "NOT_TAKEN": 1,
+          "CONVERT_VALUE": 1,
+          "FORMAT_SIMPLE": 1,
+          "BUILD_STRING": 1,
+          "RETURN_VALUE": 1
+        },
+        "sum_of_digit_factorial": {
+          "LOAD_GLOBAL": 2,
+          "LOAD_CONST": 1,
+          "MAKE_FUNCTION": 1,
+          "LOAD_FAST_BORROW": 1,
+          "CALL": 3,
+          "GET_ITER": 1,
+          "RETURN_VALUE": 1
+        },
+        "sum_of_digit_factorial.<locals>.<genexpr>": {
+          "LOAD_FAST": 1,
+          "FOR_ITER": 1,
+          "STORE_FAST": 1,
+          "LOAD_GLOBAL": 1,
+          "LOAD_FAST_BORROW": 1,
+          "BINARY_OP": 1,
+          "YIELD_VALUE": 1,
+          "POP_TOP": 1,
+          "JUMP_BACKWARD": 1,
+          "POP_ITER": 1,
+          "LOAD_CONST": 1,
+          "RETURN_VALUE": 1
+        },
+        "solution": {
+          "LOAD_SMALL_INT": 4,
+          "LOAD_GLOBAL": 3,
+          "CALL": 4,
+          "BINARY_OP": 2,
+          "STORE_FAST": 1,
+          "LOAD_CONST": 1,
+          "MAKE_FUNCTION": 1,
+          "LOAD_FAST_BORROW": 1,
+          "GET_ITER": 1,
+          "RETURN_VALUE": 1
+        },
+        "solution.<locals>.<genexpr>": {
+          "LOAD_FAST": 1,
+          "FOR_ITER": 1,
+          "STORE_FAST": 1,
+          "LOAD_GLOBAL": 1,
+          "LOAD_FAST_BORROW": 3,
+          "CALL": 1,
+          "COMPARE_OP": 1,
+          "POP_JUMP_IF_TRUE": 1,
+          "NOT_TAKEN": 1,
+          "JUMP_BACKWARD": 2,
+          "YIELD_VALUE": 1,
+          "POP_TOP": 1,
+          "POP_ITER": 1,
+          "LOAD_CONST": 1,
+          "RETURN_VALUE": 1
+        }
+      },
+      "stdout": "solution() = 40730\r\n",
+      "before": [
+        {
+          "routes": [
+            "child",
+            "child",
+            "child",
+            "child"
+          ],
+          "ms": [
+            1150.7096,
+            1171.3644,
+            1128.8787,
+            1256.6155
+          ]
+        },
+        {
+          "routes": [
+            "child",
+            "child",
+            "child",
+            "child"
+          ],
+          "ms": [
+            1054.8886,
+            1150.1252,
+            1019.8227,
+            1153.6282
+          ]
+        },
+        {
+          "routes": [
+            "child",
+            "child",
+            "child",
+            "child"
+          ],
+          "ms": [
+            1152.1825,
+            1028.9386,
+            1148.5322,
+            1182.8994
+          ]
+        },
+        {
+          "routes": [
+            "child",
+            "child",
+            "child",
+            "child"
+          ],
+          "ms": [
+            1104.4294,
+            1122.0905,
+            1090.5329,
+            1048.0839
+          ]
+        }
+      ],
+      "after": [
+        {
+          "routes": [
+            "child",
+            "native",
+            "reused",
+            "reused"
+          ],
+          "ms": [
+            159.3385,
+            105.4593,
+            93.8409,
+            138.8099
+          ]
+        },
+        {
+          "routes": [
+            "child",
+            "native",
+            "reused",
+            "reused"
+          ],
+          "ms": [
+            152.9487,
+            120.1641,
+            91.3189,
+            93.0344
+          ]
+        },
+        {
+          "routes": [
+            "child",
+            "native",
+            "reused",
+            "reused"
+          ],
+          "ms": [
+            189.4879,
+            99.7868,
+            90.7643,
+            91.6933
+          ]
+        },
+        {
+          "routes": [
+            "child",
+            "native",
+            "reused",
+            "reused"
+          ],
+          "ms": [
+            162.2379,
+            100.8681,
+            98.6549,
+            103.2989
+          ]
+        }
+      ],
+      "compute": [
+        {
+          "python": [
+            1073.1312,
+            1116.5744
+          ],
+          "native": [
+            101.4116,
+            101.794
+          ],
+          "hz": 10000000,
+          "excluded_entries": 2
+        },
+        {
+          "native": [
+            94.2536,
+            91.9932
+          ],
+          "hz": 10000000,
+          "excluded_entries": 2,
+          "python": [
+            954.6399,
+            1012.5611
+          ]
+        },
+        {
+          "python": [
+            1014.1905,
+            1102.2278
+          ],
+          "native": [
+            94.2784,
+            91.4297
+          ],
+          "hz": 10000000,
+          "excluded_entries": 2
+        },
+        {
+          "native": [
+            93.5062,
+            132.2995
+          ],
+          "hz": 10000000,
+          "excluded_entries": 2,
+          "python": [
+            1157.5597,
+            1066.106
+          ]
+        }
+      ],
+      "before_resident": false,
+      "before_cold_ms": 1127.5695,
+      "before_warm_ms": 1126.220625,
+      "after_resident": true,
+      "after_cold_ms": 160.78820000000002,
+      "after_warm_ms": 96.576775,
+      "runtime": "3.14.4 (heads/rp/entry-toll-2-dirty:8adb6a2, Nov 19 2026, 11:56:33) [MSC v.1944 64 bit (AMD64)]",
+      "python_ms": 1076.5309750000001,
+      "native_ms": 97.3631,
+      "compute_ratio": 11.056868310479022
+    }
+  },
+  "summary": {
+    "gained": [
+      "n091",
+      "n120",
+      "n116",
+      "n117",
+      "a0731",
+      "n030",
+      "a0301",
+      "a0341"
+    ],
+    "lost": [],
+    "reused": [
+      "n091",
+      "n120",
+      "n116",
+      "n117",
+      "a0731",
+      "n030",
+      "a0301",
+      "a0341"
+    ],
+    "remaining": [],
+    "improvements": {
+      "n091": {
+        "count": 1,
+        "before_cold_ms": 890.45155,
+        "after_cold_ms": 160.87455,
+        "before_warm_ms": 846.55045,
+        "after_warm_ms": 115.19292499999999,
+        "warm_wins": 1
+      },
+      "n120": {
+        "count": 1,
+        "before_cold_ms": 51.069050000000004,
+        "after_cold_ms": 48.1182,
+        "before_warm_ms": 37.62479999999999,
+        "after_warm_ms": 0.401,
+        "warm_wins": 1
+      },
+      "n116": {
+        "count": 1,
+        "before_cold_ms": 43.837500000000006,
+        "after_cold_ms": 44.76535,
+        "before_warm_ms": 37.726524999999995,
+        "after_warm_ms": 0.376025,
+        "warm_wins": 1
+      },
+      "n117": {
+        "count": 1,
+        "before_cold_ms": 40.3564,
+        "after_cold_ms": 42.137,
+        "before_warm_ms": 32.71325,
+        "after_warm_ms": 0.324875,
+        "warm_wins": 1
+      },
+      "a0731": {
+        "count": 1,
+        "before_cold_ms": 1007.6811500000001,
+        "after_cold_ms": 415.5709,
+        "before_warm_ms": 941.80185,
+        "after_warm_ms": 355.835325,
+        "warm_wins": 1
+      },
+      "n030": {
+        "count": 1,
+        "before_cold_ms": 684.5254,
+        "after_cold_ms": 129.3438,
+        "before_warm_ms": 646.6523500000001,
+        "after_warm_ms": 74.8918,
+        "warm_wins": 1
+      },
+      "a0301": {
+        "count": 1,
+        "before_cold_ms": 426.41125,
+        "after_cold_ms": 89.03945,
+        "before_warm_ms": 448.34315,
+        "after_warm_ms": 37.171075,
+        "warm_wins": 1
+      },
+      "a0341": {
+        "count": 1,
+        "before_cold_ms": 1127.5695,
+        "after_cold_ms": 160.78820000000002,
+        "before_warm_ms": 1126.220625,
+        "after_warm_ms": 96.576775,
+        "warm_wins": 1
+      }
+    },
+    "remaining_ms": [],
+    "observed": [
+      "IMPORT_FROM",
+      "IMPORT_NAME",
+      "LOAD_NAME",
+      "STORE_DEREF",
+      "STORE_NAME"
+    ],
+    "not_observed": [
+      "BUILD_INTERPOLATION",
+      "BUILD_SET",
+      "BUILD_TEMPLATE",
+      "CALL_FUNCTION_EX",
+      "CALL_INTRINSIC_1",
+      "CALL_INTRINSIC_2",
+      "CHECK_EG_MATCH",
+      "CHECK_EXC_MATCH",
+      "CLEANUP_THROW",
+      "DELETE_ATTR",
+      "DELETE_DEREF",
+      "DELETE_FAST",
+      "DELETE_GLOBAL",
+      "DELETE_NAME",
+      "DELETE_SUBSCR",
+      "DICT_MERGE",
+      "DICT_UPDATE",
+      "END_ASYNC_FOR",
+      "END_SEND",
+      "GET_AITER",
+      "GET_ANEXT",
+      "GET_AWAITABLE",
+      "GET_LEN",
+      "GET_YIELD_FROM_ITER",
+      "LOAD_BUILD_CLASS",
+      "LOAD_FROM_DICT_OR_DEREF",
+      "LOAD_FROM_DICT_OR_GLOBALS",
+      "LOAD_LOCALS",
+      "LOAD_SPECIAL",
+      "LOAD_SUPER_ATTR",
+      "MATCH_CLASS",
+      "MATCH_KEYS",
+      "MATCH_MAPPING",
+      "MATCH_SEQUENCE",
+      "POP_EXCEPT",
+      "PUSH_EXC_INFO",
+      "RAISE_VARARGS",
+      "RERAISE",
+      "SEND",
+      "SETUP_ANNOTATIONS",
+      "SET_ADD",
+      "SET_UPDATE",
+      "STORE_GLOBAL",
+      "UNARY_INVERT",
+      "UNPACK_EX",
+      "WITH_EXCEPT_START"
+    ]
+  },
+  "releases": {
+    "before": "a4f33bf8fdbccf635ebcc68326bf125fc8ff90027985b7a7fcb8a46212eb8d91",
+    "after": "f6a55714110221e84fc0359591d9d58711a61a97987d044af135de0614b57f87"
+  },
+  "python": "3.14.4 (tags/v3.14.4:23116f9, Apr  7 2026, 14:10:54) [MSC v.1944 64 bit (AMD64)]",
+  "manifest_sha256": "bb22f7932e77486241bcefffcf692f424f63078087ae9d34f47752e4e756f104",
+  "rounds": 4,
+  "steady": 2
+}

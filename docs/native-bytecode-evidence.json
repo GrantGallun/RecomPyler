@@ -1,0 +1,1316 @@
+{
+  "python": "3.14.4 (tags/v3.14.4:23116f9, Apr  7 2026, 14:10:54) [MSC v.1944 64 bit (AMD64)]",
+  "rounds": 4,
+  "steady_per_round": 3,
+  "cases": {
+    "build_set": {
+      "stage": "seqops",
+      "lowering": "stencil",
+      "opcodes": [
+        "BUILD_SET"
+      ],
+      "lf_source_sha256": "5d1c3cec3eeba8cce16c2a03e53ff35593a05c1f7fa2cf2931d3e6334126fa69",
+      "stdout_sha256": "23965564593c1f81a776b424ce87729c6d6f3bfcb7cff32e08f776c46606be9d",
+      "before_cold_ms": 74.21465,
+      "after_cold_ms": 59.28005,
+      "before_warm_ms": 56.15815,
+      "after_warm_ms": 1.8374
+    },
+    "set_add": {
+      "stage": "seqops",
+      "lowering": "stencil",
+      "opcodes": [
+        "SET_ADD"
+      ],
+      "lf_source_sha256": "1468ed1a57a6ea4b14d7e42bfe93fcbb1fa67453a4adfb3d5db2c68548b6f78b",
+      "stdout_sha256": "2572cb410b29ff9e5e76bb3d47f6cbb7730860690e4a03deaf11c7ef01641897",
+      "before_cold_ms": 76.8772,
+      "after_cold_ms": 56.5779,
+      "before_warm_ms": 63.46975,
+      "after_warm_ms": 2.97715
+    },
+    "set_update": {
+      "stage": "seqops",
+      "lowering": "stencil",
+      "opcodes": [
+        "SET_UPDATE"
+      ],
+      "lf_source_sha256": "9747f4ecdbbe9fe9a3811314fa95f90c65466e7ab5070d1cbbd49af13acc34fa",
+      "stdout_sha256": "5066ac39d660a37049aa34f2389500331a07e6d9f8f811751b2947d13ec3cb73",
+      "before_cold_ms": 69.25885,
+      "after_cold_ms": 78.2709,
+      "before_warm_ms": 55.8291,
+      "after_warm_ms": 3.1517
+    },
+    "dict_merge": {
+      "stage": "seqops",
+      "lowering": "stencil",
+      "opcodes": [
+        "DICT_MERGE"
+      ],
+      "lf_source_sha256": "30974a35c7c1e8967ae8790d4edc787a7ed3cff095db8e8bb0be52d3bfe161d4",
+      "stdout_sha256": "c7137ae03899dfd65bde537d91d9bc23fe5b7374dea151636e15d6d911346842",
+      "before_cold_ms": 70.9,
+      "after_cold_ms": 55.36245,
+      "before_warm_ms": 56.33895,
+      "after_warm_ms": 4.3702
+    },
+    "dict_update": {
+      "stage": "seqops",
+      "lowering": "stencil",
+      "opcodes": [
+        "DICT_UPDATE"
+      ],
+      "lf_source_sha256": "7ab2437d19b690264f5b14cdec2aa82c7019b26682fdd55b11a94bb517439c38",
+      "stdout_sha256": "0bbe7a619fd523ff263f57cd22b162aeabe2466e3336d0867caf4bd62342bffa",
+      "before_cold_ms": 66.61195,
+      "after_cold_ms": 48.31675,
+      "before_warm_ms": 48.0007,
+      "after_warm_ms": 3.4206
+    },
+    "unpack_ex": {
+      "stage": "seqops",
+      "lowering": "stencil",
+      "opcodes": [
+        "UNPACK_EX"
+      ],
+      "lf_source_sha256": "33888003cadf16cbc232b4d471aab69def30c0b2f2a9dfb224ca1219b7a8feca",
+      "stdout_sha256": "7c47e6a5360426c71561597fea918226461530c38645f37fdda7740d0e0da722",
+      "before_cold_ms": 64.76055,
+      "after_cold_ms": 55.21775,
+      "before_warm_ms": 52.15115,
+      "after_warm_ms": 5.4028
+    },
+    "get_len": {
+      "stage": "seqops",
+      "lowering": "stencil",
+      "opcodes": [
+        "GET_LEN",
+        "MATCH_SEQUENCE"
+      ],
+      "lf_source_sha256": "781608255e5811fbaf7e3d30167fdbb17ce596216fd8cd65f8d7473b4d0ea6a0",
+      "stdout_sha256": "1363d4a491caeb7e3545926686c276cc1950e86366ddcfd0e6dde028c8f763f4",
+      "before_cold_ms": 56.9321,
+      "after_cold_ms": 47.7776,
+      "before_warm_ms": 43.8913,
+      "after_warm_ms": 0.7166
+    },
+    "delete_subscr": {
+      "stage": "seqops",
+      "lowering": "stencil",
+      "opcodes": [
+        "DELETE_SUBSCR"
+      ],
+      "lf_source_sha256": "2afb67b6b0c82b5a85cd2f88fdb7a7cd4fd9f50e29735f98899b4351c09b37cb",
+      "stdout_sha256": "5867c6f798f8654b43b30b0662cd28827714f278519485da54c756e465774362",
+      "before_cold_ms": 65.56695,
+      "after_cold_ms": 48.85705,
+      "before_warm_ms": 52.05545,
+      "after_warm_ms": 2.28025
+    },
+    "call_function_ex": {
+      "stage": "seqops",
+      "lowering": "stencil",
+      "opcodes": [
+        "CALL_FUNCTION_EX"
+      ],
+      "lf_source_sha256": "93b13b57fa1febf82889943073ebe8adf8725db8bb6ce6bc17635da26841d179",
+      "stdout_sha256": "759fe0950e30196543d28644c1a6e960d27962ae655c178e97bf6ab169c1645c",
+      "before_cold_ms": 66.18995,
+      "after_cold_ms": 48.57715,
+      "before_warm_ms": 55.69015,
+      "after_warm_ms": 0.50135
+    },
+    "module_names": {
+      "stage": "names",
+      "lowering": "local",
+      "opcodes": [
+        "LOAD_NAME",
+        "STORE_NAME",
+        "DELETE_NAME"
+      ],
+      "lf_source_sha256": "19a82eaba3ee69809f2c0913261cd79ef10fc5a17fcbd22df261d9692146aaab",
+      "stdout_sha256": "798a47833e83367319904075caa68f8ec1be8d143dc40998e2b7833b85db97b8",
+      "before_cold_ms": 44.5823,
+      "after_cold_ms": 46.6749,
+      "before_warm_ms": 33.4375,
+      "after_warm_ms": 0.80335
+    },
+    "private_globals": {
+      "stage": "names",
+      "lowering": "local",
+      "opcodes": [
+        "STORE_GLOBAL",
+        "DELETE_GLOBAL"
+      ],
+      "lf_source_sha256": "89048b87c442587a3119cfe767af89c8866d52d1383e2a090a8262ccdeb8984f",
+      "stdout_sha256": "b625e5139b05722842537c7016e2e78c22d36212eaeae63fce2b2005b7808f33",
+      "before_cold_ms": 51.70675,
+      "after_cold_ms": 44.7553,
+      "before_warm_ms": 42.64555,
+      "after_warm_ms": 0.4243
+    },
+    "delete_fast": {
+      "stage": "names",
+      "lowering": "stencil",
+      "opcodes": [
+        "DELETE_FAST"
+      ],
+      "lf_source_sha256": "0c99023a3feca55aef487999fde360ca6a920a4a7ac4ba6c1da285f34f645e59",
+      "stdout_sha256": "802e33cebfd3aea3080bb6fc90dbd1a57ed515520a9dc0f64821cfcef5419e48",
+      "before_cold_ms": 46.30045,
+      "after_cold_ms": 44.46895,
+      "before_warm_ms": 39.5284,
+      "after_warm_ms": 0.378
+    },
+    "store_deref": {
+      "stage": "cells",
+      "lowering": "local",
+      "opcodes": [
+        "STORE_DEREF"
+      ],
+      "lf_source_sha256": "0f261b07d1a9d9a64a2d505c42d1178af165348125afd73e2227743445aed160",
+      "stdout_sha256": "a8eb1bd439db3c06dd5cd2c76f7ddd3919c6fd716416dfbd3b0d8b128facee7f",
+      "before_cold_ms": 56.696,
+      "after_cold_ms": 50.20795,
+      "before_warm_ms": 44.82125,
+      "after_warm_ms": 0.4549
+    },
+    "delete_deref": {
+      "stage": "cells",
+      "lowering": "local",
+      "opcodes": [
+        "DELETE_DEREF"
+      ],
+      "lf_source_sha256": "986afe05197e84098ada45d84ad607f95b29a4330638a6a43f386754a1fb90d8",
+      "stdout_sha256": "d5e730c6cb23532034e08c7150f373d13db1a7426e1fe285ae825d9ce7d2484b",
+      "before_cold_ms": 50.11165,
+      "after_cold_ms": 43.33085,
+      "before_warm_ms": 38.4718,
+      "after_warm_ms": 0.4382
+    },
+    "class_scope": {
+      "stage": "scopeops",
+      "lowering": "source",
+      "opcodes": [
+        "LOAD_LOCALS",
+        "LOAD_FROM_DICT_OR_DEREF"
+      ],
+      "lf_source_sha256": "28a4a6ac6cd2cdbd4d9766a8c14211da191bdf2e285ec6de4ef5e1e895ded228",
+      "stdout_sha256": "9f4ebb1f4d574bc4b3e500c42f8c0b3ce65b4b0d7bcd0d8aaddd5abcbac9d5c5",
+      "before_cold_ms": 76.14155,
+      "after_cold_ms": 43.9237,
+      "before_warm_ms": 56.11385,
+      "after_warm_ms": 0.30125
+    },
+    "annotation_scope": {
+      "stage": "scopeops",
+      "lowering": "source",
+      "opcodes": [
+        "LOAD_FROM_DICT_OR_GLOBALS"
+      ],
+      "lf_source_sha256": "073c1e3fbbb8d654156a128ae771d24d2272f1cf93fc56347385fa1fef4ea9a8",
+      "stdout_sha256": "a818c74614845addb9736605444c7bfe4b21c31557b922573955aed8a452a27b",
+      "before_cold_ms": 64.15145,
+      "after_cold_ms": 41.0173,
+      "before_warm_ms": 56.2591,
+      "after_warm_ms": 0.32305
+    },
+    "setup_annotations": {
+      "stage": "scopeops",
+      "lowering": "source",
+      "opcodes": [
+        "SETUP_ANNOTATIONS"
+      ],
+      "lf_source_sha256": "82cf8e20248493810466400250cdc441ee55830a5f5900ae0272834f3868c234",
+      "stdout_sha256": "36736dd83c6e02474284d8c5f112dec95d5ed6876bf5353dcb672f365d6b0fd1",
+      "before_cold_ms": 65.5862,
+      "after_cold_ms": 45.7217,
+      "before_warm_ms": 53.92075,
+      "after_warm_ms": 0.73335
+    },
+    "load_build_class": {
+      "stage": "scopeops",
+      "lowering": "source",
+      "opcodes": [
+        "LOAD_BUILD_CLASS"
+      ],
+      "lf_source_sha256": "b1aeb2261896eb4045bbdd6143a9fe3f7d5ffbe06ed808c24e5a35e3420db4bd",
+      "stdout_sha256": "9217d32172a5d172f9adc301fda4bd6df670d511aac3eb4e757392d0aeafbd04",
+      "before_cold_ms": 73.9455,
+      "after_cold_ms": 52.78325,
+      "before_warm_ms": 58.933,
+      "after_warm_ms": 0.30565
+    },
+    "load_super_attr": {
+      "stage": "protocols",
+      "lowering": "source",
+      "opcodes": [
+        "LOAD_SUPER_ATTR"
+      ],
+      "lf_source_sha256": "af32636b5a0dfacd968f71ac00d5f8cf313d62b45f6919d8589ac8925768fe7d",
+      "stdout_sha256": "783640219de76b9ad3b90da7f791acdd597f477ccef0bced22a1306a7d9b587a",
+      "before_cold_ms": 46.9011,
+      "after_cold_ms": 37.89125,
+      "before_warm_ms": 38.9017,
+      "after_warm_ms": 1.0222
+    },
+    "load_special": {
+      "stage": "protocols",
+      "lowering": "source",
+      "opcodes": [
+        "LOAD_SPECIAL"
+      ],
+      "lf_source_sha256": "eacee279f53cd2330cb58daf3241e06cd2c39d1bd75a785fbd34d9d93151e1f1",
+      "stdout_sha256": "7f44d0e06c63a08464e33741990d3a50b29f5b02d1cd52d4d3c7e61d979b5fb8",
+      "before_cold_ms": 56.0852,
+      "after_cold_ms": 39.69005,
+      "before_warm_ms": 39.1473,
+      "after_warm_ms": 0.3271
+    },
+    "delete_attr": {
+      "stage": "protocols",
+      "lowering": "stencil",
+      "opcodes": [
+        "DELETE_ATTR"
+      ],
+      "lf_source_sha256": "3c2ff1ee6655cc9ef39bf35cf3a417e4091161000bca81604e294996d2bf1824",
+      "stdout_sha256": "3abc347304575994dfe9650fdda44d9862f8f1df768b61ecbca1397f8d961ab3",
+      "before_cold_ms": 47.9668,
+      "after_cold_ms": 37.57175,
+      "before_warm_ms": 38.61095,
+      "after_warm_ms": 0.4554
+    },
+    "exception_group": {
+      "stage": "caught",
+      "lowering": "source",
+      "opcodes": [
+        "CHECK_EG_MATCH",
+        "CALL_INTRINSIC_2"
+      ],
+      "lf_source_sha256": "cfe4bed88627bdb0ca09da2ba7cccf0cdd1e0ce881cc336bae4506358a6e7b16",
+      "stdout_sha256": "df8b92f25970546da3f1d0c1ebafb705294a99eb52b9b737f6083aaec0a8dcd4",
+      "before_cold_ms": 52.0134,
+      "after_cold_ms": 39.9985,
+      "before_warm_ms": 41.34935,
+      "after_warm_ms": 0.33745
+    },
+    "mapping_get": {
+      "stage": "caught",
+      "lowering": "source",
+      "opcodes": [
+        "CHECK_EXC_MATCH",
+        "POP_EXCEPT",
+        "PUSH_EXC_INFO"
+      ],
+      "lf_source_sha256": "85eb011f5998a3325fc2974ee5fe7683295d7b5dbf02d792ff57336605a5f8f5",
+      "stdout_sha256": "581a59a13abe0abe3f4aeb6817cdcbb8450afeb1e31232c58497f4544474eff3",
+      "before_cold_ms": 46.836,
+      "after_cold_ms": 41.88525,
+      "before_warm_ms": 40.7725,
+      "after_warm_ms": 0.6191
+    },
+    "raise_varargs": {
+      "stage": "caught",
+      "lowering": "source",
+      "opcodes": [
+        "RAISE_VARARGS"
+      ],
+      "lf_source_sha256": "2e78a4552e4a70800069248726e8326cf6c5d80d819c9827d15171ae5b835a49",
+      "stdout_sha256": "9aee6ed8de2508df11674283865bb60715754ec29a88603724667d4b9fbaeffd",
+      "before_cold_ms": 51.4472,
+      "after_cold_ms": 45.99215,
+      "before_warm_ms": 41.4295,
+      "after_warm_ms": 0.4591
+    },
+    "reraise": {
+      "stage": "caught",
+      "lowering": "source",
+      "opcodes": [
+        "RERAISE"
+      ],
+      "lf_source_sha256": "8591bf1d8c0e5c1bf1fb8c8f5df34fcf7deaed6839d4e301be2586a207dfce81",
+      "stdout_sha256": "41285225811e89957428b8bd002118e61c66af7cb021764a4920e1b696c11cea",
+      "before_cold_ms": 50.4681,
+      "after_cold_ms": 53.0032,
+      "before_warm_ms": 38.77085,
+      "after_warm_ms": 0.4206
+    },
+    "with_except_start": {
+      "stage": "caught",
+      "lowering": "source",
+      "opcodes": [
+        "WITH_EXCEPT_START"
+      ],
+      "lf_source_sha256": "5acc7d15c296a4fbb92d337b6dc7bb30e32a0cdc359fdbfc1ab8aeac0431e56d",
+      "stdout_sha256": "eb956850946f9a73aba319162114fe704a751842b524e0792403f41a89ca0066",
+      "before_cold_ms": 54.9593,
+      "after_cold_ms": 42.4584,
+      "before_warm_ms": 44.61555,
+      "after_warm_ms": 0.401
+    },
+    "cleanup_throw": {
+      "stage": "immediate",
+      "lowering": "source",
+      "opcodes": [
+        "CLEANUP_THROW"
+      ],
+      "lf_source_sha256": "f5c95c1081e659b65b5c6a0aa455f9df5df5acaae89727b70502b122c33db2e0",
+      "stdout_sha256": "6dc6cdde0420eabef2fec2b9237d6346565b180c8f95a0e7cbfdddd8fe676501",
+      "before_cold_ms": 55.40085,
+      "after_cold_ms": 40.92955,
+      "before_warm_ms": 46.44915,
+      "after_warm_ms": 0.3776
+    },
+    "delegate": {
+      "stage": "immediate",
+      "lowering": "source",
+      "opcodes": [
+        "GET_YIELD_FROM_ITER",
+        "SEND",
+        "END_SEND"
+      ],
+      "lf_source_sha256": "29b84717f1e890063ba5b6ca6e230545a7891ad5b7ae44121466c2702d52c55d",
+      "stdout_sha256": "4a0e44a83de7ed4f54340f98ef12cb68a404877c1977a5ea77655b6500d9e0ba",
+      "before_cold_ms": 47.95995,
+      "after_cold_ms": 42.7437,
+      "before_warm_ms": 38.06825,
+      "after_warm_ms": 0.6054
+    },
+    "async_for": {
+      "stage": "immediate",
+      "lowering": "source",
+      "opcodes": [
+        "GET_AITER",
+        "GET_ANEXT",
+        "END_ASYNC_FOR"
+      ],
+      "lf_source_sha256": "bef61cf8eabbb4c5b93b7cca3d9c928970dcbaadf776ea164972a54ce5780d50",
+      "stdout_sha256": "e47e4f0c340ee0fee2b1a355f99612a5f64be4c7cb268aedcafcfe78caaa7ec5",
+      "before_cold_ms": 50.33205,
+      "after_cold_ms": 44.64395,
+      "before_warm_ms": 39.33135,
+      "after_warm_ms": 0.42865
+    },
+    "await_value": {
+      "stage": "immediate",
+      "lowering": "source",
+      "opcodes": [
+        "GET_AWAITABLE"
+      ],
+      "lf_source_sha256": "7a2fcaee0a12e8ae079086c2f0718f90fbed261d6386605e0d5bb597e0f76d25",
+      "stdout_sha256": "d661bdb0779b79c557474b261af943a9ab47625ae964e50fa1994b70e9adf295",
+      "before_cold_ms": 41.53235,
+      "after_cold_ms": 40.28195,
+      "before_warm_ms": 34.52725,
+      "after_warm_ms": 0.40235
+    },
+    "match_class": {
+      "stage": "opcodes51",
+      "lowering": "stencil",
+      "opcodes": [
+        "MATCH_CLASS"
+      ],
+      "lf_source_sha256": "1a38872a1c4c06431e24d81b2406f82c09457485ec82681c1b3f44e6ace6c405",
+      "stdout_sha256": "ddf711d12cbfef08c9f5ce9d93ff318716cc1b711341a3742ac66ba7e5cbacf1",
+      "before_cold_ms": 119.21605,
+      "after_cold_ms": 73.7516,
+      "before_warm_ms": 73.5562,
+      "after_warm_ms": 0.9324
+    },
+    "match_keys": {
+      "stage": "opcodes51",
+      "lowering": "stencil",
+      "opcodes": [
+        "MATCH_KEYS",
+        "MATCH_MAPPING"
+      ],
+      "lf_source_sha256": "78d36711ea73c6e54a392d80a2ce9241a8db6cc85dcd74329c3eb1005a9de129",
+      "stdout_sha256": "5eaf3ed5e4d5045c3efd4873d50f6c46e2b397d8552d5b83814eb0e59033b8ed",
+      "before_cold_ms": 78.7532,
+      "after_cold_ms": 72.58015,
+      "before_warm_ms": 67.8822,
+      "after_warm_ms": 1.6196
+    },
+    "positive": {
+      "stage": "opcodes51",
+      "lowering": "stencil",
+      "opcodes": [
+        "CALL_INTRINSIC_1"
+      ],
+      "lf_source_sha256": "3765ba71f5250fb89c10dd96092b15f6f6ac69907bc95b922a7e20a38620a204",
+      "stdout_sha256": "9afdfb610fbaa7769241fb51796eb8a593c34faedf133c2dc1aa106fb039922a",
+      "before_cold_ms": 60.92435,
+      "after_cold_ms": 58.2738,
+      "before_warm_ms": 50.54845,
+      "after_warm_ms": 0.8483
+    },
+    "import_name": {
+      "stage": "opcodes51",
+      "lowering": "source",
+      "opcodes": [
+        "IMPORT_NAME"
+      ],
+      "lf_source_sha256": "d6bcd4b58da7bcf8f8eb503546c1111791fd260846843547d941c95ca151b9d0",
+      "stdout_sha256": "c83bb0fb8c9f507a5b64e9635b0a622c96a7d425492ff0a8bb955e1c7fc270be",
+      "before_cold_ms": 75.46925,
+      "after_cold_ms": 67.24795,
+      "before_warm_ms": 47.8936,
+      "after_warm_ms": 1.3738
+    },
+    "import_from": {
+      "stage": "opcodes51",
+      "lowering": "source",
+      "opcodes": [
+        "IMPORT_FROM"
+      ],
+      "lf_source_sha256": "08dae70167ba99c072fd1e4a36982d199945585f82e30db385b35de093d14d38",
+      "stdout_sha256": "f2e9948111b0359281045b1bf1b579fac09aa56ee44cfa9d16d8261a3e63ba87",
+      "before_cold_ms": 71.80155,
+      "after_cold_ms": 66.543,
+      "before_warm_ms": 48.65725,
+      "after_warm_ms": 0.90045
+    },
+    "template": {
+      "stage": "opcodes51",
+      "lowering": "stencil",
+      "opcodes": [
+        "BUILD_INTERPOLATION",
+        "BUILD_TEMPLATE"
+      ],
+      "lf_source_sha256": "6cab74d991ccd9b60669aa182ed2142332c6a9fb7e1508aee3e1e81375c8f1b7",
+      "stdout_sha256": "2a0665bb3f65879e0e61b01567f9f0c49d560dbf79fc0d978124608b3a7b1415",
+      "before_cold_ms": 76.9029,
+      "after_cold_ms": 69.21875,
+      "before_warm_ms": 64.545,
+      "after_warm_ms": 0.4247
+    },
+    "invert": {
+      "stage": "opcodes51",
+      "lowering": "stencil",
+      "opcodes": [
+        "UNARY_INVERT"
+      ],
+      "lf_source_sha256": "6c4eb6bcf0b298fb46a02cb6771e2cda60b6e16e2e5662f948d858aab7a4dfb3",
+      "stdout_sha256": "4670f995002517c948b9a6c04b65a91671c09c599d1b123129e3b53f992ada3f",
+      "before_cold_ms": 77.06595,
+      "after_cold_ms": 56.63855,
+      "before_warm_ms": 57.88735,
+      "after_warm_ms": 0.445
+    }
+  },
+  "stdlib": {
+    "BUILD_SET": {
+      "case": "build_set",
+      "file": "traceback.py",
+      "function": "StackSummary.format_frame_summary",
+      "lines": [
+        603
+      ],
+      "offsets": [
+        1752
+      ],
+      "sha256": "45efef1e5ae42fa7fa85dcfbfa43ac8e9327d76376b9036d877a312560901f92"
+    },
+    "SET_ADD": {
+      "case": "set_add",
+      "file": "idlelib/multicall.py",
+      "function": "expand_substates",
+      "lines": [
+        137
+      ],
+      "offsets": [
+        64
+      ],
+      "sha256": "e745266a652117182f34403f0e66ef62609d9cf1a5a3896f0262b8e82201ca3e"
+    },
+    "SET_UPDATE": {
+      "case": "set_update",
+      "file": "_pyio.py",
+      "function": "<module>",
+      "lines": [
+        21
+      ],
+      "offsets": [
+        162
+      ],
+      "sha256": "6aa6e2b4b3f725fa1252d77fde65d6bc4cd664aa09f018536f072ffdcae8bd9b"
+    },
+    "DICT_MERGE": {
+      "case": "dict_merge",
+      "file": "functools.py",
+      "function": "_lru_cache_wrapper.<locals>.wrapper",
+      "lines": [
+        621,
+        635,
+        659
+      ],
+      "offsets": [
+        32,
+        236
+      ],
+      "sha256": "169c8a9e3ff35cf6699500dcf1b46be093f6618178b71895c14ea07382abd897"
+    },
+    "DICT_UPDATE": {
+      "case": "dict_update",
+      "file": "logging/__init__.py",
+      "function": "LoggerAdapter.process",
+      "lines": [
+        1890
+      ],
+      "offsets": [
+        128,
+        146
+      ],
+      "sha256": "7d905996477ee864b14c3fe2dc1ce5e58851c0f16160f35fb6291b3718ec3b10"
+    },
+    "UNPACK_EX": {
+      "case": "unpack_ex",
+      "file": "email/utils.py",
+      "function": "parsedate_to_datetime",
+      "lines": [
+        319
+      ],
+      "offsets": [
+        90
+      ],
+      "sha256": "804b648a8cd4e2682e064ad9304f9cf89f96bff1c7154bc90a9e135805723274"
+    },
+    "GET_LEN": {
+      "case": "get_len",
+      "file": "_pyrepl/utils.py",
+      "function": "is_soft_keyword_used",
+      "lines": [
+        241,
+        248,
+        256,
+        263,
+        271,
+        273
+      ],
+      "offsets": [
+        42,
+        718,
+        1142,
+        1874,
+        2368,
+        2520
+      ],
+      "sha256": "59fe9eade7f928de7f7d99a550e9891069ba83ec3a7f27cd647d881f03448f60"
+    },
+    "MATCH_SEQUENCE": {
+      "case": "get_len",
+      "file": "_pyrepl/utils.py",
+      "function": "is_soft_keyword_used",
+      "lines": [
+        241,
+        248,
+        256,
+        263,
+        271,
+        273
+      ],
+      "offsets": [
+        32,
+        710,
+        1132,
+        1866,
+        2360,
+        2512
+      ],
+      "sha256": "59fe9eade7f928de7f7d99a550e9891069ba83ec3a7f27cd647d881f03448f60"
+    },
+    "DELETE_SUBSCR": {
+      "case": "delete_subscr",
+      "file": "argparse.py",
+      "function": "ArgumentParser._match_arguments_partial",
+      "lines": [
+        2427
+      ],
+      "offsets": [
+        458
+      ],
+      "sha256": "86db7acf1f8863890ca55c86f62fb7b9120d3249379560726a1f7cbc311b090c"
+    },
+    "CALL_FUNCTION_EX": {
+      "case": "call_function_ex",
+      "file": "functools.py",
+      "function": "_lru_cache_wrapper.<locals>.wrapper",
+      "lines": [
+        621,
+        635,
+        659
+      ],
+      "offsets": [
+        34,
+        238
+      ],
+      "sha256": "169c8a9e3ff35cf6699500dcf1b46be093f6618178b71895c14ea07382abd897"
+    },
+    "LOAD_NAME": {
+      "case": "module_names",
+      "file": "json/encoder.py",
+      "function": "<module>",
+      "lines": [
+        7,
+        11,
+        15,
+        18,
+        19,
+        20,
+        30,
+        31,
+        35,
+        46,
+        72,
+        74,
+        268,
+        269,
+        270,
+        271,
+        272,
+        273,
+        274,
+        275,
+        276,
+        277
+      ],
+      "offsets": [
+        56,
+        92,
+        128,
+        196,
+        218,
+        240,
+        244,
+        276,
+        306,
+        328,
+        358,
+        392,
+        404,
+        406,
+        408,
+        410,
+        412,
+        414,
+        416,
+        418,
+        420,
+        422
+      ],
+      "sha256": "498ba55bf9907208e58426f98dd72e2756417ab5478b141284abd373863e621c"
+    },
+    "STORE_NAME": {
+      "case": "module_names",
+      "file": "json/encoder.py",
+      "function": "<module>",
+      "lines": [
+        1,
+        3,
+        6,
+        8,
+        10,
+        12,
+        14,
+        16,
+        18,
+        19,
+        20,
+        21,
+        30,
+        35,
+        37,
+        46,
+        49,
+        71,
+        74,
+        265
+      ],
+      "offsets": [
+        4,
+        12,
+        24,
+        38,
+        52,
+        90,
+        126,
+        162,
+        194,
+        216,
+        320,
+        326,
+        350,
+        356,
+        380,
+        402,
+        452
+      ],
+      "sha256": "498ba55bf9907208e58426f98dd72e2756417ab5478b141284abd373863e621c"
+    },
+    "DELETE_NAME": {
+      "case": "module_names",
+      "file": "json/encoder.py",
+      "function": "<module>",
+      "lines": [
+        33
+      ],
+      "offsets": [
+        304
+      ],
+      "sha256": "498ba55bf9907208e58426f98dd72e2756417ab5478b141284abd373863e621c"
+    },
+    "STORE_GLOBAL": {
+      "case": "private_globals",
+      "file": "tkinter/__init__.py",
+      "function": "NoDefaultRoot",
+      "lines": [
+        312,
+        315
+      ],
+      "offsets": [
+        4,
+        8
+      ],
+      "sha256": "c2df00c79b9d30e9da05b744b5703a029d0ac413023d86229f75c929fb301b13"
+    },
+    "DELETE_GLOBAL": {
+      "case": "private_globals",
+      "file": "tkinter/__init__.py",
+      "function": "NoDefaultRoot",
+      "lines": [
+        316
+      ],
+      "offsets": [
+        10
+      ],
+      "sha256": "c2df00c79b9d30e9da05b744b5703a029d0ac413023d86229f75c929fb301b13"
+    },
+    "DELETE_FAST": {
+      "case": "delete_fast",
+      "file": "concurrent/futures/_base.py",
+      "function": "_yield_finished_futures",
+      "lines": [
+        188
+      ],
+      "offsets": [
+        204
+      ],
+      "sha256": "2c7d72b6650f93d7949e58240269e2671809d9f65a7a086dccfabade918294e5"
+    },
+    "STORE_DEREF": {
+      "case": "store_deref",
+      "file": "statistics.py",
+      "function": "_ss",
+      "lines": [
+        1532,
+        1538,
+        1543,
+        1552
+      ],
+      "offsets": [
+        282,
+        732
+      ],
+      "sha256": "08211ec8c915350750b01b1cb683707a8326f464c282142faa6f66f4e2d480a5"
+    },
+    "DELETE_DEREF": {
+      "case": "delete_deref",
+      "file": "asyncio/staggered.py",
+      "function": "staggered_race",
+      "lines": [
+        179
+      ],
+      "offsets": [
+        636,
+        640,
+        642
+      ],
+      "sha256": "75c66bcae4eaad1956df7aff32383519d1bcf7f99d4e3195a8c11b3713a79c69"
+    },
+    "LOAD_LOCALS": {
+      "case": "class_scope",
+      "file": "ctypes/__init__.py",
+      "function": "CFUNCTYPE.<locals>.CFunctionType",
+      "lines": [
+        106,
+        107,
+        108
+      ],
+      "offsets": [
+        16,
+        22,
+        28
+      ],
+      "sha256": "8c16b1320357ccfac6cc4b6d08e6d61b5dfb8bc700877b35fb711a840d65aecd"
+    },
+    "LOAD_FROM_DICT_OR_DEREF": {
+      "case": "class_scope",
+      "file": "ctypes/__init__.py",
+      "function": "CFUNCTYPE.<locals>.CFunctionType",
+      "lines": [
+        106,
+        107,
+        108
+      ],
+      "offsets": [
+        18,
+        24,
+        30
+      ],
+      "sha256": "8c16b1320357ccfac6cc4b6d08e6d61b5dfb8bc700877b35fb711a840d65aecd"
+    },
+    "LOAD_FROM_DICT_OR_GLOBALS": {
+      "case": "annotation_scope",
+      "file": "_colorize.py",
+      "function": "Theme.__annotate__",
+      "lines": [
+        217,
+        218,
+        219,
+        220,
+        225,
+        226,
+        227,
+        228,
+        229,
+        243
+      ],
+      "offsets": [
+        26,
+        38,
+        50,
+        62
+      ],
+      "sha256": "22f264713af7293dc1060967b58b469eacff398866902c2f8927bc1c4ea6b20a"
+    },
+    "SETUP_ANNOTATIONS": {
+      "case": "setup_annotations",
+      "file": "_pyrepl/utils.py",
+      "function": "ColorSpan",
+      "lines": [
+        57
+      ],
+      "offsets": [
+        14
+      ],
+      "sha256": "59fe9eade7f928de7f7d99a550e9891069ba83ec3a7f27cd647d881f03448f60"
+    },
+    "LOAD_BUILD_CLASS": {
+      "case": "load_build_class",
+      "file": "ctypes/__init__.py",
+      "function": "CFUNCTYPE",
+      "lines": [
+        105
+      ],
+      "offsets": [
+        316
+      ],
+      "sha256": "8c16b1320357ccfac6cc4b6d08e6d61b5dfb8bc700877b35fb711a840d65aecd"
+    },
+    "LOAD_SUPER_ATTR": {
+      "case": "load_super_attr",
+      "file": "email/header.py",
+      "function": "_Accumulator.part_count",
+      "lines": [
+        582
+      ],
+      "offsets": [
+        18
+      ],
+      "sha256": "058d68d85023ef86602f410052e8d4330ba627aae9c4019be2706e0a9a8d69d3"
+    },
+    "LOAD_SPECIAL": {
+      "case": "load_special",
+      "file": "ensurepip/__init__.py",
+      "function": "_get_pip_version",
+      "lines": [
+        55
+      ],
+      "offsets": [
+        22,
+        28
+      ],
+      "sha256": "a791b685c75bb6b49def61dfbae309f6aea90351680fad4a75bd3f890d1f0e43"
+    },
+    "DELETE_ATTR": {
+      "case": "delete_attr",
+      "file": "optparse.py",
+      "function": "OptionContainer.destroy",
+      "lines": [
+        951,
+        952,
+        953
+      ],
+      "offsets": [
+        4,
+        8,
+        12
+      ],
+      "sha256": "ef615f250308bfcd5ee364e07f2a2db1a03c47108a04828cf1ef2215d71783b8"
+    },
+    "CHECK_EG_MATCH": {
+      "case": "exception_group",
+      "file": "test/test_except_star.py",
+      "function": "TestExceptStarSplitSemantics.test_nested_in_loop",
+      "lines": [
+        443
+      ],
+      "offsets": [
+        100
+      ],
+      "sha256": "e2e42ce91b577c1ee4c946137b3c8a68c9446650abb20e396e888b36ab211901"
+    },
+    "CALL_INTRINSIC_2": {
+      "case": "exception_group",
+      "file": "test/test_except_star.py",
+      "function": "TestExceptStarSplitSemantics.test_nested_in_loop",
+      "lines": [
+        439
+      ],
+      "offsets": [
+        128
+      ],
+      "sha256": "e2e42ce91b577c1ee4c946137b3c8a68c9446650abb20e396e888b36ab211901"
+    },
+    "CHECK_EXC_MATCH": {
+      "case": "mapping_get",
+      "file": "_collections_abc.py",
+      "function": "Mapping.get",
+      "lines": [
+        796
+      ],
+      "offsets": [
+        32
+      ],
+      "sha256": "65233950af4a4733ec37eb843e7c1c86ee740506871b4d2993047b2644a7f684"
+    },
+    "POP_EXCEPT": {
+      "case": "mapping_get",
+      "file": "_collections_abc.py",
+      "function": "Mapping.get",
+      "lines": [
+        792,
+        797
+      ],
+      "offsets": [
+        46
+      ],
+      "sha256": "65233950af4a4733ec37eb843e7c1c86ee740506871b4d2993047b2644a7f684"
+    },
+    "PUSH_EXC_INFO": {
+      "case": "mapping_get",
+      "file": "_collections_abc.py",
+      "function": "Mapping.get",
+      "lines": [
+        792
+      ],
+      "offsets": [
+        20
+      ],
+      "sha256": "65233950af4a4733ec37eb843e7c1c86ee740506871b4d2993047b2644a7f684"
+    },
+    "RAISE_VARARGS": {
+      "case": "raise_varargs",
+      "file": "_collections_abc.py",
+      "function": "Mapping.__getitem__",
+      "lines": [
+        790
+      ],
+      "offsets": [
+        12
+      ],
+      "sha256": "65233950af4a4733ec37eb843e7c1c86ee740506871b4d2993047b2644a7f684"
+    },
+    "RERAISE": {
+      "case": "reraise",
+      "file": "fileinput.py",
+      "function": "FileInput.close",
+      "lines": [
+        234,
+        238
+      ],
+      "offsets": [
+        70,
+        76
+      ],
+      "sha256": "d6e7df60c8a3feda3d7d1fec5f781efd81e423979b97884a3d5dd662f2226d8d"
+    },
+    "WITH_EXCEPT_START": {
+      "case": "with_except_start",
+      "file": "contextlib.py",
+      "function": "ContextDecorator.__call__.<locals>.inner",
+      "lines": [
+        84
+      ],
+      "offsets": [
+        92
+      ],
+      "sha256": "ca6071e379d65e1ed13fea5206fb4cee35fdb6b3063fa4a47254acf10e42b764"
+    },
+    "CLEANUP_THROW": {
+      "case": "cleanup_throw",
+      "file": "test/test_yield_from.py",
+      "function": "TestPEP380Operation.test_delegation_of_close_to_non_generator.<locals>.g",
+      "lines": [
+        468
+      ],
+      "offsets": [
+        154
+      ],
+      "sha256": "3d8e9773337a535f31bccdc93558abd553d14716c33139761635b0605b000082"
+    },
+    "GET_YIELD_FROM_ITER": {
+      "case": "delegate",
+      "file": "xml/etree/ElementPath.py",
+      "function": "prepare_self.<locals>.select",
+      "lines": [
+        180
+      ],
+      "offsets": [
+        8
+      ],
+      "sha256": "9cf2c5248524016c9044bdfe5f81ac1c9ad6edc0a04ac8433a33ead7f7d52413"
+    },
+    "SEND": {
+      "case": "delegate",
+      "file": "xml/etree/ElementPath.py",
+      "function": "prepare_self.<locals>.select",
+      "lines": [
+        180
+      ],
+      "offsets": [
+        12
+      ],
+      "sha256": "9cf2c5248524016c9044bdfe5f81ac1c9ad6edc0a04ac8433a33ead7f7d52413"
+    },
+    "END_SEND": {
+      "case": "delegate",
+      "file": "xml/etree/ElementPath.py",
+      "function": "prepare_self.<locals>.select",
+      "lines": [
+        180
+      ],
+      "offsets": [
+        22
+      ],
+      "sha256": "9cf2c5248524016c9044bdfe5f81ac1c9ad6edc0a04ac8433a33ead7f7d52413"
+    },
+    "GET_AITER": {
+      "case": "async_for",
+      "file": "test/test_asyncgen.py",
+      "function": "to_list.<locals>.iterate",
+      "lines": [
+        47
+      ],
+      "offsets": [
+        14
+      ],
+      "sha256": "587bc3c4e2eb4ad89e243e5f0ff118b443fcbe9ca9c87bf310988807d41d1735"
+    },
+    "GET_ANEXT": {
+      "case": "async_for",
+      "file": "test/test_asyncgen.py",
+      "function": "to_list.<locals>.iterate",
+      "lines": [
+        47
+      ],
+      "offsets": [
+        16
+      ],
+      "sha256": "587bc3c4e2eb4ad89e243e5f0ff118b443fcbe9ca9c87bf310988807d41d1735"
+    },
+    "END_ASYNC_FOR": {
+      "case": "async_for",
+      "file": "test/test_asyncgen.py",
+      "function": "to_list.<locals>.iterate",
+      "lines": [
+        47
+      ],
+      "offsets": [
+        78
+      ],
+      "sha256": "587bc3c4e2eb4ad89e243e5f0ff118b443fcbe9ca9c87bf310988807d41d1735"
+    },
+    "GET_AWAITABLE": {
+      "case": "await_value",
+      "file": "asyncio/runners.py",
+      "function": "Runner.run.<locals>._wrap_awaitable",
+      "lines": [
+        99
+      ],
+      "offsets": [
+        8
+      ],
+      "sha256": "dbde4712c127989e03170aaeb7b85747e852ff537ce53a9ec0aab048fbeef795"
+    },
+    "MATCH_CLASS": {
+      "case": "match_class",
+      "file": "pdb.py",
+      "function": "_PdbClient._ensure_valid_message",
+      "lines": [
+        3089,
+        3100,
+        3101,
+        3102,
+        3103
+      ],
+      "offsets": [
+        56
+      ],
+      "sha256": "97b6de94f91d5182f0560fe241d08906977e8499b57b072095ff41b0f03f20dd"
+    },
+    "MATCH_KEYS": {
+      "case": "match_keys",
+      "file": "pdb.py",
+      "function": "_PdbClient._ensure_valid_message",
+      "lines": [
+        3089,
+        3092,
+        3095,
+        3098,
+        3099
+      ],
+      "offsets": [
+        30
+      ],
+      "sha256": "97b6de94f91d5182f0560fe241d08906977e8499b57b072095ff41b0f03f20dd"
+    },
+    "MATCH_MAPPING": {
+      "case": "match_keys",
+      "file": "pdb.py",
+      "function": "_PdbClient._ensure_valid_message",
+      "lines": [
+        3089,
+        3092,
+        3095,
+        3098,
+        3099
+      ],
+      "offsets": [
+        6
+      ],
+      "sha256": "97b6de94f91d5182f0560fe241d08906977e8499b57b072095ff41b0f03f20dd"
+    },
+    "CALL_INTRINSIC_1": {
+      "case": "positive",
+      "file": "numbers.py",
+      "function": "Real.real",
+      "lines": [
+        278
+      ],
+      "offsets": [
+        4
+      ],
+      "sha256": "9ea88bd701713ada94855ff63d18fee1f9ecc3c2000c6292002da04c96ee59cb"
+    },
+    "IMPORT_NAME": {
+      "case": "import_name",
+      "file": "turtle.py",
+      "function": "<module>",
+      "lines": [
+        101,
+        102,
+        103,
+        104,
+        105,
+        106,
+        108,
+        109,
+        110,
+        111,
+        112
+      ],
+      "offsets": [
+        10,
+        18,
+        26,
+        34,
+        42,
+        50,
+        58,
+        78,
+        90,
+        102,
+        114
+      ],
+      "sha256": "8ba9c0ad9ca5c546df1034709b74dac3f76a9799e97800f0e04aca6213ca8fc4"
+    },
+    "IMPORT_FROM": {
+      "case": "import_from",
+      "file": "random.py",
+      "function": "<module>",
+      "lines": [
+        53,
+        54,
+        55,
+        56,
+        57,
+        58,
+        59,
+        60,
+        61
+      ],
+      "offsets": [
+        12,
+        16,
+        20,
+        24,
+        28,
+        40,
+        44,
+        48,
+        52,
+        64,
+        68,
+        72,
+        84,
+        88,
+        92,
+        104,
+        116,
+        128,
+        140,
+        144,
+        156
+      ],
+      "sha256": "d4086a8430bb46d15a79fb4003565ca9d1ed454e7c535b8afe06cbc4fec26837"
+    },
+    "BUILD_INTERPOLATION": {
+      "case": "template",
+      "file": "string/templatelib.py",
+      "function": "<module>",
+      "lines": [
+        3
+      ],
+      "offsets": [
+        12
+      ],
+      "sha256": "1ebf6617471d88f80b5a410e4e21e9bfb92bcbc3ab7d0154cadbf0ce99595dbd"
+    },
+    "BUILD_TEMPLATE": {
+      "case": "template",
+      "file": "string/templatelib.py",
+      "function": "<module>",
+      "lines": [
+        3
+      ],
+      "offsets": [
+        16
+      ],
+      "sha256": "1ebf6617471d88f80b5a410e4e21e9bfb92bcbc3ab7d0154cadbf0ce99595dbd"
+    },
+    "UNARY_INVERT": {
+      "case": "invert",
+      "file": "multiprocessing/heap.py",
+      "function": "Heap._roundup",
+      "lines": [
+        156
+      ],
+      "offsets": [
+        36
+      ],
+      "sha256": "6dff70e88dc22167d78039e656567a3bc3fe350b099fa383eef8f9e9d31187aa"
+    }
+  }
+}

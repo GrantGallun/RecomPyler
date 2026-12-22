@@ -1,0 +1,38 @@
+# Periodic output from pure numeric calls
+
+December 20, 2026 · Windows x64 · Diagnostic candidate
+
+## Where execution left the compiler
+
+Two programs in the [pinned application set](../tools/kernel_lab/native-work-159.json) ended with a print inside a loop. [Both originally declined](../.cache/listbound/declines.log) before the driver built a function. An isolated call to the same calculation already lowered. Moving two such calls to separate print statements exposed a second refusal when both integer zero seeds needed independent nonempty checks. A longer six-row control reached the storage allocator and declined at the list repetition helper.
+
+## One period, in Python order
+
+The [source analysis](../src/recompyler/_native_cycles.py) checks a terminal range loop that indexes a fixed table by its loop counter modulo the table width. Its target can be a single name or a fixed unpack. A private calculation reads flat numeric columns through iteration or approved builtins. Rebinding a parameter, mutating or escaping an input, using a global, overlapping bindings or changing the output stream declines. The proof allows a fixed period of one to twelve positions with at least one full traversal. The ordinary compiler can still decline unsupported expressions, output layouts or resource requirements.
+
+The [planner](../tools/_native_run.py) evaluates column constructors in original order before processing any output. Each table position becomes an ordinary [driver capture](../src/recompyler/_native_driver.py). For the same argument objects each traversal has the same result because the consumer cannot change them or observe the caller's index. The compiler performs each reduction in original iteration order, including type changes, rounding and short zip termination. It does not scale a partial sum or reorder operands. Live numeric arguments are rebound each invocation.
+
+The launcher [output decoder](../tools/native_run.h) accepts an optional final tag 162 with a little-endian 16-bit count of complete periods and an 8-bit count of remaining lines. It copies a checked prefix of the first rendered period for the last incomplete one. The worker inserts CRLF for its binary frames and the command-line sink translates LF. Both sinks supply the last newline. The same 4,608-byte private result buffer and existing renderer handle all fields. A failed arithmetic guard, an empty widened loop or insufficient buffer space discards all buffered output and replays the source once.
+
+Two changes apply independently of this driver.
+
+- The [compiler](../src/recompyler/_stencil_compile.py) groups promoted zero seeds by their original loop headers. Disjoint loops receive their own [nonempty guards](../src/recompyler/_stencil_graph.py) in descending instruction order. A later insertion cannot invalidate an earlier header. Overlapping regions decline. When a loop is empty the original integer zero is still observable.
+- The [slot allocator](../src/recompyler/_stencil_dependencies.py) derives list edit effects from the existing helper mapping and destination classification. Both owned words remain pinned. A repetition count, insert value or prefix bound in the third operand must survive intervening writes. Pop produces a new scalar result. The separate range initializer with implicit adjacent bounds remains outside this change.
+
+## Diagnostic evidence
+
+Later on December 20, the reference scan experiment reused this scratch path. It overwrote the companion runtime, generated build files and four logs for staging, freezing, linking and the offline rescan. The original executable was recovered from identical standalone copies in the two [launch checks](../.cache/listbound/period_check.log). Only the executable is available at `.cache/listbound/period/dist`. The [recovered 106-plan manifest](../.cache/listbound/after_period.json) matches [the earlier scan](../.cache/listbound/cycle_rescan.log) and the 106 unchanged entries in the [next scan](../.cache/listbound/tuple_rescan.log). The launcher, worker and test logs below survived. Treat the build details as a historical record. No verified release was overwritten.
+
+- The source scan checked 159 source digests, preserved all 104 prior recipes byte for byte and added only `changing_vectors` and `mixed_vectors`. This leaves 53 offline declines. The [two exact sources](../.cache/listbound/period_check.log) each matched the archived stdout hash on a fresh native launch and on a second invocation with just the executable. They use 75 and 158 instructions respectively.
+- A [private worker](../.cache/listbound/period_worker.log) ran all eight additions since Entryproof. Each matched its pinned hash in a child, then on the native route, then twice using the existing image. Three other programs tested oversized output, division by zero after an earlier observation, and an empty second reduction. Each went through child, native, child and reused in that order, matching stock stdout and exit status. This checks the route directly for these cases only.
+- [35 comparisons](../.cache/listbound/period_ordered.log) against new stock processes used table widths 1, 2, 3, 4 and 6 with uneven inputs, cancellation and large signed integers. In the integer self-pair test, four copies of 2 × (2³⁰)² plus 40 exceed the signed limit. The test initially expected the executable alone to succeed. With a runtime available that case replayed accurately and a later small input still ran natively. The six-position case required the allocator change.
+- The [independent return comparison](../.cache/listbound/period_returns.log) reproduced four wrong answers in six runs on Entryproof and none on this candidate. See the [reproducer and usage warning](NATIVE-INLINE-RETURNS-2026-12-20.md). Use stock Python for affected scripts until production verification.
+- The [launcher selection](../.cache/listbound/period_combined.log) passed 105 tests with 225 deselected. A [five-test allocation run](../.cache/listbound/period_pack.log) includes four of those tests and one subsequent check for pop, copy, clear and reverse. The [driver suite](../.cache/listbound/period_driver.log) passed 31, the [scan layout and floating-point tests](../.cache/listbound/period_layout.log) passed 57 and the [matching hosted list suite](../.cache/listbound/period_host.log) passed 22. That gives 216 distinct focused tests.
+- The staged runtime used the [matching adapter](../.cache/listbound/period_adapter.log), 51 frozen modules and a reduced launcher. The test job and all children shared 1% CPU and 64 MiB at idle priority. The diagnostic link settings differ from production. No timing inference is valid.
+
+## Remaining work
+
+Keep the release baseline unchanged. Verify the return reproducer first on the next production build. Run the full serial gates and measure the entire application panel with both fresh and populated caches against stock, bundled Python and Entryproof. Separate child processes, hosted completions, resident native executions and post-exit drain. Compare short and incomplete periods, wide tables, small inputs and near-limit output with longer runs. An oversized result may pay for calculations twice. Check a cost model against measured end-to-end data before adding any policy.
+
+The next offline investigation should group the remaining declines by their first unsupported operation. Shared indexed projections and exact integer aggregation across tuple consumers are candidates. Establish the type and evaluation-order requirements independently of any particular workload before assigning additional private helpers.
+
